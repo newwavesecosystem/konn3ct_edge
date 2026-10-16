@@ -7,6 +7,7 @@ import { logger } from '../logger';
 import { getJwtSecret } from '../config/security';
 import { hashPin, verifyPin } from '../utils/security';
 import { publicMeetingLimiter } from '../middleware/rateLimiter';
+import bcrypt from 'bcryptjs';
 
 const router = Router();
 

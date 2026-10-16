@@ -141,7 +141,7 @@ paymentsRouter.post('/subscribe/initialize', paymentLimiter, requireAuth, async 
       }
     });
 
-    if (process.env.PAYSTACK_MOCK_MODE === 'true') {
+    if (process.env.PAYSTACK_MOCK_MODE === 'true' && process.env.NODE_ENV !== 'production') {
       return res.status(200).json({
         message: 'Mock payment initialized',
         reference,
@@ -205,12 +205,17 @@ paymentsRouter.get('/subscribe/verify/:reference', requireAuth, async (req: Requ
       return res.status(200).json({ status: 'success', message: 'Subscription active' });
     }
 
-    if (process.env.PAYSTACK_MOCK_MODE === 'true') {
-      // Allow frontend mock bypass for dev
-      if (req.query.mock === 'true') {
-         await handleSuccessfulPayment(reference, tx.amountKobo);
-         return res.status(200).json({ status: 'success', message: 'Mock Subscription active' });
+    // Reject mock query in production or if mock mode is disabled
+    if (req.query.mock === 'true') {
+      if (process.env.NODE_ENV === 'production' || process.env.PAYSTACK_MOCK_MODE !== 'true') {
+        logger.warn(`Rejected mock payment verification attempt for reference ${reference} in unauthorized environment`);
+        return res.status(403).json({ error: 'Mock payment verification is prohibited in this environment' });
       }
+      await handleSuccessfulPayment(reference, tx.amountKobo);
+      return res.status(200).json({ status: 'success', message: 'Mock Subscription active' });
+    }
+
+    if (process.env.PAYSTACK_MOCK_MODE === 'true') {
       return res.status(200).json({ status: tx.status });
     }
 
@@ -250,16 +255,25 @@ paymentsRouter.post('/webhook', async (req: Request, res: Response) => {
       return res.sendStatus(500);
     }
 
-    if (!req.rawBody) {
+    const rawBody = (req as any).rawBody;
+    if (!rawBody) {
       logger.error('Webhook missing raw body');
       return res.status(400).json({ error: 'Missing raw body' });
     }
 
-    const hash = crypto.createHmac('sha512', secret).update(req.rawBody).digest('hex');
+    const hash = crypto.createHmac('sha512', secret).update(rawBody).digest('hex');
     const signatureHeader = req.headers['x-paystack-signature'];
     const signature = Array.isArray(signatureHeader) ? signatureHeader[0] : signatureHeader;
 
-    if (hash !== signature) {
+    if (!signature || typeof signature !== 'string') {
+      logger.warn('Missing Paystack webhook signature header');
+      return res.status(400).json({ error: 'Missing signature' });
+    }
+
+    const hashBuf = Buffer.from(hash, 'utf-8');
+    const sigBuf = Buffer.from(signature, 'utf-8');
+
+    if (hashBuf.length !== sigBuf.length || !crypto.timingSafeEqual(hashBuf, sigBuf)) {
       logger.warn('Invalid Paystack webhook signature');
       return res.status(400).json({ error: 'Invalid signature' });
     }

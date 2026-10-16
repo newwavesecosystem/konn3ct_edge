@@ -7,10 +7,17 @@ export const redisLatencyGauge = new promClient.Gauge({ name: 'konn3ct_redis_lat
 export const pgLatencyGauge = new promClient.Gauge({ name: 'konn3ct_pg_latency_ms', help: 'PostgreSQL ping latency in ms' });
 
 let redisClient: Redis | null = null;
-try {
-  redisClient = new Redis(process.env.REDIS_URL || 'redis://localhost:6379');
-} catch(e) {
-  logger.warn('[Telemetry] Redis client failed to initialize for telemetry', e);
+if (process.env.NODE_ENV !== 'test') {
+  try {
+    redisClient = new Redis(process.env.REDIS_URL || 'redis://localhost:6379', {
+      maxRetriesPerRequest: 1,
+      retryStrategy: () => null,
+      lazyConnect: true
+    });
+    redisClient.on('error', () => {});
+  } catch(e) {
+    logger.warn('[Telemetry] Redis client failed to initialize for telemetry', e);
+  }
 }
 
 export function startDeepTelemetry() {
