@@ -19,7 +19,8 @@ startDeepTelemetry();
 
 import { config } from './media/config';
 import { logger } from './logger';
-import { generalLimiter } from './middleware/rateLimiter';
+import { generalLimiter, publicMeetingLimiter } from './middleware/rateLimiter';
+import { validateSecurityConfig } from './config/security';
 import { healthRouter } from './routes/health';
 import { authRouter } from './routes/auth';
 import { teamsRouter } from './routes/teams';
@@ -37,12 +38,12 @@ import { odooRouter } from './routes/odoo';
 import { marketingRouter } from './routes/marketing';
 import { kv4Router } from './routes/kv4';
 
+// Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
+validateSecurityConfig();
+
 if (process.env.NODE_ENV === 'production') {
-  const required = ['JWT_SECRET', 'TURN_SECRET', 'EXTERNAL_API_KEY'];
-  for (const key of required) {
-    if (!process.env[key]) {
-      throw new Error(`[FATAL] Environment variable ${key} must be set in production`);
-    }
+  if (!process.env.EXTERNAL_API_KEY) {
+    throw new Error('[FATAL] Environment variable EXTERNAL_API_KEY must be set in production');
   }
 }
 
@@ -105,7 +106,7 @@ if (process.env.NODE_ENV !== 'production') {
 app.use('/health', healthRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/teams', teamsRouter);
-app.use('/api/rooms', roomsRouter);
+app.use('/api/rooms', publicMeetingLimiter, roomsRouter);
 app.use('/api/recordings', recordingsRouter);
 app.use('/api/payments', paymentsRouter);
 app.use('/api/scheduling', schedulingRouter);
@@ -117,8 +118,8 @@ app.use('/api/streaming', streamingRouter);
 app.use('/api/internal/recordings', internalRecordingsRouter);
 app.use('/api/odoo', odooRouter);
 app.use('/api/odoo/marketing', marketingRouter);
-app.use('/api/app/kv4', kv4Router);
-app.use('/api/kv4', kv4Router);
+app.use('/api/app/kv4', publicMeetingLimiter, kv4Router);
+app.use('/api/kv4', publicMeetingLimiter, kv4Router);
 
 // Prometheus metrics endpoint for Phase 0 Baseline
 app.get('/metrics', async (req, res) => {

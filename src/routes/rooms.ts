@@ -5,6 +5,7 @@ import { db } from '../db';
 import { logger } from '../logger';
 import { requireAuth } from '../middleware/auth';
 import { sendPushNotification } from '../notifications/push';
+import { hashPin } from '../utils/security';
 
 export const roomsRouter = Router();
 
@@ -107,6 +108,8 @@ roomsRouter.post('/', async (req: Request, res: Response) => {
       ? true
       : (data.isWaitingRoomEnabled ?? true);
 
+    const hashedPin = data.accessPin ? await hashPin(data.accessPin) : null;
+
     const room = await db.room.create({
       data: {
         name: data.name,
@@ -116,7 +119,7 @@ roomsRouter.post('/', async (req: Request, res: Response) => {
         mode: data.mode,
         recordingSetting: data.recordingSetting,
         guestJoinAllowed: data.guestJoinAllowed,
-        accessPin: data.accessPin ?? null,
+        accessPin: hashedPin,
         isWaitingRoomEnabled,
         maxParticipants: data.maxParticipants ?? 100,
         maxWebinarAudience: data.maxWebinarAudience ?? 1000,
@@ -242,6 +245,10 @@ roomsRouter.patch('/:id', async (req: Request, res: Response) => {
     }
 
     const updates = updateRoomSchema.parse(req.body);
+
+    if (typeof updates.accessPin === 'string') {
+      updates.accessPin = await hashPin(updates.accessPin);
+    }
 
     // Webinar mode automatically enables the waiting room
     const isWaitingRoomEnabled =

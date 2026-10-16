@@ -3,6 +3,7 @@ import { logger } from '../logger';
 import jwt from 'jsonwebtoken';
 import Redis from 'ioredis';
 import crypto from 'crypto';
+import { getJwtSecret } from '../config/security';
 import { stitchRecording } from '../services/recordingStitcher';
 
 const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379');
@@ -64,7 +65,7 @@ export function startRecordingSupervisor() {
                  const participantId = crypto.randomUUID();
                  const validToken = jwt.sign(
                     { role: 'recorder', purpose: 'recording_bot', roomId: room.id, roomSlug: room.slug, recordingId: rec.id, participantId }, 
-                    process.env.JWT_SECRET || 'fallback',
+                    getJwtSecret(),
                     { expiresIn: '4h' }
                  );
 

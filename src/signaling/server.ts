@@ -104,13 +104,10 @@ setInterval(() => {
   }
   consumeBursts.clear();
 }, 5000);
-// ----------------------------------
-if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
-  throw new Error('[FATAL] JWT_SECRET must be set in production');
-}
-if (!process.env.TURN_SECRET && process.env.NODE_ENV === 'production') {
-  throw new Error('[FATAL] TURN_SECRET must be set in production');
-}
+import { validateSecurityConfig, getJwtSecret, getTurnSecret } from '../config/security';
+
+// Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
+validateSecurityConfig();
 
 redis.on("error", (e: any) => logger.error('Redis connection error', e));
 
@@ -1496,7 +1493,7 @@ export function initializeSignaling(server: Server) {
         return;
       }
 
-      const secret = process.env.JWT_SECRET || 'fallback-secret-key';
+      const secret = getJwtSecret();
       const decoded = jwt.verify(token, secret) as { userId: string; email: string; name: string; role?: string; roomId?: string };
 
       if (decoded.roomId && decoded.roomId !== roomSlug) {
@@ -3588,7 +3585,7 @@ export function initializeSignaling(server: Server) {
               const participantId = crypto.randomUUID();
               const botToken = jwt.sign(
                 { role: 'recorder', purpose: 'recording_bot', roomId: room.id, roomSlug: room.slug, recordingId: recording.id, participantId },
-                process.env.JWT_SECRET || 'fallback',
+                getJwtSecret(),
                 { expiresIn: '4h' }
               );
 
@@ -3808,7 +3805,7 @@ export function initializeSignaling(server: Server) {
         client.transports.push(transportParams.id);
 
         // Generate temporary TURN credentials for this client
-        const turnSecret = process.env.TURN_SECRET || 'my-super-strong-conn3ct-secret-123';
+        const turnSecret = getTurnSecret();
         const turnDomain = process.env.TURN_DOMAIN || 'turnedge.konn3ct.net';
         
         // Credentials valid for 24 hours
