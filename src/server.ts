@@ -104,6 +104,7 @@ if (process.env.NODE_ENV !== 'production') {
 
 // Routes
 app.use('/health', healthRouter);
+app.use('/healthz', healthRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/teams', teamsRouter);
 app.use('/api/rooms', publicMeetingLimiter, roomsRouter);

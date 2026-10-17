@@ -86,7 +86,7 @@ export const generalLimiter = rateLimit({
   legacyHeaders: false,
   handler: rateLimitHandler,
   // Skip rate limiting for health checks
-  skip: (req: Request) => req.path.startsWith('/health'),
+  skip: (req: Request) => req.path.startsWith('/health') || req.path.startsWith('/healthz'),
 });
 
 /**
