@@ -5,10 +5,10 @@ import Redis from 'ioredis';
 import crypto from 'crypto';
 import { getJwtSecret } from '../config/security';
 import { stitchRecording } from '../services/recordingStitcher';
-
-const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379');
+import { redis } from '../redis';
 
 export function startRecordingSupervisor() {
+  if (process.env.NODE_ENV === 'test') return;
   setInterval(async () => {
     try {
       // Leader election: Only one signaling replica runs the supervisor sweep per interval

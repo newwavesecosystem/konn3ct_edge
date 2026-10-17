@@ -21,6 +21,9 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 export function startDeepTelemetry() {
+  if (process.env.NODE_ENV === 'test') {
+    return;
+  }
   logger.info('[Telemetry] Starting deep metrics polling (15s interval)');
   
   setInterval(async () => {

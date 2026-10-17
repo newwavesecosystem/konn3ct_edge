@@ -2,26 +2,14 @@ import { Router, Request, Response } from 'express';
 import { db } from '../db';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import Redis from 'ioredis';
 import { logger } from '../logger';
 import { getJwtSecret } from '../config/security';
 import { hashPin, verifyPin } from '../utils/security';
 import { publicMeetingLimiter } from '../middleware/rateLimiter';
 import bcrypt from 'bcryptjs';
+import { redis } from '../redis';
 
 const router = Router();
-
-// Initialize Redis for status checks
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl, {
-  retryStrategy: (times) => {
-    if (process.env.NODE_ENV !== 'production') return null;
-    return Math.min(times * 50, 2000);
-  },
-  maxRetriesPerRequest: 1,
-  connectTimeout: 2000
-});
-redis.on("error", () => {});
 
 // Middleware to validate the API key
 function requireApiKey(req: Request, res: Response, next: Function) {

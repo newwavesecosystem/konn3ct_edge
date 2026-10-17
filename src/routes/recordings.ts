@@ -6,14 +6,11 @@ import { requireAuth, optionalAuth } from '../middleware/auth';
 import { launchRecorderBot } from '../services/recorderLauncher';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
-import Redis from 'ioredis';
+import { redis } from '../redis';
 import { setRecordingControlState, getRecordingControlState } from '../helpers/recordingControl';
 import { stitchRecording } from '../services/recordingStitcher';
 import { getJwtSecret } from '../config/security';
 import { recordingWebhookLimiter } from '../middleware/rateLimiter';
-
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl);
 
 export const recordingsRouter = Router();
 

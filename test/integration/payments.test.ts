@@ -5,7 +5,7 @@ import { db } from '../../src/db';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
 
-describe('Payments API', () => {
+describe('Payments API', { timeout: 30000 }, () => {
   let token: string;
   let userId: string;
   let planId: string;
@@ -14,21 +14,19 @@ describe('Payments API', () => {
   let dbAvailable = false;
 
   beforeAll(async () => {
-    try {
-      await db.$connect();
-      dbAvailable = true;
-    } catch (e: any) {
-      console.warn('⚠️  PostgreSQL connection pool unavailable in test environment:', e.message);
-      dbAvailable = false;
-      return;
-    }
+    await db.$connect();
+    console.log('✅ Isolated PostgreSQL (konn3ct_test) connected successfully.');
+    dbAvailable = true;
 
-    // Cleanup any stale test data
-    await db.paymentTransaction.deleteMany({ where: { user: { email: 'testpay@example.com' } } });
-    await db.subscription.deleteMany({ where: { user: { email: 'testpay@example.com' } } });
-    await db.recording.deleteMany({ where: { owner: { email: 'testpay@example.com' } } });
-    await db.room.deleteMany({ where: { owner: { email: 'testpay@example.com' } } });
-    await db.user.deleteMany({ where: { email: 'testpay@example.com' } });
+    // Fast cleanup: find existing test user and wipe dependent rows
+    const existing = await db.user.findUnique({ where: { email: 'testpay@example.com' } });
+    if (existing) {
+      await db.paymentTransaction.deleteMany({ where: { userId: existing.id } });
+      await db.subscription.deleteMany({ where: { userId: existing.id } });
+      await db.recording.deleteMany({ where: { ownerId: existing.id } });
+      await db.room.deleteMany({ where: { ownerId: existing.id } });
+      await db.user.delete({ where: { id: existing.id } });
+    }
 
     // Setup test data
     const user = await db.user.create({
@@ -67,7 +65,7 @@ describe('Payments API', () => {
 
     process.env.PAYSTACK_MOCK_MODE = 'true';
     process.env.PAYSTACK_SECRET_KEY = 'sk_test_secret';
-  });
+  }, 30000);
 
   afterAll(async () => {
     try {
@@ -87,7 +85,7 @@ describe('Payments API', () => {
     } finally {
       await db.$disconnect().catch(() => {});
     }
-  });
+  }, 30000);
 
   describe('Subscriptions', () => {
     let mockRef: string;

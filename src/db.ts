@@ -14,7 +14,7 @@ function getDatabaseUrl(): string | undefined {
 
   if (!url.includes('connection_limit=')) {
     const separator = url.includes('?') ? '&' : '?';
-    url = `${url}${separator}connection_limit=${limit}&pool_timeout=${timeout}`;
+    url = `${url}${separator}connection_limit=${limit}&pool_timeout=${timeout}&connect_timeout=30`;
   }
 
   if (url.includes(':25060') && !url.includes('pgbouncer=true')) {
