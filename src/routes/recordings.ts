@@ -196,7 +196,7 @@ recordingsRouter.post('/:id/stop', requireAuth, async (req: Request, res: Respon
       data: { status: 'stopping', endedAt: new Date() }
     });
 
-    redis.publish(`recorder:stop:${id}`, JSON.stringify({ recordingId: id, reason: 'host_requested_stop' })).catch(e => logger.error("Failed to publish stop signal", e));
+    redis.publish(`recorder:stop:${id}`, JSON.stringify({ recordingId: id, reason: 'host_requested_stop' })).catch((e: any) => logger.error("Failed to publish stop signal", e));
 
     res.status(200).json({ message: 'Stop signal sent to recording bot', status: 'stopping' });
   } catch (error) {

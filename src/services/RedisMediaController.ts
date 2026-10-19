@@ -139,7 +139,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
       const timeout = setTimeout(async () => {
         this.responseWaiters.delete(requestId);
         if (roomId) {
-          redis.del(`room:${roomId}:mediaPodId`).catch(e => logger.warn('Failed to clear stale mediaPodId on RPC timeout', e));
+          redis.del(`room:${roomId}:mediaPodId`).catch((e: any) => logger.warn('Failed to clear stale mediaPodId on RPC timeout', e));
         }
         reject(new Error(`RPC Timeout for ${method}`));
       }, 5000);

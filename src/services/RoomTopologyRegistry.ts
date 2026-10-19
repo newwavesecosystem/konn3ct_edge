@@ -1370,7 +1370,7 @@ export class RoomTopologyRegistry {
         if (parts.length >= 3) {
           const roomId = parts[1];
           const members = await redis.smembers(k);
-          const hasPod = members.some((m) => m.startsWith(`${mediaPodId}:`));
+          const hasPod = members.some((m: string) => m.startsWith(`${mediaPodId}:`));
           if (hasPod) {
             activeRooms.add(roomId);
           }
@@ -1383,7 +1383,7 @@ export class RoomTopologyRegistry {
         if (parts.length >= 3) {
           const roomId = parts[1];
           const pMap = await redis.hgetall(pk);
-          const hasPod = Object.values(pMap).some((rKey) => rKey.startsWith(`${mediaPodId}:`));
+          const hasPod = Object.values(pMap).some((rKey: any) => typeof rKey === 'string' && rKey.startsWith(`${mediaPodId}:`));
           if (hasPod) {
             activeRooms.add(roomId);
           }

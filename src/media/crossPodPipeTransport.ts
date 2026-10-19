@@ -452,7 +452,7 @@ export async function propagateProducerStateChange(
     for (const [field, raw] of Object.entries(rawMap)) {
       if (field.startsWith(`${originalProducerId}:`)) {
         try {
-          const meta = JSON.parse(raw) as PipedProducerMetadata;
+          const meta = JSON.parse(raw as string) as PipedProducerMetadata;
           const [relayPodId] = meta.relayRouterKey.split(':');
 
           await redisMediaController.rpcCallToPod(
