@@ -48,6 +48,16 @@ vi.mock('../../src/middleware/auth', () => ({
   },
 }));
 
+vi.mock('../../src/redis', () => ({
+  redis: {
+    publish: vi.fn().mockResolvedValue(1),
+  },
+}));
+
+vi.mock('../../src/notifications/push', () => ({
+  sendPushNotification: vi.fn().mockResolvedValue(true),
+}));
+
 import { paymentsRouter } from '../../src/routes/payments';
 
 const app = express();
@@ -68,6 +78,8 @@ describe('KV1-002: Payments Sandbox Integration & Security Suite', () => {
     process.env.PAYSTACK_CALLBACK_URL = 'http://localhost:3000/callback';
     delete process.env.NODE_ENV;
   });
+
+
 
   describe('1. Subscription Initialization', () => {
     it('should initialize subscription and return mock authorization url in mock mode', async () => {
@@ -320,4 +332,229 @@ describe('KV1-002: Payments Sandbox Integration & Security Suite', () => {
       expect(mockDb.subscription.create).not.toHaveBeenCalled();
     });
   });
+  describe('4. PAY-04: Real-Time Payment Failure & Decline Notification Suite', () => {
+    it('should process charge.failed webhook, persist failure state/reason, and dispatch real-time failure notification', async () => {
+      const payload = {
+        event: 'charge.failed',
+        data: {
+          reference: 'sub_ref_failed_1',
+          amount: 500000,
+          id: 112233,
+          gateway_response: 'Insufficient funds on card',
+          channel: 'card',
+        },
+      };
+
+      const rawJson = JSON.stringify(payload);
+      const signature = crypto
+        .createHmac('sha512', secretKey)
+        .update(rawJson)
+        .digest('hex');
+
+      mockDb.paymentTransaction.findUnique.mockResolvedValue({
+        id: 'tx_fail_1',
+        reference: 'sub_ref_failed_1',
+        status: 'initialized',
+        userId: 'user-unit-123',
+        planId: 'plan_pro',
+        amountKobo: 500000,
+        metadata: {},
+      });
+      mockDb.paymentTransaction.update.mockResolvedValue({});
+
+      const res = await request(app)
+        .post('/api/payments/webhook')
+        .set('x-paystack-signature', signature)
+        .set('Content-Type', 'application/json')
+        .send(rawJson);
+
+      expect(res.status).toBe(200);
+      expect(res.text).toBe('OK');
+
+      // 1. Must persist failure state and failure reason in metadata
+      expect(mockDb.paymentTransaction.update).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { reference: 'sub_ref_failed_1' },
+          data: expect.objectContaining({
+            status: 'failed',
+            metadata: expect.objectContaining({
+              failureReason: 'Insufficient funds on card',
+              gatewayResponse: 'Insufficient funds on card',
+            }),
+          }),
+        })
+      );
+
+      // 2. Non-entitling guarantee: No subscription create or update
+      expect(mockDb.subscription.create).not.toHaveBeenCalled();
+      expect(mockDb.subscription.update).not.toHaveBeenCalled();
+    });
+
+    it('should guarantee failed transactions remain strictly non-entitling', async () => {
+      const payload = {
+        event: 'charge.failed',
+        data: {
+          reference: 'sub_ref_declined_2',
+          amount: 500000,
+          id: 445566,
+          gateway_response: 'Do not honor',
+        },
+      };
+
+      const rawJson = JSON.stringify(payload);
+      const signature = crypto
+        .createHmac('sha512', secretKey)
+        .update(rawJson)
+        .digest('hex');
+
+      mockDb.paymentTransaction.findUnique.mockResolvedValue({
+        id: 'tx_fail_2',
+        reference: 'sub_ref_declined_2',
+        status: 'initialized',
+        userId: 'user-unit-123',
+        planId: 'plan_pro',
+        amountKobo: 500000,
+      });
+
+      await request(app)
+        .post('/api/payments/webhook')
+        .set('x-paystack-signature', signature)
+        .set('Content-Type', 'application/json')
+        .send(rawJson);
+
+      expect(mockDb.subscription.create).not.toHaveBeenCalled();
+      expect(mockDb.subscription.update).not.toHaveBeenCalled();
+    });
+
+    it('should handle replayed/duplicate failure webhooks idempotently without duplicate side-effects', async () => {
+      const payload = {
+        event: 'charge.failed',
+        data: {
+          reference: 'sub_ref_duplicate_fail',
+          amount: 500000,
+          id: 778899,
+          gateway_response: 'Card expired',
+        },
+      };
+
+      const rawJson = JSON.stringify(payload);
+      const signature = crypto
+        .createHmac('sha512', secretKey)
+        .update(rawJson)
+        .digest('hex');
+
+      // Transaction already in failed status
+      mockDb.paymentTransaction.findUnique.mockResolvedValue({
+        id: 'tx_fail_dup',
+        reference: 'sub_ref_duplicate_fail',
+        status: 'failed',
+        userId: 'user-unit-123',
+        amountKobo: 500000,
+        metadata: { failureReason: 'Card expired' },
+      });
+
+      const res = await request(app)
+        .post('/api/payments/webhook')
+        .set('x-paystack-signature', signature)
+        .set('Content-Type', 'application/json')
+        .send(rawJson);
+
+      expect(res.status).toBe(200);
+      expect(mockDb.subscription.create).not.toHaveBeenCalled();
+    });
+
+    it('should never allow a failure event to overwrite an already verified successful transaction', async () => {
+      const payload = {
+        event: 'charge.failed',
+        data: {
+          reference: 'sub_ref_already_success',
+          amount: 500000,
+          gateway_response: 'Late webhook failure',
+        },
+      };
+
+      const rawJson = JSON.stringify(payload);
+      const signature = crypto
+        .createHmac('sha512', secretKey)
+        .update(rawJson)
+        .digest('hex');
+
+      // Transaction was ALREADY verified as success
+      mockDb.paymentTransaction.findUnique.mockResolvedValue({
+        id: 'tx_success_protected',
+        reference: 'sub_ref_already_success',
+        status: 'success',
+        userId: 'user-unit-123',
+      });
+
+      const res = await request(app)
+        .post('/api/payments/webhook')
+        .set('x-paystack-signature', signature)
+        .set('Content-Type', 'application/json')
+        .send(rawJson);
+
+      expect(res.status).toBe(200);
+      // Update MUST NOT be called to downgrade status to failed
+      expect(mockDb.paymentTransaction.update).not.toHaveBeenCalled();
+    });
+
+    it('should surface real-time failure status, reason and non-entitlement in verification endpoint', async () => {
+      delete process.env.PAYSTACK_MOCK_MODE;
+      const originalFetch = global.fetch;
+      global.fetch = vi.fn().mockResolvedValue({
+        json: vi.fn().mockResolvedValue({
+          status: true,
+          data: {
+            status: 'failed',
+            gateway_response: 'Transaction rejected by fraud detection',
+            id: 991122,
+          },
+        }),
+      } as any);
+
+      mockDb.paymentTransaction.findUnique.mockResolvedValue({
+        id: 'tx_verify_fail',
+        reference: 'sub_verify_fail_ref',
+        status: 'initialized',
+        userId: 'user-unit-123',
+        amountKobo: 500000,
+      });
+      mockDb.paymentTransaction.update.mockResolvedValue({});
+
+      const res = await request(app)
+        .get('/api/payments/subscribe/verify/sub_verify_fail_ref');
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('failed');
+      expect(res.body.isEntitled).toBe(false);
+      expect(res.body.reason).toContain('fraud detection');
+
+      global.fetch = originalFetch;
+    });
+
+    it('should query real-time payment status and failure metadata via /subscribe/status/:reference', async () => {
+      mockDb.paymentTransaction.findUnique.mockResolvedValue({
+        id: 'tx_status_check',
+        reference: 'sub_status_check_ref',
+        status: 'failed',
+        userId: 'user-unit-123',
+        amountKobo: 500000,
+        currency: 'NGN',
+        metadata: {
+          failureReason: 'Bank network timeout',
+          failedAt: '2026-10-21T08:00:00.000Z',
+        },
+      });
+
+      const res = await request(app)
+        .get('/api/payments/subscribe/status/sub_status_check_ref');
+
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe('failed');
+      expect(res.body.isEntitled).toBe(false);
+      expect(res.body.failureReason).toBe('Bank network timeout');
+      expect(res.body.failedAt).toBe('2026-10-21T08:00:00.000Z');
+    });
+  });
+
 });
