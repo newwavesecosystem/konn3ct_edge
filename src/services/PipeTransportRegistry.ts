@@ -294,7 +294,7 @@ export class PipeTransportRegistry {
 
       for (const [field, raw] of Object.entries(pipedMap)) {
         try {
-          const meta = JSON.parse(raw) as PipedProducerMetadata;
+          const meta = JSON.parse(raw as string) as PipedProducerMetadata;
           if (meta.relayRouterKey === relayRouterKey && (meta.pipeGeneration || 1) <= oldGeneration) {
             await redis.hdel(this.keyPipedProducerMap(roomId), field);
             retiredProducersCount++;
@@ -480,7 +480,7 @@ export class PipeTransportRegistry {
       const pipedListByPair = new Map<string, any[]>();
       for (const raw of Object.values(pipedMap)) {
         try {
-          const meta = JSON.parse(raw) as PipedProducerMetadata;
+          const meta = JSON.parse(raw as string) as PipedProducerMetadata;
           const list = pipedListByPair.get(meta.pipePairId) || [];
           list.push(meta);
           pipedListByPair.set(meta.pipePairId, list);

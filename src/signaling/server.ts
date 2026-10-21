@@ -60,57 +60,60 @@ import {
 import { setRecordingControlState } from '../helpers/recordingControl';
 
 // --- Event Loop & GC Telemetry ---
-const eventLoopMonitor = monitorEventLoopDelay({ resolution: 10 });
-eventLoopMonitor.enable();
+if (process.env.NODE_ENV !== 'test') {
+  const eventLoopMonitor = monitorEventLoopDelay({ resolution: 10 });
+  eventLoopMonitor.enable();
 
-setInterval(() => {
-  logger.info(`[Telemetry] Event Loop Delay: Mean=${(eventLoopMonitor.mean / 1e6).toFixed(2)}ms, P50=${(eventLoopMonitor.percentile(50) / 1e6).toFixed(2)}ms, P95=${(eventLoopMonitor.percentile(95) / 1e6).toFixed(2)}ms, P99=${(eventLoopMonitor.percentile(99) / 1e6).toFixed(2)}ms, Max=${(eventLoopMonitor.max / 1e6).toFixed(2)}ms`);
-  eventLoopMonitor.reset();
-}, 5000);
+  const elInterval = setInterval(() => {
+    logger.info(`[Telemetry] Event Loop Delay: Mean=${(eventLoopMonitor.mean / 1e6).toFixed(2)}ms, P50=${(eventLoopMonitor.percentile(50) / 1e6).toFixed(2)}ms, P95=${(eventLoopMonitor.percentile(95) / 1e6).toFixed(2)}ms, P99=${(eventLoopMonitor.percentile(99) / 1e6).toFixed(2)}ms, Max=${(eventLoopMonitor.max / 1e6).toFixed(2)}ms`);
+    eventLoopMonitor.reset();
+  }, 5000);
+  elInterval.unref();
 
-const gcObserver = new PerformanceObserver((list) => {
-  for (const entry of list.getEntries()) {
-    logger.info(`[Telemetry] GC Pause: ${entry.duration.toFixed(2)}ms`);
+  const gcObserver = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      logger.info(`[Telemetry] GC Pause: ${entry.duration.toFixed(2)}ms`);
+    }
+  });
+  try {
+    gcObserver.observe({ entryTypes: ['gc'] });
+  } catch (e) {
+    // Ignore if gc is not supported
   }
-});
-try {
-  gcObserver.observe({ entryTypes: ['gc'] });
-} catch (e) {
-  // Ignore if gc is not supported
 }
 
 const consumeBursts = new Map<string, number[]>();
 
-setInterval(() => {
-  for (const [burstRoomId, timestamps] of consumeBursts.entries()) {
-    if (timestamps.length === 0) continue;
-    
-    // Sort timestamps to ensure chronologial order
-    timestamps.sort((a, b) => a - b);
-    
-    const firstTime = timestamps[0];
-    const distribution = { '0-10ms': 0, '10-20ms': 0, '20-30ms': 0, '30-40ms': 0, '40-50ms': 0, '50ms+': 0 };
-    for (const t of timestamps) {
-      const diff = t - firstTime;
-      if (diff <= 10) distribution['0-10ms']++;
-      else if (diff <= 20) distribution['10-20ms']++;
-      else if (diff <= 30) distribution['20-30ms']++;
-      else if (diff <= 40) distribution['30-40ms']++;
-      else if (diff <= 50) distribution['40-50ms']++;
-      else distribution['50ms+']++;
+if (process.env.NODE_ENV !== 'test') {
+  const burstInterval = setInterval(() => {
+    for (const [burstRoomId, timestamps] of consumeBursts.entries()) {
+      if (timestamps.length === 0) continue;
+      
+      // Sort timestamps to ensure chronologial order
+      timestamps.sort((a, b) => a - b);
+      
+      const firstTime = timestamps[0];
+      const distribution = { '0-10ms': 0, '10-20ms': 0, '20-30ms': 0, '30-40ms': 0, '40-50ms': 0, '50ms+': 0 };
+      for (const t of timestamps) {
+        const diff = t - firstTime;
+        if (diff <= 10) distribution['0-10ms']++;
+        else if (diff <= 20) distribution['10-20ms']++;
+        else if (diff <= 30) distribution['20-30ms']++;
+        else if (diff <= 40) distribution['30-40ms']++;
+        else if (diff <= 50) distribution['40-50ms']++;
+        else distribution['50ms+']++;
+      }
+      
+      logger.info(`[Telemetry] WebSocket Burst for room ${burstRoomId}: Total consumes=${timestamps.length}, Distribution=${JSON.stringify(distribution)}`);
     }
-    
-    logger.info(`[Telemetry] WebSocket Burst for room ${burstRoomId}: Total consumes=${timestamps.length}, Distribution=${JSON.stringify(distribution)}`);
-  }
-  consumeBursts.clear();
-}, 5000);
-// ----------------------------------
-if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
-  throw new Error('[FATAL] JWT_SECRET must be set in production');
+    consumeBursts.clear();
+  }, 5000);
+  burstInterval.unref();
 }
-if (!process.env.TURN_SECRET && process.env.NODE_ENV === 'production') {
-  throw new Error('[FATAL] TURN_SECRET must be set in production');
-}
+import { validateSecurityConfig, getJwtSecret, getTurnSecret } from '../config/security';
+
+// Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
+validateSecurityConfig();
 
 redis.on("error", (e: any) => logger.error('Redis connection error', e));
 
@@ -577,18 +580,18 @@ async function processAdminCommand(data: any) {
       const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
       if (meetingInstanceId) {
         await closeActiveMeetingInstance(roomId, meetingInstanceId);
-        redis.del(`meeting:${meetingInstanceId}:sessions`).catch(e => logger.warn('Redis del error', e));
-        redis.del(`meeting:${meetingInstanceId}:admissions`).catch(e => logger.warn('Redis del error', e));
-        redis.del(`meeting:${meetingInstanceId}:settings`).catch(e => logger.warn('Redis del error', e));
+        redis.del(`meeting:${meetingInstanceId}:sessions`).catch((e: any) => logger.warn('Redis del error', e));
+        redis.del(`meeting:${meetingInstanceId}:admissions`).catch((e: any) => logger.warn('Redis del error', e));
+        redis.del(`meeting:${meetingInstanceId}:settings`).catch((e: any) => logger.warn('Redis del error', e));
       }
       rooms.delete(roomId);
       cleanupRoomData(roomId);
-      redis.del(`room:${roomId}:producers`).catch(e => logger.warn('Redis del error', e));
-      redis.del(`room:${roomId}:participants`).catch(e => logger.warn('Redis del error', e));
-      if (slug) redis.del(`room:${slug}:participants`).catch(e => logger.warn('Redis del error', e));
+      redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
+      redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+      if (slug) redis.del(`room:${slug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
       roomAdmissions.delete(roomId);
       mediaController.cleanupAudioObserver(roomId);
-      if (slug) redis.del(`room:${slug}:pod`).catch(e => logger.warn('Redis del error', e));
+      if (slug) redis.del(`room:${slug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
       if (slug) executeSyncRoomStateToRedis(roomId, slug);
       
       mediaController.closeRouter(roomId);
@@ -630,7 +633,7 @@ async function processAdminCommand(data: any) {
             where: { id: activeRec.id, status: { in: ['starting', 'recording'] } },
             data: { status: 'stopping', endedAt: new Date() }
           });
-          redis.publish(`recorder:stop:${activeRec.id}`, JSON.stringify({ reason: 'meeting_ended', recordingId: activeRec.id })).catch(e => logger.error("Failed to stop recording on end_meeting", e));
+          redis.publish(`recorder:stop:${activeRec.id}`, JSON.stringify({ reason: 'meeting_ended', recordingId: activeRec.id })).catch((e: any) => logger.error("Failed to stop recording on end_meeting", e));
         }
       } catch (recErr) {
         logger.error('Error stopping recording on end_meeting', recErr);
@@ -729,7 +732,7 @@ async function processAdminCommand(data: any) {
       let stoppedCount = 0;
       const producersObj = await redis.hgetall(`room:${roomId}:producers`);
       for (const [pid, pStr] of Object.entries(producersObj)) {
-          const p = JSON.parse(pStr);
+          const p = JSON.parse(pStr as string);
           const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
           if (isScreen) {
               const ownerClient = roomClients?.get(p.participantId) || Array.from(roomClients?.values() || []).find(c => c.userId === p.userId);
@@ -944,7 +947,7 @@ export async function getActiveRoomParticipants(roomId: string) {
 
     for (const [pId, pStr] of entries) {
       try {
-        const p = JSON.parse(pStr);
+        const p = JSON.parse(pStr as string);
         const idKey = getParticipantIdentityKey(p.userId);
         const isLocalActive = localClients?.get(p.participantId)?.status === 'active';
 
@@ -1133,7 +1136,7 @@ export function sendPrivateChatMessage(roomId: string, targetIdentifier: string,
     roomId,
     targetUserId: targetIdentifier,
     message
-  })).catch(e => logger.error('Failed to publish private chat message to Redis', e));
+  })).catch((e: any) => logger.error('Failed to publish private chat message to Redis', e));
 }
 
 
@@ -1259,7 +1262,7 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
       const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
       for (const [pId, pJson] of Object.entries(globalParticipantsHash)) {
         try {
-          const parsed = JSON.parse(pJson);
+          const parsed = JSON.parse(pJson as string);
           const idKey = getParticipantIdentityKey(parsed.userId);
           const isLocalActive = activeParticipantIds.has(pId);
           const hasActiveSession = activeIdentityKeys ? activeIdentityKeys.has(idKey) : false;
@@ -1293,7 +1296,7 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
 
     // Now re-build the legacy slug-based list for backward compatibility just in case
     const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
-    const allParticipants = Object.values(globalParticipantsHash).map(v => JSON.parse(v));
+    const allParticipants = Object.values(globalParticipantsHash).map((v: any) => JSON.parse(v as string));
     
     if (allParticipants.length > 0) {
       await redis.set(`room:${roomSlug}:participants`, JSON.stringify(allParticipants), "EX", 86400);
@@ -1442,7 +1445,7 @@ export function initializeSignaling(server: Server) {
     redis.publish('signaling:room:broadcast', JSON.stringify({
       roomId,
       message: captionPayload
-    })).catch(e => logger.error('Failed to publish caption broadcast to Redis', e));
+    })).catch((e: any) => logger.error('Failed to publish caption broadcast to Redis', e));
 
     // 5. Local pod broadcast
     internalBroadcastToRoom(roomId, captionPayload);
@@ -1496,7 +1499,7 @@ export function initializeSignaling(server: Server) {
         return;
       }
 
-      const secret = process.env.JWT_SECRET || 'fallback-secret-key';
+      const secret = getJwtSecret();
       const decoded = jwt.verify(token, secret) as { userId: string; email: string; name: string; role?: string; roomId?: string };
 
       if (decoded.roomId && decoded.roomId !== roomSlug) {
@@ -1791,11 +1794,11 @@ export function initializeSignaling(server: Server) {
 
     if (!rooms.has(roomId)) {
       rooms.set(roomId, new Map());
-      redis.set(`room:${roomSlug}:pod`, POD_ID).catch(e => logger.warn('Redis set error', e));
-      redis.expire(`room:${roomSlug}:pod`, 86400).catch(e => logger.warn('Redis expire error', e));
+      redis.set(`room:${roomSlug}:pod`, POD_ID).catch((e: any) => logger.warn('Redis set error', e));
+      redis.expire(`room:${roomSlug}:pod`, 86400).catch((e: any) => logger.warn('Redis expire error', e));
 
       // Setup audio observer for talking indicators
-      mediaController.setupAudioObserver(roomId).catch(e => logger.error('Failed to setup audio observer', e));
+      mediaController.setupAudioObserver(roomId).catch((e: any) => logger.error('Failed to setup audio observer', e));
     }
 
     const existingClient = rooms.get(roomId)!.get(participantId);
@@ -1810,7 +1813,7 @@ export function initializeSignaling(server: Server) {
         sessionGeneration: client.sessionGeneration,
         connectedAt: Date.now()
       })
-    ).catch(e => logger.warn('Failed to set participant session', e));
+    ).catch((e: any) => logger.warn('Failed to set participant session', e));
     redis.expire(`room:${roomId}:participantSessions:${identityKeyForSession}`, 86400).catch(() => {});
 
     if (disconnectTimeouts.has(`${participantId}:${roomId}`)) {
@@ -2069,7 +2072,7 @@ export function initializeSignaling(server: Server) {
           const toRemove: string[] = [closingParticipantId];
           for (const [pId, pJson] of Object.entries(allRedisParticipants || {})) {
             try {
-              const p = JSON.parse(pJson);
+              const p = JSON.parse(pJson as string);
               if (p.userId === userId || p.participantId === closingParticipantId) {
                 toRemove.push(pId);
               }
@@ -2113,19 +2116,19 @@ export function initializeSignaling(server: Server) {
                   where: { id: recToStop.id, status: { in: ['starting', 'recording'] } },
                   data: { status: 'stopping', endedAt: new Date() }
                 });
-                redis.publish(`recorder:stop:${recToStop.id}`, JSON.stringify({ reason: 'room_empty', recordingId: recToStop.id })).catch(e => logger.error("Failed to stop recording on room empty", e));
+                redis.publish(`recorder:stop:${recToStop.id}`, JSON.stringify({ reason: 'room_empty', recordingId: recToStop.id })).catch((e: any) => logger.error("Failed to stop recording on room empty", e));
               }
             } catch(recErr) {
               logger.error("Error auto-stopping recording on room empty", recErr);
             }
-            await closeActiveMeetingInstance(roomId, client.meetingInstanceId).catch(e => logger.warn('closeActiveMeetingInstance error', e));
-            await redis.del(`room:${roomId}:participants`).catch(e => logger.warn('Redis del error', e));
-            await redis.del(`room:${roomSlug}:participants`).catch(e => logger.warn('Redis del error', e));
-            await redis.del(`room:${roomId}:producers`).catch(e => logger.warn('Redis del error', e));
+            await closeActiveMeetingInstance(roomId, client.meetingInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
+            await redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${roomSlug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
             mediaController.cleanupAudioObserver(roomId); // Clean up talking indicator
             mediaController.closeRouter(roomId); // Prevent Mediasoup Router memory leaks
-            await redis.del(`room:${roomSlug}:pod`).catch(e => logger.warn('Redis del error', e));
-            generateMeetingSummary(roomId).catch(e => logger.error(`Error triggering summary for room ${roomId}`, e));
+            await redis.del(`room:${roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
+            generateMeetingSummary(roomId).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
           } else {
             let userStillActive = false;
             if (closingMeetingInstanceId) {
@@ -2737,7 +2740,7 @@ export function initializeSignaling(server: Server) {
            const producersObj = await redis.hgetall(`room:${roomId}:producers`);
            const roomClients = rooms.get(roomId);
            for (const [pid, pStr] of Object.entries(producersObj)) {
-               const p = JSON.parse(pStr);
+               const p = JSON.parse(pStr as string);
                const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
                if (isScreen) {
                    const ownerClient = roomClients?.get(p.participantId) || Array.from(roomClients?.values() || []).find(c => c.userId === p.userId);
@@ -2788,7 +2791,7 @@ export function initializeSignaling(server: Server) {
           // Immediately stop current shares
           const producersObj = await redis.hgetall(`room:${roomId}:producers`);
           for (const [pid, pStr] of Object.entries(producersObj)) {
-              const p = JSON.parse(pStr);
+              const p = JSON.parse(pStr as string);
               if ((p.participantId === targetPartId || p.userId === authoritativeUserId) && p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen')) {
                   try { await mediaController.closeProducer(pid, roomId); } catch(e){}
                   await redis.hdel(`room:${roomId}:producers`, pid);
@@ -2820,7 +2823,7 @@ export function initializeSignaling(server: Server) {
         let stoppedCount = 0;
         const producersObj = await redis.hgetall(`room:${roomId}:producers`);
         for (const [pid, pStr] of Object.entries(producersObj)) {
-            const p = JSON.parse(pStr);
+            const p = JSON.parse(pStr as string);
             if ((p.participantId === targetPartId || p.userId === authoritativeUserId) && p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen')) {
                 try { await mediaController.closeProducer(pid, roomId); } catch(e){}
                 await redis.hdel(`room:${roomId}:producers`, pid);
@@ -3040,7 +3043,7 @@ export function initializeSignaling(server: Server) {
           const toRemove: string[] = [client.participantId];
           for (const [pId, pJson] of Object.entries(allRedisParticipants || {})) {
             try {
-              const p = JSON.parse(pJson);
+              const p = JSON.parse(pJson as string);
               if (p.userId === client.userId || p.participantId === client.participantId) {
                 toRemove.push(pId);
               }
@@ -3085,19 +3088,19 @@ export function initializeSignaling(server: Server) {
                   where: { id: recToStop.id, status: { in: ['starting', 'recording'] } },
                   data: { status: 'stopping', endedAt: new Date() }
                 });
-                redis.publish(`recorder:stop:${recToStop.id}`, JSON.stringify({ reason: 'room_empty', recordingId: recToStop.id })).catch(e => logger.error("Failed to stop recording on explicit leave empty room", e));
+                redis.publish(`recorder:stop:${recToStop.id}`, JSON.stringify({ reason: 'room_empty', recordingId: recToStop.id })).catch((e: any) => logger.error("Failed to stop recording on explicit leave empty room", e));
               }
             } catch(recErr) {
               logger.error("Error auto-stopping recording on explicit leave empty room", recErr);
             }
-            await closeActiveMeetingInstance(roomId, client.meetingInstanceId).catch(e => logger.warn('closeActiveMeetingInstance error', e));
-            await redis.del(`room:${roomId}:participants`).catch(e => logger.warn('Redis del error', e));
-            await redis.del(`room:${client.roomSlug}:participants`).catch(e => logger.warn('Redis del error', e));
-            await redis.del(`room:${roomId}:producers`).catch(e => logger.warn('Redis del error', e));
+            await closeActiveMeetingInstance(roomId, client.meetingInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
+            await redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${client.roomSlug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
             mediaController.cleanupAudioObserver(roomId);
             mediaController.closeRouter(roomId);
-            await redis.del(`room:${client.roomSlug}:pod`).catch(e => logger.warn('Redis del error', e));
-            generateMeetingSummary(roomId).catch(e => logger.error(`Error triggering summary for room ${roomId}`, e));
+            await redis.del(`room:${client.roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
+            generateMeetingSummary(roomId).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
           } else {
             redis.publish('signaling:room:broadcast', JSON.stringify({
               roomId,
@@ -3298,12 +3301,12 @@ export function initializeSignaling(server: Server) {
               return;
             }
             roomECinema.set(roomId, data.link);
-            redis.set(`room:${roomId}:ecinema:link`, data.link, 'EX', 86400).catch(e => logger.warn('Redis ecinema link set error', e));
+            redis.set(`room:${roomId}:ecinema:link`, data.link, 'EX', 86400).catch((e: any) => logger.warn('Redis ecinema link set error', e));
           } else {
             roomECinema.delete(roomId);
             roomECinemaState.delete(roomId);
-            redis.del(`room:${roomId}:ecinema:link`).catch(e => logger.warn('Redis ecinema link del error', e));
-            redis.del(`room:${roomId}:ecinema:state`).catch(e => logger.warn('Redis ecinema state del error', e));
+            redis.del(`room:${roomId}:ecinema:link`).catch((e: any) => logger.warn('Redis ecinema link del error', e));
+            redis.del(`room:${roomId}:ecinema:state`).catch((e: any) => logger.warn('Redis ecinema state del error', e));
           }
           broadcastToRoom(roomId, {
             type: 'ecinema_update',
@@ -3316,7 +3319,7 @@ export function initializeSignaling(server: Server) {
         if (['host', 'co-host', 'presenter', 'admin'].includes(client.role)) {
           const stateObj = { action: data.action, time: data.time || 0, serverTime: Date.now() };
           roomECinemaState.set(roomId, stateObj);
-          redis.set(`room:${roomId}:ecinema:state`, JSON.stringify(stateObj), 'EX', 86400).catch(e => logger.warn('Redis ecinema state set error', e));
+          redis.set(`room:${roomId}:ecinema:state`, JSON.stringify(stateObj), 'EX', 86400).catch((e: any) => logger.warn('Redis ecinema state set error', e));
           broadcastToRoom(roomId, {
             type: 'ecinema_action',
             action: data.action,
@@ -3588,7 +3591,7 @@ export function initializeSignaling(server: Server) {
               const participantId = crypto.randomUUID();
               const botToken = jwt.sign(
                 { role: 'recorder', purpose: 'recording_bot', roomId: room.id, roomSlug: room.slug, recordingId: recording.id, participantId },
-                process.env.JWT_SECRET || 'fallback',
+                getJwtSecret(),
                 { expiresIn: '4h' }
               );
 
@@ -3660,11 +3663,11 @@ export function initializeSignaling(server: Server) {
               where: { id: activeRec.id, status: { in: ['starting', 'recording'] } },
               data: { status: 'stopping', endedAt: new Date() }
             });
-            redis.publish(`recorder:stop:${activeRec.id}`, JSON.stringify({ reason, recordingId: activeRec.id })).catch(e => logger.error("Failed to publish stop recording", e));
+            redis.publish(`recorder:stop:${activeRec.id}`, JSON.stringify({ reason, recordingId: activeRec.id })).catch((e: any) => logger.error("Failed to publish stop recording", e));
             broadcastToRoom(roomId, { type: 'recording_stopping', recordingId: activeRec.id });
           } else if (data.recordingId) {
             await setRecordingControlState(data.recordingId, 'STOP_REQUESTED', 'ANY');
-            redis.publish(`recorder:stop:${data.recordingId}`, JSON.stringify({ reason, recordingId: data.recordingId })).catch(e => logger.error("Failed to publish stop recording", e));
+            redis.publish(`recorder:stop:${data.recordingId}`, JSON.stringify({ reason, recordingId: data.recordingId })).catch((e: any) => logger.error("Failed to publish stop recording", e));
             broadcastToRoom(roomId, { type: 'recording_stopping', recordingId: data.recordingId });
           }
         }
@@ -3808,7 +3811,7 @@ export function initializeSignaling(server: Server) {
         client.transports.push(transportParams.id);
 
         // Generate temporary TURN credentials for this client
-        const turnSecret = process.env.TURN_SECRET || 'my-super-strong-conn3ct-secret-123';
+        const turnSecret = getTurnSecret();
         const turnDomain = process.env.TURN_DOMAIN || 'turnedge.konn3ct.net';
         
         // Credentials valid for 24 hours

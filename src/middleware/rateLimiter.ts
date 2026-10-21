@@ -86,5 +86,31 @@ export const generalLimiter = rateLimit({
   legacyHeaders: false,
   handler: rateLimitHandler,
   // Skip rate limiting for health checks
-  skip: (req: Request) => req.path.startsWith('/health'),
+  skip: (req: Request) => req.path.startsWith('/health') || req.path.startsWith('/healthz'),
+});
+
+/**
+ * Public Meeting Limiter — join-room, validate-meeting, meeting join tokens
+ * 60 requests per minute per IP (prevents brute-force room probing and pin guessing)
+ */
+export const publicMeetingLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+  message: 'Too many meeting requests from this IP. Please try again shortly.',
+});
+
+/**
+ * Recording Webhook Limiter — recording callbacks and segment updates
+ * 60 requests per minute per IP
+ */
+export const recordingWebhookLimiter = rateLimit({
+  windowMs: 60 * 1000, // 1 minute
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+  message: 'Too many recording callback requests. Please try again shortly.',
 });

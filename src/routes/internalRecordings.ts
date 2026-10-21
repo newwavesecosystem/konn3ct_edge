@@ -6,6 +6,7 @@ import { launchRecorderBot } from '../services/recorderLauncher';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import Redis from 'ioredis';
+import { getJwtSecret } from '../config/security';
 
 export const internalRecordingsRouter = Router();
 
@@ -65,7 +66,7 @@ internalRecordingsRouter.post('/smoke-test', async (req: Request, res: Response)
         recordingId: recording.id, 
         participantId 
       },
-      process.env.JWT_SECRET || 'fallback',
+      getJwtSecret(),
       { expiresIn: '1h' }
     );
 
