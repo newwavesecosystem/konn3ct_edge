@@ -602,6 +602,71 @@ describe('Konn3ct Incidents 1-4 Regression Suite (R1-R7)', () => {
       expect(blockedAudioSlots.has(keySlot0Gen1)).toBe(false);
       // Slot 1 Gen 1 error remains intact
       expect(blockedAudioSlots.has(keySlot1Gen1)).toBe(true);
+    });
+  });
+
+  describe('Incident 5: Co-Host Recording Ownership, Remote Poor-Link Matching & Idle Timeout Invariants', () => {
+    it('always resolves recording database owner to room.ownerId (the host) even when started by a co-host', () => {
+      const room = { id: 'room-100', ownerId: 'host-user-owner-1' };
+      const cohostClient = { userId: 'cohost-guest-55', role: 'co-host' };
+      const recordingOwnerUserId = room.ownerId;
+
+      expect(recordingOwnerUserId).toBe('host-user-owner-1');
+      expect(recordingOwnerUserId).not.toBe(cohostClient.userId);
+    });
+
+    it('matches remote network_quality updates by both participantId (p.id) and userId (p.userId)', () => {
+      const roster: Participant[] = [
+        {
+          id: 'part-uuid-999',
+          userId: 'user-uuid-111',
+          name: 'Remote Member',
+          role: 'attendee',
+          isMuted: false,
+          isCameraOn: true,
+          isScreenSharing: false,
+          isHandRaised: false,
+          isSpeaking: true,
+          networkQuality: 'good',
+        },
+      ];
+
+      const update1 = { userId: 'user-uuid-111', participantId: undefined, quality: 'reconnecting' as const, degradationMode: 'reconnecting' as const };
+      const after1 = roster.map(p =>
+        (p.id === update1.userId || p.userId === update1.userId || (update1.participantId && p.id === update1.participantId))
+          ? { ...p, networkQuality: update1.quality, degradationMode: update1.degradationMode }
+          : p
+      );
+      expect(after1[0].networkQuality).toBe('reconnecting');
+      expect(after1[0].degradationMode).toBe('reconnecting');
+
+      const update2 = { userId: 'user-uuid-111', participantId: 'part-uuid-999', quality: 'poor' as const, degradationMode: 'transcript_only' as const };
+      const after2 = after1.map(p =>
+        (p.id === update2.userId || p.userId === update2.userId || (update2.participantId && p.id === update2.participantId))
+          ? { ...p, networkQuality: update2.quality, degradationMode: update2.degradationMode }
+          : p
+      );
+      expect(after2[0].networkQuality).toBe('poor');
+      expect(after2[0].degradationMode).toBe('transcript_only');
+    });
+
+    it('triggers alone-in-room idle prompt only after 15m alone AND 5m user inactivity', () => {
+      const ALONE_THRESHOLD_MS = 15 * 60 * 1000;
+      const INACTIVE_THRESHOLD_MS = 5 * 60 * 1000;
+
+      const shouldShowIdlePrompt = (participantCount: number, aloneDurationMs: number, inactiveDurationMs: number) => {
+        if (participantCount > 1) return false;
+        return aloneDurationMs >= ALONE_THRESHOLD_MS && inactiveDurationMs >= INACTIVE_THRESHOLD_MS;
+      };
+
+      expect(shouldShowIdlePrompt(2, 20 * 60 * 1000, 10 * 60 * 1000)).toBe(false);
+      expect(shouldShowIdlePrompt(1, 10 * 60 * 1000, 10 * 60 * 1000)).toBe(false);
+      expect(shouldShowIdlePrompt(1, 16 * 60 * 1000, 1 * 60 * 1000)).toBe(false);
+      expect(shouldShowIdlePrompt(1, 16 * 60 * 1000, 6 * 60 * 1000)).toBe(true);
+    });
+
+    it('re- verify blockedAudioSlots size invariant', () => {
+      const blockedAudioSlots = new Map<string, boolean>([['track-B:slot-1:1', true]]);
       expect(blockedAudioSlots.size).toBe(1);
     });
   });

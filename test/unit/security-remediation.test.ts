@@ -57,6 +57,20 @@ describe('KV1-001: Security Remediation Test Suite', () => {
       delete process.env.TURN_SECRET;
       expect(() => getTurnSecret()).toThrowError(/TURN_SECRET is invalid or not configured/);
     });
+
+    it('should configure TURN_SECRET via Kubernetes secretKeyRef and GitHub Actions secret without hardcoding', async () => {
+      const fs = await import('fs');
+      const path = await import('path');
+      const signalingYaml = fs.readFileSync(path.resolve(__dirname, '../../k8s/base/signaling-deployment.yaml'), 'utf8');
+      const mediaYaml = fs.readFileSync(path.resolve(__dirname, '../../k8s/base/media-deployment.yaml'), 'utf8');
+      const deployWorkflow = fs.readFileSync(path.resolve(__dirname, '../../.github/workflows/deploy.yml'), 'utf8');
+
+      expect(signalingYaml).not.toContain('my-super-strong-conn3ct-secret-123');
+      expect(mediaYaml).not.toContain('my-super-strong-conn3ct-secret-123');
+      expect(signalingYaml).toMatch(/- name: TURN_SECRET\s+valueFrom:\s+secretKeyRef:\s+name: conn3ct-secrets\s+key: TURN_SECRET/);
+      expect(mediaYaml).toMatch(/- name: TURN_SECRET\s+valueFrom:\s+secretKeyRef:\s+name: conn3ct-secrets\s+key: TURN_SECRET/);
+      expect(deployWorkflow).toContain('--from-literal=TURN_SECRET="${{ secrets.TURN_SECRET }}"');
+    });
   });
 
   describe('2. Salted Room PIN Hashing & Legacy Backward Compatibility', () => {

@@ -87,6 +87,13 @@ vi.mock('../../src/db', () => ({
     meetingQA: {
       findMany: vi.fn().mockResolvedValue([]),
     },
+    recording: {
+      findFirst: vi.fn().mockResolvedValue(null),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    liveStream: {
+      findMany: vi.fn().mockResolvedValue([]),
+    },
     $transaction: vi.fn((cb) => cb()),
   },
 }));
@@ -544,6 +551,40 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
         }
       });
       wsHost.on('error', reject);
+    });
+  });
+
+  it('allows co-host to end_meeting for all participants and sends mediaState: reset on fresh join', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const cohostToken = jwt.sign({ userId: 'cohost-end-1', email: 'ch@conn3ct', name: 'CoHost Sam', role: 'co-host' }, secret);
+      const attendeeToken = jwt.sign({ userId: 'att-end-1', email: 'att@conn3ct', name: 'Attendee Pat', role: 'attendee' }, secret);
+
+      const wsCohost = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${cohostToken}&participantId=part-ch-end`);
+      let gotResetMediaState = false;
+
+      wsCohost.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          expect(msg.mediaState).toBe('reset');
+          gotResetMediaState = true;
+
+          const wsAttendee = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${attendeeToken}&participantId=part-att-end`);
+          wsAttendee.on('message', (aData: Buffer) => {
+            const aMsg = JSON.parse(aData.toString());
+            if (aMsg.type === 'session_status' && aMsg.status === 'active') {
+              wsCohost.send(JSON.stringify({ type: 'end_meeting' }));
+            } else if (aMsg.type === 'session_status' && aMsg.status === 'ended') {
+              expect(gotResetMediaState).toBe(true);
+              wsAttendee.close();
+              wsCohost.close();
+              resolve();
+            }
+          });
+          wsAttendee.on('error', reject);
+        }
+      });
+      wsCohost.on('error', reject);
     });
   });
 });

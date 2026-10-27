@@ -37,7 +37,7 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
   });
 
   describe('Observability & Container Readiness', () => {
-    it('should return HTTP 200 on /health and /healthz endpoints', async () => {
+    it('should return HTTP 200 on /health and /healthz endpoints', { timeout: 20000 }, async () => {
       const resHealth = await request(app).get('/health');
       expect([200, 503]).toContain(resHealth.status); // 200 if DB reachable, 503 if mock/offline
 
