@@ -52,6 +52,7 @@ vi.mock('ioredis', () => {
     });
     setnx = vi.fn().mockResolvedValue(1);
     keys = vi.fn().mockResolvedValue([]);
+    lrange = vi.fn().mockResolvedValue([]);
     ping = vi.fn().mockResolvedValue('PONG');
     pipeline = vi.fn().mockImplementation(() => {
       const p: any = { exec: vi.fn().mockResolvedValue([]) };
@@ -101,7 +102,7 @@ vi.mock('../../src/media/sfu', () => ({
 }));
 
 import jwt from 'jsonwebtoken';
-import { initializeSignaling } from '../../src/signaling/server';
+import { initializeSignaling, buildParticipantsListPayload } from '../../src/signaling/server';
 import { logger } from '../../src/logger';
 
 describe('Signaling Server Integration', { timeout: 15000 }, () => {
@@ -457,6 +458,92 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
         wsA2.on('error', reject);
       });
       wsA1.on('error', reject);
+    });
+  });
+
+  it('truncates participants_list at 500+ participants while preserving full list below 500', () => {
+    const under500 = Array.from({ length: 499 }, (_, i) => ({
+      participantId: `p-${i}`,
+      userId: `u-${i}`,
+      name: `User ${i}`,
+      role: i === 0 ? 'host' : 'attendee',
+      isMuted: true,
+      isCameraOn: false,
+    }));
+    const resUnder = buildParticipantsListPayload('room-test', under500);
+    expect(resUnder.isLargeRoomRosterTruncated).toBe(false);
+    expect(resUnder.participants.length).toBe(499);
+    expect(resUnder.totalParticipantCount).toBe(499);
+
+    const over500 = Array.from({ length: 650 }, (_, i) => ({
+      participantId: `p-${i}`,
+      userId: `u-${i}`,
+      name: `User ${i}`,
+      role: i === 0 ? 'host' : i === 1 ? 'co-host' : 'attendee',
+      isMuted: i !== 500, // User 500 is unmuted speaker
+      isCameraOn: false,
+    }));
+    const resOver = buildParticipantsListPayload('room-test', over500, 'p-640');
+    expect(resOver.isLargeRoomRosterTruncated).toBe(true);
+    expect(resOver.totalParticipantCount).toBe(650);
+    expect(resOver.participants.length).toBe(100);
+    expect(resOver.audienceCount).toBe(550);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-0')).toBe(true);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-1')).toBe(true);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-500')).toBe(true);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-640')).toBe(true);
+  });
+
+  it('supports query_participants, request_catchup_summary, and immediate reconnecting broadcast on drop', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const hostToken = jwt.sign({ userId: 'host-q', email: 'hq@conn3ct', name: 'Host Alice', role: 'host' }, secret);
+      const peerToken = jwt.sign({ userId: 'peer-q', email: 'pq@conn3ct', name: 'Bob Peer', role: 'attendee' }, secret);
+
+      const wsHost = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${hostToken}&participantId=part-hq`);
+      let gotQueryResult = false;
+      let gotCatchUp = false;
+      let gotReconnecting = false;
+
+      const checkDone = () => {
+        if (gotQueryResult && gotCatchUp && gotReconnecting) {
+          wsHost.close();
+          resolve();
+        }
+      };
+
+      wsHost.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          const wsPeer = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${peerToken}&participantId=part-pq`);
+          wsPeer.on('message', (pData: Buffer) => {
+            const pMsg = JSON.parse(pData.toString());
+            if (pMsg.type === 'session_status' && pMsg.status === 'active') {
+              wsHost.send(JSON.stringify({ type: 'query_participants', search: 'Bob', offset: 0, limit: 20 }));
+              wsHost.send(JSON.stringify({ type: 'request_catchup_summary', sinceTimestamp: Date.now() - 60000 }));
+              setTimeout(() => {
+                wsPeer.terminate();
+              }, 30);
+            }
+          });
+          wsPeer.on('error', reject);
+        } else if (msg.type === 'participants_query_result') {
+          gotQueryResult = true;
+          expect(Array.isArray(msg.participants)).toBe(true);
+          checkDone();
+        } else if (msg.type === 'catchup_summary') {
+          gotCatchUp = true;
+          expect(Array.isArray(msg.bullets)).toBe(true);
+          expect(msg.bullets.length).toBeGreaterThan(0);
+          checkDone();
+        } else if (msg.type === 'network_quality' && msg.userId === 'peer-q' && msg.quality === 'reconnecting') {
+          gotReconnecting = true;
+          expect(msg.participantId).toBe('part-pq');
+          expect(msg.degradationMode).toBe('reconnecting');
+          checkDone();
+        }
+      });
+      wsHost.on('error', reject);
     });
   });
 });

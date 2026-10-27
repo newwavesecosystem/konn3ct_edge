@@ -15,7 +15,7 @@ console.log('>>> [MEDIA_CONTROLLER_SELECTED]:', mediaController === localMediaCo
 import os from 'os';
 import { redis, duplicateRedis } from '../redis';
 import crypto from 'crypto';
-import { generateMeetingSummaryData } from '../ai/summarizer';
+import { generateMeetingSummaryData, generateCatchUpSummary } from '../ai/summarizer';
 import { translateToMultipleLanguages } from '../services/translationService';
 import { transcriberEvents } from '../media/transcriber';
 import { launchRecorderBot } from '../services/recorderLauncher';
@@ -1080,6 +1080,63 @@ export function getDefaultRoomSettings(): RoomSettings {
 }
 export const roomSettingsMap = new Map<string, RoomSettings>();
 
+export const LARGE_ROSTER_BROADCAST_THRESHOLD = 500;
+
+export function buildParticipantsListPayload(roomId: string, activeParticipants: any[], includeParticipantId?: string) {
+  const totalParticipantCount = activeParticipants.length;
+  if (totalParticipantCount < LARGE_ROSTER_BROADCAST_THRESHOLD) {
+    return {
+      type: 'participants_list',
+      participants: activeParticipants,
+      totalParticipantCount,
+      audienceCount: 0,
+      isLargeRoomRosterTruncated: false,
+    };
+  }
+
+  const settings = roomSettingsMap.get(roomId);
+  const promotedSet = new Set(settings?.promotedSpeakers || []);
+  const requestSet = new Set(settings?.speakerRequests || []);
+
+  const prioritized: any[] = [];
+  const seenIds = new Set<string>();
+
+  for (const p of activeParticipants) {
+    const pid = p.participantId || p.id;
+    const isPriority =
+      ['host', 'co-host', 'admin', 'presenter', 'speaker'].includes(p.role) ||
+      promotedSet.has(pid) ||
+      promotedSet.has(p.userId) ||
+      requestSet.has(pid) ||
+      requestSet.has(p.userId) ||
+      !p.isMuted ||
+      !!p.isCameraOn ||
+      (includeParticipantId && pid === includeParticipantId);
+
+    if (isPriority) {
+      prioritized.push(p);
+      seenIds.add(pid);
+    }
+  }
+
+  for (const p of activeParticipants) {
+    if (prioritized.length >= 100) break;
+    const pid = p.participantId || p.id;
+    if (!seenIds.has(pid)) {
+      prioritized.push(p);
+      seenIds.add(pid);
+    }
+  }
+
+  return {
+    type: 'participants_list',
+    participants: prioritized,
+    totalParticipantCount,
+    audienceCount: Math.max(0, totalParticipantCount - prioritized.length),
+    isLargeRoomRosterTruncated: true,
+  };
+}
+
 const roomStateDebounceTimers = new Map<string, NodeJS.Timeout>();
 
 export function broadcastRoomState(roomId: string) {
@@ -1089,7 +1146,9 @@ export function broadcastRoomState(roomId: string) {
     roomStateDebounceTimers.delete(roomId);
     const activeParticipants = await getActiveRoomParticipants(roomId);
     logger.info(`[PRESENCE] Broadcasting authoritative room state for ${roomId}. Participants: ${activeParticipants.length}`);
-    broadcastToRoom(roomId, { type: 'participants_list', participants: activeParticipants });
+    const payload = buildParticipantsListPayload(roomId, activeParticipants);
+    logger.info(`[PRESENCE] Broadcasting authoritative room state for ${roomId}. Participants: ${activeParticipants.length} (sent=${payload.participants.length}, truncated=${payload.isLargeRoomRosterTruncated})`);
+    broadcastToRoom(roomId, payload);
   }, 1000);
 
   roomStateDebounceTimers.set(roomId, timer);
@@ -1229,7 +1288,7 @@ export async function sendRoomHistoryAndState(client: Client) {
     }
 
     const activeParticipants = await getActiveRoomParticipants(roomId);
-    ws.send(JSON.stringify({ type: 'participants_list', participants: activeParticipants }));
+    ws.send(JSON.stringify(buildParticipantsListPayload(roomId, activeParticipants, participantId)));
 
     const history = await getOrLoadRoomHistory(roomId, roomCreatedDate, participantId, userId);
     
@@ -1650,7 +1709,37 @@ export function initializeSignaling(server: Server) {
         return;
       }
 
-      if (!roomSettingsMap.has(room.id)) {
+      {
+        const existingSettings = roomSettingsMap.get(room.id);
+        const largeConfig = validateLargeRoomConfig({
+          largeRoomMode: (room.largeRoomMode as LargeRoomMode) || 'standard',
+          largeRoomEnabled: room.largeRoomEnabled,
+          maxActiveVideoPublishers: room.maxActiveVideoPublishers,
+          maxActiveAudioPublishers: room.maxActiveAudioPublishers,
+          maxScreenShares: room.maxScreenShares,
+          maxViewersPerRelayRouter: room.maxViewersPerRelayRouter,
+          relayProvisionThresholdPercent: room.relayProvisionThresholdPercent,
+          promotedSpeakers: existingSettings?.promotedSpeakers,
+          speakerRequests: existingSettings?.speakerRequests,
+        });
+
+        const initialBypass = room.isWaitingRoomEnabled !== undefined ? !room.isWaitingRoomEnabled : false;
+
+        roomSettingsMap.set(room.id, {
+          micLocked: existingSettings?.micLocked ?? false,
+          videoLocked: existingSettings?.videoLocked ?? false,
+          chatLocked: existingSettings?.chatLocked ?? false,
+          bypassWaitingRoom: existingSettings?.bypassWaitingRoom ?? initialBypass,
+          networkDetectionEnabled: room.networkDetectionEnabled,
+          poorNetworkRttMs: room.poorNetworkRttMs,
+          poorNetworkLossPercent: room.poorNetworkLossPercent,
+          poorNetworkJitterMs: room.poorNetworkJitterMs,
+          networkWindowSize: room.networkWindowSize,
+          networkMonitorIntervalMs: room.networkMonitorIntervalMs,
+          ...largeConfig,
+        });
+      }
+      /*
         const largeConfig = validateLargeRoomConfig({
           largeRoomMode: (room.largeRoomMode as LargeRoomMode) || 'standard',
           largeRoomEnabled: room.largeRoomEnabled,
@@ -1678,7 +1767,7 @@ export function initializeSignaling(server: Server) {
         });
       }
 
-      // Extract role directly from the JWT token (set by the frontend API)
+      */ // Extract role directly from the JWT token (set by the frontend API)
       let role = decoded.role || 'audience';
       if (room.ownerId === decoded.userId) {
         role = 'host';
@@ -1763,7 +1852,7 @@ export function initializeSignaling(server: Server) {
           isMobile,
           userAgent,
           maxActiveCameras: room.maxActiveCameras ?? 15,
-          maxParticipants: maxParticipants,
+          maxParticipants: limit,
         });
       });
     } catch (error) {
@@ -1977,6 +2066,15 @@ export function initializeSignaling(server: Server) {
       clearTimeout(disconnectTimeouts.get(`${participantId}:${roomId}`)!);
       disconnectTimeouts.delete(`${participantId}:${roomId}`);
       logger.info(`Participant ${participantId} (User ${userId}) reconnected to room ${roomId} during grace period`);
+      if (client.status === 'active') {
+        broadcastToRoom(roomId, {
+          type: 'network_quality',
+          userId,
+          participantId,
+          quality: 'good',
+          degradationMode: 'normal',
+        }, participantId);
+      }
 
       const [roomPerms, userPerm, allParticipantPerms] = await Promise.all([
         getRoomPermissions(roomId),
@@ -2059,7 +2157,8 @@ export function initializeSignaling(server: Server) {
 
       ws.send(JSON.stringify({ 
         type: 'session_status', 
-        recovered: isRecovered, 
+        recovered: isRecovered,
+        mediaState: 'reset',
         status: client.status,
         userId: client.userId,
         participantId: client.participantId,
@@ -2158,6 +2257,15 @@ export function initializeSignaling(server: Server) {
       const VISIBLE_PRESENCE_DISCONNECT_GRACE_MS = 10000;
       const graceExpiresAt = new Date(Date.now() + VISIBLE_PRESENCE_DISCONNECT_GRACE_MS).toISOString();
       logger.info(`[CLEANUP] client_disconnect_grace_started for user ${userId}. gracePeriodMs: ${VISIBLE_PRESENCE_DISCONNECT_GRACE_MS}, graceExpiresAt: ${graceExpiresAt}`);
+      if (client.status === 'active') {
+        broadcastToRoom(roomId, {
+          type: 'network_quality',
+          userId,
+          participantId,
+          quality: 'reconnecting',
+          degradationMode: 'reconnecting',
+        }, participantId);
+      }
 
       const closingSessionGen = client.sessionGeneration || 1;
       const closingConnId = client.connectionId || '';
@@ -3459,6 +3567,92 @@ export function initializeSignaling(server: Server) {
         break;
 
       case 'network_quality':
+        broadcastToRoom(roomId, {
+          type: 'network_quality',
+          userId,
+          participantId: client.participantId,
+          quality: data.quality,
+          degradationMode: data.degradationMode || undefined
+        }, client.participantId);
+        break;
+
+      case 'query_participants': {
+        try {
+          const search = typeof data.search === 'string' ? data.search.trim().toLowerCase() : '';
+          const roleFilter = typeof data.roleFilter === 'string' ? data.roleFilter : 'all';
+          const offset = Math.max(0, Number(data.offset) || 0);
+          const limit = Math.min(200, Math.max(10, Number(data.limit) || 50));
+
+          const activeParticipants = await getActiveRoomParticipants(roomId);
+          let filtered = activeParticipants;
+
+          if (search) {
+            filtered = filtered.filter((p: any) =>
+              (p.name || '').toLowerCase().includes(search) ||
+              (p.email || '').toLowerCase().includes(search) ||
+              (p.role || '').toLowerCase().includes(search)
+            );
+          }
+
+          if (roleFilter === 'speakers') {
+            filtered = filtered.filter((p: any) =>
+              ['host', 'co-host', 'admin', 'presenter', 'speaker'].includes(p.role) || !p.isMuted || p.isCameraOn
+            );
+          } else if (roleFilter === 'audience') {
+            filtered = filtered.filter((p: any) =>
+              !['host', 'co-host', 'admin', 'presenter', 'speaker'].includes(p.role) && p.isMuted && !p.isCameraOn
+            );
+          }
+
+          const pageItems = filtered.slice(offset, offset + limit);
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({
+              type: 'participants_query_result',
+              participants: pageItems,
+              totalCount: activeParticipants.length,
+              filteredCount: filtered.length,
+              offset,
+              limit,
+              search,
+            }));
+          }
+        } catch (err) {
+          logger.error('Failed to query participants', err);
+        }
+        break;
+      }
+
+      case 'request_catchup_summary': {
+        try {
+          const sinceTimestamp = Number(data.sinceTimestamp) || (Date.now() - 120000);
+          const awayDurationSec = Math.max(1, Math.round((Date.now() - sinceTimestamp) / 1000));
+
+          let entries = (roomTranscripts.get(roomId) || []).filter(t => t.timestamp >= sinceTimestamp);
+          if (entries.length === 0) {
+            const rawRedisList = typeof (redis as any).lrange === 'function' ? await redis.lrange(`room:${roomId}:transcripts`, 0, -1).catch(() => [] as string[]) : ([] as string[]);
+            const parsedRedis = rawRedisList
+              .map((item: string) => {
+                try { return JSON.parse(item); } catch { return null; }
+              })
+              .filter(Boolean);
+            entries = parsedRedis.filter((t: any) => Number(t.timestamp) >= sinceTimestamp);
+          }
+
+          const summaryResult = await generateCatchUpSummary(entries, client.name || 'Participant', awayDurationSec);
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({
+              type: 'catchup_summary',
+              sinceTimestamp,
+              ...summaryResult,
+            }));
+          }
+        } catch (err) {
+          logger.error('Failed to generate catch-up summary', err);
+        }
+        break;
+      }
+
+      case '__unused_network_quality_placeholder__':
         broadcastToRoom(roomId, {
           type: 'network_quality',
           userId,

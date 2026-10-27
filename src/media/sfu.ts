@@ -309,7 +309,18 @@ export async function createWebRtcTransport(roomId: string, direction: 'send' | 
         roomRelayRouters.set(roomId, []);
       }
       const existingRelays = roomRelayRouters.get(roomId)!;
+      const maxRelaysPerRoom = Math.max(workers.length - 1, 7);
       let selectedRelay = existingRelays.find(r => !r.closed && (routerTransportsCount.get(r.id) || 0) < MAX_RECV_TRANSPORTS_PER_ROUTER);
+
+      if (!selectedRelay && existingRelays.length >= maxRelaysPerRoom) {
+        // All worker relay routers are created; balance evenly across the least-loaded active router
+        const candidateRouters = [primaryRouter, ...existingRelays].filter(r => !r.closed);
+        selectedRelay = candidateRouters.reduce((leastLoaded, candidate) => {
+          const leastCount = routerTransportsCount.get(leastLoaded.id) || 0;
+          const candidateCount = routerTransportsCount.get(candidate.id) || 0;
+          return candidateCount < leastCount ? candidate : leastLoaded;
+        }, candidateRouters[0]);
+      }
 
       if (!selectedRelay) {
         const worker = getWorker();

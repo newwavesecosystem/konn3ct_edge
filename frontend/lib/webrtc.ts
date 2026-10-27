@@ -153,7 +153,18 @@ export class WebRTCClient {
   // Participant Management Callbacks
   public onUserJoined?: (user: { userId: string, participantId?: string, name: string, role: string, isMobile?: boolean, isCameraOn?: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }) => void;
   public onUserLeft?: (userId: string) => void;
-  public onParticipantsList?: (participants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile?: boolean, isCameraOn?: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>) => void;
+  public onParticipantsList?: (participants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile?: boolean, isCameraOn?: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>, meta?: { totalParticipantCount?: number, audienceCount?: number, isLargeRoomRosterTruncated?: boolean }) => void;
+  public onParticipantsQueryResult?: (res: { participants: any[], totalCount: number, filteredCount: number, offset: number, limit: number, search: string }) => void;
+  public onSessionExpiredOrSlept?: (reason: 'sleep_timeout' | 'new_meeting_instance') => void;
+  public degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected' = 'normal';
+  public degradedSinceTimestamp: number | null = null;
+  private lastWallClockAt: number = Date.now();
+  private disconnectedSince: number | null = null;
+  private criticalStrikeCount: number = 0;
+  private recoveryStrikeCount: number = 0;
+  private manualTranscriptSurvivalMode: boolean = false;
+  public onDegradationStageChange?: (stage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected', reason?: string) => void;
+  public onCatchUpSummaryReceived?: (summary: { bullets: string[]; mentionedYou: boolean; mentionSnippets: string[]; utteranceCount: number; awayDurationSec: number; sinceTimestamp: number }) => void;
   public onRoleChanged?: (userId: string, role: string, participantId?: string) => void;
   public onAudioTrackReplaced?: () => void;
   
@@ -224,7 +235,7 @@ export class WebRTCClient {
   public onECinemaAction?: (msg: any) => void;
   public onDonationStatusReceived?: (active: boolean) => void;
   public onDonationSuccessReceived?: (userId: string, name: string, amount: number, currency: string) => void;
-  public onParticipantNetworkQuality?: (userId: string, quality: NetworkQualityLabel) => void;
+  public onParticipantNetworkQuality?: (userId: string, quality: NetworkQualityLabel, participantId?: string, degradationMode?: string) => void;
   public onCaptionReceived?: (userId: string, name: string, text: string, isFinal: boolean, lang?: string, translations?: Record<string, string>) => void;
   public onAskToUnmute?: (hostName: string) => void;
   // Screen share state callbacks
@@ -405,6 +416,16 @@ export class WebRTCClient {
 
         // Keep-alive to prevent DO Load Balancer from dropping idle connections & watchdog
         this.pingInterval = setInterval(() => {
+          const wallNow = Date.now();
+          const wallGap = wallNow - this.lastWallClockAt;
+          this.lastWallClockAt = wallNow;
+          if (wallGap > 5 * 60 * 1000) {
+            console.warn(`[WebRTC] System sleep/freeze detected (${Math.round(wallGap / 1000)}s). Halting silent session and prompting rejoin.`);
+            this.isIntentionalDisconnect = true;
+            this.disconnect();
+            this.onSessionExpiredOrSlept?.('sleep_timeout');
+            return;
+          }
           if (this.ws?.readyState === WebSocket.OPEN) {
             const now = Date.now();
             // Watchdog: If we sent pings and haven't received a pong for >45s, socket is dead
@@ -562,7 +583,16 @@ export class WebRTCClient {
           if (msg.name) this.userName = msg.name;
           if (msg.role) this.userRole = msg.role;
           if (msg.roomName) this.roomName = msg.roomName;
-          if (msg.meetingInstanceId) this.meetingInstanceId = msg.meetingInstanceId;
+          if (msg.meetingInstanceId) {
+            if (this.meetingInstanceId && this.meetingInstanceId !== msg.meetingInstanceId) {
+              console.warn(`[WebRTC] Meeting instance changed (${this.meetingInstanceId} -> ${msg.meetingInstanceId}). Prompting clean rejoin.`);
+              this.isIntentionalDisconnect = true;
+              this.disconnect();
+              this.onSessionExpiredOrSlept?.('new_meeting_instance');
+              return;
+            }
+            this.meetingInstanceId = msg.meetingInstanceId;
+          }
           if (msg.resumeToken) this.resumeToken = msg.resumeToken;
           if (typeof msg.sessionGeneration === 'number') this.sessionGeneration = msg.sessionGeneration;
           if (typeof msg.admissionGeneration === 'number') this.admissionGeneration = msg.admissionGeneration;
@@ -611,6 +641,16 @@ export class WebRTCClient {
             return; // Don't republish yet
           }
           if (msg.status === 'active') {
+            this.iceReconnectAttempts = 0;
+            this.disconnectedSince = null;
+            if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
+              const sinceTs = this.degradedSinceTimestamp;
+              this.degradedSinceTimestamp = null;
+              setTimeout(() => this.requestCatchUpSummary(sinceTs), 1200);
+            }
+            if (this.degradationStage === 'disconnected') {
+              this.setDegradationStage('normal');
+            }
             if (this.device?.loaded) {
               // Selective reconciliation: Check if existing transports are still healthy
               const sendHealthy = this.sendTransport && (this.sendTransport.connectionState === 'connected' || this.sendTransport.connectionState === 'connecting' || this.sendTransport.connectionState === 'new');
@@ -665,7 +705,17 @@ export class WebRTCClient {
           this.onUserJoined?.(msg);
           break;
         case 'participants_list':
-          this.onParticipantsList?.(msg.participants);
+          this.onParticipantsList?.(msg.participants, {
+            totalParticipantCount: msg.totalParticipantCount,
+            audienceCount: msg.audienceCount,
+            isLargeRoomRosterTruncated: msg.isLargeRoomRosterTruncated,
+          });
+          break;
+        case 'participants_query_result':
+          this.onParticipantsQueryResult?.(msg);
+          break;
+        case 'catchup_summary':
+          this.onCatchUpSummaryReceived?.(msg);
           break;
         case 'user_left':
           this.onUserLeft?.(msg.participantId || msg.userId);
@@ -853,7 +903,7 @@ export class WebRTCClient {
           this.onECinemaUpdate?.(msg.link);
           break;
         case 'network_quality':
-          this.onParticipantNetworkQuality?.(msg.userId, msg.quality);
+          this.onParticipantNetworkQuality?.(msg.userId, msg.quality, msg.participantId, msg.degradationMode);
           break;
         case 'caption':
           this.onCaptionReceived?.(msg.userId, msg.name, msg.text, msg.isFinal, msg.lang, msg.translations);
@@ -891,6 +941,9 @@ export class WebRTCClient {
       console.log(`[WebRTC] Signaling socket closed (code=${event.code}, reason="${event.reason}", intentional=${this.isIntentionalDisconnect})`);
 
       if (!this.isIntentionalDisconnect) {
+        if (!this.disconnectedSince) this.disconnectedSince = Date.now();
+        if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+        this.setDegradationStage('disconnected', 'Connection interrupted — holding your seat');
         this.onConnectionStateChange?.('reconnecting');
         this.attemptReconnect();
       }
@@ -1537,6 +1590,7 @@ export class WebRTCClient {
           directionalStats.overall === 'POOR' ? 'poor_network' :
           directionalStats.overall === 'FAIR' ? 'unstable_network' : 'good';
 
+        this.evaluateDegradationLadder(directionalStats, iceState);
         this.broadcastNetworkLabelChange(mappedLabel);
 
         if (this.onNetworkDebugSnapshot) {
@@ -1567,7 +1621,131 @@ export class WebRTCClient {
   private broadcastNetworkLabelChange(label: NetworkQualityLabel) {
     this.onNetworkQualityChange?.(label);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'network_quality', quality: label }));
+      this.ws.send(JSON.stringify({ type: 'network_quality', quality: label, degradationMode: this.degradationStage }));
+    }
+  }
+
+  public setDegradationStage(stage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected', reason?: string) {
+    if (this.degradationStage === stage) return;
+    this.degradationStage = stage;
+    this.onDegradationStageChange?.(stage, reason);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const quality: NetworkQualityLabel =
+        stage === 'transcript_only' || stage === 'audio_only' ? 'poor_network' :
+        stage === 'disconnected' ? 'reconnecting' : 'good';
+      this.ws.send(JSON.stringify({ type: 'network_quality', quality, degradationMode: stage }));
+    }
+  }
+
+  private evaluateDegradationLadder(directionalStats: DirectionalNetworkStats, iceState: string) {
+    if (this.manualTranscriptSurvivalMode) return;
+
+    const isAudioBreaking =
+      (directionalStats.overall === 'CRITICAL' && (directionalStats.downlinkLossPercent >= 22 || directionalStats.rttMs >= 650)) ||
+      iceState === 'disconnected' ||
+      iceState === 'failed';
+
+    if (isAudioBreaking) {
+      this.criticalStrikeCount++;
+      this.recoveryStrikeCount = 0;
+      if (this.criticalStrikeCount >= 2 && this.degradationStage !== 'transcript_only') {
+        if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+        // Mute broken remote audio consumers so user isn't subjected to robotic/choppy noise
+        for (const [, consumer] of this.consumers.entries()) {
+          if (consumer.kind === 'audio' && !consumer.paused) {
+            try { consumer.pause(); } catch {}
+          }
+        }
+        this.setDegradationStage('transcript_only', 'Severe packet loss — switched to Live Transcript Survival Mode');
+      }
+    } else if (directionalStats.overall === 'POOR' || directionalStats.overall === 'CRITICAL') {
+      this.criticalStrikeCount = 0;
+      this.recoveryStrikeCount = 0;
+      if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+      if (this.degradationStage === 'transcript_only') {
+        // Restore audio consumers when stepping up from transcript_only to audio_only
+        for (const [, consumer] of this.consumers.entries()) {
+          if (consumer.kind === 'audio' && consumer.paused) {
+            try { consumer.resume(); } catch {}
+          }
+        }
+      }
+      if (this.degradationStage !== 'audio_only') {
+        this.setDegradationStage('audio_only', 'Weak connection — video paused to keep voice clear');
+      }
+    } else if (directionalStats.overall === 'GOOD') {
+      this.criticalStrikeCount = 0;
+      if (this.degradationStage !== 'normal') {
+        this.recoveryStrikeCount++;
+        if (this.recoveryStrikeCount >= 2) {
+          this.recoveryStrikeCount = 0;
+          for (const [, consumer] of this.consumers.entries()) {
+            if (consumer.kind === 'audio' && consumer.paused) {
+              try { consumer.resume(); } catch {}
+            }
+          }
+          if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
+            const sinceTs = this.degradedSinceTimestamp;
+            this.degradedSinceTimestamp = null;
+            this.requestCatchUpSummary(sinceTs);
+          } else {
+            this.degradedSinceTimestamp = null;
+          }
+          this.setDegradationStage('normal', 'Connection restored');
+        }
+      }
+    }
+  }
+
+  public enterTranscriptOnlyMode() {
+    this.manualTranscriptSurvivalMode = true;
+    if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+    for (const [, consumer] of this.consumers.entries()) {
+      if (consumer.kind === 'audio' && !consumer.paused) {
+        try { consumer.pause(); } catch {}
+      }
+    }
+    this.enableAudioOnlyMode();
+    this.setDegradationStage('transcript_only', 'Transcript-Only Survival Mode active');
+  }
+
+  public exitTranscriptOnlyMode() {
+    this.manualTranscriptSurvivalMode = false;
+    this.criticalStrikeCount = 0;
+    for (const [, consumer] of this.consumers.entries()) {
+      if (consumer.kind === 'audio' && consumer.paused) {
+        try { consumer.resume(); } catch {}
+      }
+    }
+    this.disableAudioOnlyMode();
+    if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 10000)) {
+      const sinceTs = this.degradedSinceTimestamp;
+      this.degradedSinceTimestamp = null;
+      this.requestCatchUpSummary(sinceTs);
+    } else {
+      this.degradedSinceTimestamp = null;
+    }
+    this.setDegradationStage('normal', 'Restored full audio & video');
+  }
+
+  public requestCatchUpSummary(sinceTimestamp: number) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: 'request_catchup_summary',
+        sinceTimestamp,
+      }));
+    }
+  }
+
+  public queryParticipants(search: string = '', offset: number = 0, limit: number = 50, roleFilter: string = 'all') {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: 'query_participants',
+        search,
+        offset,
+        limit,
+        roleFilter,
+      }));
     }
   }
 
@@ -3024,6 +3202,24 @@ export class WebRTCClient {
   private handleVisibilityChange = () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
       console.log('[WebRTC] Tab became visible. Checking signaling connection health...');
+      const now = Date.now();
+      const sleepGap = now - this.lastWallClockAt;
+      this.lastWallClockAt = now;
+      const offlineDuration = this.disconnectedSince ? (now - this.disconnectedSince) : 0;
+      if (sleepGap > 5 * 60 * 1000 || offlineDuration > 5 * 60 * 1000) {
+        console.warn(`[WebRTC] Device woke from long sleep/disconnect (sleepGap=${Math.round(sleepGap / 1000)}s, offline=${Math.round(offlineDuration / 1000)}s). Halting silent auto-reconnect.`);
+        this.isIntentionalDisconnect = true;
+        this.disconnect();
+        this.onSessionExpiredOrSlept?.('sleep_timeout');
+        return;
+      }
+      if (!this.desiredMicMuted && this.rawAudioTrack && this.rawAudioTrack.readyState === 'ended') {
+        console.warn('[WebRTC] Hardware mic track ended while tab was hidden/asleep. Re-acquiring microphone...');
+        this.enableMic(true, false).catch((err) => {
+          console.error('[WebRTC] Background mic re-acquire failed on wake:', err);
+          this.setAudioConnectionStatus('failed');
+        });
+      }
       if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
         console.warn('[WebRTC] Socket dead or closed while backgrounded. Triggering reconnect.');
         this.attemptReconnect();

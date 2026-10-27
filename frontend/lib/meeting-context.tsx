@@ -214,6 +214,27 @@ interface MeetingContextValue {
   isRecorderMode: boolean;
   playNotificationSound: (frequency: number, duration?: number, vol?: number) => void;
   pingParticipant: (targetUserId: string) => void;
+  degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected';
+  degradationReason: string | null;
+  enterTranscriptOnlyMode: () => void;
+  exitTranscriptOnlyMode: () => void;
+  catchUpSummary: {
+    bullets: string[];
+    mentionedYou: boolean;
+    mentionSnippets: string[];
+    utteranceCount: number;
+    awayDurationSec: number;
+    sinceTimestamp: number;
+  } | null;
+  dismissCatchUpSummary: () => void;
+  totalParticipantCount: number;
+  isLargeRoomRosterTruncated: boolean;
+  queriedParticipants: Participant[] | null;
+  queriedParticipantsTotal: number;
+  queryParticipants: (search: string, offset?: number, limit?: number, roleFilter?: string) => void;
+  idleWarningCountdown: number | null;
+  confirmStillHere: () => void;
+  sleepDisconnectReason: 'sleep_timeout' | 'new_meeting_instance' | null;
 }
 
 const MeetingContext = createContext<MeetingContextValue | null>(null);
@@ -544,6 +565,52 @@ export function MeetingProvider({
   const [qaMessages, setQaMessages] = useState<any[]>([]);
   const [polls, setPolls] = useState<Poll[]>([]);
   const [audioPlaybackError, setAudioPlaybackError] = useState(false);
+  const [degradationStage, setDegradationStage] = useState<'normal' | 'audio_only' | 'transcript_only' | 'disconnected'>('normal');
+  const [degradationReason, setDegradationReason] = useState<string | null>(null);
+  const [catchUpSummary, setCatchUpSummary] = useState<{
+    bullets: string[];
+    mentionedYou: boolean;
+    mentionSnippets: string[];
+    utteranceCount: number;
+    awayDurationSec: number;
+    sinceTimestamp: number;
+  } | null>(null);
+  const [totalParticipantCount, setTotalParticipantCount] = useState<number>(1);
+  const [isLargeRoomRosterTruncated, setIsLargeRoomRosterTruncated] = useState<boolean>(false);
+  const [queriedParticipants, setQueriedParticipants] = useState<Participant[] | null>(null);
+  const [queriedParticipantsTotal, setQueriedParticipantsTotal] = useState<number>(0);
+  const [idleWarningCountdown, setIdleWarningCountdown] = useState<number | null>(null);
+  const [sleepDisconnectReason, setSleepDisconnectReason] = useState<'sleep_timeout' | 'new_meeting_instance' | null>(null);
+  const lastUserInteractionRef = useRef<number>(Date.now());
+  const aloneSinceRef = useRef<number | null>(null);
+  const peerPoorLinkToastRef = useRef<Map<string, number>>(new Map());
+
+  const confirmStillHere = useCallback(() => {
+    lastUserInteractionRef.current = Date.now();
+    aloneSinceRef.current = Date.now();
+    setIdleWarningCountdown(null);
+  }, []);
+
+  const enterTranscriptOnlyMode = useCallback(() => {
+    webrtcClient.current?.enterTranscriptOnlyMode();
+    setIsCaptionsEnabled(true);
+  }, []);
+
+  const exitTranscriptOnlyMode = useCallback(() => {
+    webrtcClient.current?.exitTranscriptOnlyMode();
+  }, []);
+
+  const dismissCatchUpSummary = useCallback(() => {
+    setCatchUpSummary(null);
+  }, []);
+
+  const queryParticipants = useCallback((search: string, offset: number = 0, limit: number = 50, roleFilter: string = 'all') => {
+    if (!search.trim() && offset === 0 && roleFilter === 'all' && !isLargeRoomRosterTruncated) {
+      setQueriedParticipants(null);
+      return;
+    }
+    webrtcClient.current?.queryParticipants(search, offset, limit, roleFilter);
+  }, [isLargeRoomRosterTruncated]);
   
   const resumeAudioPlayback = useCallback(() => {
     setAudioPlaybackError(false);
@@ -951,18 +1018,83 @@ export function MeetingProvider({
 
         const data = await res.json();
 
-        if (res.status === 403) {
+        let finalJoinRes = res;
+        let finalJoinData = data;
+        if (res.status === 403 && !botToken && typeof window !== "undefined") {
+          try {
+            let fallbackName = storedJoinInfo?.name || "Guest";
+            let fallbackEmail = storedJoinInfo?.email || "guest@conn3ct.com";
+            const savedInfoStr = localStorage.getItem("konn3ct:last_user_info");
+            if (savedInfoStr) {
+              const savedInfo = JSON.parse(savedInfoStr);
+              if (savedInfo?.name) fallbackName = savedInfo.name;
+              if (savedInfo?.email) fallbackEmail = savedInfo.email;
+            }
+            const prejoinRes = await fetch("/api/prejoin", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                roomId: roomSlug,
+                name: fallbackName,
+                email: fallbackEmail,
+                isMobile: isMobileClient,
+                camera: false,
+                mic: false,
+              }),
+            });
+            if (prejoinRes.ok) {
+              const prejoinData = await prejoinRes.json();
+              if (prejoinData?.sessionToken) {
+                sessionStorage.setItem("conn3ct_session_token", prejoinData.sessionToken);
+                localStorage.setItem(`konn3ct:session:${roomSlug}`, prejoinData.sessionToken);
+                const retryRes = await fetch("/api/join", {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    roomId: roomSlug,
+                    sessionToken: prejoinData.sessionToken,
+                    isBot: false,
+                  }),
+                });
+                finalJoinRes = retryRes;
+                finalJoinData = await retryRes.json();
+              }
+            }
+          } catch (renewErr) {
+            console.warn("Session token auto-renewal failed", renewErr);
+          }
+        }
+
+        if (finalJoinRes.status === 403) {
           toast.error("Your join session is invalid or expired. Please join again.");
           setWebrtcStatus("invalid-session");
           return;
         }
 
-        if (!res.ok || !data.token) {
+        if (!finalJoinRes.ok || !finalJoinData.token) {
+          toast.error(finalJoinData.error || "Failed to get connection token");
+          setWebrtcStatus("failed");
+          return;
+        }
+        if (finalJoinData.refreshedSessionToken && typeof window !== "undefined") {
+          try {
+            sessionStorage.setItem("conn3ct_session_token", finalJoinData.refreshedSessionToken);
+            localStorage.setItem(`konn3ct:session:${roomSlug}`, finalJoinData.refreshedSessionToken);
+          } catch (e) {}
+        }
+        data.token = finalJoinData.token;
+        if (false && (!res.ok || !data.token)) {
           toast.error(data.error || "Failed to get connection token");
           setWebrtcStatus("failed");
           return;
         }
 
+        if (data.refreshedSessionToken && typeof window !== "undefined") {
+          try {
+            sessionStorage.setItem("conn3ct_session_token", data.refreshedSessionToken);
+            localStorage.setItem(`konn3ct:session:${roomSlug}`, data.refreshedSessionToken);
+          } catch (e) {}
+        }
         client = new WebRTCClient(roomSlug, data.token, clientParticipantId, isRecorderMode);
         webrtcClient.current = client;
         if (typeof window !== 'undefined') {
@@ -1116,7 +1248,82 @@ export function MeetingProvider({
           }
         };
 
-        client.onParticipantNetworkQuality = (userId, quality) => {
+        client.onParticipantNetworkQuality = (userId, quality, participantId, degradationMode) => {
+          setParticipants(prev => {
+            const target = prev.find(p => (participantId && p.id === participantId) || p.userId === userId || p.id === userId);
+            if (target && !isLocalIdentifier(target.id) && !isLocalIdentifier(target.userId)) {
+              const now = Date.now();
+              const lastToast = peerPoorLinkToastRef.current.get(target.id) || 0;
+              const isSevere = quality === 'reconnecting' || quality === 'poor_network' || degradationMode === 'transcript_only' || degradationMode === 'reconnecting';
+              if (isSevere && (target.isSpeaking || !target.isMuted || prev.length <= 15) && (now - lastToast > 45000)) {
+                peerPoorLinkToastRef.current.set(target.id, now);
+                if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+                  const statusMsg = quality === 'reconnecting' || degradationMode === 'reconnecting'
+                    ? `${target.name}'s connection dropped — reconnecting (they cannot hear you right now).`
+                    : `${target.name}'s connection is weak — they may not hear you clearly.`;
+                  toast.warning(statusMsg, { id: `peer-net-${target.id}`, duration: 4500 });
+                }
+              }
+            }
+            return prev.map(p =>
+              ((participantId && p.id === participantId) || p.userId === userId || p.id === userId)
+                ? { ...p, networkQuality: quality, degradationMode: (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode) }
+                : p
+            );
+          });
+        };
+
+        client.onDegradationStageChange = (stage, reason) => {
+          setDegradationStage(stage);
+          setDegradationReason(reason || null);
+          if (stage === 'transcript_only') {
+            setIsCaptionsEnabled(true);
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
+            }
+          } else if (stage === 'audio_only') {
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
+            }
+          } else if (stage === 'normal') {
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
+            }
+          }
+        };
+
+        client.onCatchUpSummaryReceived = (summary) => {
+          if (summary && Array.isArray(summary.bullets) && summary.bullets.length > 0) {
+            setCatchUpSummary(summary);
+          }
+        };
+
+        client.onSessionExpiredOrSlept = (reason) => {
+          setSleepDisconnectReason(reason);
+          setWebrtcStatus('ended');
+        };
+
+        client.onParticipantsQueryResult = (res) => {
+          if (res && Array.isArray(res.participants)) {
+            const mapped: Participant[] = res.participants.map((p: any) => ({
+              id: p.participantId || p.id,
+              userId: p.userId,
+              name: p.name || 'Guest',
+              role: (p.role as any) || 'attendee',
+              isMuted: p.isMuted ?? true,
+              isCameraOn: p.isCameraOn ?? false,
+              isScreenSharing: false,
+              isHandRaised: false,
+              isSpeaking: false,
+              networkQuality: 'good',
+              joinedAt: new Date().toISOString(),
+              isMobile: p.isMobile,
+            }));
+            setQueriedParticipants(mapped);
+            setQueriedParticipantsTotal(res.filteredCount ?? mapped.length);
+          }
+        };
+        const __oldNetworkQuality = (userId: any, quality: any) => {
           setParticipants(prev => prev.map(p => p.id === userId ? { ...p, networkQuality: quality } : p));
         };
 
@@ -2152,7 +2359,12 @@ export function MeetingProvider({
           toast.info("Recording has stopped.", { id: 'recording_status' });
         };
 
-        client.onParticipantsList = (backendParticipants) => {
+        client.onParticipantsList = (backendParticipants, meta) => {
+          setTotalParticipantCount(meta?.totalParticipantCount ?? backendParticipants.length);
+          setIsLargeRoomRosterTruncated(!!meta?.isLargeRoomRosterTruncated);
+          if (meta?.totalParticipantCount) {
+            setMeetingInfo(prev => ({ ...prev, participantCount: meta.totalParticipantCount! }));
+          }
           setParticipants((prev) => {
             let duplicatesDetected = false;
             let staleRemoved = false;
@@ -3266,6 +3478,68 @@ export function MeetingProvider({
     webrtcClient.current?.resumeRemoteVideoByTrack(trackId);
   };
 
+  // Alone-in-Room & Idle User Timeout Detector (Zoom/Google Meet standard)
+  useEffect(() => {
+    if (effectiveIsRecorderMode || typeof window === 'undefined') return;
+
+    const recordActivity = () => {
+      lastUserInteractionRef.current = Date.now();
+    };
+    window.addEventListener('mousemove', recordActivity, { passive: true });
+    window.addEventListener('keydown', recordActivity, { passive: true });
+    window.addEventListener('click', recordActivity, { passive: true });
+    window.addEventListener('touchstart', recordActivity, { passive: true });
+
+    const ALONE_IDLE_THRESHOLD_MS = 15 * 60 * 1000;
+    const checkInterval = setInterval(() => {
+      if (webrtcStatus !== 'connected') {
+        aloneSinceRef.current = null;
+        return;
+      }
+      const isAlone = participantsRef.current.length <= 1 && totalParticipantCount <= 1;
+      if (isAlone) {
+        if (!aloneSinceRef.current) aloneSinceRef.current = Date.now();
+      } else {
+        aloneSinceRef.current = null;
+        setIdleWarningCountdown(null);
+        return;
+      }
+
+      const now = Date.now();
+      const aloneDuration = now - (aloneSinceRef.current || now);
+      const inactiveDuration = now - lastUserInteractionRef.current;
+
+      if (aloneDuration >= ALONE_IDLE_THRESHOLD_MS && inactiveDuration >= 5 * 60 * 1000) {
+        setIdleWarningCountdown(prev => (prev === null ? 60 : prev));
+      }
+    }, 10000);
+
+    return () => {
+      window.removeEventListener('mousemove', recordActivity);
+      window.removeEventListener('keydown', recordActivity);
+      window.removeEventListener('click', recordActivity);
+      window.removeEventListener('touchstart', recordActivity);
+      clearInterval(checkInterval);
+    };
+  }, [effectiveIsRecorderMode, webrtcStatus, totalParticipantCount]);
+
+  useEffect(() => {
+    if (idleWarningCountdown === null) return;
+    if (idleWarningCountdown <= 0) {
+      setIdleWarningCountdown(null);
+      leaveMeeting();
+      setWebrtcStatus('ended');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setIdleWarningCountdown(prev => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [idleWarningCountdown, leaveMeeting]);
+
+  const __noopResumeTrack = () => {
+  };
+
   return (
     <MeetingContext.Provider
       value={{
@@ -3469,6 +3743,20 @@ export function MeetingProvider({
         isRecorderMode,
         playNotificationSound,
         pingParticipant,
+        degradationStage,
+        degradationReason,
+        enterTranscriptOnlyMode,
+        exitTranscriptOnlyMode,
+        catchUpSummary,
+        dismissCatchUpSummary,
+        totalParticipantCount,
+        isLargeRoomRosterTruncated,
+        queriedParticipants,
+        queriedParticipantsTotal,
+        queryParticipants,
+        idleWarningCountdown,
+        confirmStillHere,
+        sleepDisconnectReason,
       }}
     >
       <GlobalAudioRenderer 
@@ -3479,6 +3767,64 @@ export function MeetingProvider({
         isLocalIdentifier={isLocalIdentifier}
         isLocalCapture={isLocalCapture}
       />
+      {idleWarningCountdown !== null && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="bg-[var(--mt-bg-elevated,#18181b)] border border-[var(--mt-border,#27272a)] rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 text-[var(--mt-text,#fafafa)]">
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-semibold">Are you still there?</h3>
+              <span className="px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-400 text-xs font-bold">
+                {idleWarningCountdown}s
+              </span>
+            </div>
+            <p className="text-sm text-[var(--mt-text-muted,#a1a1aa)]">
+              You have been alone and inactive in this meeting room. To save resources and protect your microphone privacy, you will automatically leave in {idleWarningCountdown} seconds.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                onClick={() => {
+                  setIdleWarningCountdown(null);
+                  leaveMeeting();
+                  setWebrtcStatus('ended');
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-medium border border-[var(--mt-border,#27272a)] hover:bg-white/5 transition-colors"
+              >
+                Leave Now
+              </button>
+              <button
+                onClick={confirmStillHere}
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-brand-green hover:bg-brand-green/90 text-white transition-colors"
+              >
+                I&apos;m Still Here
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {sleepDisconnectReason !== null && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="bg-[var(--mt-bg-elevated,#18181b)] border border-[var(--mt-border,#27272a)] rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 text-[var(--mt-text,#fafafa)]">
+            <h3 className="text-lg font-semibold">
+              {sleepDisconnectReason === 'new_meeting_instance' ? 'A New Meeting Session Has Started' : 'Disconnected While Device Was Asleep'}
+            </h3>
+            <p className="text-sm text-[var(--mt-text-muted,#a1a1aa)]">
+              {sleepDisconnectReason === 'new_meeting_instance'
+                ? 'Your previous meeting session ended while you were away, and a new session is now active in this room. Rejoin to connect your microphone and audio cleanly.'
+                : 'Your device was asleep or offline for an extended period, so your session was paused to protect your privacy and prevent muted/broken audio.'}
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                onClick={() => {
+                  setSleepDisconnectReason(null);
+                  window.location.reload();
+                }}
+                className="px-5 py-2.5 rounded-lg text-xs font-semibold bg-brand-green hover:bg-brand-green/90 text-white transition-colors"
+              >
+                Rejoin Meeting Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {children}
     </MeetingContext.Provider>
   );

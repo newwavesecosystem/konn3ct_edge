@@ -59,6 +59,17 @@ const createRoomSchema = z.object({
   captionsEnabled: z.boolean().optional(),
   donationsEnabled: z.boolean().optional(),
   virtualBackgroundEnabled: z.boolean().optional(),
+  largeRoomMode: z.enum(['standard', 'large_webinar', 'large_interactive']).optional(),
+  largeRoomEnabled: z.boolean().optional(),
+  maxActiveVideoPublishers: z.number().int().min(1).optional(),
+  maxActiveAudioPublishers: z.number().int().min(1).optional(),
+  maxScreenShares: z.number().int().min(1).optional(),
+  maxViewersPerRelayRouter: z.number().int().min(10).optional(),
+  relayProvisionThresholdPercent: z.number().int().min(50).max(95).optional(),
+  networkDetectionEnabled: z.boolean().optional(),
+  poorNetworkRttMs: z.number().int().min(50).optional(),
+  poorNetworkLossPercent: z.number().min(0.5).optional(),
+  poorNetworkJitterMs: z.number().int().min(10).optional(),
 });
 
 const updateRoomSchema = z.object({
@@ -75,6 +86,17 @@ const updateRoomSchema = z.object({
   captionsEnabled: z.boolean().optional(),
   donationsEnabled: z.boolean().optional(),
   virtualBackgroundEnabled: z.boolean().optional(),
+  largeRoomMode: z.enum(['standard', 'large_webinar', 'large_interactive']).optional(),
+  largeRoomEnabled: z.boolean().optional(),
+  maxActiveVideoPublishers: z.number().int().min(1).optional(),
+  maxActiveAudioPublishers: z.number().int().min(1).optional(),
+  maxScreenShares: z.number().int().min(1).optional(),
+  maxViewersPerRelayRouter: z.number().int().min(10).optional(),
+  relayProvisionThresholdPercent: z.number().int().min(50).max(95).optional(),
+  networkDetectionEnabled: z.boolean().optional(),
+  poorNetworkRttMs: z.number().int().min(50).optional(),
+  poorNetworkLossPercent: z.number().min(0.5).optional(),
+  poorNetworkJitterMs: z.number().int().min(10).optional(),
 });
 
 function generateSlug() {
@@ -128,6 +150,17 @@ roomsRouter.post('/', async (req: Request, res: Response) => {
         captionsEnabled: data.captionsEnabled ?? true,
         donationsEnabled: data.donationsEnabled ?? true,
         virtualBackgroundEnabled: data.virtualBackgroundEnabled ?? true,
+        ...(data.largeRoomMode !== undefined ? { largeRoomMode: data.largeRoomMode } : {}),
+        ...(data.largeRoomEnabled !== undefined ? { largeRoomEnabled: data.largeRoomEnabled } : {}),
+        ...(data.maxActiveVideoPublishers !== undefined ? { maxActiveVideoPublishers: data.maxActiveVideoPublishers } : {}),
+        ...(data.maxActiveAudioPublishers !== undefined ? { maxActiveAudioPublishers: data.maxActiveAudioPublishers } : {}),
+        ...(data.maxScreenShares !== undefined ? { maxScreenShares: data.maxScreenShares } : {}),
+        ...(data.maxViewersPerRelayRouter !== undefined ? { maxViewersPerRelayRouter: data.maxViewersPerRelayRouter } : {}),
+        ...(data.relayProvisionThresholdPercent !== undefined ? { relayProvisionThresholdPercent: data.relayProvisionThresholdPercent } : {}),
+        ...(data.networkDetectionEnabled !== undefined ? { networkDetectionEnabled: data.networkDetectionEnabled } : {}),
+        ...(data.poorNetworkRttMs !== undefined ? { poorNetworkRttMs: data.poorNetworkRttMs } : {}),
+        ...(data.poorNetworkLossPercent !== undefined ? { poorNetworkLossPercent: data.poorNetworkLossPercent } : {}),
+        ...(data.poorNetworkJitterMs !== undefined ? { poorNetworkJitterMs: data.poorNetworkJitterMs } : {}),
       }
     });
 

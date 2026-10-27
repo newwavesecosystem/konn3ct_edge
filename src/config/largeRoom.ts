@@ -97,10 +97,10 @@ export function validateLargeRoomConfig(config: Partial<LargeRoomSettings>): Lar
     pipeTransportMvpEnabled: typeof config.pipeTransportMvpEnabled === 'boolean'
       ? config.pipeTransportMvpEnabled
       : LARGE_ROOM_CONFIG.pipeTransportMvpEnabled,
-    maxActiveVideoPublishers: Math.max(1, Math.min(config.maxActiveVideoPublishers ?? LARGE_ROOM_CONFIG.maxActiveVideoPublishers, 50)),
-    maxActiveAudioPublishers: Math.max(1, Math.min(config.maxActiveAudioPublishers ?? LARGE_ROOM_CONFIG.maxActiveAudioPublishers, 100)),
-    maxScreenShares: Math.max(1, Math.min(config.maxScreenShares ?? LARGE_ROOM_CONFIG.maxScreenShares, 5)),
-    maxViewersPerRelayRouter: Math.max(50, Math.min(config.maxViewersPerRelayRouter ?? LARGE_ROOM_CONFIG.maxViewersPerRelayRouter, 2000)),
+    maxActiveVideoPublishers: Math.max(1, config.maxActiveVideoPublishers ?? LARGE_ROOM_CONFIG.maxActiveVideoPublishers),
+    maxActiveAudioPublishers: Math.max(1, config.maxActiveAudioPublishers ?? LARGE_ROOM_CONFIG.maxActiveAudioPublishers),
+    maxScreenShares: Math.max(1, config.maxScreenShares ?? LARGE_ROOM_CONFIG.maxScreenShares),
+    maxViewersPerRelayRouter: Math.max(10, config.maxViewersPerRelayRouter ?? LARGE_ROOM_CONFIG.maxViewersPerRelayRouter),
     relayProvisionThresholdPercent: Math.max(50, Math.min(config.relayProvisionThresholdPercent ?? LARGE_ROOM_CONFIG.relayProvisionThresholdPercent, 95)),
     promotedSpeakers: Array.isArray(config.promotedSpeakers) ? config.promotedSpeakers : [],
     speakerRequests: Array.isArray(config.speakerRequests) ? config.speakerRequests : [],
