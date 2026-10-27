@@ -6,6 +6,7 @@ import express from 'express';
 vi.mock('ioredis', () => {
   const globalHandlers: Record<string, Array<(...args: any[]) => void>> = {};
   const mockHashes: Record<string, Record<string, string>> = {};
+  const mockStrings: Record<string, string> = {};
   class MockRedis {
     on = vi.fn().mockImplementation((event: string, fn: (...args: any[]) => void) => {
       if (!globalHandlers[event]) globalHandlers[event] = [];
@@ -17,8 +18,8 @@ vi.mock('ioredis', () => {
       list.forEach(fn => fn(channel, message));
       return 1;
     });
-    get = vi.fn().mockResolvedValue(null);
-    set = vi.fn().mockResolvedValue('OK');
+    get = vi.fn().mockImplementation(async (key: string) => mockStrings[key] || null);
+    set = vi.fn().mockImplementation(async (key: string, val: string) => { mockStrings[key] = val; return 'OK'; });
     expire = vi.fn().mockResolvedValue(1);
     subscribe = vi.fn().mockResolvedValue(1);
     psubscribe = vi.fn().mockResolvedValue(1);
@@ -28,7 +29,7 @@ vi.mock('ioredis', () => {
     });
     hset = vi.fn().mockImplementation(async (key: string, field: string, value: string) => {
       if (!mockHashes[key]) mockHashes[key] = {};
-      mockHashes[key][field] = value;
+      if (typeof field === 'object' && field !== null) Object.assign(mockHashes[key], field); else mockHashes[key][field] = value;
       return 1;
     });
     hdel = vi.fn().mockImplementation(async (key: string, field: string) => {
@@ -69,7 +70,7 @@ vi.mock('ioredis', () => {
 vi.mock('../../src/db', () => ({
   db: {
     room: {
-      findUnique: vi.fn().mockImplementation(async ({ where }) => ({ id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: 'test-slug', settings: {}, isWaitingRoomEnabled: false })),
+      findUnique: vi.fn().mockImplementation(async ({ where }) => ({ id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: 'test-slug', settings: {}, isWaitingRoomEnabled: where?.slug === 'waiting-room-test' })),
     },
     chatMessage: {
       findMany: vi.fn().mockResolvedValue([]),
@@ -110,7 +111,7 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
 
   beforeAll(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    process.env.JWT_SECRET = 'dummy_secret';
+    process.env.JWT_SECRET = 'dummy_secret_that_is_at_least_32_characters_long';
     process.env.TURN_SECRET = 'dummy_turn';
     const app = express();
     server = createServer(app);
@@ -381,6 +382,81 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
       
       wsHost.on('error', reject);
       wsCohost.on('error', reject);
+    });
+  });
+
+  it('responds with pong to ping messages from waiting-room participants and increments sessionStateVersion on reconnect', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const waitingToken = jwt.sign({ userId: 'waiting-user-1', email: 'w@conn3ct', name: 'WaitingUser', role: 'attendee' }, secret);
+      const ws1 = new WebSocket(`${wsUrl}/signal?roomId=waiting-room-test&token=${waitingToken}&participantId=part-waiting-1`);
+
+      let initialVersion = 0;
+
+      ws1.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status') {
+          expect(msg.status).toBe('waiting');
+          initialVersion = msg.sessionStateVersion;
+          ws1.send(JSON.stringify({ type: 'ping', timestamp: 12345 }));
+        } else if (msg.type === 'pong') {
+          expect(msg.timestamp).toBe(12345);
+          ws1.close();
+        }
+      });
+
+      ws1.on('close', () => {
+        const ws2 = new WebSocket(`${wsUrl}/signal?roomId=waiting-room-test&token=${waitingToken}&participantId=part-waiting-1`);
+        ws2.on('message', (data: Buffer) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'session_status') {
+            expect(msg.status).toBe('waiting');
+            expect(msg.sessionStateVersion).toBeGreaterThan(initialVersion);
+            ws2.close();
+            resolve();
+          }
+        });
+        ws2.on('error', reject);
+      });
+
+      ws1.on('error', reject);
+    });
+  });
+
+  it('does not resurrect left or reconnected users when a new user joins later', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const userAToken = jwt.sign({ userId: 'user-a-ghost', email: 'a@conn3ct', name: 'User A', role: 'attendee' }, secret);
+      const userBToken = jwt.sign({ userId: 'user-b-fresh', email: 'b@conn3ct', name: 'User B', role: 'attendee' }, secret);
+
+      const wsA1 = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${userAToken}&participantId=part-a-1`);
+      wsA1.on('open', () => {
+        const wsA2 = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${userAToken}&participantId=part-a-2`);
+        wsA2.on('message', (data: Buffer) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            wsA2.send(JSON.stringify({ type: 'leave_meeting' }));
+          }
+        });
+
+        wsA2.on('close', () => {
+          const wsB = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${userBToken}&participantId=part-b-1`);
+          wsB.on('message', (data: Buffer) => {
+            const msg = JSON.parse(data.toString());
+            if (msg.type === 'participants_list') {
+              const ghostFound = msg.participants.some((p: any) => p.userId === 'user-a-ghost' || p.participantId === 'part-a-1' || p.participantId === 'part-a-2');
+              expect(ghostFound).toBe(false);
+              const userBFound = msg.participants.some((p: any) => p.userId === 'user-b-fresh' && p.participantId === 'part-b-1');
+              expect(userBFound).toBe(true);
+              wsB.close();
+              resolve();
+            }
+          });
+          wsB.on('error', reject);
+        });
+        wsA2.on('error', reject);
+      });
+      wsA1.on('error', reject);
     });
   });
 });

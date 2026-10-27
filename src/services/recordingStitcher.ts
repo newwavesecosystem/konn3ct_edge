@@ -251,7 +251,7 @@ export async function stitchRecording(recordingId: string): Promise<boolean> {
       Key: storageKey,
       Body: fileStream,
       ContentType: 'video/mp4',
-      ACL: 'private'
+      ACL: 'public-read'
     });
 
     await s3Client.send(putCommand);

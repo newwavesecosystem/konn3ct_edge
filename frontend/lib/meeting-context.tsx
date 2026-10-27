@@ -1153,15 +1153,44 @@ export function MeetingProvider({
           }
 
           setCaptions(currCaptions => {
-            const newCaptions = [...currCaptions];
-            const lastIdx = newCaptions.findIndex(c => c.userId === userId && !c.isFinal);
             const now = Date.now();
+            const normalizedIncoming = displayText.trim().toLowerCase();
+            // Auto-prune stale captions older than 8s so active speakers in multi-user meetings are never blocked
+            const newCaptions = currCaptions.filter(c => now - c.timestamp <= 8000);
+
+            // 1. Deduplicate identical consecutive captions from the same speaker within 4s (even if already finalized)
+            const duplicateIdx = newCaptions.findIndex(
+              c =>
+                (c.userId === userId || c.name === name) &&
+                c.text.trim().toLowerCase() === normalizedIncoming &&
+                now - c.timestamp < 4000
+            );
+            if (duplicateIdx >= 0) {
+              const existing = newCaptions[duplicateIdx];
+              newCaptions[duplicateIdx] = {
+                ...existing,
+                text: displayText,
+                isFinal: existing.isFinal || isFinal,
+                timestamp: now
+              };
+              return newCaptions;
+            }
+
+            // 2. Otherwise update active interim caption for this speaker or append new utterance
+            const lastIdx = newCaptions.findIndex(c => c.userId === userId && c.name === name && !c.isFinal);
             if (lastIdx >= 0) {
               if (now - newCaptions[lastIdx].timestamp > 6000) {
-                newCaptions[lastIdx].isFinal = true;
+                newCaptions[lastIdx] = { ...newCaptions[lastIdx], isFinal: true };
                 newCaptions.push({ userId, name, text: displayText, isFinal, timestamp: now });
               } else {
-                newCaptions[lastIdx] = { userId, name, text: displayText, isFinal, timestamp: now };
+                const updated = { userId, name, text: displayText, isFinal, timestamp: now };
+                // Move active speaker's updated caption to the bottom if newer captions were appended after it
+                if (lastIdx === newCaptions.length - 1) {
+                  newCaptions[lastIdx] = updated;
+                } else {
+                  newCaptions.splice(lastIdx, 1);
+                  newCaptions.push(updated);
+                }
               }
             } else {
               newCaptions.push({ userId, name, text: displayText, isFinal, timestamp: now });
@@ -1729,7 +1758,8 @@ export function MeetingProvider({
 
         client.onConnectionStateChange = (state) => {
           if (webrtcClient.current === client) {
-            setWebrtcStatus(state);
+            const effectiveState = ((state === 'reconnecting' || state === 'connecting') && client?.sessionStatus === 'waiting') ? 'waiting' : state;
+            setWebrtcStatus(effectiveState);
             if (['failed', 'kicked', 'denied'].includes(state)) {
               client?.disconnect();
             }
@@ -2526,10 +2556,11 @@ export function MeetingProvider({
             audioTrack = await client.enableMic(false, isMuted);
             localAudioTrackRef.current = audioTrack;
             registerLocalTrack(audioTrack);
-            if (isMuted) {
+            const currentDesiredMuted = client.getDesiredMicMuted();
+            if (currentDesiredMuted) {
               client.pauseMic();
             }
-            client.sendMuteState(isMuted);
+            client.sendMuteState(currentDesiredMuted);
           } catch (e) {
             console.error("Failed to enable mic:", e);
           }
@@ -2825,9 +2856,17 @@ export function MeetingProvider({
     if (isRecorderMode) return;
     const newState = !isMuted;
     webrtcClient.current?.setDesiredMicMuted(newState, newState ? 'USER_MUTE' : 'USER_UNMUTE');
-    if (newState) webrtcClient.current?.pauseMic();
-    else webrtcClient.current?.resumeMic();
-    webrtcClient.current?.sendMuteState(newState);
+    if (newState) {
+      webrtcClient.current?.pauseMic();
+      webrtcClient.current?.sendMuteState(true);
+    } else {
+      webrtcClient.current?.sendMuteState(false);
+      webrtcClient.current?.resumeMic().then(() => {
+        if (!webrtcClient.current?.getDesiredMicMuted()) {
+          webrtcClient.current?.sendMuteState(false);
+        }
+      }).catch(console.error);
+    }
     setIsMuted(newState);
     setParticipants(prev => prev.map(p =>
       (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))

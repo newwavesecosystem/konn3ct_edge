@@ -76,6 +76,7 @@ export class WebRTCClient {
   private pendingConsumes: any[] = [];
   private inFlightConsumes: Map<string, Promise<any>> = new Map();
   private producerToConsumer: Map<string, string> = new Map();
+  private lastSpeakerAudioReconcileAt: Map<string, number> = new Map();
 
   public getConsumerKey(producerId: string, transportId: string, generation: number = 0): string {
     return `${producerId}:${transportId}:${generation}`;
@@ -547,7 +548,8 @@ export class WebRTCClient {
           break;
         case 'session_status':
           if (typeof msg.sessionStateVersion === 'number') {
-            if (msg.sessionStateVersion <= this.sessionStateVersion) {
+            const isSameWaitingVersion = msg.status === 'waiting' && this.sessionStatus === 'waiting' && msg.sessionStateVersion === this.sessionStateVersion;
+            if (msg.sessionStateVersion <= this.sessionStateVersion && !isSameWaitingVersion) {
               console.warn(`[WebRTC] Ignoring stale session_status version ${msg.sessionStateVersion} (current: ${this.sessionStateVersion})`);
               return;
             }
@@ -619,7 +621,9 @@ export class WebRTCClient {
                 this.request('getProducers', 'producersList').then((res) => {
                   if (res?.producers) {
                     for (const p of res.producers) {
-                      if (!this.consumers.has(p.producerId) && !this.producerToConsumer.has(p.producerId)) {
+                      const existingCid = this.producerToConsumer.get(p.producerId);
+                      const hasLiveConsumer = existingCid ? (this.consumers.get(existingCid) && !this.consumers.get(existingCid)!.closed) : false;
+                      if (!hasLiveConsumer) {
                         this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData).catch(console.error);
                       }
                     }
@@ -790,6 +794,7 @@ export class WebRTCClient {
         }
         case 'active_speaker':
           this.onActiveSpeaker?.(msg.userIds, msg.participantIds || []);
+          this.reconcileMissingSpeakerAudio(msg.userIds || [], msg.participantIds || []);
           break;
         case 'meeting_started_at':
           if (typeof msg.meetingStartedAt === 'number') {
@@ -1344,6 +1349,53 @@ export class WebRTCClient {
     }
   }
 
+  private reconcileMissingSpeakerAudio(userIds: string[], participantIds: string[]) {
+    if (!this.device?.loaded || !this.recvTransport || this.recvTransport.closed || this.isRepublishing || this.isIntentionalDisconnect) {
+      return;
+    }
+    const now = Date.now();
+    let needsReconcile = false;
+
+    const allSpeakers = [...new Set([...(participantIds || []), ...(userIds || [])])];
+    for (const speakerId of allSpeakers) {
+      if (!speakerId || speakerId === this.participantId || speakerId === this.userId) continue;
+
+      let hasActiveAudioConsumer = false;
+      for (const [, meta] of this.consumerMetadata.entries()) {
+        if (meta.kind === 'audio' && (meta.participantId === speakerId || meta.userId === speakerId)) {
+          const c = this.consumers.get(meta.consumerId);
+          if (c && !c.closed) {
+            hasActiveAudioConsumer = true;
+            break;
+          }
+        }
+      }
+
+      if (!hasActiveAudioConsumer) {
+        const lastAttempt = this.lastSpeakerAudioReconcileAt.get(speakerId) || 0;
+        if (now - lastAttempt >= 5000) {
+          this.lastSpeakerAudioReconcileAt.set(speakerId, now);
+          needsReconcile = true;
+        }
+      }
+    }
+
+    if (needsReconcile) {
+      console.warn(`[WebRTC] Detected active speaker without local audio consumer. Reconciling producers...`);
+      this.request('getProducers', 'producersList').then((res) => {
+        if (res?.producers) {
+          for (const p of res.producers) {
+            const existingCid = this.producerToConsumer.get(p.producerId);
+            const hasLiveConsumer = existingCid ? (this.consumers.get(existingCid) && !this.consumers.get(existingCid)!.closed) : false;
+            if (!hasLiveConsumer) {
+              this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData).catch(console.error);
+            }
+          }
+        }
+      }).catch(() => {});
+    }
+  }
+
   public updateActiveSpeaker(userId: string) {
     for (const [, meta] of this.consumerMetadata.entries()) {
       meta.isActiveSpeaker = (meta.userId === userId);
@@ -1688,10 +1740,17 @@ export class WebRTCClient {
           zeroRtpOnPause: true
         });
         this.onAudioTrackReplaced?.();
-        if (this.desiredMicMuted || this.audioConnectionStatus === 'muted') {
+        if (this.desiredMicMuted) {
           this.localAudioProducer.pause();
           if (this.rawAudioTrack) this.rawAudioTrack.enabled = false;
           if (audioTrack) audioTrack.enabled = false;
+          this.sendMuteState(true);
+        } else {
+          if (this.localAudioProducer.paused) this.localAudioProducer.resume();
+          if (this.rawAudioTrack) this.rawAudioTrack.enabled = true;
+          if (audioTrack) audioTrack.enabled = true;
+          this.setAudioConnectionStatus('connected');
+          this.sendMuteState(false);
         }
       } else {
         console.warn("[WebRTC] Mic track is closed during reconnect. Reacquiring hardware with desiredMicMuted=" + this.desiredMicMuted);
@@ -1701,7 +1760,12 @@ export class WebRTCClient {
           // Preserve explicit user mute intent during reconnect
           await this.enableMic(true, this.desiredMicMuted);
           this.emitTelemetry('mic_reacquire_success');
-          if (this.desiredMicMuted) this.pauseMic();
+          if (this.desiredMicMuted) {
+            this.pauseMic();
+            this.sendMuteState(true);
+          } else {
+            this.sendMuteState(false);
+          }
         } catch (e) {
           console.error("Failed to reacquire mic during reconnect:", e);
           this.emitTelemetry('mic_reacquire_failed');
@@ -2742,7 +2806,7 @@ export class WebRTCClient {
     this.consumeQueueProcessing = false;
   }
 
-  private async consumeRemoteStream(producerId: string, producerParticipantId: string | undefined, producerUserId: string, userName: string | undefined, kind: string, appData?: Record<string, any>) {
+  private async consumeRemoteStream(producerId: string, producerParticipantId: string | undefined, producerUserId: string, userName: string | undefined, kind: string, appData?: Record<string, any>, retryCount: number = 0) {
     if (this.participantId && producerParticipantId === this.participantId) {
       console.log(`[WebRTC] consume_request_skipped_self_producer for ${kind} (producer: ${producerId})`);
       return;
@@ -2855,6 +2919,16 @@ export class WebRTCClient {
         }
       } catch (e) {
         console.warn(`[WebRTC] Failed to consume stream (it may have been closed):`, e);
+        const errMsg = String((e as any)?.message || e || '');
+        const isTerminal = errMsg.includes('PRODUCER_CLOSED') || errMsg.includes('SELF_CONSUME_NOT_ALLOWED');
+        if (!isTerminal && retryCount < 3 && !this.isIntentionalDisconnect) {
+          const delayMs = 500 * Math.pow(2, retryCount);
+          setTimeout(() => {
+            if (!this.isIntentionalDisconnect && this.recvTransport && !this.recvTransport.closed) {
+              this.consumeRemoteStream(producerId, producerParticipantId, producerUserId, userName, kind, appData, retryCount + 1).catch(() => {});
+            }
+          }, delayMs);
+        }
       } finally {
         this.inFlightConsumes.delete(canonicalKey);
       }

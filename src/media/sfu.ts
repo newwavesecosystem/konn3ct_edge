@@ -27,16 +27,16 @@ const iceFailureGauge = new promClient.Gauge({ name: 'konn3ct_ice_failure_total'
 const workers: Worker[] = [];
 let nextWorkerIdx = 0;
 
-const routers = new Map<string, Router>();
+export const routers = new Map<string, Router>();
 export const transports = new Map<string, Transport>();
 export const producers = new Map<string, Producer>();
 const consumers = new Map<string, Consumer>();
 const audioObservers = new Map<string, AudioLevelObserver>();
 
 // Multi-Worker Router and Pipe Routing Maps
-const roomRelayRouters = new Map<string, Router[]>();
+export const roomRelayRouters = new Map<string, Router[]>();
 const transportToRouterMap = new Map<string, Router>();
-const routerTransportsCount = new Map<string, number>();
+export const routerTransportsCount = new Map<string, number>();
 const roomProducers = new Map<string, Set<Producer>>();
 
 // --- Telemetry Data Structures ---
@@ -259,6 +259,10 @@ export function closeRouter(roomId: string) {
   if (router) {
     router.close();
     routers.delete(roomId);
+    routerTransportsCount.delete(router.id);
+    for (const [tid, r] of transportToRouterMap.entries()) {
+      if (r.id === router.id) transportToRouterMap.delete(tid);
+    }
     logger.info(`Primary Router closed for room ${roomId}`);
   }
 
@@ -268,6 +272,10 @@ export function closeRouter(roomId: string) {
       try {
         relay.close();
         routers.delete(relay.id);
+        routerTransportsCount.delete(relay.id);
+        for (const [tid, r] of transportToRouterMap.entries()) {
+          if (r.id === relay.id) transportToRouterMap.delete(tid);
+        }
       } catch (e) {}
     }
     roomRelayRouters.delete(roomId);
@@ -341,7 +349,10 @@ export async function createWebRtcTransport(roomId: string, direction: 'send' | 
 
   transports.set(transport.id, transport);
   transportToRouterMap.set(transport.id, targetRouter);
-  routerTransportsCount.set(targetRouter.id, (routerTransportsCount.get(targetRouter.id) || 0) + 1);
+  transport.appData.direction = direction;
+  if (direction === 'recv') {
+    routerTransportsCount.set(targetRouter.id, (routerTransportsCount.get(targetRouter.id) || 0) + 1);
+  }
 
   if (config.mediasoup.webRtcTransport.maxIncomingBitrate) {
     try {
@@ -489,7 +500,7 @@ export async function createProducer(
       if (primaryRouter) {
         for (const relay of relays) {
           if (!relay.closed) {
-            primaryRouter.pipeToRouter({ producerId: producer.id, router: relay }).then(() => {
+            await primaryRouter.pipeToRouter({ producerId: producer.id, router: relay }).then(() => {
               logger.info(`[MultiWorker] Auto-piped new producer ${producer.id} (${kind}) to relay router ${relay.id}`);
             }).catch(pipeErr => {
               logger.warn(`[MultiWorker] Failed to auto-pipe new producer ${producer.id} to relay ${relay.id}:`, pipeErr);
@@ -514,9 +525,9 @@ export async function createProducer(
       });
     }
 
-    // Start server-side transcription only if unpaused/active
-    if (userId && userName && !paused) {
-      const router = routers.get(roomId);
+    // Start server-side transcription only if unpaused/active microphone audio
+    if (userId && userName && !paused && appData?.source !== 'screen-audio') {
+      const router = transportToRouterMap.get(transportId) || routers.get(roomId);
       if (router) {
         startTranscription(producer, router, roomId, userId, userName, clientData).catch(e => {
           logger.error(`Failed to start transcription for ${userId}:`, e);
@@ -729,7 +740,10 @@ export function closeTransport(transportId: string) {
     const router = transportToRouterMap.get(transportId);
     if (router) {
       const current = routerTransportsCount.get(router.id) || 1;
-      routerTransportsCount.set(router.id, Math.max(0, current - 1));
+      if (transport.appData?.direction === 'recv') {
+        const current = routerTransportsCount.get(router.id) || 1;
+        routerTransportsCount.set(router.id, Math.max(0, current - 1));
+      }
       transportToRouterMap.delete(transportId);
     }
     if (!transport.closed) {
@@ -794,9 +808,14 @@ export function handleTranscriptionMute(producerId: string, roomId: string, user
     const producer = producers.get(producerId);
     const router = routers.get(roomId);
     if (producer && router && !producer.closed) {
+      if (producer.paused) {
+        producer.resume().catch(() => {});
+      }
       startTranscription(producer, router, roomId, userId, userName, clientData).catch(e => {
         logger.error(`Failed to restart/resume transcription for ${userId} on unmute:`, e);
       });
+    } else {
+      logger.warn(`[SFU] handleTranscriptionMute could not find active producer ${producerId} or router for user ${userId} in room ${roomId}`);
     }
   }
 }
