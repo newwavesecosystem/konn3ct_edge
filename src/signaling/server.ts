@@ -1567,6 +1567,7 @@ export function initializeSignaling(server: Server) {
   });
 
   const recentCaptionEvents = new Map<string, number>();
+  const lastInterimTranslationAt = new Map<string, number>();
 
   mediaController.on('caption', async (data) => {
     const { roomId, userId, name, text, isFinal, lang } = data;
@@ -1612,16 +1613,23 @@ export function initializeSignaling(server: Server) {
         roomTranscripts.set(roomId, []);
       }
       roomTranscripts.get(roomId)!.push(transcriptEntry);
+    }
 
-      // 3. Translate once on server for active room languages requested by participants (cached in Redis)
-      try {
+    // 3. Translate on server for active room languages requested by participants (cached in Redis)
+    // Translate all final captions and throttled interim captions (every 400ms per speaker) for real-time translated subtitles
+    try {
+      const speakerKey = `${roomId}:${userId}`;
+      const lastInterimTs = lastInterimTranslationAt.get(speakerKey) || 0;
+      const shouldTranslate = isFinal || (nowMs - lastInterimTs >= 400);
+      if (shouldTranslate) {
         const activeLangs = await redis.smembers(`room:${roomId}:active_languages`).catch(() => []);
         if (activeLangs && activeLangs.length > 0) {
+          if (!isFinal) lastInterimTranslationAt.set(speakerKey, nowMs);
           translations = await translateToMultipleLanguages(text, activeLangs);
         }
-      } catch (err) {
-        logger.warn(`[SIGNALING] Error computing caption translations for room ${roomId}:`, err);
       }
+    } catch (err) {
+      logger.warn(`[SIGNALING] Error computing caption translations for room ${roomId}:`, err);
     }
 
     const captionPayload = {

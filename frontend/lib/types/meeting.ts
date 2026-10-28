@@ -108,6 +108,7 @@ export interface CaptionMessage {
   userId: string;
   name: string;
   text: string;
+  originalText?: string;
   isFinal: boolean;
   timestamp: number;
 }

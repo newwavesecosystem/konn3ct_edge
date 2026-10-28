@@ -7,7 +7,7 @@ metadata:
     service.beta.kubernetes.io/do-loadbalancer-healthcheck-port: "3000"
     service.beta.kubernetes.io/do-loadbalancer-healthcheck-path: "/"
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app: conn3ct-frontend
   ports:
