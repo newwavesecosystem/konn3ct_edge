@@ -148,9 +148,21 @@ jobs:
           if [ "${{ github.ref }}" = "refs/heads/prod" ]; then
             echo "Applying Production Overlay (prod-latest)..."
             kubectl apply -k k8s/overlays/prod
+            if kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
+              echo "Applying Production Gateway Overlay (k8s/gateway/overlays/prod)..."
+              kubectl apply -k k8s/gateway/overlays/prod
+            else
+              echo "Skipping Gateway overlay: cert-manager CRDs not yet installed in cluster."
+            fi
           else
             echo "Applying Test/Staging Overlay (staging-latest)..."
             kubectl apply -k k8s/overlays/test
+            if kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
+              echo "Applying Test/Staging Gateway Overlay (k8s/gateway/overlays/test)..."
+              kubectl apply -k k8s/gateway/overlays/test
+            else
+              echo "Skipping Gateway overlay: cert-manager CRDs not yet installed in cluster."
+            fi
           fi
           
           # Gracefully rollout restart deployments so newly pushed images are pulled immediately

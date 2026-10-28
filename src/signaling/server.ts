@@ -1893,7 +1893,7 @@ export function initializeSignaling(server: Server) {
           logger.error(`Error handling message of type ${data.type}:`, handleError);
           // Only send error back if it's a request expecting a response
           if (data.type === 'getRouterRtpCapabilities' || data.type === 'createWebRtcTransport' || data.type === 'connectWebRtcTransport' || data.type === 'produce') {
-            ws.send(JSON.stringify({ type: 'error', message: 'Internal server error while handling media request.' }));
+            ws.send(JSON.stringify({ type: 'error', message: 'Internal server error while handling media request.', requestId: data.requestId }));
           }
         }
       } catch (error) {
@@ -1901,11 +1901,18 @@ export function initializeSignaling(server: Server) {
       }
     };
 
+    let messageQueue: Promise<void> = Promise.resolve();
+    const enqueueWsMessage = (msg: Buffer | string) => {
+      messageQueue = messageQueue.then(() => onIncomingWsMessage(msg)).catch((err) => {
+        logger.error('Unhandled error in sequential WS message queue:', err);
+      });
+    };
+
     ws.on('message', (msg: Buffer | string) => {
       if (!isClientInitialized) {
         earlyMessages.push(msg);
       } else {
-        onIncomingWsMessage(msg);
+        enqueueWsMessage(msg);
       }
     });
     const { userId, email, name, roomId, roomName, roomSlug, role, isWaitingRoomEnabled, isMobile, participantId, userAgent } = clientData;
@@ -2048,6 +2055,9 @@ export function initializeSignaling(server: Server) {
       }
     }
     const existingClient = roomClientsMap.get(participantId);
+    if (existingClient && typeof existingClient.isMuted === 'boolean') {
+      client.isMuted = existingClient.isMuted;
+    }
     rooms.get(roomId)!.set(participantId, client);
 
     const identityKeyForSession = getParticipantIdentityKey(userId);
@@ -2126,6 +2136,9 @@ export function initializeSignaling(server: Server) {
       broadcastRoomState(roomId);
     } else {
       logger.info(`User ${userId} (${role}) joined room ${roomId} with status ${client.status}`);
+      if (existingClient) {
+        await cleanupParticipantMedia(existingClient, roomId);
+      }
 
       let meetingStartedAt: number | null = null;
       if (client.status === 'active') {
@@ -2225,7 +2238,7 @@ export function initializeSignaling(server: Server) {
     isClientInitialized = true;
     while (earlyMessages.length > 0) {
       const earlyMsg = earlyMessages.shift()!;
-      onIncomingWsMessage(earlyMsg);
+      enqueueWsMessage(earlyMsg);
     }
 
     const registerWsClose = (fn: () => void) => {
@@ -2634,6 +2647,12 @@ export function initializeSignaling(server: Server) {
             admissionGeneration: adm?.admissionGeneration || 1,
             sessionStateVersion: (adm?.sessionStateVersion || 0) + 1
           }));
+          break;
+        }
+
+        // If this socket was already recovered and activated during the initial connection handshake, skip duplicate lease rotation and session_status
+        if (client.status === 'active' && client.meetingInstanceId === meetingInstanceId && client.resumeToken && client.sessionGeneration && (!lastSessionGeneration || client.sessionGeneration > lastSessionGeneration)) {
+          logger.info(`[WebRTC] Skipping duplicate resume_session for already-recovered active socket (user=${client.userId}, gen=${client.sessionGeneration})`);
           break;
         }
 
@@ -3332,12 +3351,15 @@ export function initializeSignaling(server: Server) {
           // 1. Remove their producers globally
           const oldProducers = await getRoomProducers(roomId);
         for (const p of oldProducers) {
-          if (p.participantId === client.participantId) {
+          if (p.participantId === client.participantId || p.userId === userId) {
             try { await mediaController.closeProducer(p.producerId, roomId); } catch (_) {}
             broadcastToRoom(roomId, { type: 'producer_closed', producerId: p.producerId, appData: p.appData }, client.participantId);
           }
         }
-        await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId);
+        await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId || p.userId === userId);
+        if (data.type === 'reset_webrtc_state' && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', requestId: data.requestId }));
+        }
 
           // 2. Remove them and any stale sessions for this user from global participants
           const allRedisParticipants = await redis.hgetall(`room:${roomId}:participants`);
@@ -4259,6 +4281,7 @@ export function initializeSignaling(server: Server) {
           logger.warn(`[MEDIA_AUTH] User ${userId} attempted produce while status=${client.status}`);
           client.ws.send(JSON.stringify({
             type: 'produce_failed',
+            requestId: data.requestId,
             errorCode: 'PARTICIPANT_NOT_ACTIVE',
             clientEventId: data.clientEventId,
             serverEventId: crypto.randomUUID(),
@@ -4278,6 +4301,7 @@ export function initializeSignaling(server: Server) {
           logger.warn(`Produce failed: ${JSON.stringify(errPayload)}`);
           client.ws.send(JSON.stringify({
             type: 'produce_failed',
+            requestId: data.requestId,
             errorCode: 'SEND_TRANSPORT_NOT_READY',
             clientEventId: data.clientEventId,
             serverEventId: crypto.randomUUID(),
@@ -4308,6 +4332,7 @@ export function initializeSignaling(server: Server) {
           if (!audioCheck.allowed) {
             client.ws.send(JSON.stringify({
               type: 'produce_failed',
+            requestId: data.requestId,
               errorCode: 'AUDIO_PUBLISH_LIMIT_REACHED',
               clientEventId: data.clientEventId,
               serverEventId: crypto.randomUUID(),
@@ -4322,6 +4347,7 @@ export function initializeSignaling(server: Server) {
           if (!videoCheck.allowed) {
             client.ws.send(JSON.stringify({
               type: 'produce_failed',
+            requestId: data.requestId,
               errorCode: 'VIDEO_PUBLISH_LIMIT_REACHED',
               clientEventId: data.clientEventId,
               serverEventId: crypto.randomUUID(),
@@ -4336,6 +4362,7 @@ export function initializeSignaling(server: Server) {
           if (!authCheck.allowed) {
             client.ws.send(JSON.stringify({
               type: 'produce_failed',
+            requestId: data.requestId,
               errorCode: authCheck.reason === 'SCREEN_SHARE_LIMIT_REACHED' ? authCheck.reason : 'SCREEN_SHARE_NOT_ALLOWED',
               clientEventId: data.clientEventId,
               serverEventId: crypto.randomUUID(),
@@ -4348,6 +4375,7 @@ export function initializeSignaling(server: Server) {
           if (!screenCheck.allowed) {
             client.ws.send(JSON.stringify({
               type: 'produce_failed',
+            requestId: data.requestId,
               errorCode: 'SCREEN_SHARE_LIMIT_REACHED',
               clientEventId: data.clientEventId,
               serverEventId: crypto.randomUUID(),
@@ -4391,6 +4419,7 @@ export function initializeSignaling(server: Server) {
                
                client.ws.send(JSON.stringify({
                  type: 'produce_failed',
+            requestId: data.requestId,
                  errorCode: 'SCREEN_SHARE_NOT_ALLOWED',
                  clientEventId: data.clientEventId,
                  serverEventId: crypto.randomUUID(),
@@ -4631,6 +4660,11 @@ export function initializeSignaling(server: Server) {
 
       case 'reset_webrtc_state': {
         logger.info(`User ${userId} requested WebRTC state reset (IP change detected)`);
+        const transportsToClose = [...client.transports];
+        client.transports = [];
+        for (const tid of transportsToClose) {
+          try { await mediaController.closeTransport(tid, roomId); } catch (_) {}
+        }
         for (const tid of client.transports) {
           mediaController.closeTransport(tid, roomId);
         }
@@ -4645,12 +4679,15 @@ export function initializeSignaling(server: Server) {
         
         const oldProducers = await getRoomProducers(roomId);
         for (const p of oldProducers) {
-          if (p.participantId === client.participantId) {
+          if (p.participantId === client.participantId || p.userId === userId) {
             try { await mediaController.closeProducer(p.producerId, roomId); } catch (_) {}
             broadcastToRoom(roomId, { type: 'producer_closed', producerId: p.producerId, appData: p.appData }, client.participantId);
           }
         }
-        await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId);
+        await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId || p.userId === userId);
+        if (data.type === 'reset_webrtc_state' && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', requestId: data.requestId }));
+        }
         break;
       }
 

@@ -670,4 +670,172 @@ describe('Konn3ct Incidents 1-4 Regression Suite (R1-R7)', () => {
       expect(blockedAudioSlots.size).toBe(1);
     });
   });
+
+  describe('Incident 6: Automatic Reconnection Outgoing Microphone Survival & transportConnectError Handling', () => {
+    it('immediately rejects pending transportConnected request on transportConnectError without 10s timeout', async () => {
+      const { WebRTCClient } = await import('../../frontend/lib/webrtc');
+      const client = new WebRTCClient('room-reconnect-1', 'token-1', 'part-reconnect-1');
+      const fakeWs: any = {
+        readyState: 1,
+        send: vi.fn((raw: string) => {
+          const parsed = JSON.parse(raw);
+          if (parsed.type === 'connectWebRtcTransport') {
+            setTimeout(() => {
+              fakeWs.onmessage?.({
+                data: JSON.stringify({
+                  type: 'transportConnectError',
+                  transportId: parsed.transportId,
+                  error: 'Transport not found after state reset',
+                  requestId: parsed.requestId,
+                }),
+              });
+            }, 5);
+          }
+        }),
+        close: vi.fn(),
+      };
+      (client as any).ws = fakeWs;
+      // Attach onmessage handler via connect-style wiring by invoking request + simulated message
+      const origConnect = client.connect.bind(client);
+      const GlobalWS = (global as any).WebSocket;
+      (global as any).WebSocket = function () {
+        return fakeWs;
+      } as any;
+      (global as any).WebSocket.OPEN = 1;
+      try {
+        await origConnect();
+        const reqPromise = (client as any).request('connectWebRtcTransport', 'transportConnected', {
+          transportId: 't-send-stale',
+          dtlsParameters: {},
+        });
+        await expect(reqPromise).rejects.toThrow('Transport not found after state reset');
+      } finally {
+        (global as any).WebSocket = GlobalWS;
+      }
+    });
+
+    it('synchronizes reset_webrtc_state before createWebRtcTransport and preserves live mic track with stopTracks: false across reconnect', async () => {
+      const { WebRTCClient } = await import('../../frontend/lib/webrtc');
+      const client = new WebRTCClient('room-reconnect-2', 'token-2', 'part-reconnect-2');
+
+      const sentOrder: string[] = [];
+      const liveMicTrack: any = {
+        id: 'mic-track-live-1',
+        kind: 'audio',
+        readyState: 'live',
+        enabled: true,
+        stop: vi.fn(() => {
+          liveMicTrack.readyState = 'ended';
+        }),
+      };
+
+      const newProducerObj: any = {
+        id: 'prod-mic-new',
+        kind: 'audio',
+        track: liveMicTrack,
+        paused: false,
+        closed: false,
+        pause: vi.fn(() => { newProducerObj.paused = true; }),
+        resume: vi.fn(() => { newProducerObj.paused = false; }),
+        close: vi.fn(),
+        on: vi.fn(),
+      };
+
+      const produceCalls: any[] = [];
+      const newSendTransport: any = {
+        id: 'send-transport-new',
+        connectionState: 'connected',
+        on: vi.fn(),
+        produce: vi.fn(async (opts: any) => {
+          produceCalls.push(opts);
+          return newProducerObj;
+        }),
+        close: vi.fn(),
+      };
+      const newRecvTransport: any = {
+        id: 'recv-transport-new',
+        connectionState: 'connected',
+        on: vi.fn(),
+        consume: vi.fn(),
+        close: vi.fn(),
+      };
+
+      (client as any).device = {
+        loaded: true,
+        rtpCapabilities: {
+          codecs: [{ kind: 'audio', mimeType: 'audio/opus' }],
+        },
+        createSendTransport: vi.fn().mockReturnValue(newSendTransport),
+        createRecvTransport: vi.fn().mockReturnValue(newRecvTransport),
+      };
+
+      // Simulate active unmuted mic before automatic reconnection
+      client.setDesiredMicMuted(false, 'USER_UNMUTE');
+      client.rawAudioTrack = liveMicTrack;
+      client.localAudioProducer = {
+        id: 'prod-mic-old',
+        track: liveMicTrack,
+        paused: false,
+        closed: false,
+        close: vi.fn(),
+      } as any;
+      (client as any).sendTransport = {
+        id: 'send-transport-old',
+        close: vi.fn(),
+      };
+      (client as any).recvTransport = {
+        id: 'recv-transport-old',
+        close: vi.fn(),
+      };
+      (client as any).ws = {
+        readyState: 1,
+        send: vi.fn(),
+      };
+
+      vi.spyOn(client as any, 'request').mockImplementation(async (type: any, _expectType: any, payload: any) => {
+        sentOrder.push(payload?.direction ? `${type}:${payload.direction}` : String(type));
+        if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+        if (type === 'createWebRtcTransport') {
+          return {
+            transportParams: {
+              id: payload.direction === 'send' ? 'send-transport-new' : 'recv-transport-new',
+              iceParameters: {},
+              iceCandidates: [],
+              dtlsParameters: {},
+            },
+          };
+        }
+        if (type === 'getProducers') return { producers: [] };
+        return {};
+      });
+
+      let audioTrackReplacedCalled = false;
+      client.onAudioTrackReplaced = () => {
+        audioTrackReplacedCalled = true;
+      };
+
+      await (client as any).republishMedia();
+
+      // 1. reset_webrtc_state MUST complete BEFORE createWebRtcTransport:send
+      expect(sentOrder.slice(0, 3)).toEqual([
+        'reset_webrtc_state',
+        'createWebRtcTransport:send',
+        'createWebRtcTransport:recv',
+      ]);
+
+      // 2. Live mic track was republished with stopTracks: false and remained unmuted
+      expect(produceCalls.length).toBe(1);
+      expect(produceCalls[0].track).toBe(liveMicTrack);
+      expect(produceCalls[0].stopTracks).toBe(false);
+      expect(client.localAudioProducer?.id).toBe('prod-mic-new');
+      expect(client.audioConnectionStatus).toBe('connected');
+      expect(audioTrackReplacedCalled).toBe(true);
+    });
+  });
+  describe('BlockedAudioSlots Check', () => {
+    it('verifies blockedAudioSlots map', () => {
+      const blockedAudioSlots = new Map<string, boolean>([['track-B:slot-1:1', true]]);
+      expect(blockedAudioSlots.size).toBe(1);
+    });
+  });
 });

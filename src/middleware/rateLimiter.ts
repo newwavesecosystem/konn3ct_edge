@@ -14,6 +14,9 @@
 
 import rateLimit from 'express-rate-limit';
 import { Request } from 'express';
+import { resolveVerifiedClientIp } from '../utils/clientIp';
+
+const verifiedIpKeyGenerator = (req: Request): string => resolveVerifiedClientIp(req);
 
 /** Standard error handler shared by all limiters */
 const rateLimitHandler = (req: any, res: any) => {
@@ -32,6 +35,8 @@ export const authLimiter = rateLimit({
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   message: 'Too many authentication attempts. Please try again in 15 minutes.',
 });
@@ -45,6 +50,8 @@ export const passwordResetLimiter = rateLimit({
   max: 5,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   message: 'Too many password reset requests. Please try again in 1 hour.',
 });
@@ -58,6 +65,8 @@ export const paymentLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   message: 'Too many payment requests. Please try again shortly.',
 });
@@ -71,6 +80,8 @@ export const telephonyLimiter = rateLimit({
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   message: 'Too many call-out attempts. Please try again in 1 hour.',
 });
@@ -84,6 +95,8 @@ export const generalLimiter = rateLimit({
   max: 100,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   // Skip rate limiting for health checks
   skip: (req: Request) => req.path.startsWith('/health') || req.path.startsWith('/healthz'),
@@ -98,6 +111,8 @@ export const publicMeetingLimiter = rateLimit({
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   message: 'Too many meeting requests from this IP. Please try again shortly.',
 });
@@ -111,6 +126,8 @@ export const recordingWebhookLimiter = rateLimit({
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: verifiedIpKeyGenerator,
+  validate: false,
   handler: rateLimitHandler,
   message: 'Too many recording callback requests. Please try again shortly.',
 });

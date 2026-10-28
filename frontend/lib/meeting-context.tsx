@@ -1169,6 +1169,18 @@ export function MeetingProvider({
         };
 
         client.onAudioTrackReplaced = () => {
+          const updatedTrack = client?.localAudioProducer?.track || client?.rawAudioTrack || null;
+          if (updatedTrack) {
+            localAudioTrackRef.current = updatedTrack;
+            registerLocalTrack(updatedTrack);
+            const currentDesiredMuted = client ? client.getDesiredMicMuted() : true;
+            setIsMuted(currentDesiredMuted);
+            setParticipants(prev => prev.map(p =>
+              (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!client?.participantId && p.id === client.participantId))
+                ? { ...p, audioTrack: updatedTrack, isMuted: currentDesiredMuted }
+                : p
+            ));
+          }
           setAudioTrackVersion(v => v + 1);
         };
         let lastNetworkToastTime = 0;

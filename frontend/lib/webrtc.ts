@@ -462,7 +462,7 @@ export class WebRTCClient {
       }
       
       // Generic requestId error routing across all pending request queues (P01/R2)
-      if ((msg.type === 'error' || msg.type === 'resume_failed' || msg.type === 'consume_failed' || msg.type.endsWith('_failed')) && msg.requestId) {
+      if ((msg.type === 'error' || msg.type === 'transportConnectError' || msg.type === 'resume_failed' || msg.type === 'consume_failed' || msg.type.endsWith('_failed') || msg.type.endsWith('Error')) && msg.requestId) {
         for (const [expectType, queue] of this.pendingRequests.entries()) {
           const index = queue.findIndex(req => req.requestId === msg.requestId);
           if (index !== -1) {
@@ -516,6 +516,32 @@ export class WebRTCClient {
           this.lastPongAt = Date.now();
           if (msg.timestamp) {
             this.pingRtt = this.lastPongAt - msg.timestamp;
+          }
+          break;
+        case 'transportConnectError':
+          if (this.pendingRequests.has('transportConnected')) {
+            const queue = this.pendingRequests.get('transportConnected')!;
+            if (queue.length > 0) {
+              const resolver = queue.shift()!;
+              clearTimeout(resolver.timeoutId);
+              resolver.reject(new Error(msg.error || 'Failed to connect WebRTC transport'));
+              if (queue.length === 0) {
+                this.pendingRequests.delete('transportConnected');
+              }
+            }
+          }
+          break;
+        case 'produce_failed':
+          if (this.pendingRequests.has('produced')) {
+            const queue = this.pendingRequests.get('produced')!;
+            if (queue.length > 0) {
+              const resolver = queue.shift()!;
+              clearTimeout(resolver.timeoutId);
+              resolver.reject(new Error(msg.message || msg.errorCode || 'Failed to produce media'));
+              if (queue.length === 0) {
+                this.pendingRequests.delete('produced');
+              }
+            }
           }
           break;
         case 'consume_failed':
@@ -672,7 +698,7 @@ export class WebRTCClient {
               } else {
                 console.log("[WebRTC] Media state reset by server or transports interrupted. Performing selective media recovery...");
                 if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-                  this.ws.send(JSON.stringify({ type: 'reset_webrtc_state' }));
+                  // reset_webrtc_state is sent and awaited inside republishMedia()
                 }
                 this.republishMedia().catch(console.error);
               }
@@ -939,6 +965,14 @@ export class WebRTCClient {
       this.lastCloseCode = event.code;
       this.lastCloseReason = event.reason;
       console.log(`[WebRTC] Signaling socket closed (code=${event.code}, reason="${event.reason}", intentional=${this.isIntentionalDisconnect})`);
+      this.pendingRequests.forEach((queue, expectType) => {
+        queue.forEach(req => {
+          clearTimeout(req.timeoutId);
+          req.reject(new Error(`Signaling socket closed before receiving ${expectType}`));
+        });
+      });
+      this.pendingRequests.clear();
+      this.inFlightConsumes.clear();
 
       if (!this.isIntentionalDisconnect) {
         if (!this.disconnectedSince) this.disconnectedSince = Date.now();
@@ -1761,7 +1795,7 @@ export class WebRTCClient {
     } catch (err) {
       console.error(`[WebRTC] ICE Restart failed for transport ${transport.id}:`, err);
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({ type: 'reset_webrtc_state' }));
+        // reset_webrtc_state is sent and awaited inside republishMedia()
       }
       this.republishMedia().catch(console.error);
     }
@@ -1782,7 +1816,15 @@ export class WebRTCClient {
     try {
     // Save current tracks
     const videoTrack = this.localVideoProducer?.track;
-    const audioTrack = this.localAudioProducer?.track;
+    const audioTrack = (this.localAudioProducer?.track && this.localAudioProducer.track.readyState === 'live')
+      ? this.localAudioProducer.track
+      : (this.rawAudioTrack && this.rawAudioTrack.readyState === 'live'
+          ? this.rawAudioTrack
+          : (this.localAudioProducer?.track || this.rawAudioTrack || undefined));
+    if (audioTrack && !this.rawAudioTrack) {
+      this.rawAudioTrack = audioTrack;
+    }
+    const shouldRecoverAudio = !this.isRecorderMode && (!!audioTrack || !this.desiredMicMuted || this.audioConnectionStatus !== 'not_started');
     const isVideoPaused = this.localVideoProducer?.paused;
     
     // Check screen share track
@@ -1792,6 +1834,17 @@ export class WebRTCClient {
     if (this.sendTransport) this.sendTransport.close();
     if (this.recvTransport) this.recvTransport.close();
     
+    this.localVideoProducer = null;
+    this.localAudioProducer = null;
+    this.sendTransport = null;
+    this.recvTransport = null;
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      await this.request('reset_webrtc_state', 'webrtc_state_reset').catch((err) => {
+        console.warn('[WebRTC] reset_webrtc_state warning during republish:', err);
+      });
+    }
+
     // Recreate transports
     const sendTransportData = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
     this.sendTransport = this.device.createSendTransport(sendTransportData.transportParams);
@@ -1884,6 +1937,7 @@ export class WebRTCClient {
 
           this.localVideoProducer = await this.sendTransport.produce({ 
             track: videoTrack,
+            stopTracks: false,
             appData: { source: 'camera' },
             encodings,
             codec: videoCodec,
@@ -1901,8 +1955,8 @@ export class WebRTCClient {
       console.log('camera_reconnect_skipped_camera_was_off');
     }
     
-    if (audioTrack) {
-      if (audioTrack.readyState === 'live') {
+    if (shouldRecoverAudio) {
+      if (audioTrack && audioTrack.readyState === 'live') {
         const opusCodec = this.device?.rtpCapabilities?.codecs?.find(
           (c: any) => c.mimeType.toLowerCase() === 'audio/opus'
         );
@@ -1911,7 +1965,13 @@ export class WebRTCClient {
           if (this.rawAudioTrack) this.rawAudioTrack.enabled = false;
         }
         this.localAudioProducer = await this.sendTransport.produce({ 
-          track: audioTrack, 
+          track: audioTrack,
+          stopTracks: false,
+          codecOptions: {
+            opusFec: true,
+            opusDtx: true,
+            opusMaxAverageBitrate: 32000
+          },
           appData: { source: 'mic' },
           codec: opusCodec,
           disableTrackOnPause: true,
@@ -1947,6 +2007,12 @@ export class WebRTCClient {
         } catch (e) {
           console.error("Failed to reacquire mic during reconnect:", e);
           this.emitTelemetry('mic_reacquire_failed');
+          const errObj = e as any;
+          const isHardwareOrPermissionError = ['NotAllowedError', 'NotFoundError', 'NotReadableError', 'OverconstrainedError', 'SecurityError', 'AbortError'].includes(errObj?.name) ||
+            (typeof errObj?.message === 'string' && errObj.message.includes('Microphones are locked'));
+          if (!isHardwareOrPermissionError) {
+            throw e;
+          }
         }
       }
     }
@@ -1984,6 +2050,7 @@ export class WebRTCClient {
           // Republish screen track
           this.screenShareProducer = await this.sendTransport.produce({
             track: screenTrack,
+            stopTracks: false,
             codec: screenCodec,
             appData: { source: 'screen' },
             encodings: [{ maxBitrate: 1500000, maxFramerate: 15 }],
@@ -2182,7 +2249,8 @@ export class WebRTCClient {
       this.emitTelemetry('video_permission_requested');
       // Cleanup existing camera producer if replacing
       if (this.localVideoProducer) {
-        this.localVideoProducer.close();
+        try { this.localVideoProducer.track?.stop(); } catch (_) {}
+      this.localVideoProducer.close();
         console.log('camera_stale_track_cleared');
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(JSON.stringify({
@@ -2266,7 +2334,8 @@ export class WebRTCClient {
     } else {
       this.emitTelemetry('video_producer_creating');
       this.localVideoProducer = await this.sendTransport.produce({ 
-        track: videoTrack, 
+        track: videoTrack,
+        stopTracks: false,
         encodings,
         codecOptions: { videoGoogleStartBitrate: 1000 },
         appData: { source: 'camera' } 
@@ -2335,6 +2404,7 @@ export class WebRTCClient {
       this.rawCameraStream = null;
     }
     if (this.localVideoProducer) {
+      try { this.localVideoProducer.track?.stop(); } catch (_) {}
       this.localVideoProducer.close();
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({ 
@@ -2358,6 +2428,7 @@ export class WebRTCClient {
       this.rawAudioTrack = null;
     }
     if (this.localAudioProducer) {
+      try { this.localAudioProducer.track?.stop(); } catch (_) {}
       this.localAudioProducer.close();
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.ws.send(JSON.stringify({
@@ -2450,6 +2521,7 @@ export class WebRTCClient {
         );
         this.localAudioProducer = await this.sendTransport.produce({ 
           track: activeTrack,
+          stopTracks: false,
           appData: { source: 'mic' },
           codec: opusCodec,
           codecOptions: {
@@ -2496,6 +2568,7 @@ export class WebRTCClient {
       };
 
       this.emitTelemetry('audio_connection_ready');
+      this.onAudioTrackReplaced?.();
       if (this.audioConnectionTimeoutId) {
         clearTimeout(this.audioConnectionTimeoutId);
         this.audioConnectionTimeoutId = undefined;
@@ -2509,7 +2582,11 @@ export class WebRTCClient {
         this.audioConnectionTimeoutId = undefined;
       }
       this.setAudioConnectionStatus('failed');
-      this.onMicError?.(err);
+      const isHardwareOrPermissionError = ['NotAllowedError', 'NotFoundError', 'NotReadableError', 'OverconstrainedError', 'SecurityError'].includes(err?.name) ||
+        (typeof err?.message === 'string' && err.message.includes('Microphones are locked'));
+      if (!isReconnect || isHardwareOrPermissionError || this.iceReconnectAttempts >= this.maxIceReconnectAttempts) {
+        this.onMicError?.(err);
+      }
       throw err;
     }
   }
@@ -2565,7 +2642,8 @@ export class WebRTCClient {
           (c: any) => c.mimeType.toLowerCase() === 'audio/opus'
         );
         this.localAudioProducer = await this.sendTransport.produce({ 
-          track: activeTrack, 
+          track: activeTrack,
+          stopTracks: false, 
           appData: { source: 'mic' }, 
           codec: opusCodec, 
           disableTrackOnPause: true, 
@@ -2695,7 +2773,8 @@ export class WebRTCClient {
           (c: any) => c.mimeType.toLowerCase() === 'audio/opus'
         );
         this.localAudioProducer = await this.sendTransport.produce({ 
-          track: activeTrack, 
+          track: activeTrack,
+          stopTracks: false, 
           appData: { source: 'mic' }, 
           codec: opusCodec, 
           disableTrackOnPause: true, 
@@ -2837,6 +2916,7 @@ export class WebRTCClient {
     // Create a SEPARATE producer — camera producer stays untouched
     this.screenShareProducer = await this.sendTransport.produce({
       track: screenTrack,
+      stopTracks: false,
       codec: screenCodec, // Force H264 if available
       appData: { source: 'screen' }, // Tag so remote peers render in screen overlay, not tile
       encodings: [
