@@ -7,8 +7,8 @@ import { getJwtSecret } from '../config/security';
 import { stitchRecording } from '../services/recordingStitcher';
 import { redis } from '../redis';
 
-export function startRecordingSupervisor() {
-  if (process.env.NODE_ENV === 'test') return;
+export function startRecordingSupervisor(force = false) {
+  if (process.env.NODE_ENV === 'test' && !force && process.env.SUPERVISOR_TEST_ENABLED !== 'true') return;
   setInterval(async () => {
     try {
       // Leader election: Only one signaling replica runs the supervisor sweep per interval

@@ -1,14 +1,19 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 // Hoisted mock variables
-const { globalHandlers, mockHashes, mockRoomUpdate } = vi.hoisted(() => ({
-  globalHandlers: {} as Record<string, Array<(...args: any[]) => void>>,
-  mockHashes: {} as Record<string, Record<string, string>>,
-  mockRoomUpdate: vi.fn().mockResolvedValue({})
-}));
+const { globalHandlers, mockHashes, mockRoomUpdate } = vi.hoisted(() => {
+  process.env.TEST_USE_REAL_REDIS = 'true';
+  return {
+    globalHandlers: {} as Record<string, Array<(...args: any[]) => void>>,
+    mockHashes: {} as Record<string, Record<string, string>>,
+    mockRoomUpdate: vi.fn().mockResolvedValue({})
+  };
+});
 
 vi.mock('ioredis', () => {
   class MockRedis {
+    constructor() {
+    }
     on = vi.fn().mockImplementation((event: string, fn: (...args: any[]) => void) => {
       if (!globalHandlers[event]) globalHandlers[event] = [];
       globalHandlers[event].push(fn);

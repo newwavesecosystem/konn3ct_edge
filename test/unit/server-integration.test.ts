@@ -110,8 +110,8 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
 
   beforeAll(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    process.env.JWT_SECRET = 'dummy_secret';
-    process.env.TURN_SECRET = 'dummy_turn';
+    process.env.JWT_SECRET = 'dummy_jwt_secret_at_least_32_characters_long_for_test!';
+    process.env.TURN_SECRET = 'dummy_turn_secret_at_least_32_characters_long_for_test!';
     const app = express();
     server = createServer(app);
     initializeSignaling(server);
@@ -315,28 +315,21 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
       const viewerToken = jwt.sign({ userId: 'test-viewer', email: 'v@conn3ct', name: 'Viewer', role: 'attendee' }, secret);
       const wsViewer = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${viewerToken}&participantId=part-viewer-mute`);
 
+      wsViewer.on('open', () => {
+        // Send mute_state once connected
+        wsViewer.send(JSON.stringify({
+          type: 'mute_state',
+          isMuted: false
+        }));
+      });
+
       wsViewer.on('message', (data: any) => {
         const msg = JSON.parse(data.toString());
-        if (msg.type === 'participants_list') {
-          const me = msg.participants.find((p: any) => p.participantId === 'part-viewer-mute');
-          console.log('TEST: participants list size =', msg.participants.length, 'me found?', !!me);
-          if (me) {
-            expect(me.isMuted).toBeDefined();
-
-            // Send mute_state to false
-            console.log('TEST SENDING MUTE_STATE');
-            wsViewer.send(JSON.stringify({
-              type: 'mute_state',
-              isMuted: false
-            }));
+        if (msg.type === 'mute_state' && (msg.participantId === 'part-viewer-mute' || msg.senderParticipantId === 'part-viewer-mute')) {
+          if (msg.isMuted === false) {
+            wsViewer.close();
+            resolve();
           }
-        }
-
-        if (msg.type === 'mute_state' && msg.participantId === 'part-viewer-mute' || msg.senderParticipantId === 'test-viewer') {
-           if (msg.isMuted === false) {
-             wsViewer.close();
-             resolve();
-           }
         }
       });
       

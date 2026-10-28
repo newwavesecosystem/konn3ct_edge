@@ -26,6 +26,15 @@ vi.mock('ioredis', () => {
   };
 });
 
+vi.mock('../../src/redis', () => ({
+  redis: {
+    lpush: mocks.lpush,
+    exists: mocks.exists,
+    get: mocks.get,
+    set: mocks.set,
+  }
+}));
+
 vi.mock('../../src/db', () => ({
   db: {
     recording: {
@@ -51,7 +60,8 @@ vi.mock('../../src/logger', () => ({
 describe('Recording Supervisor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.JWT_SECRET = 'test-secret';
+    process.env.JWT_SECRET = 'test-secret-at-least-32-characters-long!';
+    process.env.SUPERVISOR_TEST_ENABLED = 'true';
     process.env.NEXT_PUBLIC_FRONTEND_DOMAIN = 'edge.konn3ct.net';
   });
 
@@ -92,7 +102,7 @@ describe('Recording Supervisor', () => {
     expect(job.url).toContain('https://edge.konn3ct.net/recording/test-room-slug?botToken=');
 
     // Verify token claims
-    const decoded: any = jwt.verify(job.botToken, 'test-secret');
+    const decoded: any = jwt.verify(job.botToken, 'test-secret-at-least-32-characters-long!');
     expect(decoded.role).toBe('recorder');
     expect(decoded.purpose).toBe('recording_bot');
     expect(decoded.roomId).toBe('room-abc');

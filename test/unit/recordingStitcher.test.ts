@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const mocks = vi.hoisted(() => {
+  process.env.TEST_USE_REAL_REDIS = 'true';
   return {
     recordingFindUnique: vi.fn(),
     recordingUpdate: vi.fn().mockResolvedValue({}),
@@ -18,6 +19,8 @@ vi.mock('ioredis', () => {
   return {
     default: function MockRedis() {
       return {
+        on: vi.fn(),
+        ping: vi.fn().mockResolvedValue('PONG'),
         set: mocks.redisSet,
         del: mocks.redisDel,
         exists: mocks.redisExists,
