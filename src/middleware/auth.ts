@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { logger } from '../logger';
+import { getJwtSecret } from '../config/security';
 
 // Extend Express Request to include user payload
 declare global {
@@ -28,10 +29,7 @@ export const requireAuth = (req: Request, res: Response, next: NextFunction) => 
   }
 
   try {
-    const secret = process.env.JWT_SECRET;
-    if (!secret) {
-      throw new Error('[FATAL] JWT_SECRET environment variable is not set');
-    }
+    const secret = getJwtSecret();
     const decoded = jwt.verify(token, secret) as { userId: string; email: string };
     
     req.user = decoded;
@@ -56,11 +54,9 @@ export const optionalAuth = (req: Request, res: Response, next: NextFunction) =>
   }
 
   try {
-    const secret = process.env.JWT_SECRET;
-    if (secret) {
-      const decoded = jwt.verify(token, secret) as { userId: string; email: string };
-      req.user = decoded;
-    }
+    const secret = getJwtSecret();
+    const decoded = jwt.verify(token, secret) as { userId: string; email: string };
+    req.user = decoded;
   } catch (error) {
     // Silently ignore invalid tokens in optional auth
   }

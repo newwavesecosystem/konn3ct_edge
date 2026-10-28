@@ -61,7 +61,7 @@ export async function POST(request: Request) {
 
     // Encrypt the locked-down payload into a secure, stateless JWT token
     // This allows it to work seamlessly across Serverless / Kubernetes pods without Redis
-    const sessionToken = jwt.sign(sessionData, process.env.JWT_SECRET!, { expiresIn: "2h" });
+    const sessionToken = jwt.sign(sessionData, process.env.JWT_SECRET!, { expiresIn: "12h" });
 
     return NextResponse.json({ sessionToken });
   } catch (error) {

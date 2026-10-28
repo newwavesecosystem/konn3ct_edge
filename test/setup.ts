@@ -1,9 +1,13 @@
-import dotenv from 'dotenv';
+import * as dotenvModule from 'dotenv';
 import path from 'path';
 import '@testing-library/jest-dom';
 
 // Load .env.test specifically for Vitest before Prisma initializes
-dotenv.config({ path: path.resolve(__dirname, '../.env.test') });
+const dotenv: any = (dotenvModule as any).default || dotenvModule;
+if (dotenv && typeof dotenv.config === 'function') {
+  dotenv.config({ path: path.resolve(__dirname, '../.env.test') });
+}
+
 
 // Verify it loaded correctly
 if (!process.env.DATABASE_URL) {

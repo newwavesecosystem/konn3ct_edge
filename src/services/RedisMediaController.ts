@@ -139,7 +139,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
       const timeout = setTimeout(async () => {
         this.responseWaiters.delete(requestId);
         if (roomId) {
-          redis.del(`room:${roomId}:mediaPodId`).catch(e => logger.warn('Failed to clear stale mediaPodId on RPC timeout', e));
+          redis.del(`room:${roomId}:mediaPodId`).catch((e: any) => logger.warn('Failed to clear stale mediaPodId on RPC timeout', e));
         }
         reject(new Error(`RPC Timeout for ${method}`));
       }, 5000);
@@ -162,16 +162,16 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
   async getOrCreateRouter(roomId: string): Promise<{ id: string, rtpCapabilities: RtpCapabilities }> {
     return this.rpcCall('getOrCreateRouter', [roomId], roomId);
   }
-  async canConsume(roomId: string, producerId: string, rtpCapabilities: any): Promise<boolean> {
-    return this.rpcCall('canConsume', [roomId, producerId, rtpCapabilities], roomId);
+  async canConsume(roomId: string, producerId: string, rtpCapabilities: any, transportId?: string): Promise<boolean> {
+    return this.rpcCall('canConsume', [roomId, producerId, rtpCapabilities, transportId], roomId);
   }
   async closeRouter(roomId: string): Promise<void> {
     return this.rpcCall('closeRouter', [roomId], roomId);
   }
   
   // --- Transports ---
-  async createWebRtcTransport(roomId: string): Promise<{ id: string; iceParameters: any; iceCandidates: any[]; dtlsParameters: DtlsParameters; }> {
-    return this.rpcCall('createWebRtcTransport', [roomId], roomId);
+  async createWebRtcTransport(roomId: string, direction?: 'send' | 'recv'): Promise<{ id: string; iceParameters: any; iceCandidates: any[]; dtlsParameters: DtlsParameters; }> {
+    return this.rpcCall('createWebRtcTransport', [roomId, direction], roomId);
   }
   async connectTransport(transportId: string, dtlsParameters: DtlsParameters, roomId?: string): Promise<void> {
     return this.rpcCall('connectTransport', [transportId, dtlsParameters], roomId);
@@ -188,7 +188,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
     return this.rpcCall('createProducer', [transportId, kind, rtpParameters, roomId, userId, userName, clientData, appData, paused], roomId);
   }
   async closeProducer(producerId: string, roomId?: string): Promise<void> {
-    return this.rpcCall('closeProducer', [producerId], roomId);
+    return this.rpcCall('closeProducer', [producerId, roomId], roomId);
   }
   async pauseProducer(producerId: string, roomId?: string): Promise<void> {
     return this.rpcCall('pauseProducer', [producerId], roomId);

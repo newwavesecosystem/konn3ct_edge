@@ -71,6 +71,13 @@ export function MeetingShell() {
   const router = useRouter();
   const isBot = !!searchParams?.get('botToken');
   const [isRetrying, setIsRetrying] = React.useState(false);
+  const [hasBeenAdmitted, setHasBeenAdmitted] = React.useState(webrtcStatus === 'connected');
+
+  React.useEffect(() => {
+    if (webrtcStatus === 'connected') {
+      setHasBeenAdmitted(true);
+    }
+  }, [webrtcStatus]);
 
   React.useEffect(() => {
     if (webrtcStatus === 'ended') {
@@ -117,16 +124,23 @@ export function MeetingShell() {
   const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
   const appInitial = appName.charAt(0).toUpperCase();
 
-  if (webrtcStatus === 'waiting') {
+  const isPreAdmissionConnecting = !hasBeenAdmitted && !isBot && searchParams?.get('bot') !== 'true' && ['disconnected', 'fetching-token', 'connecting', 'reconnecting'].includes(webrtcStatus);
+
+  if (webrtcStatus === 'waiting' || isPreAdmissionConnecting) {
+    const isWaitingForHost = webrtcStatus === 'waiting';
     return (
       <div className="flex flex-col items-center justify-center h-[100dvh]" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
         <div className="p-8 rounded-2xl max-w-md w-full text-center" style={{ backgroundColor: "var(--mt-bg-elevated)", border: "1px solid var(--mt-border)" }}>
           <div className="w-16 h-16 rounded-full bg-brand-green/20 text-brand-green flex items-center justify-center mx-auto mb-6">
             <span className="text-2xl font-bold">{appInitial}</span>
           </div>
-          <h2 className="text-xl font-semibold mb-2">Waiting for the host to let you in</h2>
+          <h2 className="text-xl font-semibold mb-2">
+            {isWaitingForHost ? "Waiting for the host to let you in" : "Connecting to meeting..."}
+          </h2>
           <p style={{ color: "var(--mt-text-faint)" }} className="mb-6">
-            You will join the meeting automatically once the host admits you.
+            {isWaitingForHost
+              ? "You will join the meeting automatically once the host admits you."
+              : "Please wait while we connect you to the room."}
           </p>
           <div className="flex justify-center">
             <div className="flex gap-1">

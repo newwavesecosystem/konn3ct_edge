@@ -2,9 +2,10 @@ import { Router, Request, Response } from 'express';
 import { db } from '../db';
 import jwt from 'jsonwebtoken';
 import { logger } from '../logger';
+import { getJwtSecret } from '../config/security';
+import { verifyPin } from '../utils/security';
 
 const router = Router();
-const JWT_SECRET = process.env.JWT_SECRET || 'your-jwt-secret-here';
 
 /**
  * kv4 compatibility routes for local development and edge integration
@@ -69,21 +70,26 @@ router.post('/join-room', async (req: Request, res: Response) => {
     }
 
     // Access pin check
-    if (room.accessPin && (!access_code || access_code.trim() !== room.accessPin)) {
-      return res.status(403).json({
-        success: false,
-        message: 'Invalid access PIN'
-      });
+    if (room.accessPin) {
+      const pinValid = await verifyPin(access_code, room.accessPin);
+      if (!pinValid) {
+        return res.status(403).json({
+          success: false,
+          message: 'Invalid access PIN'
+        });
+      }
     }
 
     let finalRole: 'host' | 'co-host' | 'attendee' = 'attendee';
     let userId = `guest_${Math.random().toString(36).substring(2, 10)}`;
 
+    const secret = getJwtSecret();
+
     // 1. Check if authenticated via authorization header
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
       try {
-        const decodedAuth = jwt.verify(authHeader.substring(7), JWT_SECRET) as any;
+        const decodedAuth = jwt.verify(authHeader.substring(7), secret) as any;
         if (decodedAuth.userId || decodedAuth.id) {
           userId = decodedAuth.userId || decodedAuth.id;
           if (room.ownerId === userId) {
@@ -96,7 +102,7 @@ router.post('/join-room', async (req: Request, res: Response) => {
     // 2. Check if a valid previous session token for this room was presented
     if (req.body.previousSessionToken) {
       try {
-        const prevSession = jwt.verify(req.body.previousSessionToken, JWT_SECRET) as any;
+        const prevSession = jwt.verify(req.body.previousSessionToken, secret) as any;
         if (prevSession.roomId === room.slug) {
           if (prevSession.userId) userId = prevSession.userId;
           if (prevSession.role === 'host' || prevSession.role === 'co-host') {
@@ -124,7 +130,7 @@ router.post('/join-room', async (req: Request, res: Response) => {
       camera: camera !== false,
       mic: mic !== false,
       logoutUrl: room.logoutUrl || null,
-    }, JWT_SECRET, { expiresIn: '6h' });
+    }, secret, { expiresIn: '6h' });
 
     return res.json({
       success: true,

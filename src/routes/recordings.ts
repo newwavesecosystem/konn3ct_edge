@@ -6,12 +6,11 @@ import { requireAuth, optionalAuth } from '../middleware/auth';
 import { launchRecorderBot } from '../services/recorderLauncher';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
-import Redis from 'ioredis';
+import { redis } from '../redis';
 import { setRecordingControlState, getRecordingControlState } from '../helpers/recordingControl';
 import { stitchRecording } from '../services/recordingStitcher';
-
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl);
+import { getJwtSecret } from '../config/security';
+import { recordingWebhookLimiter } from '../middleware/rateLimiter';
 
 export const recordingsRouter = Router();
 
@@ -135,7 +134,7 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
     const participantId = crypto.randomUUID();
     const botToken = jwt.sign(
       { role: 'recorder', purpose: 'recording_bot', roomId: room.id, roomSlug: room.slug, recordingId: recording.id, participantId },
-      process.env.JWT_SECRET || 'fallback',
+      getJwtSecret(),
       { expiresIn: '4h' }
     );
     
@@ -197,7 +196,7 @@ recordingsRouter.post('/:id/stop', requireAuth, async (req: Request, res: Respon
       data: { status: 'stopping', endedAt: new Date() }
     });
 
-    redis.publish(`recorder:stop:${id}`, JSON.stringify({ recordingId: id, reason: 'host_requested_stop' })).catch(e => logger.error("Failed to publish stop signal", e));
+    redis.publish(`recorder:stop:${id}`, JSON.stringify({ recordingId: id, reason: 'host_requested_stop' })).catch((e: any) => logger.error("Failed to publish stop signal", e));
 
     res.status(200).json({ message: 'Stop signal sent to recording bot', status: 'stopping' });
   } catch (error) {
@@ -207,7 +206,7 @@ recordingsRouter.post('/:id/stop', requireAuth, async (req: Request, res: Respon
 });
 
 // --- Secure Bot Callbacks ---
-recordingsRouter.post('/:id/callback/started', async (req: Request, res: Response) => {
+recordingsRouter.post('/:id/callback/started', recordingWebhookLimiter, async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
     const authHeader = req.headers.authorization;
@@ -218,7 +217,7 @@ recordingsRouter.post('/:id/callback/started', async (req: Request, res: Respons
 
     let decoded: any;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback');
+      decoded = jwt.verify(token, getJwtSecret());
     } catch (err) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
@@ -249,7 +248,7 @@ recordingsRouter.post('/:id/callback/started', async (req: Request, res: Respons
   }
 });
 
-recordingsRouter.post('/:id/segments', async (req: Request, res: Response) => {
+recordingsRouter.post('/:id/segments', recordingWebhookLimiter, async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
     const authHeader = req.headers.authorization;
@@ -260,7 +259,7 @@ recordingsRouter.post('/:id/segments', async (req: Request, res: Response) => {
 
     let decoded: any;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback');
+      decoded = jwt.verify(token, getJwtSecret());
     } catch (err) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }
@@ -352,7 +351,7 @@ recordingsRouter.post('/:id/segments', async (req: Request, res: Response) => {
     }
 });
 
-recordingsRouter.post('/:id/callback/status', async (req: Request, res: Response) => {
+recordingsRouter.post('/:id/callback/status', recordingWebhookLimiter, async (req: Request, res: Response) => {
   try {
     const id = req.params.id as string;
     const authHeader = req.headers.authorization;
@@ -363,7 +362,7 @@ recordingsRouter.post('/:id/callback/status', async (req: Request, res: Response
 
     let decoded: any;
     try {
-      decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback');
+      decoded = jwt.verify(token, getJwtSecret());
     } catch (err) {
       return res.status(401).json({ error: 'Invalid or expired token' });
     }

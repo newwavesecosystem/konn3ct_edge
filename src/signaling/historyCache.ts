@@ -148,7 +148,7 @@ export async function readRoomHistoryCache(roomId: string) {
       throw new Error("Missing required cache keys despite loaded flag");
     }
     
-    const chatHistory = chatList.map(m => JSON.parse(m));
+    const chatHistory = chatList.map((m: any) => JSON.parse(m as string));
     const pollHistory = JSON.parse(pollsStr);
     const qaHistory = JSON.parse(qaStr);
     const noteHistory = noteStr ? { content: JSON.parse(noteStr) } : null;

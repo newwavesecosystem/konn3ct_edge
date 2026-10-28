@@ -67,7 +67,7 @@ export function CaptionsOverlay() {
             >
               {captions.map((caption, idx) => (
                 <div 
-                  key={`${caption.userId}-${caption.timestamp}-${idx}`}
+                  key={`${caption.userId}-${caption.name}-${idx}`}
                   className="flex items-start gap-2 text-white text-sm sm:text-base md:text-lg transition-all duration-150"
                   style={{ textShadow: "0 1px 3px rgba(0,0,0,0.9)" }}
                 >

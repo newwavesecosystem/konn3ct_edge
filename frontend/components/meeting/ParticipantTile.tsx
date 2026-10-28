@@ -563,10 +563,28 @@ export function ParticipantTile({
           {!isCameraEffectivelyOn && (
             <VideoOff className="w-3.5 h-3.5 text-red-400 drop-shadow-md" />
           )}
+          {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting' || participant.degradationMode === 'disconnected') && (
+            <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600/90 text-white text-[10px] font-semibold shadow-md animate-pulse" title="Participant connection dropped — reconnecting">
+              <Loader2 className="w-3 h-3 animate-spin" />
+              Reconnecting...
+            </span>
+          )}
+          {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
+            <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-600/90 text-white text-[10px] font-semibold shadow-md" title="Poor link — participant is reading live transcripts (audio paused)">
+              <SignalLow className="w-3 h-3" />
+              Transcript Mode
+            </span>
+          )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'unstable_network' && (
             <span title="Unstable Network"><SignalMedium className="w-3.5 h-3.5 text-yellow-400 drop-shadow-md" /></span>
           )}
-          {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && (
+          {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
+            <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-950/80 border border-red-500/40 text-red-200 text-[10px] font-medium" title="Poor Network — may not hear you clearly">
+              <SignalLow className="w-3 h-3 text-red-400" />
+              Weak Link
+            </span>
+          )}
+          {false && roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && (
             <span title="Poor Network"><SignalLow className="w-3.5 h-3.5 text-red-500 drop-shadow-md" /></span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'device_performance_issue' && (

@@ -72,6 +72,7 @@ export interface Participant {
 
   isConnecting?: boolean;
   networkQuality?: import('../webrtc').NetworkQualityLabel;
+  degradationMode?: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected' | 'reconnecting';
   isMobile?: boolean;
   isBot?: boolean;
   isRecorder?: boolean;

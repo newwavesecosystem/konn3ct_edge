@@ -9,11 +9,11 @@ export interface MediaControllerInterface {
    * Returns serializable router data (not the internal C++ wrapper).
    */
   getOrCreateRouter(roomId: string): Promise<{ id: string, rtpCapabilities: RtpCapabilities }>;
-  canConsume(roomId: string, producerId: string, rtpCapabilities: any): Promise<boolean>;
+  canConsume(roomId: string, producerId: string, rtpCapabilities: any, transportId?: string): Promise<boolean>;
   closeRouter(roomId: string): Promise<void>;
   
   // --- Transports ---
-  createWebRtcTransport(roomId: string): Promise<{
+  createWebRtcTransport(roomId: string, direction?: 'send' | 'recv'): Promise<{
     id: string;
     iceParameters: any;
     iceCandidates: any[];

@@ -149,7 +149,10 @@ spec:
             - name: TURN_DOMAIN
               value: "turnedge.konn3ct.net"
             - name: TURN_SECRET
-              value: "my-super-strong-conn3ct-secret-123"
+              valueFrom:
+                secretKeyRef:
+                  name: conn3ct-secrets
+                  key: TURN_SECRET
             - name: BOT_SECRET
               valueFrom:
                 secretKeyRef:

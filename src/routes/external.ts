@@ -1,25 +1,15 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db';
 import jwt from 'jsonwebtoken';
-import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
-import Redis from 'ioredis';
 import { logger } from '../logger';
+import { getJwtSecret } from '../config/security';
+import { hashPin, verifyPin } from '../utils/security';
+import { publicMeetingLimiter } from '../middleware/rateLimiter';
+import bcrypt from 'bcryptjs';
+import { redis } from '../redis';
 
 const router = Router();
-const JWT_SECRET = process.env.JWT_SECRET!;
-
-// Initialize Redis for status checks
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl, {
-  retryStrategy: (times) => {
-    if (process.env.NODE_ENV !== 'production') return null;
-    return Math.min(times * 50, 2000);
-  },
-  maxRetriesPerRequest: 1,
-  connectTimeout: 2000
-});
-redis.on("error", () => {});
 
 // Middleware to validate the API key
 function requireApiKey(req: Request, res: Response, next: Function) {
@@ -94,7 +84,7 @@ router.post('/meetings', async (req, res) => {
         mode,
         recordingSetting,
         guestJoinAllowed,
-        accessPin: accessPin || null,
+        accessPin: accessPin ? await hashPin(accessPin) : null,
         logoutUrl: logoutUrl || null,
         maxParticipants: maxParticipants ? parseInt(maxParticipants, 10) : 100,
         maxWebinarAudience: maxWebinarAudience ? parseInt(maxWebinarAudience, 10) : 1000,
@@ -121,7 +111,7 @@ router.post('/meetings', async (req, res) => {
 });
 
 // 2. Generate Join Token
-router.post('/meetings/join', async (req, res) => {
+router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
   try {
     const { roomId, name, email, role, isMobile, camera, mic, pin } = req.body;
 
@@ -140,7 +130,8 @@ router.post('/meetings/join', async (req, res) => {
 
     // Enforce Access PIN if the room requires one
     if (room.accessPin) {
-      if (!pin || pin !== room.accessPin) {
+      const pinValid = await verifyPin(pin, room.accessPin);
+      if (!pinValid) {
         return res.status(403).json({ error: "Invalid or missing access PIN" });
       }
     }
@@ -177,7 +168,7 @@ router.post('/meetings/join', async (req, res) => {
       logoutUrl: room.logoutUrl,
     };
 
-    const sessionToken = jwt.sign(sessionData, JWT_SECRET, { expiresIn: "6h" });
+    const sessionToken = jwt.sign(sessionData, getJwtSecret(), { expiresIn: "6h" });
     const joinPath = `/meeting/${room.slug}?t=${sessionToken}`;
 
     res.json({
@@ -262,7 +253,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
           mode,
           recordingSetting,
           guestJoinAllowed,
-          accessPin: accessPin || null,
+          accessPin: accessPin ? await hashPin(accessPin) : null,
           logoutUrl: logoutUrl || null,
           maxParticipants: maxParticipants ? parseInt(maxParticipants, 10) : 100,
           maxWebinarAudience: maxWebinarAudience ? parseInt(maxWebinarAudience, 10) : 1000,
@@ -294,7 +285,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
       logoutUrl: room.logoutUrl,
     };
 
-    const sessionToken = jwt.sign(sessionData, JWT_SECRET, { expiresIn: "6h" });
+    const sessionToken = jwt.sign(sessionData, getJwtSecret(), { expiresIn: "6h" });
     const joinPath = `/meeting/${room.slug}?t=${sessionToken}`;
 
     res.json({
