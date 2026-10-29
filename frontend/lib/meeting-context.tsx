@@ -759,6 +759,44 @@ export function MeetingProvider({
   const [translationLanguage, setTranslationLanguage] = useState("original");
   const [captionSize, setCaptionSize] = useState(1.0);
   const translationLanguageRef = useRef("original");
+  const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
+  const lastClientInterimTransAtRef = useRef<Map<string, number>>(new Map());
+
+  const translateCaptionClientSide = useCallback(async (rawText: string, targetLang: string): Promise<string | null> => {
+    const clean = rawText?.trim();
+    if (!clean || !targetLang || targetLang === 'original' || targetLang === 'en' || targetLang === 'en-US') {
+      return null;
+    }
+    const baseLang = targetLang.toLowerCase().split('-')[0];
+    const cacheKey = `${baseLang}:${clean}`;
+    const cached = clientTranslationCacheRef.current.get(cacheKey);
+    if (cached) return cached;
+
+    const tl = baseLang === 'zh' ? 'zh-CN' : baseLang;
+    try {
+      const res = await fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(clean)}`
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const translated = data[0]
+          .map((seg: any) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('')
+          .trim();
+        if (translated) {
+          if (clientTranslationCacheRef.current.size > 1000) {
+            clientTranslationCacheRef.current.clear();
+          }
+          clientTranslationCacheRef.current.set(cacheKey, translated);
+          return translated;
+        }
+      }
+    } catch {
+      // Ignore client-side fallback network errors
+    }
+    return null;
+  }, []);
   const [isAINoiseSuppressionEnabled, setIsAINoiseSuppressionEnabled] = useState(false);
   
   const [roomFeatureFlags, setRoomFeatureFlags] = useState({
@@ -1364,59 +1402,105 @@ export function MeetingProvider({
 
         client.onCaptionReceived = (userId, name, text, isFinal, lang, translations) => {
           const tLang = translationLanguageRef.current;
-          
-          // Use server-side pre-computed translation if requested by user
-          let displayText = text;
-          if (translations && tLang && tLang !== 'original' && tLang !== 'en' && translations[tLang]) {
-            displayText = translations[tLang];
+          const baseLang = tLang ? tLang.toLowerCase().split('-')[0] : 'original';
+          const isTranslating = !!(tLang && tLang !== 'original' && tLang !== 'en' && tLang !== 'en-US');
+
+          // 1. Check server-side pre-computed translation or local client cache
+          const serverTranslated = isTranslating && translations
+            ? (translations[tLang] || translations[baseLang])
+            : undefined;
+          const cachedClientTranslated = isTranslating
+            ? clientTranslationCacheRef.current.get(`${baseLang}:${text.trim()}`)
+            : undefined;
+
+          if (serverTranslated && isTranslating) {
+            clientTranslationCacheRef.current.set(`${baseLang}:${text.trim()}`, serverTranslated);
           }
 
-          setCaptions(currCaptions => {
-            const now = Date.now();
-            const normalizedIncoming = displayText.trim().toLowerCase();
-            // Auto-prune stale captions older than 8s so active speakers in multi-user meetings are never blocked
-            const newCaptions = currCaptions.filter(c => now - c.timestamp <= 8000);
+          const resolvedTranslation = serverTranslated || cachedClientTranslated;
+          let displayText = resolvedTranslation || text;
 
-            // 1. Deduplicate identical consecutive captions from the same speaker within 4s (even if already finalized)
-            const duplicateIdx = newCaptions.findIndex(
-              c =>
-                (c.userId === userId || c.name === name) &&
-                c.text.trim().toLowerCase() === normalizedIncoming &&
-                now - c.timestamp < 4000
-            );
-            if (duplicateIdx >= 0) {
-              const existing = newCaptions[duplicateIdx];
-              newCaptions[duplicateIdx] = {
-                ...existing,
-                text: displayText,
-                isFinal: existing.isFinal || isFinal,
-                timestamp: now
-              };
-              return newCaptions;
-            }
+          const upsertCaption = (captionText: string, preserveTranslatedInterim: boolean) => {
+            setCaptions(currCaptions => {
+              const now = Date.now();
+              const normalizedOriginal = text.trim().toLowerCase();
+              const normalizedDisplay = captionText.trim().toLowerCase();
+              // Auto-prune stale captions older than 8s so active speakers in multi-user meetings are never blocked
+              const newCaptions = currCaptions.filter(c => now - c.timestamp <= 8000);
 
-            // 2. Otherwise update active interim caption for this speaker or append new utterance
-            const lastIdx = newCaptions.findIndex(c => c.userId === userId && c.name === name && !c.isFinal);
-            if (lastIdx >= 0) {
-              if (now - newCaptions[lastIdx].timestamp > 6000) {
-                newCaptions[lastIdx] = { ...newCaptions[lastIdx], isFinal: true };
-                newCaptions.push({ userId, name, text: displayText, isFinal, timestamp: now });
-              } else {
-                const updated = { userId, name, text: displayText, isFinal, timestamp: now };
-                // Move active speaker's updated caption to the bottom if newer captions were appended after it
-                if (lastIdx === newCaptions.length - 1) {
-                  newCaptions[lastIdx] = updated;
-                } else {
-                  newCaptions.splice(lastIdx, 1);
-                  newCaptions.push(updated);
-                }
+              // 1. Deduplicate identical consecutive captions from the same speaker within 4s (by originalText or displayed text)
+              const duplicateIdx = newCaptions.findIndex(
+                c =>
+                  (c.userId === userId || c.name === name) &&
+                  (((c.originalText || c.text).trim().toLowerCase() === normalizedOriginal) ||
+                    c.text.trim().toLowerCase() === normalizedDisplay) &&
+                  now - c.timestamp < 4000
+              );
+              if (duplicateIdx >= 0) {
+                const existing = newCaptions[duplicateIdx];
+                // Never overwrite an already-translated caption with untranslated English text
+                const bestText =
+                  preserveTranslatedInterim && existing.originalText && existing.text !== existing.originalText
+                    ? existing.text
+                    : captionText;
+                newCaptions[duplicateIdx] = {
+                  ...existing,
+                  text: bestText,
+                  originalText: text,
+                  isFinal: existing.isFinal || isFinal,
+                  timestamp: now
+                };
+                return newCaptions;
               }
-            } else {
-              newCaptions.push({ userId, name, text: displayText, isFinal, timestamp: now });
+
+              // 2. Otherwise update active interim caption for this speaker or append new utterance
+              const lastIdx = newCaptions.findIndex(c => c.userId === userId && c.name === name && !c.isFinal);
+              if (lastIdx >= 0) {
+                if (now - newCaptions[lastIdx].timestamp > 6000) {
+                  newCaptions[lastIdx] = { ...newCaptions[lastIdx], isFinal: true };
+                  newCaptions.push({ userId, name, text: captionText, originalText: text, isFinal, timestamp: now });
+                } else {
+                  const existingInterim = newCaptions[lastIdx];
+                  const nextText =
+                    preserveTranslatedInterim &&
+                    !isFinal &&
+                    existingInterim.originalText &&
+                    existingInterim.text !== existingInterim.originalText
+                      ? existingInterim.text
+                      : captionText;
+                  const updated = { userId, name, text: nextText, originalText: text, isFinal, timestamp: now };
+                  // Move active speaker's updated caption to the bottom if newer captions were appended after it
+                  if (lastIdx === newCaptions.length - 1) {
+                    newCaptions[lastIdx] = updated;
+                  } else {
+                    newCaptions.splice(lastIdx, 1);
+                    newCaptions.push(updated);
+                  }
+                }
+              } else {
+                newCaptions.push({ userId, name, text: captionText, originalText: text, isFinal, timestamp: now });
+              }
+              if (newCaptions.length > 5) return newCaptions.slice(newCaptions.length - 5);
+              return newCaptions;
+            });
+          };
+
+          const needsClientFallback = isTranslating && !resolvedTranslation;
+          upsertCaption(displayText, needsClientFallback);
+
+          // 3. Fast client-side fallback if server payload did not include the target translation
+          if (needsClientFallback) {
+            const nowMs = Date.now();
+            const lastInterimTs = lastClientInterimTransAtRef.current.get(userId) || 0;
+            if (isFinal || nowMs - lastInterimTs >= 300) {
+              if (!isFinal) lastClientInterimTransAtRef.current.set(userId, nowMs);
+              translateCaptionClientSide(text, tLang).then(fallbackTranslated => {
+                if (fallbackTranslated && translationLanguageRef.current === tLang) {
+                  upsertCaption(fallbackTranslated, false);
+                }
+              });
             }
-            if (newCaptions.length > 5) return newCaptions.slice(newCaptions.length - 5);
-            return newCaptions;
-          });
+          }
         };
 
         client.onChatCleared = () => {
@@ -3272,11 +3356,36 @@ export function MeetingProvider({
   }, []);
 
   const handleSetTranslationLanguage = useCallback((lang: string) => {
+    translationLanguageRef.current = lang;
     setTranslationLanguage(lang);
-    if (lang && lang !== 'en' && lang !== 'en-US' && lang !== 'original') {
-      webrtcClient.current?.setCaptionLanguage(lang);
+    webrtcClient.current?.setCaptionLanguage(lang);
+
+    if (!lang || lang === 'original' || lang === 'en' || lang === 'en-US') {
+      setCaptions(prev =>
+        prev.map(c => (c.originalText ? { ...c, text: c.originalText } : c))
+      );
+      return;
     }
-  }, []);
+
+    // Immediately translate any currently visible captions on screen into the newly selected language
+    setCaptions(prev => {
+      prev.forEach(c => {
+        const sourceText = c.originalText || c.text;
+        translateCaptionClientSide(sourceText, lang).then(translated => {
+          if (translated && translationLanguageRef.current === lang) {
+            setCaptions(curr =>
+              curr.map(item =>
+                item.userId === c.userId && (item.originalText || item.text) === sourceText
+                  ? { ...item, text: translated, originalText: sourceText }
+                  : item
+              )
+            );
+          }
+        });
+      });
+      return prev;
+    });
+  }, [translateCaptionClientSide]);
 
   const toggleDonation = useCallback(() => {
     if (webrtcClient.current?.userRole === 'host' || webrtcClient.current?.userRole === 'co-host') {

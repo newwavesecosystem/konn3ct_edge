@@ -1,25 +1,131 @@
 import OpenAI from 'openai';
+import { GoogleGenAI } from '@google/genai';
 import { redis } from '../redis';
 import { logger } from '../logger';
 
-const openaiApiKey = process.env.OPENAI_API_KEY;
-const openai = openaiApiKey ? new OpenAI({ apiKey: openaiApiKey }) : null;
+const LANGUAGE_NAME_MAP: Record<string, string> = {
+  fr: 'French',
+  es: 'Spanish',
+  de: 'German',
+  zh: 'Chinese (Simplified)',
+  yo: 'Yoruba',
+  ha: 'Hausa',
+  ig: 'Igbo',
+  pt: 'Portuguese',
+  ar: 'Arabic',
+  hi: 'Hindi',
+  ja: 'Japanese',
+  ko: 'Korean',
+  ru: 'Russian',
+  it: 'Italian',
+};
 
 // In-memory LRU cache for ultra-fast repeated lookup
 const localTranslationCache = new Map<string, string>();
 const MAX_LOCAL_CACHE = 5000;
 
+export function normalizeLanguageCode(lang: string): string {
+  if (!lang) return 'original';
+  const trimmed = lang.trim().toLowerCase();
+  if (trimmed === 'original' || trimmed === 'en' || trimmed === 'en-us' || trimmed === 'en-gb' || trimmed === 'english') {
+    return 'original';
+  }
+  const nameToCode: Record<string, string> = {
+    french: 'fr',
+    spanish: 'es',
+    german: 'de',
+    chinese: 'zh',
+    yoruba: 'yo',
+    hausa: 'ha',
+    igbo: 'ig',
+  };
+  if (nameToCode[trimmed]) return nameToCode[trimmed];
+  return trimmed.split('-')[0];
+}
+
+async function translateViaGoogleGtx(text: string, targetLang: string): Promise<string | null> {
+  const tl = targetLang === 'zh' ? 'zh-CN' : targetLang;
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; Konn3ctTranslator/1.0)',
+        'Accept': 'application/json',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`GTX HTTP ${res.status}`);
+    }
+    const data: any = await res.json();
+    if (Array.isArray(data) && Array.isArray(data[0])) {
+      const joined = data[0]
+        .map((segment: any) => (Array.isArray(segment) && typeof segment[0] === 'string' ? segment[0] : ''))
+        .join('')
+        .trim();
+      if (joined) return joined;
+    }
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function translateViaGemini(text: string, targetLang: string): Promise<string | null> {
+  const geminiKey = process.env.GEMINI_API_KEY;
+  if (!geminiKey) return null;
+  const langName = LANGUAGE_NAME_MAP[targetLang] || targetLang;
+  const ai = new GoogleGenAI({ apiKey: geminiKey });
+  const response = await ai.models.generateContent({
+    model: 'gemini-2.5-flash',
+    contents: `You are a real-time meeting caption translator. Translate the following spoken phrase into ${langName} (language code: '${targetLang}'). Return ONLY the translated text with no quotes, markdown, or explanation.\n\nText: ${text}`,
+  });
+  const out = response.text?.trim();
+  return out || null;
+}
+
+async function translateViaOpenAI(text: string, targetLang: string): Promise<string | null> {
+  const openaiApiKey = process.env.OPENAI_API_KEY;
+  if (!openaiApiKey) return null;
+  const openai = new OpenAI({ apiKey: openaiApiKey, timeout: 3000, maxRetries: 0 });
+  const langName = LANGUAGE_NAME_MAP[targetLang] || targetLang;
+  const response = await openai.chat.completions.create({
+    model: 'gpt-4o-mini',
+    messages: [
+      {
+        role: 'system',
+        content: `You are a real-time meeting translator. Translate the given text into ${langName} (language code '${targetLang}'). Return ONLY the translated text with no conversational filler, quotes, or markdown.`
+      },
+      {
+        role: 'user',
+        content: text
+      }
+    ],
+    temperature: 0.1,
+    max_tokens: 256,
+  });
+  const out = response.choices[0]?.message?.content?.trim();
+  return out || null;
+}
+
 /**
  * Translates a single text string into the target language.
- * Uses a two-tier cache (In-Memory + Redis) before calling OpenAI.
+ * Uses a two-tier cache (In-Memory + Redis) and a 3-tier translation fallback:
+ *   1. Google Translate Fast GTX (<80ms latency, ideal for live captions)
+ *   2. Google Gemini (gemini-2.5-flash)
+ *   3. OpenAI (gpt-4o-mini)
  */
 export async function translateText(text: string, targetLanguage: string): Promise<string> {
-  if (!text || !text.trim() || !targetLanguage || targetLanguage === 'en' || targetLanguage === 'original') {
+  const normLang = normalizeLanguageCode(targetLanguage);
+  if (!text || !text.trim() || !normLang || normLang === 'original') {
     return text;
   }
 
   const cleanText = text.trim();
-  const cacheKey = `trans:${targetLanguage}:${Buffer.from(cleanText).toString('base64').substring(0, 64)}`;
+  const cacheKey = `trans:${normLang}:${Buffer.from(cleanText).toString('base64').substring(0, 64)}`;
 
   // 1. Check local in-memory cache
   if (localTranslationCache.has(cacheKey)) {
@@ -33,48 +139,51 @@ export async function translateText(text: string, targetLanguage: string): Promi
       localTranslationCache.set(cacheKey, cached);
       return cached;
     }
-  } catch (err) {
-    logger.warn('Redis translation cache get error', err);
-  }
-
-  // 3. Perform single-pass translation via OpenAI
-  if (!openai) {
-    return text;
-  }
-
-  try {
-    const response = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [
-        {
-          role: 'system',
-          content: `You are a real-time meeting translator. Translate the given text into language code '${targetLanguage}'. Return ONLY the translated text with no conversational filler, quotes, or markdown.`
-        },
-        {
-          role: 'user',
-          content: cleanText
-        }
-      ],
-      temperature: 0.1,
-      max_tokens: 256,
-    });
-
-    const translated = response.choices[0]?.message?.content?.trim() || cleanText;
-
-    // Cache result in Redis for 24 hours
-    await redis.set(cacheKey, translated, 'EX', 86400).catch(() => {});
-    
-    // Cache in local memory
-    if (localTranslationCache.size > MAX_LOCAL_CACHE) {
-      localTranslationCache.clear();
-    }
-    localTranslationCache.set(cacheKey, translated);
-
-    return translated;
   } catch (err: any) {
-    logger.error(`Translation failed for target ${targetLanguage}:`, err.message);
+    logger.warn(`Redis translation cache get error: ${err?.message || err}`);
+  }
+
+  let translated: string | null = null;
+
+  // Tier 1: Ultra-low-latency Google Translate GTX endpoint (<80ms)
+  try {
+    translated = await translateViaGoogleGtx(cleanText, normLang);
+  } catch (gtxErr: any) {
+    logger.warn(`[Translation] GTX fallback triggered for ${normLang}: ${gtxErr?.message || gtxErr}`);
+  }
+
+  // Tier 2: Google Gemini fallback
+  if (!translated) {
+    try {
+      translated = await translateViaGemini(cleanText, normLang);
+    } catch (geminiErr: any) {
+      logger.warn(`[Translation] Gemini fallback triggered for ${normLang}: ${geminiErr?.message || geminiErr}`);
+    }
+  }
+
+  // Tier 3: OpenAI fallback
+  if (!translated) {
+    try {
+      translated = await translateViaOpenAI(cleanText, normLang);
+    } catch (openaiErr: any) {
+      logger.error(`[Translation] All providers failed for target ${normLang}: ${openaiErr?.message || openaiErr}`);
+    }
+  }
+
+  if (!translated) {
     return text;
   }
+
+  // Cache result in Redis for 24 hours
+  await redis.set(cacheKey, translated, 'EX', 86400).catch(() => {});
+
+  // Cache in local memory
+  if (localTranslationCache.size > MAX_LOCAL_CACHE) {
+    localTranslationCache.clear();
+  }
+  localTranslationCache.set(cacheKey, translated);
+
+  return translated;
 }
 
 /**
@@ -88,20 +197,22 @@ export async function translateToMultipleLanguages(
   if (!text || !targetLanguages || targetLanguages.length === 0) return translations;
 
   const uniqueLangs = Array.from(new Set(targetLanguages)).filter(
-    l => l && l !== 'en' && l !== 'original' && l.trim().length > 0
+    l => l && normalizeLanguageCode(l) !== 'original'
   );
 
   if (uniqueLangs.length === 0) return translations;
 
   await Promise.all(
-    uniqueLangs.map(async (lang) => {
+    uniqueLangs.map(async (rawLang) => {
       try {
-        const trans = await translateText(text, lang);
-        if (trans && trans !== text) {
-          translations[lang] = trans;
+        const normLang = normalizeLanguageCode(rawLang);
+        const trans = await translateText(text, normLang);
+        if (trans) {
+          translations[rawLang] = trans;
+          translations[normLang] = trans;
         }
-      } catch (e) {
-        logger.warn(`Batch translation error for ${lang}:`, e);
+      } catch (e: any) {
+        logger.warn(`Batch translation error for ${rawLang}: ${e?.message || e}`);
       }
     })
   );

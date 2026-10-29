@@ -237,6 +237,7 @@ export class WebRTCClient {
   public onDonationSuccessReceived?: (userId: string, name: string, amount: number, currency: string) => void;
   public onParticipantNetworkQuality?: (userId: string, quality: NetworkQualityLabel, participantId?: string, degradationMode?: string) => void;
   public onCaptionReceived?: (userId: string, name: string, text: string, isFinal: boolean, lang?: string, translations?: Record<string, string>) => void;
+  private preferredCaptionLanguage: string = 'original';
   public onAskToUnmute?: (hostName: string) => void;
   // Screen share state callbacks
   public onScreenShareStarted?: (userId: string, producerId: string) => void;
@@ -676,6 +677,14 @@ export class WebRTCClient {
             }
             if (this.degradationStage === 'disconnected') {
               this.setDegradationStage('normal');
+            }
+            if (
+              this.preferredCaptionLanguage &&
+              this.preferredCaptionLanguage !== 'original' &&
+              this.preferredCaptionLanguage !== 'en' &&
+              this.preferredCaptionLanguage !== 'en-US'
+            ) {
+              this.setCaptionLanguage(this.preferredCaptionLanguage);
             }
             if (this.device?.loaded) {
               // Selective reconciliation: Check if existing transports are still healthy
@@ -3438,6 +3447,7 @@ export class WebRTCClient {
   }
 
   public setCaptionLanguage(targetLanguage: string) {
+    this.preferredCaptionLanguage = targetLanguage || 'original';
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'set_caption_language', targetLanguage }));
     }

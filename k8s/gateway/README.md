@@ -1,7 +1,12 @@
 # Konn3ct Cilium Gateway API + cert-manager (Cloudflare DNS-01) Deployment Package
 
-> **Governance Status:** Phase A Preparation Package (Review Only).
-> This directory is intentionally isolated from [`k8s/base/`](../base/kustomization.yaml) and [`k8s/overlays/`](../overlays/prod/kustomization.yaml) so that normal CI/CD runs do not apply these resources until formally approved.
+> [!WARNING]
+> **MANDATORY PREREQUISITE BEFORE APPLYING THIS GATEWAY / TLS PACKAGE**
+>
+> You **must** complete **Section 2.1 (`cert-manager` installation)** and **Section 2.2 (`cloudflare-dns-api-token` Secret creation)** on the target cluster **before** running `kubectl apply -k k8s/gateway/overlays/prod` (or `test`).
+> - Without `cert-manager` installed first, Kubernetes does not have the `Certificate` or `ClusterIssuer` CRDs and will fail with:
+>   `no matches for kind "Certificate" in version "cert-manager.io/v1" — ensure CRDs are installed first`
+> - GitHub Actions (`.github/workflows/deploy.yml`) automatically checks for `crd/certificates.cert-manager.io` and only applies `k8s/gateway/overlays/{prod,test}` after `cert-manager` has been installed in the cluster.
 
 ---
 
@@ -92,9 +97,11 @@ Remove-Variable CF_TOKEN, CF_TOKEN_PLAIN
 
 ### 2.4 Apply & Verify Certificate Issuance and Renewal
 ```powershell
-# 1. Apply ClusterIssuer and Certificate only
-kubectl apply -f k8s/gateway/cluster-issuer.yaml
-kubectl apply -f k8s/gateway/certificate.yaml
+# 1. Apply Gateway, HTTPRoutes, ClusterIssuer, and Certificate via environment overlay:
+# For Production:
+kubectl apply -k k8s/gateway/overlays/prod
+# For Test / Staging:
+kubectl apply -k k8s/gateway/overlays/test
 
 # 2. Verify ClusterIssuer readiness
 kubectl get clusterissuer letsencrypt-cloudflare
