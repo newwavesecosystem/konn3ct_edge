@@ -203,13 +203,57 @@ kubectl get svc -n default -l gateway.networking.k8s.io/gateway-name=konn3ct-gat
 ```
 
 #### Step 5: Point Cloudflare DNS & Enable `Full (strict)` TLS
-1. Test HTTPS directly against the Gateway LoadBalancer IP (`<GATEWAY_LB_IP>`) before switching DNS:
-   ```powershell
-   curl.exe -vI --resolve "konn3ctedge.konn3ct.net:443:<GATEWAY_LB_IP>" https://konn3ctedge.konn3ct.net/health
-   curl.exe -vI --resolve "edge.konn3ct.net:443:<GATEWAY_LB_IP>" https://edge.konn3ct.net/
-   ```
-2. Update the Cloudflare `A` records for the environment (`konn3ctedge.konn3ct.net` & `edge.konn3ct.net` for Prod, or `konn3ctedge-test.konn3ct.net` & `edge-test.konn3ct.net` for Test) to `<GATEWAY_LB_IP>` (Proxied / Orange Cloud enabled).
-3. In Cloudflare **SSL/TLS → Overview** (or via a Hostname Configuration Rule), set encryption mode to **Full (strict)**.
+1. Update the Cloudflare `A` records for the environment (`konn3ctedge.konn3ct.net` & `edge.konn3ct.net` for Prod, or `konn3ctedge-test.konn3ct.net` & `edge-test.konn3ct.net` for Test) to `<GATEWAY_LB_IP>` (**Proxied / Orange Cloud enabled**).
+2. In Cloudflare **SSL/TLS → Overview** (or via a Hostname Configuration Rule), set encryption mode to **Full (strict)**.
+
+---
+
+### Cloudflare Origin Protection & DigitalOcean LoadBalancer Firewall (`k8s/gateway/base/gateway.yaml`)
+
+> [!IMPORTANT]
+> **Direct-Origin Bypass Protection Is Enforced by Default**
+>
+> - Both `conn3ct-backend-service` (`k8s/base/service.yaml`) and `conn3ct-frontend` (`k8s/base/frontend-service.yaml`) are `type: ClusterIP`. The Cilium Gateway (`Gateway/konn3ct-gateway`) is the **only** external `LoadBalancer` entry point.
+> - `k8s/gateway/base/gateway.yaml` restricts the DigitalOcean LoadBalancer firewall to **Cloudflare's 15 published IPv4 CIDR ranges** via `spec.infrastructure.annotations["service.beta.kubernetes.io/do-loadbalancer-allow-rules"]`.
+> - **Why `Gateway.spec.infrastructure.annotations` is used instead of patching `Service.spec.loadBalancerSourceRanges`:** `cilium-operator-generic` owns the generated `Service/cilium-gateway-konn3ct-gateway` (`ownerReferences: [Gateway/konn3ct-gateway]`) and immediately reconciles manual edits to `Service.spec.loadBalancerSourceRanges` back to `nil`. Declaring `service.beta.kubernetes.io/do-loadbalancer-allow-rules` under `Gateway.spec.infrastructure.annotations` causes Cilium to propagate and preserve the annotation on `Service/cilium-gateway-konn3ct-gateway`, which `digitalocean-cloud-controller-manager` enforces in the DigitalOcean LoadBalancer firewall.
+
+#### 1. Verify All 3 Firewall Layers & Direct-Origin Block
+```powershell
+# Layer 1 — Gateway infrastructure annotation
+kubectl get gateway konn3ct-gateway -n default -o jsonpath='{.spec.infrastructure.annotations}'
+
+# Layer 2 — Cilium-generated Service annotations
+kubectl get svc cilium-gateway-konn3ct-gateway -n default -o jsonpath='{.metadata.annotations}'
+
+# Layer 3 — DigitalOcean LoadBalancer active firewall rules (replace <DO_LB_ID> with LB UUID)
+$lbId = kubectl get svc cilium-gateway-konn3ct-gateway -n default -o jsonpath='{.metadata.annotations.kubernetes\.digitalocean\.com/load-balancer-id}'
+doctl compute load-balancer get $lbId -o json | ConvertFrom-Json | Select-Object ip,status,firewall | ConvertTo-Json -Depth 5
+
+# Verify Cloudflare-proxied HTTPS routes return 200
+curl.exe --max-time 15 -sS -o NUL -w "Backend: %{http_code}`n" https://konn3ctedge.konn3ct.net/health
+curl.exe --max-time 15 -sS -o NUL -w "Frontend: %{http_code}`n" https://edge.konn3ct.net/join/meeting
+
+# Verify direct-origin bypass (outside Cloudflare) times out / is blocked (000)
+$lbIp = kubectl get gateway konn3ct-gateway -n default -o jsonpath='{.status.addresses[0].value}'
+curl.exe --connect-timeout 5 --max-time 10 --resolve "konn3ctedge.konn3ct.net:443:$lbIp" -sS -o NUL -w "Direct origin: %{http_code}`n" https://konn3ctedge.konn3ct.net/health
+```
+
+#### 2. Refreshing Cloudflare IPv4 Ranges or Temporarily Rolling Back Origin Restriction
+- **Automated CI/CD Refresh (`.github/workflows/deploy.yml`):** On every `prod` or `main` (`test`) deployment, GitHub Actions fetches `https://www.cloudflare.com/ips-v4`, validates that at least 10 well-formed IPv4 CIDRs are returned, and injects the live `cidr:...` allowlist into `k8s/gateway/base/gateway.yaml` before running `kubectl apply -k k8s/gateway/overlays/{prod,test}` (falling back to the committed 15-CIDR baseline if Cloudflare's endpoint is unreachable).
+- **Manual Refresh of Cloudflare IPv4 CIDRs:**
+  ```powershell
+  $cfRanges = @((Invoke-RestMethod "https://www.cloudflare.com/ips-v4") -split '\s+') | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}/\d+$' }
+  $allowRules = ($cfRanges | ForEach-Object { "cidr:$_" }) -join ","
+  # Update spec.infrastructure.annotations["service.beta.kubernetes.io/do-loadbalancer-allow-rules"] in k8s/gateway/base/gateway.yaml and re-apply:
+  kubectl apply -k k8s/gateway/overlays/prod
+  ```
+- **Emergency Rollback (Temporarily Allow Direct-Origin Access for Pre-DNS Testing or Troubleshooting):**
+  ```powershell
+  $rollback = '{"spec":{"infrastructure":{"annotations":{"service.beta.kubernetes.io/do-loadbalancer-allow-rules":null}}}}'
+  $rollback | Set-Content -Path "$env:TEMP\gateway-allowrules-rollback.json" -Encoding ascii
+  kubectl patch gateway konn3ct-gateway -n default --type=merge --patch-file "$env:TEMP\gateway-allowrules-rollback.json"
+  ```
+  *(Re-run `kubectl apply -k k8s/gateway/overlays/prod` afterwards to restore the Cloudflare-only firewall restriction.)*
 
 ---
 

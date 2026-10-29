@@ -4,6 +4,7 @@ import { redis } from '../redis';
 import { logger } from '../logger';
 
 const LANGUAGE_NAME_MAP: Record<string, string> = {
+  en: 'English',
   fr: 'French',
   es: 'Spanish',
   de: 'German',
@@ -27,8 +28,11 @@ const MAX_LOCAL_CACHE = 5000;
 export function normalizeLanguageCode(lang: string): string {
   if (!lang) return 'original';
   const trimmed = lang.trim().toLowerCase();
-  if (trimmed === 'original' || trimmed === 'en' || trimmed === 'en-us' || trimmed === 'en-gb' || trimmed === 'english') {
+  if (trimmed === 'original' || trimmed === 'off') {
     return 'original';
+  }
+  if (trimmed === 'en' || trimmed === 'en-us' || trimmed === 'en-gb' || trimmed === 'english') {
+    return 'en';
   }
   const nameToCode: Record<string, string> = {
     french: 'fr',
@@ -118,9 +122,13 @@ async function translateViaOpenAI(text: string, targetLang: string): Promise<str
  *   2. Google Gemini (gemini-2.5-flash)
  *   3. OpenAI (gpt-4o-mini)
  */
-export async function translateText(text: string, targetLanguage: string): Promise<string> {
+export async function translateText(text: string, targetLanguage: string, sourceLanguage?: string): Promise<string> {
   const normLang = normalizeLanguageCode(targetLanguage);
+  const normSource = sourceLanguage ? normalizeLanguageCode(sourceLanguage) : undefined;
   if (!text || !text.trim() || !normLang || normLang === 'original') {
+    return text;
+  }
+  if (normSource && normSource !== 'original' && normLang === normSource) {
     return text;
   }
 
@@ -191,14 +199,18 @@ export async function translateText(text: string, targetLanguage: string): Promi
  */
 export async function translateToMultipleLanguages(
   text: string,
-  targetLanguages: string[]
+  targetLanguages: string[],
+  sourceLanguage?: string
 ): Promise<Record<string, string>> {
   const translations: Record<string, string> = {};
   if (!text || !targetLanguages || targetLanguages.length === 0) return translations;
 
-  const uniqueLangs = Array.from(new Set(targetLanguages)).filter(
-    l => l && normalizeLanguageCode(l) !== 'original'
-  );
+  const normSource = sourceLanguage ? normalizeLanguageCode(sourceLanguage) : 'en';
+  const uniqueLangs = Array.from(new Set(targetLanguages)).filter(l => {
+    if (!l) return false;
+    const norm = normalizeLanguageCode(l);
+    return norm !== 'original' && norm !== normSource;
+  });
 
   if (uniqueLangs.length === 0) return translations;
 
@@ -206,7 +218,7 @@ export async function translateToMultipleLanguages(
     uniqueLangs.map(async (rawLang) => {
       try {
         const normLang = normalizeLanguageCode(rawLang);
-        const trans = await translateText(text, normLang);
+        const trans = await translateText(text, normLang, normSource);
         if (trans) {
           translations[rawLang] = trans;
           translations[normLang] = trans;

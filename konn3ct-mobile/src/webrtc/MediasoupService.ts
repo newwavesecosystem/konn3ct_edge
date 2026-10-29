@@ -99,6 +99,20 @@ export class MediasoupService {
   // Handshake timeout for connect()
   private _handshakeTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // TURN credential refresh state
+  public currentIceServers: any[] = [];
+  public turnCredentialsMeta: {
+    ttlSeconds: number;
+    issuedAt: number;
+    expiresAt: number;
+    refreshAfterSeconds: number;
+    refreshAt: number;
+  } | null = null;
+  private _turnRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private _turnRefreshRetryAttempts = 0;
+  private readonly _maxTurnRefreshRetries = 5;
+  private _inFlightTurnRefresh: Promise<boolean> | null = null;
+
   // Buffered one-shot events — cached during lobby handoff so MeetingScreen
   // can replay them after setting up its callbacks.
   private _cachedParticipantsList: any[] | null = null;
@@ -745,6 +759,20 @@ export class MediasoupService {
           }
         }
 
+        if (msg.type === 'turn_credentials_error' && this.pendingRequests.has('turn_credentials_refreshed')) {
+          const queue = this.pendingRequests.get('turn_credentials_refreshed')!;
+          if (queue.length > 0) {
+            const resolver = queue.shift()!;
+            clearTimeout(resolver.timeoutId);
+            const err: any = new Error(msg.message || `TURN credential refresh failed: ${msg.errorCode || 'UNKNOWN'}`);
+            err.code = msg.errorCode;
+            err.retryAfterMs = msg.retryAfterMs;
+            resolver.reject(err);
+            if (queue.length === 0) this.pendingRequests.delete('turn_credentials_refreshed');
+            return;
+          }
+        }
+
         switch (msg.type) {
           case 'session_status':
             this.sessionStatus = msg.status;
@@ -1010,7 +1038,9 @@ export class MediasoupService {
 
     // Send Transport
     const sendRes = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
+    this.extractAndScheduleTurnRefresh(sendRes);
     this.sendTransport = this.device.createSendTransport(sendRes.transportParams);
+    this._ensureMobilePeerConnectionConfigCompat(this.sendTransport, sendRes.transportParams?.iceServers);
     
     this.sendTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
       try {
@@ -1060,7 +1090,9 @@ export class MediasoupService {
 
     // Recv Transport
     const recvRes = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'recv' });
+    this.extractAndScheduleTurnRefresh(recvRes);
     this.recvTransport = this.device.createRecvTransport(recvRes.transportParams);
+    this._ensureMobilePeerConnectionConfigCompat(this.recvTransport, recvRes.transportParams?.iceServers);
     
     this.recvTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
       try {
@@ -1192,7 +1224,9 @@ export class MediasoupService {
       const sendRes = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
       if (socketGen !== this._socketGeneration || this._activeRecoveryId !== recoveryId) return;
 
+      this.extractAndScheduleTurnRefresh(sendRes);
       this.sendTransport = this.device!.createSendTransport(sendRes.transportParams);
+      this._ensureMobilePeerConnectionConfigCompat(this.sendTransport, sendRes.transportParams?.iceServers);
 
       this.sendTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
         if (this._sendTransportGeneration !== sendTransportGen) return;
@@ -1238,7 +1272,9 @@ export class MediasoupService {
       const recvRes = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'recv' });
       if (socketGen !== this._socketGeneration || this._activeRecoveryId !== recoveryId) return;
 
+      this.extractAndScheduleTurnRefresh(recvRes);
       this.recvTransport = this.device!.createRecvTransport(recvRes.transportParams);
+      this._ensureMobilePeerConnectionConfigCompat(this.recvTransport, recvRes.transportParams?.iceServers);
 
       this.recvTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
         if (this._recvTransportGeneration !== recvTransportGen) return;
@@ -1618,6 +1654,11 @@ export class MediasoupService {
   public disconnect() {
     this._intentionalDisconnect = true;
     if (this.pingInterval) clearInterval(this.pingInterval);
+    if (this._turnRefreshTimer) {
+      clearTimeout(this._turnRefreshTimer);
+      this._turnRefreshTimer = null;
+    }
+    this._inFlightTurnRefresh = null;
     // Stop local screen share if active
     this.disableScreenShare();
     if (this.sendTransport) this.sendTransport.close();
@@ -1695,10 +1736,13 @@ export class MediasoupService {
         });
         if (this._activeRecoveryId !== recoveryId) { this._isRestoringReceiveMedia = false; return false; }
 
+        this.extractAndScheduleTurnRefresh(recvRes);
+
         // Bump transport generation — old consumer health checks will now fail correctly
         this._recvTransportGeneration++;
 
         this.recvTransport = this.device!.createRecvTransport(recvRes.transportParams);
+        this._ensureMobilePeerConnectionConfigCompat(this.recvTransport, recvRes.transportParams?.iceServers);
         this.recvTransport.on('connect', async ({ dtlsParameters }, callback, errback) => {
           try {
             await this.request('connectWebRtcTransport', 'transportConnected', {
@@ -1862,6 +1906,12 @@ export class MediasoupService {
       return;
     }
 
+    // 1b. If TURN credentials expired or entered refresh window while backgrounded, refresh before ICE checks
+    if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
+      await this.refreshTurnCredentials().catch(() => false);
+      if (this._activeRecoveryId !== recoveryId) return;
+    }
+
     // 2. Check Send Transport — but only if we have media to send
     const sendState = this._getSendTransportState();
     const sendClass = this._classifyTransportState(sendState);
@@ -1875,6 +1925,10 @@ export class MediasoupService {
         const iceRes = await this.request('restart_ice', 'ice_restarted', {
           transportId: this.sendTransport!.id
         });
+        if (Array.isArray(iceRes?.iceServers) && iceRes.iceServers.length > 0) {
+          this.extractAndScheduleTurnRefresh(iceRes);
+          await this.updateTransportsIceServers(iceRes.iceServers);
+        }
         await this.sendTransport!.restartIce({ iceParameters: iceRes.iceParameters });
         console.log('[AppState] ICE restart succeeded for send transport');
         await new Promise(r => setTimeout(r, 2000));
@@ -2062,6 +2116,234 @@ export class MediasoupService {
 
 
 
+  // ── TURN Credential Refresh & Mobile WebRTC Compatibility ─────────────────
+
+  public isTurnCredentialExpired(nowMs: number = Date.now()): boolean {
+    if (!this.turnCredentialsMeta) return false;
+    return Math.floor(nowMs / 1000) >= this.turnCredentialsMeta.expiresAt;
+  }
+
+  public isTurnCredentialExpiringSoon(nowMs: number = Date.now()): boolean {
+    if (!this.turnCredentialsMeta) return false;
+    const nowSec = Math.floor(nowMs / 1000);
+    return nowSec >= this.turnCredentialsMeta.refreshAt || nowSec >= this.turnCredentialsMeta.expiresAt;
+  }
+
+  /**
+   * Normalizes RTCIceServer entries for react-native-webrtc (lowercase string[] urls).
+   */
+  public normalizeIceServersForMobile(iceServers: any[]): any[] {
+    if (!Array.isArray(iceServers)) return [];
+    const normalized: any[] = [];
+    for (const server of iceServers) {
+      if (!server || typeof server !== 'object') continue;
+      const rawUrls = server.urls || server.url;
+      if (!rawUrls) continue;
+      const urlList = (Array.isArray(rawUrls) ? rawUrls : [rawUrls])
+        .filter((u: any) => typeof u === 'string' && u.trim().length > 0)
+        .map((u: string) => u.trim().toLowerCase());
+      if (urlList.length === 0) continue;
+      const entry: Record<string, any> = { urls: urlList };
+      if (typeof server.username === 'string') entry.username = server.username;
+      if (typeof server.credential === 'string') entry.credential = server.credential;
+      normalized.push(entry);
+    }
+    return normalized;
+  }
+
+  /**
+   * Ensures react-native-webrtc's RTCPeerConnection instance has getConfiguration()
+   * so mediasoup-client's ReactNative106 handler can execute transport.updateIceServers()
+   * without throwing TypeError: this._pc.getConfiguration is not a function.
+   */
+  private _ensureMobilePeerConnectionConfigCompat(transport: any, initialIceServers?: any[]) {
+    if (!transport) return;
+    const pc = transport?.handler?._pc || transport?._handler?._pc;
+    if (!pc) return;
+
+    const normalizedInitial = this.normalizeIceServersForMobile(initialIceServers || this.currentIceServers);
+    pc._cachedConfiguration = {
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+      iceTransportPolicy: 'all',
+      iceServers: normalizedInitial,
+    };
+
+    if (typeof pc.getConfiguration !== 'function') {
+      pc.getConfiguration = () => ({
+        ...pc._cachedConfiguration,
+        iceServers: [...(pc._cachedConfiguration?.iceServers || [])],
+      });
+    }
+
+    if (!pc._setConfigWrapped && typeof pc.setConfiguration === 'function') {
+      const origSetConfig = pc.setConfiguration.bind(pc);
+      pc.setConfiguration = (config: any) => {
+        const sanitizedIceServers = this.normalizeIceServersForMobile(config?.iceServers || []);
+        const nextConfig = {
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require',
+          iceTransportPolicy: 'all',
+          ...(config || {}),
+          iceServers: sanitizedIceServers,
+        };
+        pc._cachedConfiguration = nextConfig;
+        return origSetConfig(nextConfig);
+      };
+      pc._setConfigWrapped = true;
+    }
+  }
+
+  public extractAndScheduleTurnRefresh(payload: any) {
+    if (!payload) return;
+    const rawIceServers = payload.iceServers || payload.transportParams?.iceServers;
+    if (Array.isArray(rawIceServers) && rawIceServers.length > 0) {
+      this.currentIceServers = this.normalizeIceServersForMobile(rawIceServers);
+    }
+
+    const rawMeta =
+      payload.turnCredentials ||
+      payload.transportParams?.turnCredentials ||
+      (typeof payload.expiresAt === 'number' && typeof payload.ttlSeconds === 'number' ? payload : null);
+
+    if (rawMeta && typeof rawMeta.expiresAt === 'number') {
+      const ttlSeconds = typeof rawMeta.ttlSeconds === 'number' ? rawMeta.ttlSeconds : 86400;
+      const issuedAt = typeof rawMeta.issuedAt === 'number' ? rawMeta.issuedAt : rawMeta.expiresAt - ttlSeconds;
+      const safetyMargin = Math.min(3600, Math.max(15, Math.floor(ttlSeconds * 0.2)));
+      const refreshAfterSeconds =
+        typeof rawMeta.refreshAfterSeconds === 'number'
+          ? rawMeta.refreshAfterSeconds
+          : Math.max(15, ttlSeconds - safetyMargin);
+      const refreshAt =
+        typeof rawMeta.refreshAt === 'number'
+          ? rawMeta.refreshAt
+          : issuedAt + refreshAfterSeconds;
+
+      this.turnCredentialsMeta = {
+        ttlSeconds,
+        issuedAt,
+        expiresAt: rawMeta.expiresAt,
+        refreshAfterSeconds,
+        refreshAt,
+      };
+      this._scheduleTurnCredentialRefresh();
+      return;
+    }
+
+    const firstUser = rawIceServers?.[0]?.username;
+    if (typeof firstUser === 'string' && firstUser.includes(':')) {
+      const parsedExp = Number(firstUser.split(':')[0]);
+      if (Number.isFinite(parsedExp) && parsedExp > 0) {
+        const issuedAt = Math.floor(Date.now() / 1000);
+        const ttlSeconds = Math.max(60, parsedExp - issuedAt);
+        const safetyMargin = Math.min(3600, Math.max(15, Math.floor(ttlSeconds * 0.2)));
+        const refreshAfterSeconds = Math.max(15, ttlSeconds - safetyMargin);
+        this.turnCredentialsMeta = {
+          ttlSeconds,
+          issuedAt,
+          expiresAt: parsedExp,
+          refreshAfterSeconds,
+          refreshAt: issuedAt + refreshAfterSeconds,
+        };
+        this._scheduleTurnCredentialRefresh();
+      }
+    }
+  }
+
+  private _scheduleTurnCredentialRefresh(overrideDelayMs?: number) {
+    if (this._turnRefreshTimer) {
+      clearTimeout(this._turnRefreshTimer);
+      this._turnRefreshTimer = null;
+    }
+    if (this._intentionalDisconnect || !this.turnCredentialsMeta) return;
+
+    const targetDelayMs =
+      overrideDelayMs !== undefined
+        ? overrideDelayMs
+        : Math.max(1000, this.turnCredentialsMeta.refreshAt * 1000 - Date.now());
+    const boundedDelayMs = Math.min(targetDelayMs, 2147483647);
+
+    this._turnRefreshTimer = setTimeout(() => {
+      this._turnRefreshTimer = null;
+      if (this._intentionalDisconnect) return;
+      void this.refreshTurnCredentials();
+    }, boundedDelayMs);
+  }
+
+  public async updateTransportsIceServers(iceServers: any[]): Promise<void> {
+    const normalized = this.normalizeIceServersForMobile(iceServers);
+    if (normalized.length === 0) return;
+    this.currentIceServers = normalized;
+
+    const transports = [this.sendTransport, this.recvTransport].filter(
+      (t): t is types.Transport => !!t && !(t as any).closed
+    );
+
+    for (const transport of transports) {
+      this._ensureMobilePeerConnectionConfigCompat(transport, normalized);
+      try {
+        if (typeof (transport as any).updateIceServers === 'function') {
+          await (transport as any).updateIceServers({ iceServers: normalized });
+          continue;
+        }
+      } catch (err) {
+        // Fallback directly to RTCPeerConnection.setConfiguration on React Native
+      }
+      const pc = (transport as any).handler?._pc || (transport as any)._handler?._pc;
+      if (pc && typeof pc.setConfiguration === 'function') {
+        pc.setConfiguration({
+          bundlePolicy: 'max-bundle',
+          rtcpMuxPolicy: 'require',
+          iceTransportPolicy: 'all',
+          iceServers: normalized,
+        });
+      }
+    }
+  }
+
+  public async refreshTurnCredentials(): Promise<boolean> {
+    if (this._intentionalDisconnect) return false;
+    if (this._inFlightTurnRefresh) return this._inFlightTurnRefresh;
+
+    this._inFlightTurnRefresh = (async () => {
+      try {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          this._turnRefreshRetryAttempts++;
+          if (this._turnRefreshRetryAttempts <= this._maxTurnRefreshRetries && !this._intentionalDisconnect) {
+            const retryMs = Math.min(5000 * Math.pow(2, this._turnRefreshRetryAttempts - 1), 60000);
+            this._scheduleTurnCredentialRefresh(retryMs);
+          }
+          return false;
+        }
+
+        const res = await this.request('refresh_turn_credentials', 'turn_credentials_refreshed');
+        if (!res || !Array.isArray(res.iceServers) || res.iceServers.length === 0) {
+          throw new Error('Invalid turn_credentials_refreshed payload');
+        }
+
+        this._turnRefreshRetryAttempts = 0;
+        this.extractAndScheduleTurnRefresh(res);
+        await this.updateTransportsIceServers(res.iceServers);
+        console.log(`[TURN] Credentials refreshed successfully (ttl=${this.turnCredentialsMeta?.ttlSeconds}s, expiresAt=${this.turnCredentialsMeta?.expiresAt})`);
+        return true;
+      } catch (err: any) {
+        console.warn('[TURN] Credential refresh failed:', err?.message || 'Unknown error');
+        this._turnRefreshRetryAttempts++;
+        if (this._turnRefreshRetryAttempts <= this._maxTurnRefreshRetries && !this._intentionalDisconnect) {
+          const retryMs = typeof err?.retryAfterMs === 'number' && err.retryAfterMs > 0
+            ? err.retryAfterMs
+            : Math.min(5000 * Math.pow(2, this._turnRefreshRetryAttempts - 1), 60000);
+          this._scheduleTurnCredentialRefresh(retryMs);
+        }
+        return false;
+      } finally {
+        this._inFlightTurnRefresh = null;
+      }
+    })();
+
+    return this._inFlightTurnRefresh;
+  }
+
   /** Get the ICE connection state of the send transport, or 'closed' if null */
   private _getSendTransportState(): string {
     if (!this.sendTransport) return 'closed';
@@ -2146,10 +2428,17 @@ export class MediasoupService {
           if (this.ws?.readyState === WebSocket.OPEN && this.sendTransport) {
             console.log('[Reconnect] Attempting ICE restart before full reconnect...');
             try {
+              if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
+                await this.refreshTurnCredentials().catch(() => false);
+              }
               const iceRes = await this.request('restart_ice', 'ice_restarted', {
                 transportId: this.sendTransport.id
               });
               if (iceRes && !deadlineExceeded) {
+                if (Array.isArray(iceRes.iceServers) && iceRes.iceServers.length > 0) {
+                  this.extractAndScheduleTurnRefresh(iceRes);
+                  await this.updateTransportsIceServers(iceRes.iceServers);
+                }
                 await this.sendTransport.restartIce({ iceParameters: iceRes.iceParameters });
                 console.log('[Reconnect] ICE restart succeeded');
                 this._reconnectAttempts = 0;

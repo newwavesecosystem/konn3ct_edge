@@ -144,6 +144,18 @@ jobs:
             --from-literal=MAX_CONCURRENT_TRANSCODES="${{ vars.MAX_CONCURRENT_TRANSCODES || '5' }}" \
             --dry-run=client -o yaml | kubectl apply -f -
             
+          # Dynamically refresh Cloudflare IPv4 CIDRs in k8s/gateway/base/gateway.yaml (with safe fallback to committed baseline)
+          CF_RAW=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null || true)
+          CF_VALID=$(printf '%s\n' "$CF_RAW" | tr -d '\r' | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' || true)
+          CF_COUNT=$(printf '%s\n' "$CF_VALID" | sed '/^$/d' | wc -l | tr -d ' ')
+          if [ "$CF_COUNT" -ge 10 ]; then
+            CF_ALLOW_RULES=$(printf '%s\n' "$CF_VALID" | sed 's/^/cidr:/' | paste -sd, -)
+            echo "Validated $CF_COUNT live Cloudflare IPv4 CIDRs for Gateway LoadBalancer firewall."
+            sed -i "s|service.beta.kubernetes.io/do-loadbalancer-allow-rules:.*|service.beta.kubernetes.io/do-loadbalancer-allow-rules: \"$CF_ALLOW_RULES\"|" k8s/gateway/base/gateway.yaml
+          else
+            echo "Warning: Could not validate live Cloudflare IPv4 list (count=$CF_COUNT); using committed baseline in k8s/gateway/base/gateway.yaml."
+          fi
+
           # Apply the appropriate Kustomize overlay based on branch/environment
           if [ "${{ github.ref }}" = "refs/heads/prod" ]; then
             echo "Applying Production Overlay (prod-latest)..."

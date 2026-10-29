@@ -52,6 +52,7 @@ export interface MediaControllerInterface {
   setupAudioObserver(roomId: string): Promise<void>;
   cleanupAudioObserver(roomId: string): Promise<void>;
   handleTranscriptionMute(producerId: string, roomId: string, userId: string, userName: string, isMuted: boolean, clientData?: { isBot?: boolean, role?: string }): Promise<void>;
+  handleSpokenLanguageChange?(roomId: string, userId: string, spokenLanguage: string): Promise<void>;
 
   // --- Events ---
   // Replaces direct callbacks (like onProducerClose) with an event emitter paradigm

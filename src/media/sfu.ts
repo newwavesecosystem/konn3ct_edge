@@ -464,7 +464,7 @@ export function cleanupAudioObserver(roomId: string) {
   }
 }
 
-import { startTranscription, pauseTranscription, stopTranscription } from './transcriber';
+import { startTranscription, pauseTranscription, stopTranscription, updateUserSpokenLanguage } from './transcriber';
 
 /**
  * Get a specific Producer by ID
@@ -829,4 +829,8 @@ export function handleTranscriptionMute(producerId: string, roomId: string, user
       logger.warn(`[SFU] handleTranscriptionMute could not find active producer ${producerId} or router for user ${userId} in room ${roomId}`);
     }
   }
+}
+
+export async function handleSpokenLanguageChange(roomId: string, userId: string, spokenLanguage: string) {
+  await updateUserSpokenLanguage(roomId, userId, spokenLanguage);
 }

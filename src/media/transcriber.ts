@@ -4,6 +4,7 @@ import dgram from 'dgram';
 import { DeepgramClient } from '@deepgram/sdk';
 import { logger } from '../logger';
 import { db } from '../db';
+import { redis } from '../redis';
 import { EventEmitter } from 'events';
 import WebSocket from 'ws';
 
@@ -79,8 +80,13 @@ async function getGuaranteedFreePortPair(): Promise<{ rtpPort: number; rtcpPort:
 
 interface TranscriberSession {
   producerId: string;
+  producer: Producer;
+  router: Router;
   roomId: string;
   userId: string;
+  userName: string;
+  clientData?: { isBot?: boolean; role?: string };
+  dgLanguage: string;
   rtpPort: number;
   rtcpPort: number;
   consumer: Consumer;
@@ -99,6 +105,45 @@ const activeSessions = new Map<string, TranscriberSession>();
 // Prevent concurrent duplicate startTranscription runs for the same producerId or user
 const startingProducers = new Set<string>();
 const startingUserProducers = new Map<string, string>();
+// Per-user spoken language preference ("multi", "en", "fr", "es", "de", "zh", etc.)
+const userSpokenLanguages = new Map<string, string>();
+
+const SUPPORTED_DG_SINGLE_LANGS = new Set([
+  'en', 'fr', 'es', 'de', 'zh', 'pt', 'it', 'nl', 'hi', 'ja', 'ko', 'ru', 'tr', 'pl', 'uk', 'sv', 'da', 'no', 'fi', 'id'
+]);
+
+function resolveDeepgramLanguage(rawLang?: string | null): string {
+  if (!rawLang) return 'multi';
+  const clean = rawLang.trim().toLowerCase();
+  if (clean === 'auto' || clean === 'multi' || clean === 'original') {
+    return 'multi';
+  }
+  const base = clean.split('-')[0];
+  if (SUPPORTED_DG_SINGLE_LANGS.has(base)) {
+    return base;
+  }
+  return 'multi';
+}
+
+export async function updateUserSpokenLanguage(roomId: string, userId: string, spokenLanguage: string) {
+  const userKey = `${roomId}:${userId}`;
+  const dgLang = resolveDeepgramLanguage(spokenLanguage);
+  userSpokenLanguages.set(userKey, dgLang);
+
+  for (const session of activeSessions.values()) {
+    if (session.roomId === roomId && session.userId === userId) {
+      if (session.dgLanguage !== dgLang) {
+        logger.info(`[DEEPGRAM] User ${userId} changed spoken language from '${session.dgLanguage}' to '${dgLang}'; restarting session`);
+        const { producer, router, userName, clientData, isPaused } = session;
+        session.cleanup();
+        if (!producer.closed && !router.closed && !isPaused && !producer.paused) {
+          await startTranscription(producer, router, roomId, userId, userName, clientData);
+        }
+      }
+      break;
+    }
+  }
+}
 
 export async function startTranscription(
   producer: Producer,
@@ -249,8 +294,19 @@ export async function startTranscription(
     ffmpegProcess.stdin.write(sdpString);
     ffmpegProcess.stdin.end();
 
-    // 4. Connect to Deepgram Nova-2 with real-time interim streaming & endpointing
-    const deepgramUrl = 'wss://api.deepgram.com/v1/listen?model=nova-2&language=en&smart_format=true&interim_results=true&endpointing=300&vad_events=true&encoding=linear16&sample_rate=48000&channels=1';
+    // 4. Connect to Deepgram Nova-2 with multilingual / per-speaker spoken language support
+    let storedLang = userSpokenLanguages.get(userKey);
+    if (!storedLang) {
+      try {
+        const redisSpoken = await redis.hget(`room:${roomId}:spoken_languages`, userId);
+        if (redisSpoken) {
+          storedLang = resolveDeepgramLanguage(redisSpoken);
+          userSpokenLanguages.set(userKey, storedLang);
+        }
+      } catch {}
+    }
+    const dgLanguage = resolveDeepgramLanguage(storedLang);
+    const deepgramUrl = `wss://api.deepgram.com/v1/listen?model=nova-2&language=${dgLanguage}&smart_format=true&interim_results=true&endpointing=300&vad_events=true&encoding=linear16&sample_rate=48000&channels=1`;
     const dgSocket = new WebSocket(deepgramUrl, {
       headers: {
         Authorization: `Token ${deepgramApiKey}`
@@ -319,8 +375,13 @@ export async function startTranscription(
 
     const session: TranscriberSession = {
       producerId: producer.id,
+      producer,
+      router,
       roomId,
       userId,
+      userName,
+      clientData,
+      dgLanguage,
       rtpPort,
       rtcpPort,
       consumer,
@@ -391,13 +452,19 @@ export async function startTranscription(
             lastEmittedFinal = isFinal;
             lastEmittedAt = now;
 
+            const rawDetectedLang =
+              msg.channel?.detected_language ||
+              msg.channel?.alternatives?.[0]?.languages?.[0] ||
+              (dgLanguage !== 'multi' ? dgLanguage : 'en');
+            const detectedLang = String(rawDetectedLang).toLowerCase().split('-')[0] || 'en';
+
             transcriberEvents.emit('caption', {
               roomId,
               userId,
               name: userName,
               text: cleanText,
               isFinal,
-              lang: 'en'
+              lang: detectedLang
             });
           }
         }
