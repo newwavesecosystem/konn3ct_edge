@@ -73,6 +73,18 @@ export class WebRTCClient {
   private iceReconnectAttempts = 0;
   private maxIceReconnectAttempts = 5;
   private isRepublishing = false;
+  public currentIceServers: any[] = [];
+  public turnCredentialsMeta: {
+    ttlSeconds: number;
+    issuedAt: number;
+    expiresAt: number;
+    refreshAfterSeconds: number;
+    refreshAt: number;
+  } | null = null;
+  private turnRefreshTimer?: ReturnType<typeof setTimeout>;
+  private turnRefreshRetryAttempts = 0;
+  private readonly maxTurnRefreshRetries = 5;
+  private inFlightTurnRefresh: Promise<boolean> | null = null;
   private pendingConsumes: any[] = [];
   private inFlightConsumes: Map<string, Promise<any>> = new Map();
   private producerToConsumer: Map<string, string> = new Map();
@@ -238,6 +250,7 @@ export class WebRTCClient {
   public onParticipantNetworkQuality?: (userId: string, quality: NetworkQualityLabel, participantId?: string, degradationMode?: string) => void;
   public onCaptionReceived?: (userId: string, name: string, text: string, isFinal: boolean, lang?: string, translations?: Record<string, string>) => void;
   private preferredCaptionLanguage: string = 'original';
+  private preferredSpokenLanguage: string = 'auto';
   public onAskToUnmute?: (hostName: string) => void;
   // Screen share state callbacks
   public onScreenShareStarted?: (userId: string, producerId: string) => void;
@@ -463,7 +476,7 @@ export class WebRTCClient {
       }
       
       // Generic requestId error routing across all pending request queues (P01/R2)
-      if ((msg.type === 'error' || msg.type === 'transportConnectError' || msg.type === 'resume_failed' || msg.type === 'consume_failed' || msg.type.endsWith('_failed') || msg.type.endsWith('Error')) && msg.requestId) {
+      if ((msg.type === 'error' || msg.type === 'transportConnectError' || msg.type === 'resume_failed' || msg.type === 'consume_failed' || msg.type === 'turn_credentials_error' || msg.type.endsWith('_failed') || msg.type.endsWith('_error') || msg.type.endsWith('Error')) && msg.requestId) {
         for (const [expectType, queue] of this.pendingRequests.entries()) {
           const index = queue.findIndex(req => req.requestId === msg.requestId);
           if (index !== -1) {
@@ -681,18 +694,23 @@ export class WebRTCClient {
             if (
               this.preferredCaptionLanguage &&
               this.preferredCaptionLanguage !== 'original' &&
-              this.preferredCaptionLanguage !== 'en' &&
-              this.preferredCaptionLanguage !== 'en-US'
+              this.preferredCaptionLanguage !== 'off'
             ) {
               this.setCaptionLanguage(this.preferredCaptionLanguage);
             }
+            if (this.preferredSpokenLanguage && this.preferredSpokenLanguage !== 'auto') {
+              this.setSpokenLanguage(this.preferredSpokenLanguage);
+            }
             if (this.device?.loaded) {
-              // Selective reconciliation: Check if existing transports are still healthy
-              const sendHealthy = this.sendTransport && (this.sendTransport.connectionState === 'connected' || this.sendTransport.connectionState === 'connecting' || this.sendTransport.connectionState === 'new');
+              // Selective reconciliation: Check if existing transports are still healthy (recorder is receive-only)
+              const sendHealthy = this.isRecorderMode || (this.sendTransport && (this.sendTransport.connectionState === 'connected' || this.sendTransport.connectionState === 'connecting' || this.sendTransport.connectionState === 'new'));
               const recvHealthy = this.recvTransport && (this.recvTransport.connectionState === 'connected' || this.recvTransport.connectionState === 'connecting' || this.recvTransport.connectionState === 'new');
 
               if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy) {
                 console.log("[WebRTC] Session resumed with healthy existing transports. Reconciling remote producers without duplicate republish...");
+                if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
+                  this.refreshTurnCredentials().catch(() => {});
+                }
                 this.request('getProducers', 'producersList').then((res) => {
                   if (res?.producers) {
                     for (const p of res.producers) {
@@ -1014,6 +1032,11 @@ export class WebRTCClient {
       clearTimeout(this.reconnectTimeoutId);
       this.reconnectTimeoutId = undefined;
     }
+    if (this.turnRefreshTimer) {
+      clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = undefined;
+    }
+    this.inFlightTurnRefresh = null;
     this.reconnectAttempts = 0;
     this.iceReconnectAttempts = 0;
     this.isIntentionalDisconnect = false;
@@ -1258,6 +1281,7 @@ export class WebRTCClient {
       console.log('[WebRTC] Requesting Send Transport creation...');
       const sendTransportData = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
       console.log('[WebRTC] Send Transport created on server:', sendTransportData.transportParams.id);
+      this.extractAndScheduleTurnRefresh(sendTransportData);
       this.sendTransport = this.device.createSendTransport(sendTransportData.transportParams);
 
       this.sendTransport.on('connect', async ({ dtlsParameters }: any, callback: any, errback: any) => {
@@ -1312,6 +1336,7 @@ export class WebRTCClient {
     console.log('[WebRTC] Requesting Receive Transport creation...');
     const recvTransportData = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'recv' });
     console.log('[WebRTC] Receive Transport created on server:', recvTransportData.transportParams.id);
+    this.extractAndScheduleTurnRefresh(recvTransportData);
     this.recvTransport = this.device.createRecvTransport(recvTransportData.transportParams);
 
     this.recvTransport.on('connect', async ({ dtlsParameters }: any, callback: any, errback: any) => {
@@ -1792,11 +1817,188 @@ export class WebRTCClient {
     }
   }
 
+  public isTurnCredentialExpired(nowMs: number = Date.now()): boolean {
+    if (!this.turnCredentialsMeta) return false;
+    return Math.floor(nowMs / 1000) >= this.turnCredentialsMeta.expiresAt;
+  }
+
+  public isTurnCredentialExpiringSoon(nowMs: number = Date.now()): boolean {
+    if (!this.turnCredentialsMeta) return false;
+    const nowSec = Math.floor(nowMs / 1000);
+    return nowSec >= this.turnCredentialsMeta.refreshAt || nowSec >= this.turnCredentialsMeta.expiresAt;
+  }
+
+  private extractAndScheduleTurnRefresh(payload: any) {
+    if (!payload) return;
+    const iceServers = payload.iceServers || payload.transportParams?.iceServers;
+    if (Array.isArray(iceServers) && iceServers.length > 0) {
+      this.currentIceServers = iceServers;
+    }
+
+    const rawMeta =
+      payload.turnCredentials ||
+      payload.transportParams?.turnCredentials ||
+      (typeof payload.expiresAt === 'number' && typeof payload.ttlSeconds === 'number' ? payload : null);
+
+    if (rawMeta && typeof rawMeta.expiresAt === 'number') {
+      const ttlSeconds = typeof rawMeta.ttlSeconds === 'number' ? rawMeta.ttlSeconds : 86400;
+      const issuedAt = typeof rawMeta.issuedAt === 'number' ? rawMeta.issuedAt : rawMeta.expiresAt - ttlSeconds;
+      const safetyMargin = Math.min(3600, Math.max(15, Math.floor(ttlSeconds * 0.2)));
+      const refreshAfterSeconds =
+        typeof rawMeta.refreshAfterSeconds === 'number'
+          ? rawMeta.refreshAfterSeconds
+          : Math.max(15, ttlSeconds - safetyMargin);
+      const refreshAt =
+        typeof rawMeta.refreshAt === 'number'
+          ? rawMeta.refreshAt
+          : issuedAt + refreshAfterSeconds;
+
+      this.turnCredentialsMeta = {
+        ttlSeconds,
+        issuedAt,
+        expiresAt: rawMeta.expiresAt,
+        refreshAfterSeconds,
+        refreshAt,
+      };
+      this.scheduleTurnCredentialRefresh();
+      return;
+    }
+
+    // Fallback: parse Unix expiry timestamp from username "<expiresAt>:<userId>"
+    const firstUser = iceServers?.[0]?.username;
+    if (typeof firstUser === 'string' && firstUser.includes(':')) {
+      const parsedExp = Number(firstUser.split(':')[0]);
+      if (Number.isFinite(parsedExp) && parsedExp > 0) {
+        const issuedAt = Math.floor(Date.now() / 1000);
+        const ttlSeconds = Math.max(60, parsedExp - issuedAt);
+        const safetyMargin = Math.min(3600, Math.max(15, Math.floor(ttlSeconds * 0.2)));
+        const refreshAfterSeconds = Math.max(15, ttlSeconds - safetyMargin);
+        this.turnCredentialsMeta = {
+          ttlSeconds,
+          issuedAt,
+          expiresAt: parsedExp,
+          refreshAfterSeconds,
+          refreshAt: issuedAt + refreshAfterSeconds,
+        };
+        this.scheduleTurnCredentialRefresh();
+      }
+    }
+  }
+
+  private scheduleTurnCredentialRefresh(overrideDelayMs?: number) {
+    if (this.turnRefreshTimer) {
+      clearTimeout(this.turnRefreshTimer);
+      this.turnRefreshTimer = undefined;
+    }
+    if (this.isIntentionalDisconnect || !this.turnCredentialsMeta) return;
+
+    const targetDelayMs =
+      overrideDelayMs !== undefined
+        ? overrideDelayMs
+        : Math.max(1000, this.turnCredentialsMeta.refreshAt * 1000 - Date.now());
+    const boundedDelayMs = Math.min(targetDelayMs, 2147483647);
+
+    this.turnRefreshTimer = setTimeout(() => {
+      this.turnRefreshTimer = undefined;
+      if (this.isIntentionalDisconnect) return;
+      this.refreshTurnCredentials().catch(() => {});
+    }, boundedDelayMs);
+  }
+
+  public async updateTransportsIceServers(iceServers: any[]): Promise<void> {
+    if (!Array.isArray(iceServers) || iceServers.length === 0) return;
+    this.currentIceServers = iceServers;
+
+    const transports = [this.sendTransport, this.recvTransport].filter(
+      (t): t is Transport => !!t && !(t as any).closed
+    );
+
+    for (const transport of transports) {
+      if (typeof (transport as any).updateIceServers === 'function') {
+        await (transport as any).updateIceServers({ iceServers });
+      } else {
+        const pc = (transport as any).handler?._pc || (transport as any)._handler?._pc;
+        if (pc && typeof pc.setConfiguration === 'function') {
+          const currentConfig = typeof pc.getConfiguration === 'function' ? pc.getConfiguration() : {};
+          pc.setConfiguration({ ...currentConfig, iceServers });
+        }
+      }
+    }
+  }
+
+  public async refreshTurnCredentials(): Promise<boolean> {
+    if (this.isIntentionalDisconnect) return false;
+    if (this.inFlightTurnRefresh) return this.inFlightTurnRefresh;
+
+    this.inFlightTurnRefresh = (async () => {
+      try {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+          this.turnRefreshRetryAttempts++;
+          if (this.turnRefreshRetryAttempts <= this.maxTurnRefreshRetries && !this.isIntentionalDisconnect) {
+            const retryMs = Math.min(5000 * Math.pow(2, this.turnRefreshRetryAttempts - 1), 60000);
+            this.scheduleTurnCredentialRefresh(retryMs);
+          }
+          return false;
+        }
+
+        const wasExpiredBeforeRefresh = this.isTurnCredentialExpired();
+        const res = await this.request('refresh_turn_credentials', 'turn_credentials_refreshed');
+        if (!res || !Array.isArray(res.iceServers) || res.iceServers.length === 0) {
+          throw new Error('Invalid turn_credentials_refreshed payload');
+        }
+
+        this.turnRefreshRetryAttempts = 0;
+        this.extractAndScheduleTurnRefresh(res);
+        await this.updateTransportsIceServers(res.iceServers);
+        this.emitTelemetry('turn_credentials_refreshed');
+
+        // If credentials had already expired and a transport is currently degraded, coordinate an ICE restart
+        if (wasExpiredBeforeRefresh) {
+          if (
+            this.sendTransport &&
+            !(this.sendTransport as any).closed &&
+            (this.sendTransport.connectionState === 'failed' || this.sendTransport.connectionState === 'disconnected')
+          ) {
+            await this.restartTransportIce(this.sendTransport);
+          }
+          if (
+            this.recvTransport &&
+            !(this.recvTransport as any).closed &&
+            (this.recvTransport.connectionState === 'failed' || this.recvTransport.connectionState === 'disconnected')
+          ) {
+            await this.restartTransportIce(this.recvTransport);
+          }
+        }
+
+        return true;
+      } catch (err: any) {
+        console.warn('[WebRTC] TURN credential refresh failed:', err?.message || 'Unknown error');
+        this.turnRefreshRetryAttempts++;
+        if (this.turnRefreshRetryAttempts <= this.maxTurnRefreshRetries && !this.isIntentionalDisconnect) {
+          const retryMs = Math.min(5000 * Math.pow(2, this.turnRefreshRetryAttempts - 1), 60000);
+          this.scheduleTurnCredentialRefresh(retryMs);
+        }
+        return false;
+      } finally {
+        this.inFlightTurnRefresh = null;
+      }
+    })();
+
+    return this.inFlightTurnRefresh;
+  }
+
   private async restartTransportIce(transport: any) {
     if (!transport) return;
     try {
+      if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
+        await this.refreshTurnCredentials().catch(() => false);
+      }
       console.log(`[WebRTC] Requesting ICE Restart for transport ${transport.id}`);
       const res = await this.request('restart_ice', 'ice_restarted', { transportId: transport.id });
+      if (Array.isArray(res?.iceServers) && res.iceServers.length > 0) {
+        this.extractAndScheduleTurnRefresh(res);
+        await this.updateTransportsIceServers(res.iceServers);
+      }
       if (res.iceParameters) {
         await transport.restartIce({ iceParameters: res.iceParameters });
         console.log(`[WebRTC] ICE Restart successful for transport ${transport.id}`);
@@ -1854,48 +2056,52 @@ export class WebRTCClient {
       });
     }
 
-    // Recreate transports
-    const sendTransportData = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
-    this.sendTransport = this.device.createSendTransport(sendTransportData.transportParams);
-    
-    this.sendTransport.on('connect', async ({ dtlsParameters }: any, callback: any, errback: any) => {
-      try {
-        await this.request('connectWebRtcTransport', 'transportConnected', {
-          transportId: this.sendTransport!.id,
-          dtlsParameters
-        });
-        callback();
-      } catch (error: any) { errback(error); }
-    });
+    // Recreate transports (skip sendTransport in receive-only Recorder Mode)
+    if (!this.isRecorderMode) {
+      const sendTransportData = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
+      this.extractAndScheduleTurnRefresh(sendTransportData);
+      this.sendTransport = this.device.createSendTransport(sendTransportData.transportParams);
+      
+      this.sendTransport.on('connect', async ({ dtlsParameters }: any, callback: any, errback: any) => {
+        try {
+          await this.request('connectWebRtcTransport', 'transportConnected', {
+            transportId: this.sendTransport!.id,
+            dtlsParameters
+          });
+          callback();
+        } catch (error: any) { errback(error); }
+      });
 
-    this.sendTransport.on('produce', async ({ kind, rtpParameters, appData }: any, callback: any, errback: any) => {
-      try {
-        const isAudioMic = kind === 'audio' && (appData as any)?.source !== 'screen-audio';
-        const shouldStartPaused = isAudioMic ? this.desiredMicMuted : false;
-        const { id } = await this.request('produce', 'produced', {
-          transportId: this.sendTransport!.id,
-          kind,
-          rtpParameters,
-          appData,
-          paused: shouldStartPaused
-        });
-        callback({ id });
-      } catch (error: any) { errback(error); }
-    });
+      this.sendTransport.on('produce', async ({ kind, rtpParameters, appData }: any, callback: any, errback: any) => {
+        try {
+          const isAudioMic = kind === 'audio' && (appData as any)?.source !== 'screen-audio';
+          const shouldStartPaused = isAudioMic ? this.desiredMicMuted : false;
+          const { id } = await this.request('produce', 'produced', {
+            transportId: this.sendTransport!.id,
+            kind,
+            rtpParameters,
+            appData,
+            paused: shouldStartPaused
+          });
+          callback({ id });
+        } catch (error: any) { errback(error); }
+      });
 
-    this.sendTransport.on('connectionstatechange', (state: any) => {
-      console.log(`[WebRTC] Republish Send Transport ICE State changed to: ${state}`);
-      if (state === 'connected') {
-        this.iceReconnectAttempts = 0;
-      } else if (state === 'disconnected') {
-        console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Waiting for auto-recovery...');
-      } else if (state === 'failed') {
-        console.error('[WebRTC] Send Transport connection failed! Forcing republish...');
-        this.restartTransportIce(this.sendTransport);
-      }
-    });
+      this.sendTransport.on('connectionstatechange', (state: any) => {
+        console.log(`[WebRTC] Republish Send Transport ICE State changed to: ${state}`);
+        if (state === 'connected') {
+          this.iceReconnectAttempts = 0;
+        } else if (state === 'disconnected') {
+          console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Waiting for auto-recovery...');
+        } else if (state === 'failed') {
+          console.error('[WebRTC] Send Transport connection failed! Forcing republish...');
+          this.restartTransportIce(this.sendTransport);
+        }
+      });
+    }
 
     const recvTransportData = await this.request('createWebRtcTransport', 'transportCreated', { direction: 'recv' });
+    this.extractAndScheduleTurnRefresh(recvTransportData);
     this.recvTransport = this.device.createRecvTransport(recvTransportData.transportParams);
 
     this.recvTransport.on('connect', async ({ dtlsParameters }: any, callback: any, errback: any) => {
@@ -3315,6 +3521,9 @@ export class WebRTCClient {
       } else if (this.ws.readyState === WebSocket.OPEN) {
         this.lastPingAt = Date.now();
         this.ws.send(JSON.stringify({ type: 'ping', timestamp: this.lastPingAt }));
+        if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
+          this.refreshTurnCredentials().catch(() => {});
+        }
       }
     }
   };
@@ -3450,6 +3659,13 @@ export class WebRTCClient {
     this.preferredCaptionLanguage = targetLanguage || 'original';
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'set_caption_language', targetLanguage }));
+    }
+  }
+
+  public setSpokenLanguage(spokenLanguage: string) {
+    this.preferredSpokenLanguage = spokenLanguage || 'auto';
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'set_spoken_language', spokenLanguage }));
     }
   }
 

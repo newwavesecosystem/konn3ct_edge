@@ -236,6 +236,9 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
   async handleTranscriptionMute(producerId: string, roomId: string, userId: string, userName: string, isMuted: boolean, clientData?: { isBot?: boolean, role?: string }): Promise<void> {
     return this.rpcCall('handleTranscriptionMute', [producerId, roomId, userId, userName, isMuted, clientData], roomId);
   }
+  async handleSpokenLanguageChange(roomId: string, userId: string, spokenLanguage: string): Promise<void> {
+    return this.rpcCall('handleSpokenLanguageChange', [roomId, userId, spokenLanguage], roomId);
+  }
 }
 
 export const redisMediaController = new RedisMediaController();

@@ -111,6 +111,7 @@ if (process.env.NODE_ENV !== 'test') {
   burstInterval.unref();
 }
 import { validateSecurityConfig, getJwtSecret, getTurnSecret } from '../config/security';
+import { generateTurnCredentials, checkTurnRefreshRateLimit } from '../services/TurnCredentialService';
 
 // Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
 validateSecurityConfig();
@@ -1589,33 +1590,10 @@ export function initializeSignaling(server: Server) {
       }
     }
     
+    const detectedLang = (lang || 'en').toLowerCase().split('-')[0];
     let translations: Record<string, string> = {};
 
-    if (isFinal) {
-      const transcriptEntry = {
-        userId,
-        name,
-        text,
-        timestamp: Date.now()
-      };
-
-      // Deduplicate transcript storage across signaling pods using a short Redis lock
-      const dedupeKey = `caption:dedupe:${roomId}:${userId}:${Buffer.from(text).toString('base64').slice(0, 32)}`;
-      const isFirstPod = await redis.set(dedupeKey, '1', 'EX', 5, 'NX').catch(() => 'OK');
-      if (isFirstPod) {
-        // 1. Persist to Redis meeting transcript list for AI summarization & live notes
-        await redis.rpush(`room:${roomId}:transcripts`, JSON.stringify(transcriptEntry)).catch(() => {});
-        await redis.expire(`room:${roomId}:transcripts`, 172800).catch(() => {}); // 48-hour retention
-      }
-
-      // 2. In-memory backup
-      if (!roomTranscripts.has(roomId)) {
-        roomTranscripts.set(roomId, []);
-      }
-      roomTranscripts.get(roomId)!.push(transcriptEntry);
-    }
-
-    // 3. Translate on server for active room languages requested by participants (cached in Redis)
+    // 1. Translate on server for active room languages requested by participants (cached in Redis)
     // Translate all final captions and throttled interim captions (every 400ms per speaker) for real-time translated subtitles
     try {
       const speakerKey = `${roomId}:${userId}`;
@@ -1623,13 +1601,47 @@ export function initializeSignaling(server: Server) {
       const shouldTranslate = isFinal || (nowMs - lastInterimTs >= 400);
       if (shouldTranslate) {
         const activeLangs = await redis.smembers(`room:${roomId}:active_languages`).catch(() => []);
-        if (activeLangs && activeLangs.length > 0) {
+        const targetSet = new Set<string>(activeLangs || []);
+        // Always ensure English translation is computed when a non-English speaker talks (for English listeners & AI transcript)
+        if (detectedLang !== 'en') {
+          targetSet.add('en');
+        }
+        const langsToTranslate = Array.from(targetSet);
+        if (langsToTranslate.length > 0) {
           if (!isFinal) lastInterimTranslationAt.set(speakerKey, nowMs);
-          translations = await translateToMultipleLanguages(text, activeLangs);
+          translations = await translateToMultipleLanguages(text, langsToTranslate, detectedLang);
         }
       }
     } catch (err) {
       logger.warn(`[SIGNALING] Error computing caption translations for room ${roomId}:`, err);
+    }
+
+    if (isFinal) {
+      const enSuffix =
+        detectedLang !== 'en' && translations['en'] && translations['en'] !== text
+          ? ` [EN: ${translations['en']}]`
+          : '';
+      const transcriptEntry = {
+        userId,
+        name,
+        text: `${text}${enSuffix}`,
+        timestamp: Date.now()
+      };
+
+      // Deduplicate transcript storage across signaling pods using a short Redis lock
+      const dedupeKey = `caption:dedupe:${roomId}:${userId}:${Buffer.from(text).toString('base64').slice(0, 32)}`;
+      const isFirstPod = await redis.set(dedupeKey, '1', 'EX', 5, 'NX').catch(() => 'OK');
+      if (isFirstPod) {
+        // Persist to Redis meeting transcript list for AI summarization & live notes
+        await redis.rpush(`room:${roomId}:transcripts`, JSON.stringify(transcriptEntry)).catch(() => {});
+        await redis.expire(`room:${roomId}:transcripts`, 172800).catch(() => {}); // 48-hour retention
+      }
+
+      // In-memory backup
+      if (!roomTranscripts.has(roomId)) {
+        roomTranscripts.set(roomId, []);
+      }
+      roomTranscripts.get(roomId)!.push(transcriptEntry);
     }
 
     const captionPayload = {
@@ -1638,7 +1650,7 @@ export function initializeSignaling(server: Server) {
       name,
       text,
       isFinal: !!isFinal,
-      lang: lang || 'en',
+      lang: detectedLang,
       translations
     };
 
@@ -2570,7 +2582,15 @@ export function initializeSignaling(server: Server) {
     const { roomId, userId } = client;
 
     // If client is in waiting room, they can only send basic messages
-    if (client.status === 'waiting' && data.type !== 'chat' && data.type !== 'ping' && data.type !== 'resume_session' && data.type !== 'leave_meeting') {
+    if (
+      client.status === 'waiting' &&
+      data.type !== 'chat' &&
+      data.type !== 'ping' &&
+      data.type !== 'resume_session' &&
+      data.type !== 'leave_meeting' &&
+      data.type !== 'refresh_turn_credentials' &&
+      data.type !== 'refreshTurnCredentials'
+    ) {
       logger.warn(`User ${userId} attempted ${data.type} while in waiting room`);
       return;
     }
@@ -3697,10 +3717,27 @@ export function initializeSignaling(server: Server) {
 
       case 'set_caption_language': {
         const { targetLanguage } = data;
-        if (targetLanguage && typeof targetLanguage === 'string' && targetLanguage !== 'en' && targetLanguage !== 'original') {
-          await redis.sadd(`room:${roomId}:active_languages`, targetLanguage.trim()).catch(() => {});
+        if (targetLanguage && typeof targetLanguage === 'string' && targetLanguage !== 'original' && targetLanguage !== 'off') {
+          const cleanLang = targetLanguage.trim().toLowerCase().split('-')[0];
+          await redis.sadd(`room:${roomId}:active_languages`, cleanLang).catch(() => {});
           await redis.expire(`room:${roomId}:active_languages`, 86400).catch(() => {});
-          logger.info(`[SIGNALING] Registered active translation language '${targetLanguage}' for room ${roomId}`);
+          logger.info(`[SIGNALING] Registered active translation language '${cleanLang}' for room ${roomId}`);
+        }
+        break;
+      }
+
+      case 'set_spoken_language': {
+        const { spokenLanguage } = data;
+        if (spokenLanguage && typeof spokenLanguage === 'string') {
+          const cleanSpoken = spokenLanguage.trim().toLowerCase();
+          await redis.hset(`room:${roomId}:spoken_languages`, userId, cleanSpoken).catch(() => {});
+          await redis.expire(`room:${roomId}:spoken_languages`, 86400).catch(() => {});
+          if (typeof (mediaController as any).handleSpokenLanguageChange === 'function') {
+            await (mediaController as any).handleSpokenLanguageChange(roomId, userId, cleanSpoken).catch((err: any) => {
+              logger.warn(`[SIGNALING] Failed to update spoken language for ${userId}:`, err);
+            });
+          }
+          logger.info(`[SIGNALING] Updated spoken language to '${cleanSpoken}' for user ${userId} in room ${roomId}`);
         }
         break;
       }
@@ -4235,33 +4272,30 @@ export function initializeSignaling(server: Server) {
         const transportParams = await mediaController.createWebRtcTransport(roomId, data.direction);
         client.transports.push(transportParams.id);
 
-        // Generate temporary TURN credentials for this client
-        const turnSecret = getTurnSecret();
-        const turnDomain = process.env.TURN_DOMAIN || 'turnedge.konn3ct.net';
-        
-        // Credentials valid for 24 hours
-        const unixTime = Math.floor(Date.now() / 1000) + 86400; 
-        const username = `${unixTime}:${client.userId}`;
-        const password = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
-        
-        const iceServers = [
-          {
-            urls: [
-              `turn:${turnDomain}:443`,
-              `turn:${turnDomain}:3478`
-            ],
-            username,
-            credential: password
-          }
-        ];
-
-        // Attach iceServers into the transportParams
-        const fullTransportParams = {
-          ...transportParams,
-          iceServers
+        // Generate temporary TURN credentials via centralized TurnCredentialService
+        const turnBundle = generateTurnCredentials(client.userId);
+        const turnCredentialsMeta = {
+          ttlSeconds: turnBundle.ttlSeconds,
+          issuedAt: turnBundle.issuedAt,
+          expiresAt: turnBundle.expiresAt,
+          refreshAfterSeconds: turnBundle.refreshAfterSeconds,
+          refreshAt: turnBundle.refreshAt,
         };
 
-        client.ws.send(JSON.stringify({ type: 'transportCreated', transportParams: fullTransportParams, direction: data.direction, requestId: data.requestId }));
+        // Attach iceServers and expiry metadata into the transportParams
+        const fullTransportParams = {
+          ...transportParams,
+          iceServers: turnBundle.iceServers,
+          turnCredentials: turnCredentialsMeta,
+        };
+
+        client.ws.send(JSON.stringify({
+          type: 'transportCreated',
+          transportParams: fullTransportParams,
+          turnCredentials: turnCredentialsMeta,
+          direction: data.direction,
+          requestId: data.requestId
+        }));
         break;
       }
 
@@ -4699,15 +4733,134 @@ export function initializeSignaling(server: Server) {
         break;
       }
 
+      case 'refresh_turn_credentials':
+      case 'refreshTurnCredentials': {
+        const roomClients = rooms.get(roomId);
+        const isMemberOfActiveRoom = roomClients ? (roomClients.has(client.participantId) || Array.from(roomClients.values()).includes(client)) : false;
+        if (client.status !== 'active' || !isMemberOfActiveRoom) {
+          logger.warn(`[TURN_AUTH] Rejected TURN credential refresh for non-active participant ${userId} (status=${client.status}, inRoom=${isMemberOfActiveRoom})`);
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_error',
+            errorCode: 'PARTICIPANT_NOT_ACTIVE',
+            message: 'Unauthorized: participant is not active in the meeting.',
+            requestId: data.requestId,
+          }));
+          break;
+        }
+
+        const identityKey = getParticipantIdentityKey(client.userId);
+        if (client.meetingInstanceId) {
+          const [adm, lease] = await Promise.all([
+            getMeetingAdmission(client.meetingInstanceId, identityKey).catch(() => null),
+            getSessionLease(client.meetingInstanceId, identityKey).catch(() => null),
+          ]);
+          if (adm && adm.status !== 'ACTIVE') {
+            logger.warn(`[TURN_AUTH] Rejected TURN credential refresh for participant ${userId}: admission status=${adm.status}`);
+            client.ws.send(JSON.stringify({
+              type: 'turn_credentials_error',
+              errorCode: 'SESSION_NOT_AUTHORIZED',
+              message: 'Unauthorized: meeting admission is no longer active.',
+              requestId: data.requestId,
+            }));
+            break;
+          }
+          if (lease && client.sessionGeneration && lease.sessionGeneration > client.sessionGeneration) {
+            logger.warn(`[TURN_AUTH] Rejected TURN credential refresh for superseded session (user=${userId}, clientGen=${client.sessionGeneration}, activeGen=${lease.sessionGeneration})`);
+            client.ws.send(JSON.stringify({
+              type: 'turn_credentials_error',
+              errorCode: 'STALE_SESSION_GENERATION',
+              message: 'Unauthorized: session has been superseded by a newer connection.',
+              requestId: data.requestId,
+            }));
+            break;
+          }
+        }
+
+        const rateLimit = await checkTurnRefreshRateLimit(redis, roomId, identityKey);
+        if (!rateLimit.allowed) {
+          logger.warn(`[TURN_AUTH] Throttled TURN credential refresh for participant ${userId} in room ${roomId} (count=${rateLimit.count}, retryAfterMs=${rateLimit.retryAfterMs})`);
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_error',
+            errorCode: 'RATE_LIMITED',
+            retryAfterMs: rateLimit.retryAfterMs,
+            message: 'Too many TURN credential refresh requests. Please try again later.',
+            requestId: data.requestId,
+          }));
+          break;
+        }
+
+        try {
+          const turnBundle = generateTurnCredentials(client.userId);
+          logger.info(JSON.stringify({
+            event: 'turn_credentials_refreshed',
+            roomId,
+            participantId: client.participantId,
+            ttlSeconds: turnBundle.ttlSeconds,
+            issuedAt: turnBundle.issuedAt,
+            expiresAt: turnBundle.expiresAt,
+            refreshAt: turnBundle.refreshAt,
+          }));
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_refreshed',
+            requestId: data.requestId,
+            iceServers: turnBundle.iceServers,
+            ttlSeconds: turnBundle.ttlSeconds,
+            issuedAt: turnBundle.issuedAt,
+            expiresAt: turnBundle.expiresAt,
+            refreshAfterSeconds: turnBundle.refreshAfterSeconds,
+            refreshAt: turnBundle.refreshAt,
+          }));
+        } catch (err: any) {
+          logger.error(`[TURN_AUTH] Failed to generate TURN credentials for participant ${userId}: ${err?.message || 'Unknown error'}`);
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_error',
+            errorCode: 'TURN_CREDENTIAL_GENERATION_FAILED',
+            message: 'Failed to issue TURN credentials.',
+            requestId: data.requestId,
+          }));
+        }
+        break;
+      }
+
       case 'restart_ice': {
         const { transportId } = data;
+        if (client.status !== 'active') {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted restart_ice while status=${client.status}`);
+          client.ws.send(JSON.stringify({
+            type: 'error',
+            errorCode: 'PARTICIPANT_NOT_ACTIVE',
+            message: 'Unauthorized: participant is not active.',
+            requestId: data.requestId
+          }));
+          break;
+        }
+        if (client.transports.length > 0 && !client.transports.includes(transportId)) {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted restart_ice on unowned transport ${transportId}`);
+          client.ws.send(JSON.stringify({
+            type: 'error',
+            errorCode: 'INVALID_TRANSPORT_OWNERSHIP',
+            message: 'Unauthorized transport restart.',
+            requestId: data.requestId
+          }));
+          break;
+        }
         try {
           logger.info(`User ${userId} requesting ICE Restart for transport ${transportId}`);
           const iceParameters = await mediaController.restartIce(transportId, roomId);
+          const turnBundle = generateTurnCredentials(client.userId);
+          const turnCredentialsMeta = {
+            ttlSeconds: turnBundle.ttlSeconds,
+            issuedAt: turnBundle.issuedAt,
+            expiresAt: turnBundle.expiresAt,
+            refreshAfterSeconds: turnBundle.refreshAfterSeconds,
+            refreshAt: turnBundle.refreshAt,
+          };
           client.ws.send(JSON.stringify({
             type: 'ice_restarted',
             transportId,
             iceParameters,
+            iceServers: turnBundle.iceServers,
+            turnCredentials: turnCredentialsMeta,
             requestId: data.requestId
           }));
         } catch (error) {

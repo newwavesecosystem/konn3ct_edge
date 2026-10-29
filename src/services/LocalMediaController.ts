@@ -139,6 +139,10 @@ export class LocalMediaController extends EventEmitter {
     await sfu.handleTranscriptionMute(producerId, roomId, userId, userName, isMuted, clientData);
   }
 
+  async handleSpokenLanguageChange(roomId: string, userId: string, spokenLanguage: string): Promise<void> {
+    await sfu.handleSpokenLanguageChange(roomId, userId, spokenLanguage);
+  }
+
   // --- Cross-Pod Redis RPC Handlers ---
 
   async rpcCreatePipeTransport(data: { roomId: string; primaryRouterKey: string; relayRouterKey: string; listenIp: string; announcedIp?: string; enableSrtp?: boolean }): Promise<{ relayPipeTransportId: string; tuple: any; srtpParameters?: any }> {

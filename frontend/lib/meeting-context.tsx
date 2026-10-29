@@ -92,6 +92,9 @@ interface MeetingContextValue {
     virtualBackgroundEnabled: boolean;
   };
   translationLanguage: string;
+  spokenLanguage: string;
+  isVoiceTranslationEnabled: boolean;
+  activeInterpretingSpeaker: string | null;
   isDonationActive: boolean;
   totalDonations: number;
   captionSize: number;
@@ -112,6 +115,8 @@ interface MeetingContextValue {
   sendDonationSuccess: (amount: number, currency: string) => void;
   setCaptionLanguage: (lang: string) => void;
   setTranslationLanguage: (lang: string) => void;
+  setSpokenLanguage: (lang: string) => void;
+  setIsVoiceTranslationEnabled: (enabled: boolean) => void;
   setCaptionSize: (size: number) => void;
   setActivePanel: (panel: SidePanel) => void;
   setHasUnreadChat: (has: boolean) => void;
@@ -757,17 +762,32 @@ export function MeetingProvider({
   const [captions, setCaptions] = useState<CaptionMessage[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState("en-US");
   const [translationLanguage, setTranslationLanguage] = useState("original");
+  const [spokenLanguage, setSpokenLanguageState] = useState("auto");
+  const [isVoiceTranslationEnabled, setIsVoiceTranslationEnabledState] = useState(false);
+  const [activeInterpretingSpeaker, setActiveInterpretingSpeaker] = useState<string | null>(null);
+  const [duckedSpeakerIds, setDuckedSpeakerIds] = useState<Set<string>>(new Set());
   const [captionSize, setCaptionSize] = useState(1.0);
   const translationLanguageRef = useRef("original");
+  const spokenLanguageRef = useRef("auto");
+  const isVoiceTranslationEnabledRef = useRef(false);
   const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
   const lastClientInterimTransAtRef = useRef<Map<string, number>>(new Map());
+  const duckSpeakerHoldTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const ttsQueueRef = useRef<Array<{ userId: string; name: string; text: string; targetLang: string }>>([]);
+  const isTtsPlayingRef = useRef(false);
+  const ttsAudioElementRef = useRef<HTMLAudioElement | null>(null);
+  const lastSpokenTtsKeyRef = useRef<string>("");
 
-  const translateCaptionClientSide = useCallback(async (rawText: string, targetLang: string): Promise<string | null> => {
+  const translateCaptionClientSide = useCallback(async (rawText: string, targetLang: string, sourceLang?: string): Promise<string | null> => {
     const clean = rawText?.trim();
-    if (!clean || !targetLang || targetLang === 'original' || targetLang === 'en' || targetLang === 'en-US') {
+    if (!clean || !targetLang || targetLang === 'original' || targetLang === 'off') {
       return null;
     }
     const baseLang = targetLang.toLowerCase().split('-')[0];
+    const baseSource = sourceLang ? sourceLang.toLowerCase().split('-')[0] : undefined;
+    if (baseSource && baseLang === baseSource) {
+      return null;
+    }
     const cacheKey = `${baseLang}:${clean}`;
     const cached = clientTranslationCacheRef.current.get(cacheKey);
     if (cached) return cached;
@@ -809,11 +829,177 @@ export function MeetingProvider({
   useEffect(() => {
     translationLanguageRef.current = translationLanguage;
   }, [translationLanguage]);
+
+  useEffect(() => {
+    spokenLanguageRef.current = spokenLanguage;
+  }, [spokenLanguage]);
+
+  useEffect(() => {
+    isVoiceTranslationEnabledRef.current = isVoiceTranslationEnabled;
+    if (!isVoiceTranslationEnabled) {
+      if (ttsAudioElementRef.current) {
+        try {
+          ttsAudioElementRef.current.pause();
+          ttsAudioElementRef.current.src = '';
+        } catch {}
+        ttsAudioElementRef.current = null;
+      }
+      ttsQueueRef.current = [];
+      isTtsPlayingRef.current = false;
+      setActiveInterpretingSpeaker(null);
+      setDuckedSpeakerIds(new Set());
+    }
+  }, [isVoiceTranslationEnabled]);
+
+  const outputVolumeRef = useRef(75);
+
+  const holdSpeakerDucked = useCallback((speakerUserId: string, holdMs = 2500) => {
+    if (!speakerUserId) return;
+    setDuckedSpeakerIds((prev) => {
+      if (prev.has(speakerUserId)) return prev;
+      const next = new Set(prev);
+      next.add(speakerUserId);
+      return next;
+    });
+    const existingTimer = duckSpeakerHoldTimersRef.current.get(speakerUserId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      duckSpeakerHoldTimersRef.current.delete(speakerUserId);
+      setDuckedSpeakerIds((prev) => {
+        if (!prev.has(speakerUserId)) return prev;
+        const next = new Set(prev);
+        next.delete(speakerUserId);
+        return next;
+      });
+    }, holdMs);
+    duckSpeakerHoldTimersRef.current.set(speakerUserId, timer);
+  }, []);
+
+  const processTtsQueue = useCallback(async () => {
+    if (isTtsPlayingRef.current) return;
+    if (!isVoiceTranslationEnabledRef.current) {
+      ttsQueueRef.current = [];
+      setActiveInterpretingSpeaker(null);
+      return;
+    }
+
+    // Drop oldest if queue gets too deep (> 4) so live conversation never lags behind
+    if (ttsQueueRef.current.length > 4) {
+      ttsQueueRef.current = ttsQueueRef.current.slice(ttsQueueRef.current.length - 3);
+    }
+
+    const nextItem = ttsQueueRef.current.shift();
+    if (!nextItem) {
+      isTtsPlayingRef.current = false;
+      setActiveInterpretingSpeaker(null);
+      return;
+    }
+
+    isTtsPlayingRef.current = true;
+    setActiveInterpretingSpeaker(nextItem.name);
+    holdSpeakerDucked(nextItem.userId, 4500);
+
+    try {
+      const res = await fetch('/api/ai/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: nextItem.text,
+          targetLanguage: nextItem.targetLang,
+          speakerId: nextItem.userId,
+        }),
+      });
+
+      if (!res.ok || !isVoiceTranslationEnabledRef.current) {
+        isTtsPlayingRef.current = false;
+        setActiveInterpretingSpeaker(null);
+        if (ttsQueueRef.current.length > 0) {
+          void processTtsQueue();
+        }
+        return;
+      }
+
+      const blob = await res.blob();
+      if (!blob || blob.size === 0 || !isVoiceTranslationEnabledRef.current) {
+        isTtsPlayingRef.current = false;
+        setActiveInterpretingSpeaker(null);
+        if (ttsQueueRef.current.length > 0) {
+          void processTtsQueue();
+        }
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const audio = new Audio(objectUrl);
+      ttsAudioElementRef.current = audio;
+
+      // Adaptive playback rate catch-up based on queue depth
+      const queueDepth = ttsQueueRef.current.length;
+      if (queueDepth >= 2) {
+        audio.playbackRate = 1.22;
+      } else if (queueDepth === 1) {
+        audio.playbackRate = 1.12;
+      } else {
+        audio.playbackRate = 1.0;
+      }
+
+      audio.volume = Math.min(1, Math.max(0, outputVolumeRef.current / 100));
+
+      const cleanupAndNext = () => {
+        try { URL.revokeObjectURL(objectUrl); } catch {}
+        if (ttsAudioElementRef.current === audio) {
+          ttsAudioElementRef.current = null;
+        }
+        isTtsPlayingRef.current = false;
+        holdSpeakerDucked(nextItem.userId, 1800);
+        if (ttsQueueRef.current.length > 0) {
+          void processTtsQueue();
+        } else {
+          setActiveInterpretingSpeaker(null);
+        }
+      };
+
+      audio.onended = cleanupAndNext;
+      audio.onerror = cleanupAndNext;
+
+      await audio.play();
+    } catch (err) {
+      console.warn('[VoiceInterpreter] Audio synthesis or playback failed:', err);
+      isTtsPlayingRef.current = false;
+      setActiveInterpretingSpeaker(null);
+      if (ttsQueueRef.current.length > 0) {
+        void processTtsQueue();
+      }
+    }
+  }, [holdSpeakerDucked]);
+
+  const enqueueVoiceTranslation = useCallback((userId: string, name: string, text: string, targetLang: string) => {
+    if (!isVoiceTranslationEnabledRef.current) return;
+    const cleanText = text?.trim();
+    if (!cleanText || cleanText.length < 2) return;
+
+    // Dedup identical consecutive utterance
+    const dedupKey = `${userId}:${targetLang}:${cleanText.toLowerCase()}`;
+    if (lastSpokenTtsKeyRef.current === dedupKey) return;
+    lastSpokenTtsKeyRef.current = dedupKey;
+
+    holdSpeakerDucked(userId, 3500);
+    ttsQueueRef.current.push({
+      userId,
+      name,
+      text: cleanText,
+      targetLang,
+    });
+    void processTtsQueue();
+  }, [holdSpeakerDucked, processTtsQueue]);
   
   // Settings State
   const [isHDVideoEnabled, setIsHDVideoEnabled] = useState(true);
   const [isWidescreenEnabled, setIsWidescreenEnabled] = useState(true);
   const [outputVolume, setOutputVolume] = useState(75);
+  useEffect(() => {
+    outputVolumeRef.current = outputVolume;
+  }, [outputVolume]);
   const [isMirrorVideoEnabled, setIsMirrorVideoEnabled] = useState(true);
   const [isOriginalRatioEnabled, setIsOriginalRatioEnabled] = useState(false);
   const [isLowBandwidthEnabled, setIsLowBandwidthEnabled] = useState(false);
@@ -1403,7 +1589,24 @@ export function MeetingProvider({
         client.onCaptionReceived = (userId, name, text, isFinal, lang, translations) => {
           const tLang = translationLanguageRef.current;
           const baseLang = tLang ? tLang.toLowerCase().split('-')[0] : 'original';
-          const isTranslating = !!(tLang && tLang !== 'original' && tLang !== 'en' && tLang !== 'en-US');
+          const sourceLang = (lang || 'en').toLowerCase().split('-')[0];
+          const isTranslating = !!(
+            tLang &&
+            tLang !== 'original' &&
+            tLang !== 'off' &&
+            baseLang !== 'original' &&
+            baseLang !== sourceLang
+          );
+          const isSelfSpeaker =
+            userId === initialCurrentUser.id ||
+            userId === initialCurrentUser.userId ||
+            (!!clientParticipantId && userId === clientParticipantId) ||
+            (!!client?.participantId && userId === client.participantId);
+
+          // If voice translation is enabled and a remote speaker is talking in a foreign language, start ducking immediately
+          if (isVoiceTranslationEnabledRef.current && isTranslating && !isSelfSpeaker && !effectiveIsRecorderMode) {
+            holdSpeakerDucked(userId, 4500);
+          }
 
           // 1. Check server-side pre-computed translation or local client cache
           const serverTranslated = isTranslating && translations
@@ -1438,7 +1641,7 @@ export function MeetingProvider({
               );
               if (duplicateIdx >= 0) {
                 const existing = newCaptions[duplicateIdx];
-                // Never overwrite an already-translated caption with untranslated English text
+                // Never overwrite an already-translated caption with untranslated text
                 const bestText =
                   preserveTranslatedInterim && existing.originalText && existing.text !== existing.originalText
                     ? existing.text
@@ -1488,15 +1691,23 @@ export function MeetingProvider({
           const needsClientFallback = isTranslating && !resolvedTranslation;
           upsertCaption(displayText, needsClientFallback);
 
+          // 2. Trigger Voice Interpretation TTS when final translated caption is ready
+          if (isFinal && isTranslating && resolvedTranslation && !isSelfSpeaker && isVoiceTranslationEnabledRef.current) {
+            enqueueVoiceTranslation(userId, name, resolvedTranslation, baseLang);
+          }
+
           // 3. Fast client-side fallback if server payload did not include the target translation
           if (needsClientFallback) {
             const nowMs = Date.now();
             const lastInterimTs = lastClientInterimTransAtRef.current.get(userId) || 0;
             if (isFinal || nowMs - lastInterimTs >= 300) {
               if (!isFinal) lastClientInterimTransAtRef.current.set(userId, nowMs);
-              translateCaptionClientSide(text, tLang).then(fallbackTranslated => {
+              translateCaptionClientSide(text, tLang, sourceLang).then(fallbackTranslated => {
                 if (fallbackTranslated && translationLanguageRef.current === tLang) {
                   upsertCaption(fallbackTranslated, false);
+                  if (isFinal && !isSelfSpeaker && isVoiceTranslationEnabledRef.current) {
+                    enqueueVoiceTranslation(userId, name, fallbackTranslated, baseLang);
+                  }
                 }
               });
             }
@@ -3350,7 +3561,7 @@ export function MeetingProvider({
 
   const handleSetCaptionLanguage = useCallback((lang: string) => {
     setCaptionLanguage(lang);
-    if (lang && lang !== 'en' && lang !== 'en-US' && lang !== 'original') {
+    if (lang && lang !== 'original') {
       webrtcClient.current?.setCaptionLanguage(lang);
     }
   }, []);
@@ -3360,7 +3571,7 @@ export function MeetingProvider({
     setTranslationLanguage(lang);
     webrtcClient.current?.setCaptionLanguage(lang);
 
-    if (!lang || lang === 'original' || lang === 'en' || lang === 'en-US') {
+    if (!lang || lang === 'original' || lang === 'off') {
       setCaptions(prev =>
         prev.map(c => (c.originalText ? { ...c, text: c.originalText } : c))
       );
@@ -3386,6 +3597,46 @@ export function MeetingProvider({
       return prev;
     });
   }, [translateCaptionClientSide]);
+
+  const handleSetSpokenLanguage = useCallback((lang: string) => {
+    spokenLanguageRef.current = lang;
+    setSpokenLanguageState(lang);
+    webrtcClient.current?.setSpokenLanguage(lang);
+    toast.success(
+      lang === 'auto'
+        ? "Spoken language set to Auto-detect (Multilingual)"
+        : `Spoken language set to ${lang.toUpperCase()}`
+    );
+  }, []);
+
+  const handleSetIsVoiceTranslationEnabled = useCallback((enabled: boolean) => {
+    isVoiceTranslationEnabledRef.current = enabled;
+    setIsVoiceTranslationEnabledState(enabled);
+
+    if (enabled) {
+      // Automatically enable captions overlay and default target language to English if still on 'original'
+      setIsCaptionsEnabled(true);
+      if (translationLanguageRef.current === 'original' || !translationLanguageRef.current) {
+        const fallbackTarget =
+          spokenLanguageRef.current && spokenLanguageRef.current !== 'auto'
+            ? spokenLanguageRef.current
+            : 'en';
+        handleSetTranslationLanguage(fallbackTarget);
+      }
+      toast.success(`Live Voice Interpretation enabled (${translationLanguageRef.current.toUpperCase()})`);
+    } else {
+      ttsQueueRef.current = [];
+      if (ttsAudioElementRef.current) {
+        ttsAudioElementRef.current.pause();
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      setActiveInterpretingSpeaker(null);
+      setDuckedSpeakerIds(new Set());
+      toast.info("Live Voice Interpretation disabled");
+    }
+  }, [handleSetTranslationLanguage]);
 
   const toggleDonation = useCallback(() => {
     if (webrtcClient.current?.userRole === 'host' || webrtcClient.current?.userRole === 'co-host') {
@@ -3707,6 +3958,9 @@ export function MeetingProvider({
         captions,
         captionLanguage,
         translationLanguage,
+        spokenLanguage,
+        isVoiceTranslationEnabled,
+        activeInterpretingSpeaker,
         isDonationActive,
         totalDonations,
         captionSize,
@@ -3720,6 +3974,8 @@ export function MeetingProvider({
         sendDonationSuccess,
         setCaptionLanguage: handleSetCaptionLanguage,
         setTranslationLanguage: handleSetTranslationLanguage,
+        setSpokenLanguage: handleSetSpokenLanguage,
+        setIsVoiceTranslationEnabled: handleSetIsVoiceTranslationEnabled,
         setCaptionSize,
         setActivePanel: handleSetActivePanel,
         setHasUnreadChat,
@@ -3884,6 +4140,7 @@ export function MeetingProvider({
         participants={participants} 
         currentUserId={currentUser.id} 
         outputVolume={outputVolume} 
+        duckedSpeakerIds={duckedSpeakerIds}
         setAudioPlaybackError={setAudioPlaybackError}
         isLocalIdentifier={isLocalIdentifier}
         isLocalCapture={isLocalCapture}
@@ -3962,6 +4219,7 @@ function GlobalAudioRenderer({
   participants, 
   currentUserId, 
   outputVolume, 
+  duckedSpeakerIds,
   setAudioPlaybackError,
   isLocalIdentifier,
   isLocalCapture
@@ -3969,6 +4227,7 @@ function GlobalAudioRenderer({
   participants: Participant[]; 
   currentUserId: string; 
   outputVolume: number; 
+  duckedSpeakerIds?: Set<string>;
   setAudioPlaybackError: (val: boolean) => void;
   isLocalIdentifier?: (id?: string | null) => boolean;
   isLocalCapture?: (track?: MediaStreamTrack | null) => boolean;
@@ -4111,6 +4370,12 @@ function GlobalAudioRenderer({
       {slots.map((slot, index) => {
         const participant = slot.participantId ? audioParticipants.find(p => p.id === slot.participantId) : null;
         const participantIsLocal = !participant || isLocal(participant);
+        const isDucked = !!(
+          participant &&
+          duckedSpeakerIds &&
+          (duckedSpeakerIds.has(participant.userId) || duckedSpeakerIds.has(participant.id))
+        );
+        const effectiveSlotVolume = isDucked ? Math.max(5, Math.round(outputVolume * 0.15)) : outputVolume;
         return (
           <AudioRenderer 
             key={`pool-slot-${index}`}
@@ -4118,7 +4383,7 @@ function GlobalAudioRenderer({
             track={participant?.audioTrack} 
             isLocal={participantIsLocal} 
             audioOutput={selectedDevices.audioOutput} 
-            outputVolume={outputVolume} 
+            outputVolume={effectiveSlotVolume} 
             setAudioPlaybackError={setAudioPlaybackError}
             isLocalCapture={isLocalCapture}
             onPlaybackErrorChange={handlePlaybackErrorChange}
@@ -4181,11 +4446,14 @@ export function AudioRenderer({
     }
   };
 
+  const volumeRef = useRef(outputVolume);
   useEffect(() => {
+    volumeRef.current = outputVolume;
     if (audioRef.current) {
+      audioRef.current.muted = isLocal || outputVolume === 0;
       audioRef.current.volume = outputVolume / 100;
     }
-  }, [outputVolume]);
+  }, [outputVolume, isLocal]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -4211,8 +4479,8 @@ export function AudioRenderer({
 
     if (audioRef.current && track && !isLocalTrack) {
       // Reconcile mute state: explicitly restore unmuted state for verified remote track (R3)
-      audioRef.current.muted = (outputVolume === 0);
-      audioRef.current.volume = outputVolume / 100;
+      audioRef.current.muted = (volumeRef.current === 0);
+      audioRef.current.volume = volumeRef.current / 100;
 
       if (audioRef.current.srcObject) {
         const stream = audioRef.current.srcObject as MediaStream;
@@ -4282,7 +4550,7 @@ export function AudioRenderer({
         onPlaybackErrorChange?.(errorKey, false);
       };
     }
-  }, [track, isLocalTrack, outputVolume, audioOutput, isLocalCapture, onPlaybackErrorChange, setAudioPlaybackError, slotId]);
+  }, [track, isLocalTrack, audioOutput, isLocalCapture, onPlaybackErrorChange, setAudioPlaybackError, slotId]);
 
   return <audio data-participant-audio="true" ref={audioRef} autoPlay playsInline muted={isLocalTrack || outputVolume === 0} style={{ display: 'none' }} />;
 }

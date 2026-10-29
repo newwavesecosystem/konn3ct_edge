@@ -4,10 +4,19 @@ import React, { useRef, useEffect, useState } from "react";
 import { useMeeting } from "@/lib/meeting-context";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
-import { Globe } from "lucide-react";
+import { Globe, Volume2, VolumeX, Headphones } from "lucide-react";
 
 export function CaptionsOverlay() {
-  const { captions, isCaptionsEnabled, captionSize, translationLanguage } = useMeeting();
+  const {
+    captions,
+    isCaptionsEnabled,
+    captionSize,
+    translationLanguage,
+    setTranslationLanguage,
+    isVoiceTranslationEnabled,
+    setIsVoiceTranslationEnabled,
+    activeInterpretingSpeaker,
+  } = useMeeting();
   const scrollRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [isVisible, setIsVisible] = useState(true);
@@ -31,14 +40,15 @@ export function CaptionsOverlay() {
     };
   }, [captions]);
 
-  if (!isCaptionsEnabled || captions.length === 0) return null;
+  if (!isCaptionsEnabled && !isVoiceTranslationEnabled) return null;
+  if (captions.length === 0 && !activeInterpretingSpeaker) return null;
 
-  const isTranslated = translationLanguage && translationLanguage !== 'original' && translationLanguage !== 'en';
+  const isTranslated = Boolean(translationLanguage && translationLanguage !== 'original');
 
   return (
     <div ref={containerRef} className="absolute inset-0 pointer-events-none z-50 flex items-end justify-center pb-8">
       <AnimatePresence>
-        {isVisible && (
+        {(isVisible || Boolean(activeInterpretingSpeaker)) && (
           <motion.div 
             drag
             dragConstraints={containerRef}
@@ -51,10 +61,60 @@ export function CaptionsOverlay() {
             style={{ scale: captionSize, transformOrigin: "bottom center" }}
             className="bg-black/75 backdrop-blur-md px-6 py-4 rounded-2xl pointer-events-auto shadow-2xl border border-white/10 w-fit max-w-[calc(100%-2rem)] md:max-w-2xl cursor-grab active:cursor-grabbing"
           >
-            {isTranslated && (
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-brand-green/90 mb-2 uppercase tracking-wider">
-                <Globe className="w-3.5 h-3.5 text-brand-green" />
-                <span>Live Translation ({translationLanguage.toUpperCase()})</span>
+            {(isTranslated || isVoiceTranslationEnabled || activeInterpretingSpeaker) && (
+              <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] font-semibold text-brand-green/90 mb-2 uppercase tracking-wider">
+                <div className="flex items-center gap-1.5">
+                  <Globe className="w-3.5 h-3.5 text-brand-green" />
+                  <span>
+                    {isTranslated
+                      ? `Live Translation (${translationLanguage.toUpperCase()})`
+                      : "Live Captions"}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {activeInterpretingSpeaker && (
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-brand-green/20 text-brand-green border border-brand-green/30 animate-pulse normal-case">
+                      <Headphones className="w-3 h-3" />
+                      <span>Interpreting {activeInterpretingSpeaker}...</span>
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    onPointerDownCapture={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      const next = !isVoiceTranslationEnabled;
+                      setIsVoiceTranslationEnabled(next);
+                      if (next && (!translationLanguage || translationLanguage === 'original')) {
+                        setTranslationLanguage('en');
+                      }
+                    }}
+                    title={
+                      isVoiceTranslationEnabled
+                        ? "Disable Translate to Speech (Voice Interpreter)"
+                        : "Enable Translate to Speech (Voice Interpreter)"
+                    }
+                    className={cn(
+                      "inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold transition-colors border",
+                      isVoiceTranslationEnabled
+                        ? "bg-brand-green text-black border-brand-green"
+                        : "bg-white/10 text-white/75 border-white/15 hover:bg-white/20"
+                    )}
+                  >
+                    {isVoiceTranslationEnabled ? (
+                      <>
+                        <Volume2 className="w-3 h-3" />
+                        <span>Voice ON</span>
+                      </>
+                    ) : (
+                      <>
+                        <VolumeX className="w-3 h-3" />
+                        <span>Voice OFF</span>
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
             )}
             
