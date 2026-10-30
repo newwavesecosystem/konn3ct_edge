@@ -78,14 +78,28 @@ async function translateViaGoogleGtx(text: string, targetLang: string): Promise<
   }
 }
 
+function getLanguageOrthographyPrompt(targetLang: string): string {
+  if (targetLang === 'yo') {
+    return ' CRITICAL: Output natural conversational Nigerian Yoruba using FULL standard Yoruba orthography with complete tonal diacritics (Àmì Ohùn: acute accent ´ for high tone mí, grave accent ` for low tone dò, and sub-dotted letters ẹ, ọ, ṣ) on every applicable vowel and syllable so a Yoruba voice synthesizer pronounces the tones accurately.';
+  }
+  if (targetLang === 'ig') {
+    return ' CRITICAL: Output natural conversational Nigerian Igbo using standard Ọnwụ orthography with sub-dotted vowels (ị, ọ, ụ), ṅ, and tone marks where helpful for accurate Igbo speech synthesis.';
+  }
+  if (targetLang === 'ha') {
+    return ' CRITICAL: Output natural conversational Nigerian Hausa using standard Boko orthography (including ƙ, ɓ, ɗ).';
+  }
+  return '';
+}
+
 async function translateViaGemini(text: string, targetLang: string): Promise<string | null> {
   const geminiKey = process.env.GEMINI_API_KEY;
   if (!geminiKey) return null;
   const langName = LANGUAGE_NAME_MAP[targetLang] || targetLang;
+  const orthoHint = getLanguageOrthographyPrompt(targetLang);
   const ai = new GoogleGenAI({ apiKey: geminiKey });
   const response = await ai.models.generateContent({
     model: 'gemini-2.5-flash',
-    contents: `You are a real-time meeting caption translator. Translate the following spoken phrase into ${langName} (language code: '${targetLang}'). Return ONLY the translated text with no quotes, markdown, or explanation.\n\nText: ${text}`,
+    contents: `You are a real-time meeting caption translator. Translate the following spoken phrase into ${langName} (language code: '${targetLang}').${orthoHint} Return ONLY the translated text with no quotes, markdown, or explanation.\n\nText: ${text}`,
   });
   const out = response.text?.trim();
   return out || null;
@@ -94,14 +108,15 @@ async function translateViaGemini(text: string, targetLang: string): Promise<str
 async function translateViaOpenAI(text: string, targetLang: string): Promise<string | null> {
   const openaiApiKey = process.env.OPENAI_API_KEY;
   if (!openaiApiKey) return null;
-  const openai = new OpenAI({ apiKey: openaiApiKey, timeout: 3000, maxRetries: 0 });
+  const openai = new OpenAI({ apiKey: openaiApiKey, timeout: 3500, maxRetries: 0 });
   const langName = LANGUAGE_NAME_MAP[targetLang] || targetLang;
+  const orthoHint = getLanguageOrthographyPrompt(targetLang);
   const response = await openai.chat.completions.create({
     model: 'gpt-4o-mini',
     messages: [
       {
         role: 'system',
-        content: `You are a real-time meeting translator. Translate the given text into ${langName} (language code '${targetLang}'). Return ONLY the translated text with no conversational filler, quotes, or markdown.`
+        content: `You are a real-time meeting translator. Translate the given text into ${langName} (language code '${targetLang}').${orthoHint} Return ONLY the translated text with no conversational filler, quotes, or markdown.`
       },
       {
         role: 'user',
@@ -133,7 +148,7 @@ export async function translateText(text: string, targetLanguage: string, source
   }
 
   const cleanText = text.trim();
-  const cacheKey = `trans:${normLang}:${Buffer.from(cleanText).toString('base64').substring(0, 64)}`;
+  const cacheKey = `trans:v2:${normLang}:${Buffer.from(cleanText).toString('base64').substring(0, 64)}`;
 
   // 1. Check local in-memory cache
   if (localTranslationCache.has(cacheKey)) {
@@ -152,29 +167,56 @@ export async function translateText(text: string, targetLanguage: string, source
   }
 
   let translated: string | null = null;
+  const isTonalAfricanLang = normLang === 'yo' || normLang === 'ig' || normLang === 'ha';
 
-  // Tier 1: Ultra-low-latency Google Translate GTX endpoint (<80ms)
-  try {
-    translated = await translateViaGoogleGtx(cleanText, normLang);
-  } catch (gtxErr: any) {
-    logger.warn(`[Translation] GTX fallback triggered for ${normLang}: ${gtxErr?.message || gtxErr}`);
-  }
-
-  // Tier 2: Google Gemini fallback
-  if (!translated) {
-    try {
-      translated = await translateViaGemini(cleanText, normLang);
-    } catch (geminiErr: any) {
-      logger.warn(`[Translation] Gemini fallback triggered for ${normLang}: ${geminiErr?.message || geminiErr}`);
-    }
-  }
-
-  // Tier 3: OpenAI fallback
-  if (!translated) {
+  if (isTonalAfricanLang) {
+    // For Yoruba, Igbo, and Hausa, prioritize OpenAI gpt-4o-mini / Gemini 2.5 Flash first
+    // so full tonal diacritics (Àmì Ohùn) and sub-dotted letters (ẹ, ọ, ṣ) are preserved for TTS.
     try {
       translated = await translateViaOpenAI(cleanText, normLang);
     } catch (openaiErr: any) {
-      logger.error(`[Translation] All providers failed for target ${normLang}: ${openaiErr?.message || openaiErr}`);
+      logger.warn(`[Translation] OpenAI tonal translation fallback for ${normLang}: ${openaiErr?.message || openaiErr}`);
+    }
+
+    if (!translated) {
+      try {
+        translated = await translateViaGemini(cleanText, normLang);
+      } catch (geminiErr: any) {
+        logger.warn(`[Translation] Gemini tonal translation fallback for ${normLang}: ${geminiErr?.message || geminiErr}`);
+      }
+    }
+
+    if (!translated) {
+      try {
+        translated = await translateViaGoogleGtx(cleanText, normLang);
+      } catch (gtxErr: any) {
+        logger.error(`[Translation] All providers failed for target ${normLang}: ${gtxErr?.message || gtxErr}`);
+      }
+    }
+  } else {
+    // Tier 1: Ultra-low-latency Google Translate GTX endpoint (<80ms)
+    try {
+      translated = await translateViaGoogleGtx(cleanText, normLang);
+    } catch (gtxErr: any) {
+      logger.warn(`[Translation] GTX fallback triggered for ${normLang}: ${gtxErr?.message || gtxErr}`);
+    }
+
+    // Tier 2: OpenAI (gpt-4o-mini) fallback
+    if (!translated) {
+      try {
+        translated = await translateViaOpenAI(cleanText, normLang);
+      } catch (openaiErr: any) {
+        logger.warn(`[Translation] OpenAI fallback triggered for ${normLang}: ${openaiErr?.message || openaiErr}`);
+      }
+    }
+
+    // Tier 3: Google Gemini fallback
+    if (!translated) {
+      try {
+        translated = await translateViaGemini(cleanText, normLang);
+      } catch (geminiErr: any) {
+        logger.error(`[Translation] All providers failed for target ${normLang}: ${geminiErr?.message || geminiErr}`);
+      }
     }
   }
 

@@ -30,7 +30,9 @@ aiRouter.post('/tts', async (req: Request, res: Response) => {
       return res.status(502).json({ error: 'Speech synthesis unavailable' });
     }
 
-    res.setHeader('Content-Type', 'audio/mpeg');
+    const isWav =
+      audioBuffer.length >= 4 && audioBuffer.subarray(0, 4).toString('ascii') === 'RIFF';
+    res.setHeader('Content-Type', isWav ? 'audio/wav' : 'audio/mpeg');
     res.setHeader('Content-Length', String(audioBuffer.length));
     res.setHeader('Cache-Control', 'private, max-age=3600');
     return res.status(200).send(audioBuffer);
