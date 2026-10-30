@@ -116,6 +116,8 @@ jobs:
             --from-literal=OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
             --from-literal=GEMINI_API_KEY="${{ secrets.GEMINI_API_KEY }}" \
             --from-literal=DEEPGRAM_API_KEY="${{ secrets.DEEPGRAM_API_KEY }}" \
+            --from-literal=YARNGPT_API_KEY="${{ secrets.YARNGPT_API_KEY }}" \
+            --from-literal=SPITCH_API_KEY="${{ secrets.SPITCH_API_KEY }}" \
             --from-literal=ODOO_URL="${{ vars.ODOO_URL }}" \
             --from-literal=ODOO_DB="${{ vars.ODOO_DB }}" \
             --from-literal=ODOO_USER="${{ vars.ODOO_USER }}" \

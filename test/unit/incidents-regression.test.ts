@@ -717,6 +717,10 @@ describe('Konn3ct Incidents 1-4 Regression Suite (R1-R7)', () => {
     it('synchronizes reset_webrtc_state before createWebRtcTransport and preserves live mic track with stopTracks: false across reconnect', async () => {
       const { WebRTCClient } = await import('../../frontend/lib/webrtc');
       const client = new WebRTCClient('room-reconnect-2', 'token-2', 'part-reconnect-2');
+      const GlobalWS = (global as any).WebSocket;
+      if (!GlobalWS || GlobalWS.OPEN !== 1) {
+        (global as any).WebSocket = Object.assign(function () {}, GlobalWS, { OPEN: 1, CLOSED: 3 });
+      }
 
       const sentOrder: string[] = [];
       const liveMicTrack: any = {

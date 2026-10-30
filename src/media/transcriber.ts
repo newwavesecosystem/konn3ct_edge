@@ -10,6 +10,7 @@ import WebSocket from 'ws';
 
 const deepgramApiKey = process.env.DEEPGRAM_API_KEY;
 const deepgram = deepgramApiKey ? new DeepgramClient({ apiKey: deepgramApiKey }) : null;
+const SPITCH_BASE_URL = (process.env.SPITCH_API_URL || 'https://api.spitch.app/v1').replace(/\/+$/, '');
 
 // Emitter to broadcast captions back to server.ts / media-server.ts
 export const transcriberEvents = new EventEmitter();
@@ -92,7 +93,7 @@ interface TranscriberSession {
   consumer: Consumer;
   plainTransport: PlainTransport;
   ffmpegProcess: ChildProcessWithoutNullStreams;
-  dgSocket: WebSocket;
+  dgSocket?: WebSocket;
   gracePeriodTimer?: NodeJS.Timeout;
   keepAliveInterval?: NodeJS.Timeout;
   pingInterval?: NodeJS.Timeout;
@@ -105,35 +106,137 @@ const activeSessions = new Map<string, TranscriberSession>();
 // Prevent concurrent duplicate startTranscription runs for the same producerId or user
 const startingProducers = new Set<string>();
 const startingUserProducers = new Map<string, string>();
-// Per-user spoken language preference ("multi", "en", "fr", "es", "de", "zh", etc.)
+// Per-user spoken language preference ("multi", "en", "fr", "es", "de", "zh", "yo", "ig", "ha", etc.)
 const userSpokenLanguages = new Map<string, string>();
 
 const SUPPORTED_DG_SINGLE_LANGS = new Set([
   'en', 'fr', 'es', 'de', 'zh', 'pt', 'it', 'nl', 'hi', 'ja', 'ko', 'ru', 'tr', 'pl', 'uk', 'sv', 'da', 'no', 'fi', 'id'
 ]);
 
-function resolveDeepgramLanguage(rawLang?: string | null): string {
+const NIGERIAN_SPITCH_LANGS = new Set(['yo', 'ig', 'ha']);
+
+function resolveTranscriberLanguage(rawLang?: string | null): string {
   if (!rawLang) return 'multi';
   const clean = rawLang.trim().toLowerCase();
   if (clean === 'auto' || clean === 'multi' || clean === 'original') {
     return 'multi';
   }
+  const nameMap: Record<string, string> = {
+    yoruba: 'yo',
+    igbo: 'ig',
+    hausa: 'ha',
+    english: 'en',
+    french: 'fr',
+    spanish: 'es',
+    german: 'de',
+    chinese: 'zh',
+  };
+  if (nameMap[clean]) return nameMap[clean];
   const base = clean.split('-')[0];
+  if (NIGERIAN_SPITCH_LANGS.has(base)) {
+    return base;
+  }
   if (SUPPORTED_DG_SINGLE_LANGS.has(base)) {
     return base;
   }
   return 'multi';
 }
 
+/**
+ * Wraps raw 16-bit mono PCM audio bytes in a standard 44-byte RIFF/WAV header.
+ */
+function pcm16MonoToWavBuffer(pcmBuffer: Buffer, sampleRate = 16000): Buffer {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const dataSize = pcmBuffer.length;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataSize, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(dataSize, 40);
+
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+/**
+ * Calculates the Root-Mean-Square (RMS) amplitude of a 16-bit signed little-endian PCM buffer.
+ */
+function computePcm16Rms(pcmBuf: Buffer): number {
+  const sampleCount = Math.floor(pcmBuf.length / 2);
+  if (sampleCount === 0) return 0;
+  let sumSquares = 0;
+  const step = Math.max(1, Math.floor(sampleCount / 400));
+  let counted = 0;
+  for (let i = 0; i < sampleCount; i += step) {
+    const sample = pcmBuf.readInt16LE(i * 2);
+    sumSquares += sample * sample;
+    counted++;
+  }
+  return counted > 0 ? Math.sqrt(sumSquares / counted) : 0;
+}
+
+/**
+ * Sends a 16kHz mono WAV segment to Spitch STT (`POST https://api.spitch.app/v1/transcriptions`)
+ * for Yoruba (`yo`), Igbo (`ig`), or Hausa (`ha`) transcription.
+ */
+async function transcribeWavViaSpitch(wavBuffer: Buffer, language: string): Promise<string | null> {
+  const spitchApiKey = process.env.SPITCH_API_KEY;
+  if (!spitchApiKey || wavBuffer.length <= 44) return null;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 6500);
+
+  try {
+    const formData = new FormData();
+    const audioBlob = new Blob([new Uint8Array(wavBuffer)], { type: 'audio/wav' });
+    formData.append('content', audioBlob, `segment_${Date.now()}.wav`);
+    formData.append('language', language);
+
+    const res = await fetch(`${SPITCH_BASE_URL}/transcriptions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${spitchApiKey}`,
+      },
+      body: formData,
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      throw new Error(`Spitch STT HTTP ${res.status}`);
+    }
+
+    const data: any = await res.json();
+    const text = String(data?.text || data?.transcript || '').trim();
+    return text || null;
+  } catch (err: any) {
+    logger.warn(`[SPITCH-STT] Transcription warning (${language}): ${err?.message || err}`);
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 export async function updateUserSpokenLanguage(roomId: string, userId: string, spokenLanguage: string) {
   const userKey = `${roomId}:${userId}`;
-  const dgLang = resolveDeepgramLanguage(spokenLanguage);
-  userSpokenLanguages.set(userKey, dgLang);
+  const resolvedLang = resolveTranscriberLanguage(spokenLanguage);
+  userSpokenLanguages.set(userKey, resolvedLang);
 
   for (const session of activeSessions.values()) {
     if (session.roomId === roomId && session.userId === userId) {
-      if (session.dgLanguage !== dgLang) {
-        logger.info(`[DEEPGRAM] User ${userId} changed spoken language from '${session.dgLanguage}' to '${dgLang}'; restarting session`);
+      if (session.dgLanguage !== resolvedLang) {
+        logger.info(`[TRANSCRIBER] User ${userId} changed spoken language from '${session.dgLanguage}' to '${resolvedLang}'; restarting session`);
         const { producer, router, userName, clientData, isPaused } = session;
         session.cleanup();
         if (!producer.closed && !router.closed && !isPaused && !producer.paused) {
@@ -167,10 +270,10 @@ export async function startTranscription(
       try {
         await existingSession.consumer.resume();
         existingSession.isPaused = false;
-        logger.info(`[DEEPGRAM] Resumed warm transcription session for user ${userId} in room ${roomId}`);
+        logger.info(`[TRANSCRIBER] Resumed warm transcription session for user ${userId} in room ${roomId}`);
         return;
       } catch (err) {
-        logger.warn(`[DEEPGRAM] Failed to resume warm consumer, rebuilding:`, err);
+        logger.warn(`[TRANSCRIBER] Failed to resume warm consumer, rebuilding:`, err);
         existingSession.cleanup();
       }
     } else {
@@ -180,14 +283,14 @@ export async function startTranscription(
 
   // Guard against concurrent startTranscription calls for the same producer (e.g. produce + mute_state race)
   if (startingProducers.has(producer.id)) {
-    logger.info(`[DEEPGRAM] startTranscription already in progress for producer ${producer.id} (user ${userId}), skipping duplicate call`);
+    logger.info(`[TRANSCRIBER] startTranscription already in progress for producer ${producer.id} (user ${userId}), skipping duplicate call`);
     return;
   }
 
   // Clean up any stale session for the same user in the same room (e.g. after mic track replacement / reconnect)
   for (const [oldPid, oldSession] of activeSessions.entries()) {
     if (oldPid !== producer.id && oldSession.roomId === roomId && oldSession.userId === userId) {
-      logger.info(`[DEEPGRAM] Cleaning up superseded session ${oldPid} for user ${userId} in room ${roomId}`);
+      logger.info(`[TRANSCRIBER] Cleaning up superseded session ${oldPid} for user ${userId} in room ${roomId}`);
       oldSession.cleanup();
     }
   }
@@ -198,14 +301,14 @@ export async function startTranscription(
   let rtcpPort = 0;
 
   try {
-    logger.info(`[DEEPGRAM] startTranscription called for user ${userId} in room ${roomId}`);
+    logger.info(`[TRANSCRIBER] startTranscription called for user ${userId} in room ${roomId}`);
     
     const isBot = clientData?.isBot || clientData?.role === 'bot' || clientData?.role === 'recorder';
     const isLoadTestMode = process.env.LOAD_TEST_MODE === 'true';
     const disableForBots = process.env.DISABLE_TRANSCRIPTION_FOR_BOTS === 'true';
 
     if ((isBot || isLoadTestMode) && disableForBots) {
-      logger.info(`[DEEPGRAM] transcription_skipped_for_bot: user ${userId}`);
+      logger.info(`[TRANSCRIBER] transcription_skipped_for_bot: user ${userId}`);
       return;
     }
 
@@ -214,11 +317,28 @@ export async function startTranscription(
     });
 
     if (room && room.captionsEnabled === false) {
-      logger.info(`[DEEPGRAM] caption_disabled_no_deepgram_connection: room ${roomId}`);
+      logger.info(`[TRANSCRIBER] caption_disabled_no_connection: room ${roomId}`);
       return;
     }
 
-    if (!deepgram || !deepgramApiKey) {
+    // Resolve user's spoken language preference ('yo', 'ig', 'ha' -> Spitch STT; others -> Deepgram Nova-2)
+    let storedLang = userSpokenLanguages.get(userKey);
+    if (!storedLang) {
+      try {
+        const redisSpoken = await redis.hget(`room:${roomId}:spoken_languages`, userId);
+        if (redisSpoken) {
+          storedLang = resolveTranscriberLanguage(redisSpoken);
+          userSpokenLanguages.set(userKey, storedLang);
+        }
+      } catch {}
+    }
+    const dgLanguage = resolveTranscriberLanguage(storedLang);
+    const useSpitchStt = NIGERIAN_SPITCH_LANGS.has(dgLanguage) && Boolean(process.env.SPITCH_API_KEY);
+
+    const activeDeepgramApiKey = process.env.DEEPGRAM_API_KEY || deepgramApiKey;
+    const activeDeepgram = deepgram || (activeDeepgramApiKey ? new DeepgramClient({ apiKey: activeDeepgramApiKey }) : null);
+
+    if (!useSpitchStt && (!activeDeepgram || !activeDeepgramApiKey)) {
       logger.warn(`[DEEPGRAM] No API key found, skipping transcription for user ${userId}`);
       return;
     }
@@ -264,6 +384,7 @@ export async function startTranscription(
     const channels = codec.channels || 2;
     const sdpString = `v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=FFmpeg\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio ${rtpPort} RTP/AVP ${pt}\r\na=rtpmap:${pt} opus/${clockRate}/${channels}\r\n`;
     
+    const outputSampleRate = useSpitchStt ? '16000' : '48000';
     const ffmpegArgs = [
       '-loglevel', 'warning',
       '-protocol_whitelist', 'file,rtp,udp,pipe',
@@ -276,7 +397,7 @@ export async function startTranscription(
       '-i', 'pipe:0',
       '-f', 's16le',
       '-ac', '1',
-      '-ar', '48000',
+      '-ar', outputSampleRate,
       'pipe:1'
     ];
     
@@ -294,34 +415,10 @@ export async function startTranscription(
     ffmpegProcess.stdin.write(sdpString);
     ffmpegProcess.stdin.end();
 
-    // 4. Connect to Deepgram Nova-2 with multilingual / per-speaker spoken language support
-    let storedLang = userSpokenLanguages.get(userKey);
-    if (!storedLang) {
-      try {
-        const redisSpoken = await redis.hget(`room:${roomId}:spoken_languages`, userId);
-        if (redisSpoken) {
-          storedLang = resolveDeepgramLanguage(redisSpoken);
-          userSpokenLanguages.set(userKey, storedLang);
-        }
-      } catch {}
-    }
-    const dgLanguage = resolveDeepgramLanguage(storedLang);
-    const deepgramUrl = `wss://api.deepgram.com/v1/listen?model=nova-2&language=${dgLanguage}&smart_format=true&interim_results=true&endpointing=300&vad_events=true&encoding=linear16&sample_rate=48000&channels=1`;
-    const dgSocket = new WebSocket(deepgramUrl, {
-      headers: {
-        Authorization: `Token ${deepgramApiKey}`
-      }
-    });
-    
-    // Pipe ffmpeg stdout to Deepgram
-    ffmpegProcess.stdout.on('data', (data: Buffer) => {
-      if (dgSocket.readyState === WebSocket.OPEN) {
-        dgSocket.send(data);
-      }
-    });
-    
     let pingInterval: NodeJS.Timeout | undefined;
     let keepAliveInterval: NodeJS.Timeout | undefined;
+    let vadFlushInterval: NodeJS.Timeout | undefined;
+    let dgSocket: WebSocket | undefined;
     let intentionalClose = false;
     let cleanupStarted = false;
 
@@ -330,10 +427,11 @@ export async function startTranscription(
       cleanupStarted = true;
       intentionalClose = true;
 
-      logger.info(`[DEEPGRAM] deepgram_cleanup_started for user ${userId} (producer ${producer.id})`);
+      logger.info(`[TRANSCRIBER] cleanup_started for user ${userId} (producer ${producer.id}, lang=${dgLanguage})`);
       
       if (keepAliveInterval) clearInterval(keepAliveInterval);
       if (pingInterval) clearInterval(pingInterval);
+      if (vadFlushInterval) clearInterval(vadFlushInterval);
       
       if (rtpPort) reservedPorts.delete(rtpPort);
       if (rtcpPort) reservedPorts.delete(rtcpPort);
@@ -353,15 +451,17 @@ export async function startTranscription(
         try { ffmpegProcess.kill('SIGTERM'); } catch (e) {}
       }
       
-      try {
-        if (dgSocket.readyState === WebSocket.OPEN) {
-          dgSocket.close();
-        } else if (dgSocket.readyState === WebSocket.CONNECTING) {
-          dgSocket.terminate();
-        }
-      } catch (e) {}
+      if (dgSocket) {
+        try {
+          if (dgSocket.readyState === WebSocket.OPEN) {
+            dgSocket.close();
+          } else if (dgSocket.readyState === WebSocket.CONNECTING) {
+            dgSocket.terminate();
+          }
+        } catch (e) {}
+      }
 
-      logger.info(`[DEEPGRAM] deepgram_cleanup_completed for user ${userId}`);
+      logger.info(`[TRANSCRIBER] cleanup_completed for user ${userId}`);
     };
 
     ffmpegProcess.on('error', (err: any) => {
@@ -387,117 +487,254 @@ export async function startTranscription(
       consumer,
       plainTransport,
       ffmpegProcess,
-      dgSocket,
+      dgSocket: undefined,
       cleanup,
       isPaused: false
     };
 
     activeSessions.set(producer.id, session);
 
-    dgSocket.on('open', async () => {
-      logger.info(`[DEEPGRAM] deepgram_connected: user ${userId}`);
-      
-      // Heartbeat ping every 15s to keep TCP connection healthy
-      pingInterval = setInterval(() => {
-        if (dgSocket.readyState === WebSocket.OPEN) {
-          dgSocket.ping();
-        }
-      }, 15000);
-      
-      try {
-        if (!consumer || consumer.closed) {
-          logger.info(`[DEEPGRAM] sfu_consumer_resume_skipped: consumer closed for user ${userId}`);
-          return;
-        }
-        if (!plainTransport || plainTransport.closed) return;
-        if (!producer || producer.closed) return;
-
-        // If user muted while Deepgram was connecting, respect paused state
-        if (session.isPaused || producer.paused) {
-          logger.info(`[DEEPGRAM] Producer ${producer.id} is paused on open; keeping session warm for user ${userId}`);
-          return;
-        }
-
-        await consumer.resume();
-      } catch (err: any) {
-        logger.error(`[DEEPGRAM] Error resuming consumer for user ${userId}:`, err);
-      }
-    });
-
-    // KeepAlive frames every 5s so Deepgram never times out during speech pauses or warm mute window
-    keepAliveInterval = setInterval(() => {
-      if (dgSocket.readyState === WebSocket.OPEN) {
-        dgSocket.send(JSON.stringify({ type: 'KeepAlive' }));
-      }
-    }, 5000);
-
     let lastEmittedText = '';
     let lastEmittedFinal = false;
     let lastEmittedAt = 0;
 
-    dgSocket.on('message', (data: any) => {
-      try {
-        const msg = JSON.parse(data.toString());
-        if (msg.type === 'Results') {
-          const text = msg.channel?.alternatives?.[0]?.transcript;
-          if (text && text.trim().length > 0) {
-            const cleanText = text.trim();
-            const isFinal = !!msg.is_final;
+    if (useSpitchStt) {
+      // --- SPITCH LIVE VAD STT ENGINE FOR YORUBA ('yo'), IGBO ('ig'), HAUSA ('ha') ---
+      logger.info(`[SPITCH-STT] Starting live Spitch transcription (${dgLanguage}) for user ${userId} in room ${roomId}`);
+
+      const SAMPLE_RATE = 16000;
+      const BYTES_PER_SEC = SAMPLE_RATE * 2; // 32,000 bytes/sec (16-bit mono)
+      const MIN_SPEECH_BYTES = Math.floor(BYTES_PER_SEC * 0.65); // >= 0.65s of voiced speech
+      const MAX_SEGMENT_BYTES = Math.floor(BYTES_PER_SEC * 3.2); // Flush at 3.2s continuous speech
+      const PRE_ROLL_MAX_BYTES = Math.floor(BYTES_PER_SEC * 0.2); // 200ms pre-roll
+      const RMS_VOICE_THRESHOLD = 300;
+      const SILENCE_HOLD_MS = 480;
+
+      let preRollChunks: Buffer[] = [];
+      let preRollBytes = 0;
+      let speechChunks: Buffer[] = [];
+      let speechBytes = 0;
+      let isSpeaking = false;
+      let lastVoicedAt = 0;
+      let inFlightRequests = 0;
+
+      const flushSpitchSegment = () => {
+        if (speechBytes < MIN_SPEECH_BYTES) {
+          speechChunks = [];
+          speechBytes = 0;
+          isSpeaking = false;
+          return;
+        }
+
+        const pcmSegment = Buffer.concat(speechChunks);
+        speechChunks = [];
+        speechBytes = 0;
+        isSpeaking = false;
+
+        if (inFlightRequests >= 2) {
+          return;
+        }
+
+        inFlightRequests++;
+        const wavBuf = pcm16MonoToWavBuffer(pcmSegment, SAMPLE_RATE);
+
+        transcribeWavViaSpitch(wavBuf, dgLanguage)
+          .then((transcript) => {
+            if (!transcript || cleanupStarted) return;
+            const cleanText = transcript.trim();
+            if (cleanText.length < 2) return;
+
             const now = Date.now();
-            // Suppress identical consecutive emissions within 1.5s
-            if (cleanText === lastEmittedText && isFinal === lastEmittedFinal && (now - lastEmittedAt) < 1500) {
+            if (cleanText.toLowerCase() === lastEmittedText.toLowerCase() && now - lastEmittedAt < 2500) {
               return;
             }
             lastEmittedText = cleanText;
-            lastEmittedFinal = isFinal;
+            lastEmittedFinal = true;
             lastEmittedAt = now;
-
-            const rawDetectedLang =
-              msg.channel?.detected_language ||
-              msg.channel?.alternatives?.[0]?.languages?.[0] ||
-              (dgLanguage !== 'multi' ? dgLanguage : 'en');
-            const detectedLang = String(rawDetectedLang).toLowerCase().split('-')[0] || 'en';
 
             transcriberEvents.emit('caption', {
               roomId,
               userId,
               name: userName,
               text: cleanText,
-              isFinal,
-              lang: detectedLang
+              isFinal: true,
+              lang: dgLanguage,
             });
+          })
+          .finally(() => {
+            inFlightRequests = Math.max(0, inFlightRequests - 1);
+          });
+      };
+
+      ffmpegProcess.stdout.on('data', (chunk: Buffer) => {
+        if (cleanupStarted || session.isPaused) return;
+        const now = Date.now();
+        const rms = computePcm16Rms(chunk);
+
+        if (rms >= RMS_VOICE_THRESHOLD) {
+          if (!isSpeaking) {
+            isSpeaking = true;
+            if (preRollChunks.length > 0) {
+              speechChunks.push(...preRollChunks);
+              speechBytes += preRollBytes;
+              preRollChunks = [];
+              preRollBytes = 0;
+            }
+          }
+          lastVoicedAt = now;
+          speechChunks.push(chunk);
+          speechBytes += chunk.length;
+
+          if (speechBytes >= MAX_SEGMENT_BYTES) {
+            flushSpitchSegment();
+          }
+        } else {
+          if (isSpeaking) {
+            speechChunks.push(chunk);
+            speechBytes += chunk.length;
+            if (now - lastVoicedAt >= SILENCE_HOLD_MS) {
+              flushSpitchSegment();
+            }
+          } else {
+            preRollChunks.push(chunk);
+            preRollBytes += chunk.length;
+            while (preRollBytes > PRE_ROLL_MAX_BYTES && preRollChunks.length > 1) {
+              const removed = preRollChunks.shift()!;
+              preRollBytes -= removed.length;
+            }
           }
         }
-      } catch (e) {}
-    });
+      });
 
-    dgSocket.on('error', (err: any) => {
-      if (err.message && err.message.includes('429')) {
-        logger.warn(`[DEEPGRAM] deepgram_rate_limited for user ${userId}: 429 Too Many Requests`);
-        return;
+      // Handle Opus DTX silence gaps where FFmpeg stdout pauses right after the user stops speaking
+      vadFlushInterval = setInterval(() => {
+        if (isSpeaking && speechBytes >= MIN_SPEECH_BYTES && Date.now() - lastVoicedAt >= SILENCE_HOLD_MS) {
+          flushSpitchSegment();
+        }
+      }, 200);
+
+      // Resume consumer immediately for Spitch pipeline if not muted
+      if (!session.isPaused && !producer.paused && !consumer.closed && !plainTransport.closed) {
+        await consumer.resume().catch((err: any) => {
+          logger.error(`[SPITCH-STT] Error resuming consumer for user ${userId}:`, err);
+        });
       }
-      logger.error(`Deepgram error for user ${userId}:`, err);
-    });
+    } else {
+      // --- DEEPGRAM NOVA-2 LIVE WEBSOCKET ENGINE ---
+      const deepgramUrl = `wss://api.deepgram.com/v1/listen?model=nova-2&language=${dgLanguage}&smart_format=true&interim_results=true&endpointing=300&vad_events=true&encoding=linear16&sample_rate=48000&channels=1`;
+      dgSocket = new WebSocket(deepgramUrl, {
+        headers: {
+          Authorization: `Token ${activeDeepgramApiKey}`
+        }
+      });
+      session.dgSocket = dgSocket;
+      
+      // Pipe ffmpeg stdout to Deepgram
+      ffmpegProcess.stdout.on('data', (data: Buffer) => {
+        if (dgSocket && dgSocket.readyState === WebSocket.OPEN) {
+          dgSocket.send(data);
+        }
+      });
 
-    dgSocket.on('close', () => {
-      logger.warn(`[DEEPGRAM] WebSocket closed for user ${userId}`);
-      if (keepAliveInterval) clearInterval(keepAliveInterval);
-      if (pingInterval) clearInterval(pingInterval);
-      const wasPaused = session.isPaused || producer.paused;
-      if (!intentionalClose && !producer.closed && !wasPaused) {
-        logger.info(`[DEEPGRAM] Reconnecting for user ${userId} in 2 seconds...`);
-        cleanup();
-        setTimeout(() => {
-          if (!producer.closed && !producer.paused) {
-            startTranscription(producer, router, roomId, userId, userName, clientData).catch(e => {
-              logger.error(`Failed to restart transcription for ${userId}:`, e);
-            });
+      dgSocket.on('open', async () => {
+        logger.info(`[DEEPGRAM] deepgram_connected: user ${userId} (lang=${dgLanguage})`);
+        
+        // Heartbeat ping every 15s to keep TCP connection healthy
+        pingInterval = setInterval(() => {
+          if (dgSocket && dgSocket.readyState === WebSocket.OPEN) {
+            dgSocket.ping();
           }
-        }, 2000);
-      } else if (!intentionalClose) {
-        cleanup();
-      }
-    });
+        }, 15000);
+        
+        try {
+          if (!consumer || consumer.closed) {
+            logger.info(`[DEEPGRAM] sfu_consumer_resume_skipped: consumer closed for user ${userId}`);
+            return;
+          }
+          if (!plainTransport || plainTransport.closed) return;
+          if (!producer || producer.closed) return;
+
+          if (session.isPaused || producer.paused) {
+            logger.info(`[DEEPGRAM] Producer ${producer.id} is paused on open; keeping session warm for user ${userId}`);
+            return;
+          }
+
+          await consumer.resume();
+        } catch (err: any) {
+          logger.error(`[DEEPGRAM] Error resuming consumer for user ${userId}:`, err);
+        }
+      });
+
+      // KeepAlive frames every 5s so Deepgram never times out during speech pauses or warm mute window
+      keepAliveInterval = setInterval(() => {
+        if (dgSocket && dgSocket.readyState === WebSocket.OPEN) {
+          dgSocket.send(JSON.stringify({ type: 'KeepAlive' }));
+        }
+      }, 5000);
+
+      dgSocket.on('message', (data: any) => {
+        try {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'Results') {
+            const text = msg.channel?.alternatives?.[0]?.transcript;
+            if (text && text.trim().length > 0) {
+              const cleanText = text.trim();
+              const isFinal = !!msg.is_final;
+              const now = Date.now();
+              if (cleanText === lastEmittedText && isFinal === lastEmittedFinal && (now - lastEmittedAt) < 1500) {
+                return;
+              }
+              lastEmittedText = cleanText;
+              lastEmittedFinal = isFinal;
+              lastEmittedAt = now;
+
+              const rawDetectedLang =
+                msg.channel?.detected_language ||
+                msg.channel?.alternatives?.[0]?.languages?.[0] ||
+                (dgLanguage !== 'multi' ? dgLanguage : 'en');
+              const detectedLang = String(rawDetectedLang).toLowerCase().split('-')[0] || 'en';
+
+              transcriberEvents.emit('caption', {
+                roomId,
+                userId,
+                name: userName,
+                text: cleanText,
+                isFinal,
+                lang: detectedLang
+              });
+            }
+          }
+        } catch (e) {}
+      });
+
+      dgSocket.on('error', (err: any) => {
+        if (err.message && err.message.includes('429')) {
+          logger.warn(`[DEEPGRAM] deepgram_rate_limited for user ${userId}: 429 Too Many Requests`);
+          return;
+        }
+        logger.error(`Deepgram error for user ${userId}:`, err);
+      });
+
+      dgSocket.on('close', () => {
+        logger.warn(`[DEEPGRAM] WebSocket closed for user ${userId}`);
+        if (keepAliveInterval) clearInterval(keepAliveInterval);
+        if (pingInterval) clearInterval(pingInterval);
+        const wasPaused = session.isPaused || producer.paused;
+        if (!intentionalClose && !producer.closed && !wasPaused) {
+          logger.info(`[DEEPGRAM] Reconnecting for user ${userId} in 2 seconds...`);
+          cleanup();
+          setTimeout(() => {
+            if (!producer.closed && !producer.paused) {
+              startTranscription(producer, router, roomId, userId, userName, clientData).catch(e => {
+                logger.error(`Failed to restart transcription for ${userId}:`, e);
+              });
+            }
+          }, 2000);
+        } else if (!intentionalClose) {
+          cleanup();
+        }
+      });
+    }
 
     producer.on('transportclose', cleanup);
     producer.on('@close' as any, cleanup);
@@ -530,7 +767,7 @@ export function pauseTranscription(producerId: string) {
 
   // Keep session warm for 15s. If no unmute occurs, teardown cleanly to free RAM/ports.
   session.gracePeriodTimer = setTimeout(() => {
-    logger.info(`[DEEPGRAM] 15s warm grace period expired for producer ${producerId}, cleaning up`);
+    logger.info(`[TRANSCRIBER] 15s warm grace period expired for producer ${producerId}, cleaning up`);
     session.cleanup();
   }, 15000);
 }

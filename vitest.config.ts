@@ -1,13 +1,30 @@
 import { defineConfig } from 'vitest/config';
 import path from 'path';
+import fs from 'fs';
+
+const resolveFrontendOrRoot = (pkgPath: string, fallbackPath?: string) => {
+  const frontendCandidate = path.resolve(__dirname, './frontend/node_modules', pkgPath);
+  if (fs.existsSync(frontendCandidate)) return frontendCandidate;
+  const rootCandidate = path.resolve(__dirname, './node_modules', pkgPath);
+  if (fs.existsSync(rootCandidate)) return rootCandidate;
+  return fallbackPath || frontendCandidate;
+};
 
 export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './frontend'),
-      'react': path.resolve(__dirname, './frontend/node_modules/react'),
-      'react-dom': path.resolve(__dirname, './frontend/node_modules/react-dom'),
-      '@testing-library/react': path.resolve(__dirname, './frontend/node_modules/@testing-library/react')
+      'react': resolveFrontendOrRoot('react'),
+      'react-dom': resolveFrontendOrRoot('react-dom'),
+      '@testing-library/react': resolveFrontendOrRoot('@testing-library/react'),
+      '@mediapipe/tasks-vision': resolveFrontendOrRoot(
+        '@mediapipe/tasks-vision',
+        path.resolve(__dirname, './test/mocks/mediapipe-tasks-vision.ts')
+      ),
+      'mediasoup-client': resolveFrontendOrRoot(
+        'mediasoup-client',
+        path.resolve(__dirname, './test/mocks/mediasoup-client.ts')
+      ),
     }
   },
   test: {

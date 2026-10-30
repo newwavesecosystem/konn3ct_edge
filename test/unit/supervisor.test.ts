@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import jwt from 'jsonwebtoken';
 
 const mocks = vi.hoisted(() => {
@@ -58,6 +58,12 @@ describe('Recording Supervisor', () => {
     mocks.recordingFindMany.mockResolvedValue([]);
   });
 
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    process.env.NODE_ENV = 'test';
+  });
+
   it('should format recovery job with valid URL and botToken containing all required fields', async () => {
     // Import after mocks
     const { startRecordingSupervisor } = await import('../../src/signaling/supervisor');
@@ -80,6 +86,7 @@ describe('Recording Supervisor', () => {
     vi.useFakeTimers();
     startRecordingSupervisor();
     await vi.advanceTimersByTimeAsync(15000);
+    vi.clearAllTimers();
     vi.useRealTimers();
 
     expect(mocks.lpush).toHaveBeenCalledTimes(1);
