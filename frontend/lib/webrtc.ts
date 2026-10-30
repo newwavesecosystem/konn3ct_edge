@@ -712,8 +712,9 @@ export class WebRTCClient {
                   this.refreshTurnCredentials().catch(() => {});
                 }
                 this.request('getProducers', 'producersList').then((res) => {
-                  if (res?.producers) {
-                    for (const p of res.producers) {
+                  if (res?.producers && Array.isArray(res.producers)) {
+                    const sortedProducers = this.sortProducersByPriority(res.producers);
+                    for (const p of sortedProducers) {
                       const existingCid = this.producerToConsumer.get(p.producerId);
                       const hasLiveConsumer = existingCid ? (this.consumers.get(existingCid) && !this.consumers.get(existingCid)!.closed) : false;
                       if (!hasLiveConsumer) {
@@ -733,14 +734,25 @@ export class WebRTCClient {
             } else {
               // First time active or fresh device load
               this.initializeMediasoup().then(async () => {
+                // Transition to 'connected' as soon as local Mediasoup device & transports are ready
+                // so the user enters the meeting stage immediately (matching Zoom / Meet / Teams)
+                // while existing remote streams attach progressively in parallel batches.
+                this.onConnectionStateChange?.('connected');
                 try {
                   const res = await this.request('getProducers', 'producersList');
-                  if (res.producers) {
-                    for (const p of res.producers) {
-                      await this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData);
+                  if (res.producers && Array.isArray(res.producers)) {
+                    // Prioritize: Audio (1) -> Screen Share (2) -> Camera Video (3) -> Others (4)
+                    const sortedProducers = this.sortProducersByPriority(res.producers);
+                    const CONSUME_BATCH_SIZE = 4;
+                    for (let i = 0; i < sortedProducers.length; i += CONSUME_BATCH_SIZE) {
+                      const batch = sortedProducers.slice(i, i + CONSUME_BATCH_SIZE);
+                      await Promise.allSettled(
+                        batch.map((p: any) =>
+                          this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData)
+                        )
+                      );
                     }
                   }
-                  this.onConnectionStateChange?.('connected');
                 } catch (e) {
                   console.error("Failed to load existing producers:", e);
                 }
@@ -3223,6 +3235,16 @@ export class WebRTCClient {
       } catch (e) {}
       this.localScreenAudioTrack = null;
     }
+  }
+
+  public sortProducersByPriority(producers: any[]): any[] {
+    const getPriority = (msg: any): number => {
+      if (msg?.kind === 'audio') return 1; // Audio (mic & screen-audio) first
+      if (msg?.kind === 'video' && msg?.appData?.source === 'screen') return 2; // Screen share second
+      if (msg?.kind === 'video') return 3; // Camera video third
+      return 4; // Others last
+    };
+    return [...producers].sort((a, b) => getPriority(a) - getPriority(b));
   }
 
   private enqueueConsume(msg: any) {

@@ -626,4 +626,25 @@ describe('WebRTC Edge Cases & Fixes', () => {
     expect(catchUpData?.mentionedYou).toBe(true);
     expect(catchUpData?.bullets[0]).toBe('Team approved the Q4 budget.');
   });
+
+  it('sorts initial producers in priority order: Audio -> Screen Share -> Camera Video -> Others', () => {
+    const unsorted = [
+      { producerId: 'p-cam-1', kind: 'video', appData: { source: 'camera' } },
+      { producerId: 'p-other-1', kind: 'data', appData: {} },
+      { producerId: 'p-screen-1', kind: 'video', appData: { source: 'screen' } },
+      { producerId: 'p-audio-1', kind: 'audio', appData: { source: 'mic' } },
+      { producerId: 'p-cam-2', kind: 'video', appData: {} },
+      { producerId: 'p-screen-audio-1', kind: 'audio', appData: { source: 'screen-audio' } },
+    ];
+
+    const sorted = webrtc.sortProducersByPriority(unsorted);
+    expect(sorted.map((p) => p.producerId)).toEqual([
+      'p-audio-1',
+      'p-screen-audio-1',
+      'p-screen-1',
+      'p-cam-1',
+      'p-cam-2',
+      'p-other-1',
+    ]);
+  });
 });

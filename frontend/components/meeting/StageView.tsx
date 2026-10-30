@@ -290,11 +290,25 @@ function MotionTile({
   participant,
   isLarge,
   fixedAspect,
+  disableLayoutAnimation,
 }: {
   participant: Participant;
   isLarge?: boolean;
   fixedAspect?: boolean;
+  disableLayoutAnimation?: boolean;
 }) {
+  if (disableLayoutAnimation) {
+    return (
+      <div className="w-full h-full min-h-0 min-w-0 rounded-2xl overflow-hidden shadow-lg hover:shadow-2xl transition-shadow duration-300">
+        <ParticipantTile
+          participant={participant}
+          isLarge={isLarge}
+          fixedAspect={fixedAspect}
+        />
+      </div>
+    );
+  }
+
   return (
     <motion.div
       layout
@@ -420,10 +434,10 @@ function GridLayout({ participants }: { participants: Participant[] }) {
     return () => obs.disconnect();
   }, []);
 
-  // Reset page when count or mode changes
+  // Only reset page when gridOverflowMode changes; do NOT reset to page 0 when count changes (currentPage already clamps to totalPages - 1)
   useEffect(() => {
     setPage(0);
-  }, [count, gridOverflowMode]);
+  }, [gridOverflowMode]);
 
   // Can everything fit without scrolling/paging? (≤6 always fits; 7+ depends)
   const fitsInViewport = useMemo(() => {
@@ -572,7 +586,7 @@ function GridLayout({ participants }: { participants: Participant[] }) {
                 }}
               >
                 {rowParticipants.map((p) => (
-                  <MotionTile key={p.id} participant={p} />
+                  <MotionTile key={p.id} participant={p} disableLayoutAnimation={count > 25} />
                 ))}
               </div>
             );
@@ -679,7 +693,7 @@ function GridInner({
       >
         <AnimatePresence>
           {participants.map((p) => (
-            <MotionTile key={p.id} participant={p} />
+            <MotionTile key={p.id} participant={p} disableLayoutAnimation={count > 16} />
           ))}
         </AnimatePresence>
       </motion.div>
