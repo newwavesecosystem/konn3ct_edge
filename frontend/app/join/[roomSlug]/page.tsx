@@ -351,6 +351,7 @@ export default function JoinPage({
     if (existingSessionToken) {
       sessionStorage.setItem("conn3ct_session_token", existingSessionToken);
       try {
+        sessionStorage.setItem(`konn3ct:media_state:${resolvedParams.roomSlug}`, JSON.stringify({ isMuted, isCameraOn }));
         localStorage.setItem(`konn3ct:session:${resolvedParams.roomSlug}`, existingSessionToken);
       } catch (e) {}
       // Stop preview stream
@@ -429,6 +430,7 @@ export default function JoinPage({
         // Save the secure session token to navigate with
         sessionStorage.setItem("conn3ct_session_token", data.sessionToken);
         try {
+          sessionStorage.setItem(`konn3ct:media_state:${resolvedParams.roomSlug}`, JSON.stringify({ isMuted, isCameraOn }));
           localStorage.setItem(`konn3ct:session:${resolvedParams.roomSlug}`, data.sessionToken);
           localStorage.setItem("konn3ct:last_user_info", JSON.stringify({
             name: name.trim(),

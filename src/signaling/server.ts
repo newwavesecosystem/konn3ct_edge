@@ -950,7 +950,20 @@ async function asyncWithRetry<T>(
     }
   }
 }
+const activeRoomParticipantsCache = new Map<string, { participants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>; expiresAt: number }>();
+const ACTIVE_PARTICIPANTS_CACHE_TTL_MS = 1500;
+
+export function invalidateActiveRoomParticipantsCache(roomId: string) {
+  activeRoomParticipantsCache.delete(roomId);
+}
+
 export async function getActiveRoomParticipants(roomId: string) {
+  const nowCheck = Date.now();
+  const cachedRoster = activeRoomParticipantsCache.get(roomId);
+  if (cachedRoster && cachedRoster.expiresAt > nowCheck && cachedRoster.participants.length > 50) {
+    return cachedRoster.participants;
+  }
+
   const activeParticipants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }> = [];
   
   try {
@@ -1027,8 +1040,9 @@ export async function getActiveRoomParticipants(roomId: string) {
         const idKey = getParticipantIdentityKey(p.userId);
         const lc = localClients?.get(p.participantId);
         const isLocalActive = !!(lc && lc.status === 'active' && lc.ws.readyState === WebSocket.OPEN);
+        const isRecentlySynced = typeof p.syncedAt === 'number' && (nowMs - p.syncedAt < 90000);
 
-        if ((activeIdentityKeys.has(idKey) || isLocalActive) && !seenUserIds.has(p.userId) && !seenParticipantIds.has(p.participantId)) {
+        if ((activeIdentityKeys.has(idKey) || isLocalActive || isRecentlySynced) && !seenUserIds.has(p.userId) && !seenParticipantIds.has(p.participantId)) {
           seenUserIds.add(p.userId);
           seenParticipantIds.add(p.participantId);
           activeParticipants.push(p);
@@ -1047,6 +1061,11 @@ export async function getActiveRoomParticipants(roomId: string) {
       await removeRoomProducersByPredicate(roomId, (p: any) => deletedPidSet.has(p.participantId) || !seenUserIds.has(p.userId));
       logger.info(`[PRESENCE] Purged ${toDelete.length} stale ghost participants from room ${roomId}`);
     }
+
+    activeRoomParticipantsCache.set(roomId, {
+      participants: activeParticipants,
+      expiresAt: Date.now() + ACTIVE_PARTICIPANTS_CACHE_TTL_MS,
+    });
   } catch (e) {
     logger.error('Failed to get active room participants from Redis', e);
   }
@@ -1383,10 +1402,12 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
       clearTimeout(pendingSyncTimeout);
       syncRoomTimeouts.delete(roomId);
     }
+    invalidateActiveRoomParticipantsCache(roomId);
     const clients = rooms.get(roomId);
     const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+    const nowMs = Date.now();
     
-    // First, sync local clients to the global hash
+    // First, sync local clients to the global hash without destructively wiping active remote pods' entries
     if (clients && clients.size > 0) {
       for (const [pId, c] of clients.entries()) {
         if ((c.ws.readyState === WebSocket.CLOSED || c.ws.readyState === WebSocket.CLOSING) && !disconnectTimeouts.has(`${pId}:${roomId}`)) {
@@ -1398,19 +1419,12 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
           .filter(c => c.status === 'active' && c.ws.readyState === WebSocket.OPEN)
           .map(c => c.participantId)
       );
-      const activeUserIds = new Map<string, string>();
-      for (const client of clients.values()) {
-        if (client.status === 'active') {
-          activeUserIds.set(client.userId, client.participantId);
-        }
-      }
 
       let activeIdentityKeys: Set<string> | null = null;
       if (meetingInstanceId) {
         const activeSessions = await redis.hgetall(`meeting:${meetingInstanceId}:sessions`);
         const admissionsHash = await redis.hgetall(`meeting:${meetingInstanceId}:admissions`);
         activeIdentityKeys = new Set<string>();
-        const nowMs = Date.now();
         for (const [idKey] of Object.entries(activeSessions || {})) {
           let isValid = true;
           const admStr = admissionsHash?.[idKey];
@@ -1428,25 +1442,10 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
         }
       }
 
-      const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
-      for (const [pId, pJson] of Object.entries(globalParticipantsHash)) {
-        try {
-          const parsed = JSON.parse(pJson as string);
-          const idKey = getParticipantIdentityKey(parsed.userId);
-          const isLocalActive = activeParticipantIds.has(pId);
-          const hasActiveSession = activeIdentityKeys ? activeIdentityKeys.has(idKey) : false;
-
-          // If not active locally and has no active cluster session lease, prune it!
-          if (!isLocalActive && !hasActiveSession) {
-            await redis.hdel(`room:${roomId}:participants`, pId);
-          }
-        } catch (e) {
-          await redis.hdel(`room:${roomId}:participants`, pId);
-        }
-      }
-
+      // Write all pod-local active participants FIRST (pipelined/parallel) so remote pods never read an empty hash
+      const hsetEntries: Record<string, string> = {};
       for (const client of clients.values()) {
-        if (client.status === 'active') {
+        if (client.status === 'active' && client.ws.readyState === WebSocket.OPEN) {
           const pData = {
             userId: client.userId,
             name: client.name,
@@ -1455,19 +1454,60 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
             isMobile: client.isMobile,
             participantId: client.participantId,
             isMuted: client.isMuted,
-            isCameraOn: client.isCameraOn
+            isCameraOn: client.isCameraOn,
+            podId: POD_ID,
+            syncedAt: nowMs
           };
-          if (client.ws.readyState === WebSocket.OPEN) {
-            await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pData));
-          }
+          hsetEntries[client.participantId] = JSON.stringify(pData);
         }
       }
-      await redis.expire(`room:${roomId}:participants`, 86400); // 24 hours expiry
+      const hsetKeys = Object.keys(hsetEntries);
+      if (hsetKeys.length > 0) {
+        if (typeof (redis as any).pipeline === 'function') {
+          const pipe = (redis as any).pipeline();
+          for (const [k, v] of Object.entries(hsetEntries)) {
+            pipe.hset(`room:${roomId}:participants`, k, v);
+          }
+          pipe.expire(`room:${roomId}:participants`, 86400);
+          await pipe.exec();
+        } else {
+          await Promise.all(
+            Object.entries(hsetEntries).map(([k, v]) =>
+              redis.hset(`room:${roomId}:participants`, k, v)
+            )
+          );
+          await redis.expire(`room:${roomId}:participants`, 86400);
+        }
+      }
+
+      // Prune only stale entries that belong to THIS pod (and are no longer active locally)
+      // or remote entries whose session lease is gone AND whose syncedAt is older than 90s grace.
+      const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
+      const staleToDelete: string[] = [];
+      for (const [pId, pJson] of Object.entries(globalParticipantsHash || {})) {
+        try {
+          const parsed = JSON.parse(pJson as string);
+          const idKey = getParticipantIdentityKey(parsed.userId);
+          const isLocalActive = activeParticipantIds.has(pId);
+          const hasActiveSession = activeIdentityKeys ? activeIdentityKeys.has(idKey) : false;
+          const isOwnedByThisPod = !parsed.podId || parsed.podId === POD_ID;
+          const isStaleRemote = typeof parsed.syncedAt === 'number' ? (nowMs - parsed.syncedAt > 90000) : true;
+
+          if (!isLocalActive && !hasActiveSession && (isOwnedByThisPod || isStaleRemote)) {
+            staleToDelete.push(pId);
+          }
+        } catch (e) {
+          staleToDelete.push(pId);
+        }
+      }
+      if (staleToDelete.length > 0) {
+        await redis.hdel(`room:${roomId}:participants`, ...staleToDelete);
+      }
     }
 
     // Now re-build the legacy slug-based list for backward compatibility just in case
     const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
-    const allParticipants = Object.values(globalParticipantsHash).map((v: any) => JSON.parse(v as string));
+    const allParticipants = Object.values(globalParticipantsHash || {}).map((v: any) => JSON.parse(v as string));
     
     if (allParticipants.length > 0) {
       await redis.set(`room:${roomSlug}:participants`, JSON.stringify(allParticipants), "EX", 86400);
@@ -1663,9 +1703,15 @@ export function initializeSignaling(server: Server) {
     }
   });
 
+  let lastServerLoadBroadcastAt = 0;
+  let lastLoopCheckTime = Date.now();
   // Periodically report CPU load to Redis and Broadcast Degradation (Method 1 & 2)
   setInterval(async () => {
     try {
+      const now = Date.now();
+      const loopLagMs = Math.max(0, now - lastLoopCheckTime - 5000);
+      lastLoopCheckTime = now;
+
       const load = os.loadavg()[0]; // 1-minute load average
       const cpuCount = os.cpus().length;
       // Convert to a percentage, capping at 100
@@ -1675,14 +1721,15 @@ export function initializeSignaling(server: Server) {
       await redis.set(`pod:${POD_ID}:cpu`, cpuUsage);
       await redis.expire(`pod:${POD_ID}:cpu`, 10);
 
-      logger.info(`pod:${POD_ID}:cpu =>`, cpuUsage)
+      logger.info(`pod:${POD_ID}:cpu =>`, cpuUsage);
 
-      // Method 2: Graceful Degradation if load is too high
-      // If CPU is > MAX_DEGRADATION_CPU_LOAD (default 85%), tell all connected clients to optimize video feeds
+      // Method 2: Graceful Degradation only if BOTH CPU is high AND this pod's event loop is actually lagging (>250ms),
+      // with a 120s cooldown so we don't spam connected clients every 5 seconds on shared K8s worker nodes.
       const maxDegradationLoad = parseInt(process.env.MAX_DEGRADATION_CPU_LOAD || "85", 10);
-      if (cpuUsage > maxDegradationLoad) {
+      if (cpuUsage > maxDegradationLoad && loopLagMs > 250 && (now - lastServerLoadBroadcastAt > 120000)) {
+        lastServerLoadBroadcastAt = now;
         for (const roomId of rooms.keys()) {
-          logger.warn("CPU LOAD IS HIGH!!!", cpuUsage)
+          logger.warn("CPU LOAD & EVENT LOOP LAG HIGH!!!", { cpuUsage, loopLagMs });
           internalBroadcastToRoom(roomId, { type: 'server_load_high' });
         }
       }
@@ -1690,6 +1737,9 @@ export function initializeSignaling(server: Server) {
       logger.error('Failed to update CPU load', e);
     }
   }, 5000);
+
+  const roomLookupCache = new Map<string, { room: any; expiresAt: number }>();
+  const ROOM_LOOKUP_CACHE_TTL_MS = 10000;
 
   server.on('upgrade', async (request: IncomingMessage, socket, head) => {
     try {
@@ -1721,8 +1771,17 @@ export function initializeSignaling(server: Server) {
         return;
       }
 
-      // Verify room exists
-      const room = await db.room.findUnique({ where: { slug: roomSlug } });
+      // Verify room exists (with 10s in-memory cache to prevent 3,000-join Postgres connection pool stampedes)
+      let room: any = null;
+      const cachedRoom = roomLookupCache.get(roomSlug);
+      if (cachedRoom && cachedRoom.expiresAt > Date.now()) {
+        room = cachedRoom.room;
+      } else {
+        room = await db.room.findUnique({ where: { slug: roomSlug } });
+        if (room) {
+          roomLookupCache.set(roomSlug, { room, expiresAt: Date.now() + ROOM_LOOKUP_CACHE_TTL_MS });
+        }
+      }
       if (!room) {
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
         socket.destroy();
@@ -2152,7 +2211,24 @@ export function initializeSignaling(server: Server) {
         maxParticipants: client.maxParticipants,
         permissions: permissionsPayload
       }));
-      await executeSyncRoomStateToRedis(roomId, roomSlug);
+      // Immediately register this participant in Redis and debounce the full room sync
+      const pJoinData = {
+        userId: client.userId,
+        name: client.name,
+        email: client.email,
+        role: client.role,
+        isMobile: client.isMobile,
+        participantId: client.participantId,
+        isMuted: client.isMuted,
+        isCameraOn: client.isCameraOn,
+        podId: POD_ID,
+        syncedAt: Date.now()
+      };
+      if (client.status === 'active') {
+        await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pJoinData));
+      }
+      invalidateActiveRoomParticipantsCache(roomId);
+      syncRoomStateToRedis(roomId, roomSlug);
       broadcastRoomState(roomId);
     } else {
       logger.info(`User ${userId} (${role}) joined room ${roomId} with status ${client.status}`);
@@ -2210,7 +2286,21 @@ export function initializeSignaling(server: Server) {
       }));
 
       if (client.status === 'active') {
-        await executeSyncRoomStateToRedis(roomId, roomSlug);
+        const pJoinData = {
+          userId: client.userId,
+          name: client.name,
+          email: client.email,
+          role: client.role,
+          isMobile: client.isMobile,
+          participantId: client.participantId,
+          isMuted: client.isMuted,
+          isCameraOn: client.isCameraOn,
+          podId: POD_ID,
+          syncedAt: Date.now()
+        };
+        await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pJoinData));
+        invalidateActiveRoomParticipantsCache(roomId);
+        syncRoomStateToRedis(roomId, roomSlug);
         broadcastToRoom(roomId, {
           type: 'user_joined',
           userId,

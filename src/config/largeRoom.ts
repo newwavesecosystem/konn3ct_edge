@@ -3,9 +3,13 @@ import { logger } from '../logger';
 export type LargeRoomMode = 'standard' | 'large_webinar' | 'large_interactive';
 
 export const LARGE_ROOM_CONFIG = {
-  largeRoomTopologyRegistryEnabled: false, // Default false: Phase 6B registry guard
-  pipeTransportMvpEnabled: false,          // Default false: Phase 6C PipeTransport MVP guard
-  crossPodRpcTimeoutMs: 5000,
+  largeRoomTopologyRegistryEnabled: process.env.LARGE_ROOM_TOPOLOGY_REGISTRY_ENABLED
+    ? process.env.LARGE_ROOM_TOPOLOGY_REGISTRY_ENABLED === 'true'
+    : process.env.NODE_ENV === 'production',
+  pipeTransportMvpEnabled: process.env.PIPE_TRANSPORT_MVP_ENABLED
+    ? process.env.PIPE_TRANSPORT_MVP_ENABLED === 'true'
+    : process.env.NODE_ENV === 'production',
+  crossPodRpcTimeoutMs: 15000,
   maxActiveVideoPublishers: 5,
   maxActiveAudioPublishers: 20,
   maxScreenShares: 1,

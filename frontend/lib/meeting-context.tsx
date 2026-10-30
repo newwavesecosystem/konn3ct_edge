@@ -343,8 +343,21 @@ export function MeetingProvider({
   const queryName = storedJoinInfo?.name || searchParams.get("name") || "Guest";
   const queryEmail = storedJoinInfo?.email || "guest@conn3ct.com";
   const queryRole = storedJoinInfo?.role || (searchParams.get("role") as ParticipantRole) || "attendee";
-  const initialCameraOn = storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false";
-  const initialMuted = storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false";
+  let storedMediaState: { isMuted?: boolean; isCameraOn?: boolean } | null = null;
+  if (typeof window !== "undefined") {
+    try {
+      const rawMediaState = sessionStorage.getItem(`konn3ct:media_state:${roomSlug}`);
+      if (rawMediaState) {
+        storedMediaState = JSON.parse(rawMediaState);
+      }
+    } catch (e) {}
+  }
+  const initialCameraOn = typeof storedMediaState?.isCameraOn === "boolean"
+    ? storedMediaState.isCameraOn
+    : (storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false");
+  const initialMuted = typeof storedMediaState?.isMuted === "boolean"
+    ? storedMediaState.isMuted
+    : (storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false");
   const [logoutUrl, setLogoutUrl] = useState<string | null>(storedJoinInfo?.logoutUrl || null);
 
   // ── State ────────────────────────────────────────────
@@ -660,6 +673,12 @@ export function MeetingProvider({
   const [gridOverflowMode, setGridOverflowMode] = useState<GridOverflowMode>("paginate");
   const [isMuted, setIsMuted] = useState(initialMuted);
   const [isCameraOn, setIsCameraOn] = useState(initialCameraOn);
+  useEffect(() => {
+    if (typeof window === "undefined" || effectiveIsRecorderMode) return;
+    try {
+      sessionStorage.setItem(`konn3ct:media_state:${roomSlug}`, JSON.stringify({ isMuted, isCameraOn }));
+    } catch (e) {}
+  }, [roomSlug, isMuted, isCameraOn, effectiveIsRecorderMode]);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [screenSharePolicyMode, setScreenSharePolicyMode] = useState<'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED'>('EVERYONE');
   const [participantScreenSharePermissions, setParticipantScreenSharePermissions] = useState<Record<string, 'DEFAULT' | 'ALLOW' | 'BLOCK'>>({});
@@ -754,6 +773,13 @@ export function MeetingProvider({
   const userJoinedAtRef = useRef<number>(Date.now());
   const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(false);
   const [webrtcStatus, setWebrtcStatus] = useState("disconnected");
+  const webrtcStatusRef = useRef("disconnected");
+  const lastServerLoadToastAtRef = useRef(0);
+  const lastHandRaiseSoundAtRef = useRef(0);
+  const consecutiveShrinkSnapshotsRef = useRef(0);
+  useEffect(() => {
+    webrtcStatusRef.current = webrtcStatus;
+  }, [webrtcStatus]);
   const [eCinemaLink, setECinemaLink] = useState<string | null>(null);
   const [ecinemaAction, setEcinemaAction] = useState<{ action: 'play' | 'pause'; time?: number } | null>(null);
   const [isCaptionsEnabled, setIsCaptionsEnabled] = useState(false);
@@ -1379,7 +1405,14 @@ export function MeetingProvider({
         };
 
         client.onServerLoadHigh = () => {
-          toast.warning("Server is under heavy load. Optimizing video feeds to maintain stability...");
+          const now = Date.now();
+          if (webrtcStatusRef.current === 'connected' && now - lastServerLoadToastAtRef.current > 120000) {
+            lastServerLoadToastAtRef.current = now;
+            toast.warning("Server is under heavy load. Optimizing video feeds to maintain stability...", {
+              id: "server-load-high",
+              duration: 5000,
+            });
+          }
           if (client) {
             client.pauseCamera();
             setIsCameraOn(false);
@@ -1491,11 +1524,18 @@ export function MeetingProvider({
         client.onParticipantNetworkQuality = (userId, quality, participantId, degradationMode) => {
           setParticipants(prev => {
             const target = prev.find(p => (participantId && p.id === participantId) || p.userId === userId || p.id === userId);
-            if (target && !isLocalIdentifier(target.id) && !isLocalIdentifier(target.userId)) {
+            if (
+              webrtcStatusRef.current === 'connected' &&
+              target &&
+              !isLocalIdentifier(target.id) &&
+              !isLocalIdentifier(target.userId)
+            ) {
               const now = Date.now();
               const lastToast = peerPoorLinkToastRef.current.get(target.id) || 0;
               const isSevere = quality === 'reconnecting' || quality === 'poor_network' || degradationMode === 'transcript_only' || degradationMode === 'reconnecting';
-              if (isSevere && (target.isSpeaking || !target.isMuted || prev.length <= 15) && (now - lastToast > 45000)) {
+              // World-class standard (Zoom / Meet / Teams): only toast peer network drops if the room is small (<= 10)
+              // OR if that peer is actively speaking / screen sharing. Never toast for 500 silent unmuted participants.
+              if (isSevere && (target.isSpeaking || target.isScreenSharing || prev.length <= 10) && (now - lastToast > 60000)) {
                 peerPoorLinkToastRef.current.set(target.id, now);
                 if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
                   const statusMsg = quality === 'reconnecting' || degradationMode === 'reconnecting'
@@ -1516,6 +1556,7 @@ export function MeetingProvider({
         client.onDegradationStageChange = (stage, reason) => {
           setDegradationStage(stage);
           setDegradationReason(reason || null);
+          if (webrtcStatusRef.current !== 'connected') return;
           if (stage === 'transcript_only') {
             setIsCaptionsEnabled(true);
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
@@ -1533,7 +1574,14 @@ export function MeetingProvider({
         };
 
         client.onCatchUpSummaryReceived = (summary) => {
-          if (summary && Array.isArray(summary.bullets) && summary.bullets.length > 0) {
+          // Do not display the "Welcome back! Here's what was discussed" banner when no spoken discussion occurred (utteranceCount === 0)
+          if (
+            summary &&
+            typeof summary.utteranceCount === 'number' &&
+            summary.utteranceCount > 0 &&
+            Array.isArray(summary.bullets) &&
+            summary.bullets.length > 0
+          ) {
             setCatchUpSummary(summary);
           }
         };
@@ -1798,7 +1846,7 @@ export function MeetingProvider({
           const isSelf = msg.userId === webrtcClient.current?.userId || 
                          msg.participantId === (clientParticipantId || initialCurrentUser.id) ||
                          msg.userId === currentUser.userId;
-          if (!isSelf) {
+          if (!isSelf && webrtcStatusRef.current === 'connected') {
             const now = Date.now();
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showChatToasts) {
               if (activePanelRef.current !== "chat") {
@@ -2042,16 +2090,9 @@ export function MeetingProvider({
         client.onMuteState = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          // World-class standard (Zoom / Google Meet / Teams): never fire a toast or audio beep
+          // when remote participants mute/unmute; update their tile & roster mic indicator silently.
           setParticipants((prev) => {
-            const user = prev.find(p => isLocal ? (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId))) : (p.id === targetId || p.id === msg.participantId || p.userId === msg.userId));
-            if (user && user.isMuted !== msg.isMuted && !isLocal) {
-              if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showMuteUnmuteToasts) {
-                toast.info(`${user.name} is now ${msg.isMuted ? 'muted' : 'unmuted'}`);
-              }
-              if (prefsRef.current.notifications.playMuteUnmuteSound) {
-                playNotificationSound(msg.isMuted ? 300 : 500, 0.1, 0.05);
-              }
-            }
             return prev.map(p => {
               if (isLocal) {
                 return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
@@ -2100,16 +2141,24 @@ export function MeetingProvider({
                 : p;
             });
             
-            if (msg.isHandRaised && !isLocal) {
-              // Always play sound (playNotificationSound respects enableAllSounds internally)
-              playNotificationSound(880, 0.3, 0.1);
+            if (msg.isHandRaised && !isLocal && webrtcStatusRef.current === 'connected') {
+              const now = Date.now();
+              const isLargeRoom = updated.length > 25;
+              const isLocalHostOrMod = currentUser.role === 'host' || currentUser.role === 'co-host' || webrtcClient.current?.userRole === 'host' || webrtcClient.current?.userRole === 'co-host';
+              // Throttle hand-raise sound (max once per 10s, and in large rooms only chime for hosts/co-hosts)
+              if ((!isLargeRoom || isLocalHostOrMod) && (now - lastHandRaiseSoundAtRef.current > 10000)) {
+                lastHandRaiseSoundAtRef.current = now;
+                playNotificationSound(880, 0.3, 0.1);
+              }
               
               if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-                // Must use latest state to find user to avoid stale closure
                 const user = updated.find(p => p.id === targetId || p.id === msg.participantId || p.userId === msg.userId);
                 if (user) {
-                  // Use a small timeout to avoid React state update warnings in StrictMode for toasts
-                  setTimeout(() => toast.info(`${user.name} raised their hand`), 0);
+                  const raisedCount = updated.filter(p => p.isHandRaised).length;
+                  const bannerText = raisedCount > 1
+                    ? `${user.name} and ${raisedCount - 1} other${raisedCount - 1 > 1 ? 's' : ''} raised their hand`
+                    : `${user.name} raised their hand`;
+                  setTimeout(() => toast.info(bannerText, { id: 'hand-raise-banner', duration: 4000 }), 0);
                 }
               }
             }
@@ -2788,7 +2837,34 @@ export function MeetingProvider({
               }
             }
 
-            const nextParticipants: Participant[] = [currentLocalUser, ...remoteParticipants];
+            let nextParticipants: Participant[] = [currentLocalUser, ...remoteParticipants];
+
+            // Monotonic Roster Guard (Zoom / Teams defense-in-depth):
+            // If we already have a large roster (> 20) and an un-truncated snapshot suddenly drops headcount by > 75%
+            // in a single tick while connected, treat the first anomalous snapshot as a transient partial shard read
+            // and merge non-destructively rather than wiping the video grid.
+            const incomingTotal = meta?.totalParticipantCount ?? nextParticipants.length;
+            if (
+              webrtcStatusRef.current === 'connected' &&
+              !meta?.isLargeRoomRosterTruncated &&
+              prev.length > 20 &&
+              nextParticipants.length < prev.length * 0.25 &&
+              incomingTotal < prev.length * 0.25 &&
+              consecutiveShrinkSnapshotsRef.current < 1
+            ) {
+              consecutiveShrinkSnapshotsRef.current += 1;
+              const nextIds = new Set(nextParticipants.map(np => np.id));
+              const nextUserIds = new Set(nextParticipants.map(np => np.userId).filter(Boolean));
+              for (const existingPeer of prev) {
+                if (!nextIds.has(existingPeer.id) && (!existingPeer.userId || !nextUserIds.has(existingPeer.userId))) {
+                  nextParticipants.push(existingPeer);
+                }
+              }
+              setTotalParticipantCount(nextParticipants.length);
+              setMeetingInfo(mPrev => ({ ...mPrev, participantCount: nextParticipants.length }));
+            } else {
+              consecutiveShrinkSnapshotsRef.current = 0;
+            }
 
             if (prev.length > nextParticipants.length) {
               staleRemoved = true;
@@ -2849,22 +2925,28 @@ export function MeetingProvider({
             setParticipants(curr => curr.map(p => p.id === uniqueId ? { ...p, isConnecting: false } : p));
           }, 4000);
 
-          if (user.role !== 'bot') {
-            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showJoinLeaveToasts) {
-              joinLeaveBatchCount++;
-              if (joinLeaveBatchTimeout) clearTimeout(joinLeaveBatchTimeout);
-              joinLeaveBatchTimeout = setTimeout(() => {
-                if (joinLeaveBatchCount > 1) {
-                  toast.info(`${joinLeaveBatchCount} participants joined`);
-                } else {
-                  toast.info(`${user.name} joined the meeting`);
+          if (user.role !== 'bot' && webrtcStatusRef.current === 'connected') {
+            setParticipants((curr) => {
+              const isLargeRoom = curr.length > 25;
+              if (!isLargeRoom) {
+                if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showJoinLeaveToasts) {
+                  joinLeaveBatchCount++;
+                  if (joinLeaveBatchTimeout) clearTimeout(joinLeaveBatchTimeout);
+                  joinLeaveBatchTimeout = setTimeout(() => {
+                    if (joinLeaveBatchCount > 1) {
+                      toast.info(`${joinLeaveBatchCount} participants joined`, { id: 'join-leave-batch' });
+                    } else {
+                      toast.info(`${user.name} joined the meeting`, { id: 'join-leave-batch' });
+                    }
+                    joinLeaveBatchCount = 0;
+                  }, 1000);
                 }
-                joinLeaveBatchCount = 0;
-              }, 1000);
-            }
-            if (prefsRef.current.notifications.playJoinLeaveSound) {
-              playNotificationSound(600, 0.1, 0.05); // softer beep
-            }
+                if (prefsRef.current.notifications.playJoinLeaveSound) {
+                  playNotificationSound(600, 0.1, 0.05); // softer beep
+                }
+              }
+              return curr;
+            });
           }
         };
 
@@ -2889,15 +2971,15 @@ export function MeetingProvider({
           setParticipants((prev) => {
             const user = prev.find(p => (p.id === userId || p.userId === userId) && !isLocalIdentifier(p.id) && !isLocalIdentifier(p.userId));
             if (user && !isLocalIdentifier(user.id) && !isLocalIdentifier(user.userId)) {
-               if (user.role !== 'bot') {
+               if (user.role !== 'bot' && webrtcStatusRef.current === 'connected' && prev.length <= 25) {
                  if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showJoinLeaveToasts) {
                    leaveBatchCount++;
                    if (leaveBatchTimeout) clearTimeout(leaveBatchTimeout);
                    leaveBatchTimeout = setTimeout(() => {
                      if (leaveBatchCount > 1) {
-                       toast.info(`${leaveBatchCount} participants left`);
+                       toast.info(`${leaveBatchCount} participants left`, { id: 'join-leave-batch' });
                      } else {
-                       toast.info(`${user.name} left the meeting`);
+                       toast.info(`${user.name} left the meeting`, { id: 'join-leave-batch' });
                      }
                      leaveBatchCount = 0;
                    }, 1000);
