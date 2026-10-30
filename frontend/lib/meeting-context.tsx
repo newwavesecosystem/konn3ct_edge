@@ -900,9 +900,13 @@ export function MeetingProvider({
     holdSpeakerDucked(nextItem.userId, 4500);
 
     try {
+      const sessionToken = typeof window !== 'undefined' ? sessionStorage.getItem('conn3ct_session_token') : null;
       const res = await fetch('/api/ai/tts', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
         body: JSON.stringify({
           text: nextItem.text,
           targetLanguage: nextItem.targetLang,

@@ -12,6 +12,34 @@ export const aiRouter = Router();
 
 aiRouter.use(requireAuth);
 
+// --- Live Voice Interpretation TTS (Binary audio/mpeg) ---
+aiRouter.post('/tts', async (req: Request, res: Response) => {
+  try {
+    const { text, targetLanguage, speakerId } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'Missing text for speech synthesis' });
+    }
+
+    const audioBuffer = await synthesizeSpeechMp3(
+      text,
+      typeof targetLanguage === 'string' ? targetLanguage : 'en',
+      typeof speakerId === 'string' ? speakerId : undefined
+    );
+
+    if (!audioBuffer) {
+      return res.status(502).json({ error: 'Speech synthesis unavailable' });
+    }
+
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', String(audioBuffer.length));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.status(200).send(audioBuffer);
+  } catch (error: any) {
+    logger.error(`Error synthesizing speech in /api/ai/tts: ${error?.message || error}`);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 // --- 1. Get Transcription ---
 aiRouter.get('/transcription/:roomId', async (req: Request, res: Response) => {
   try {
@@ -376,33 +404,5 @@ aiRouter.get('/summary/:roomId', async (req: Request, res: Response) => {
   } catch (error) {
     logger.error('Error fetching AI summary', error);
     res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// --- 5. Live Voice Interpretation TTS (Binary audio/mpeg) ---
-aiRouter.post('/tts', async (req: Request, res: Response) => {
-  try {
-    const { text, targetLanguage, speakerId } = req.body || {};
-    if (!text || typeof text !== 'string' || !text.trim()) {
-      return res.status(400).json({ error: 'Missing text for speech synthesis' });
-    }
-
-    const audioBuffer = await synthesizeSpeechMp3(
-      text,
-      typeof targetLanguage === 'string' ? targetLanguage : 'en',
-      typeof speakerId === 'string' ? speakerId : undefined
-    );
-
-    if (!audioBuffer) {
-      return res.status(502).json({ error: 'Speech synthesis unavailable' });
-    }
-
-    res.setHeader('Content-Type', 'audio/mpeg');
-    res.setHeader('Content-Length', String(audioBuffer.length));
-    res.setHeader('Cache-Control', 'private, max-age=3600');
-    return res.status(200).send(audioBuffer);
-  } catch (error: any) {
-    logger.error(`Error synthesizing speech in /api/ai/tts: ${error?.message || error}`);
-    return res.status(500).json({ error: 'Internal server error' });
   }
 });
