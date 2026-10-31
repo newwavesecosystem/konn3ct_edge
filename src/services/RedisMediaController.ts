@@ -71,6 +71,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
       logger.warn(`Media Pod ${podId} for room ${roomId} is no longer alive. Re-assigning room to an active Media Pod.`);
       this.roomPodCache.delete(roomId);
       await redis.del(`room:${roomId}:mediaPodId`);
+      await redis.del(`room:${roomId}:producers`);
     }
 
     const keys = (await redis.keys('media:node:*:heartbeat')).sort();

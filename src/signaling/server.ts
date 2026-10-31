@@ -1058,7 +1058,7 @@ export async function getActiveRoomParticipants(roomId: string) {
     if (toDelete.length > 0) {
       await redis.hdel(`room:${roomId}:participants`, ...toDelete);
       const deletedPidSet = new Set(toDelete);
-      await removeRoomProducersByPredicate(roomId, (p: any) => deletedPidSet.has(p.participantId) || !seenUserIds.has(p.userId));
+      await removeRoomProducersByPredicate(roomId, (p: any) => deletedPidSet.has(p.participantId));
       logger.info(`[PRESENCE] Purged ${toDelete.length} stale ghost participants from room ${roomId}`);
     }
 
@@ -4681,8 +4681,13 @@ export function initializeSignaling(server: Server) {
           else if (!targetProducer) failReason = "PRODUCER_CLOSED";
           else if (targetProducer.participantId === client.participantId) failReason = "SELF_CONSUME_NOT_ALLOWED";
           else if (!canConsume) {
-            failReason = "RTP_CAPABILITIES_MISMATCH";
             sfuProducer = await mediaController.getProducer(data.producerId, roomId);
+            if (!sfuProducer) {
+              failReason = "PRODUCER_CLOSED";
+              await redis.hdel(`room:${roomId}:producers`, data.producerId).catch(() => {});
+            } else {
+              failReason = "RTP_CAPABILITIES_MISMATCH";
+            }
             const consumerCodecs = data.rtpCapabilities?.codecs || [];
             const hasAudioOpus = consumerCodecs.some((c: any) => c.mimeType?.toLowerCase() === 'audio/opus');
             const hasVideoCodec = consumerCodecs.some((c: any) => c.mimeType?.toLowerCase().startsWith('video/'));

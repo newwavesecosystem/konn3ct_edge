@@ -437,7 +437,21 @@ export async function createWebRtcTransport(roomId: string, direction: 'send' | 
  */
 export async function canConsume(roomId: string, producerId: string, rtpCapabilities: any, transportId?: string): Promise<boolean> {
   const router = (transportId ? transportToRouterMap.get(transportId) : null) || await getOrCreateRouter(roomId);
-  return router.canConsume({ producerId, rtpCapabilities });
+  if (router.canConsume({ producerId, rtpCapabilities })) {
+    return true;
+  }
+  // If target router is a relay router and producer exists on primaryRouter, pipe on-demand
+  const primaryRouter = routers.get(roomId);
+  const prod = producers.get(producerId);
+  if (primaryRouter && prod && !prod.closed && router.id !== primaryRouter.id && !router.closed) {
+    try {
+      await pipeProducerToRelayOnce(primaryRouter, router, producerId);
+      return router.canConsume({ producerId, rtpCapabilities });
+    } catch (err) {
+      logger.warn(`[MultiWorker] On-demand pipeToRouter failed in canConsume for producer ${producerId} -> relay ${router.id}:`, err);
+    }
+  }
+  return false;
 }
 
 /**
