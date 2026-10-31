@@ -37,12 +37,14 @@ export function startDeepTelemetry() {
       logger.warn('[Telemetry] Failed to ping Redis', err);
     }
 
-    try {
-      const pStart = performance.now();
-      await db.$queryRawUnsafe('SELECT 1');
-      pgLatencyGauge.set(performance.now() - pStart);
-    } catch(err) {
-      logger.warn('[Telemetry] Failed to ping PostgreSQL', err);
+    if (process.env.ENABLE_PG_TELEMETRY_PING === 'true') {
+      try {
+        const pStart = performance.now();
+        await db.$queryRawUnsafe('SELECT 1');
+        pgLatencyGauge.set(performance.now() - pStart);
+      } catch(err) {
+        logger.warn('[Telemetry] Failed to ping PostgreSQL', err);
+      }
     }
   }, 15000);
 }

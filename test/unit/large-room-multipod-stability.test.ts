@@ -31,6 +31,7 @@ import { db } from '../../src/db';
 import { redis } from '../../src/redis';
 import { RedisMediaController } from '../../src/services/RedisMediaController';
 import { WebRTCClient } from '../../frontend/lib/webrtc';
+import { isSystemParticipant, getVisibleHumanParticipants } from '../../frontend/lib/participants';
 
 describe('Multi-Pod Large-Room Stability Optimizations (500–3,000+ Participants)', () => {
   beforeEach(() => {
@@ -182,6 +183,32 @@ describe('Multi-Pod Large-Room Stability Optimizations (500–3,000+ Participant
         'p-cam-1',
         'p-cam-2',
         'p-other-1',
+      ]);
+    });
+  });
+
+  describe('Optimization 10: Real-Named Load-Test Participants Visibility vs Headless Recorder Filtering', () => {
+    it('keeps real-named participants visible even if their load-test token has role="bot" or userId="bot_XXXX", while hiding headless recorders', () => {
+      const roster = [
+        { id: 'u-1', userId: 'user_host', name: 'Samuel Odejinmi', role: 'host' },
+        { id: '926505a1-74e5-4615-ac83-3643cf7df21d', userId: 'bot_3593', name: 'Max Johnson', role: 'bot' },
+        { id: '4498a6f8-a1ee-4838-8393-027f7510b151', userId: 'bot_1136', name: 'Jasmine Lawson', role: 'bot' },
+        { id: 'rec-1', userId: 'bot_recorder', name: 'Recording Bot', role: 'bot' },
+        { id: 'rec-2', userId: 'recorder_99', name: 'Recorder_Bot', role: 'recorder' },
+        { id: 'bot_anon', userId: 'bot_anon', name: 'Guest', role: 'bot' },
+      ];
+
+      expect(isSystemParticipant(roster[1])).toBe(false);
+      expect(isSystemParticipant(roster[2])).toBe(false);
+      expect(isSystemParticipant(roster[3])).toBe(true);
+      expect(isSystemParticipant(roster[4])).toBe(true);
+      expect(isSystemParticipant(roster[5])).toBe(true);
+
+      const visible = getVisibleHumanParticipants(roster as any);
+      expect(visible.map((p) => p.name)).toEqual([
+        'Samuel Odejinmi',
+        'Max Johnson',
+        'Jasmine Lawson',
       ]);
     });
   });

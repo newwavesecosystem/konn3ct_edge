@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import crypto from 'crypto';
@@ -58,7 +58,7 @@ vi.mock('../../src/notifications/push', () => ({
   sendPushNotification: vi.fn().mockResolvedValue(true),
 }));
 
-import { paymentsRouter } from '../../src/routes/payments';
+import { paymentsRouter } from '../../src/routes/payments'; afterEach(() => { process.env.NODE_ENV = 'test'; });
 
 const app = express();
 app.use(express.json({
@@ -76,7 +76,7 @@ describe('KV1-002: Payments Sandbox Integration & Security Suite', () => {
     process.env.PAYSTACK_SECRET_KEY = secretKey;
     process.env.PAYSTACK_MOCK_MODE = 'true';
     process.env.PAYSTACK_CALLBACK_URL = 'http://localhost:3000/callback';
-    delete process.env.NODE_ENV;
+    delete process.env.NODE_ENV; process.env.PAYSTACK_CALLBACK_URL = 'http://localhost:3000/callback';
   });
 
 
@@ -167,7 +167,7 @@ describe('KV1-002: Payments Sandbox Integration & Security Suite', () => {
 
     it('should accept ?mock=true and activate subscription when PAYSTACK_MOCK_MODE is true in non-production', async () => {
       process.env.PAYSTACK_MOCK_MODE = 'true';
-      delete process.env.NODE_ENV;
+      delete process.env.NODE_ENV; process.env.PAYSTACK_CALLBACK_URL = 'http://localhost:3000/callback';
 
       mockDb.paymentTransaction.findUnique.mockResolvedValue({
         id: 'tx_123',

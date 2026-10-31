@@ -134,6 +134,18 @@ spec:
                 secretKeyRef:
                   name: conn3ct-secrets
                   key: OPENAI_API_KEY
+            - name: YARNGPT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: conn3ct-secrets
+                  key: YARNGPT_API_KEY
+                  optional: true
+            - name: SPITCH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: conn3ct-secrets
+                  key: SPITCH_API_KEY
+                  optional: true
             - name: PAYSTACK_SECRET_KEY
               valueFrom:
                 secretKeyRef:

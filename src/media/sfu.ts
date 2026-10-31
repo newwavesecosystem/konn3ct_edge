@@ -38,6 +38,25 @@ export const roomRelayRouters = new Map<string, Router[]>();
 const transportToRouterMap = new Map<string, Router>();
 export const routerTransportsCount = new Map<string, number>();
 const roomProducers = new Map<string, Set<Producer>>();
+const relayCreationLocks = new Map<string, Promise<Router>>();
+const pipedProducersPerRelay = new Map<string, Set<string>>();
+
+async function pipeProducerToRelayOnce(primaryRouter: Router, relayRouter: Router, producerId: string): Promise<void> {
+  if (primaryRouter.closed || relayRouter.closed || primaryRouter.id === relayRouter.id) return;
+  let pipedSet = pipedProducersPerRelay.get(relayRouter.id);
+  if (!pipedSet) {
+    pipedSet = new Set<string>();
+    pipedProducersPerRelay.set(relayRouter.id, pipedSet);
+  }
+  if (pipedSet.has(producerId)) return;
+  pipedSet.add(producerId);
+  try {
+    await primaryRouter.pipeToRouter({ producerId, router: relayRouter });
+  } catch (err) {
+    pipedSet.delete(producerId);
+    throw err;
+  }
+}
 
 // --- Telemetry Data Structures ---
 const consumerLatencies: { canConsume: number, consume: number, total: number }[] = [];
@@ -273,6 +292,7 @@ export function closeRouter(roomId: string) {
         relay.close();
         routers.delete(relay.id);
         routerTransportsCount.delete(relay.id);
+        pipedProducersPerRelay.delete(relay.id);
         for (const [tid, r] of transportToRouterMap.entries()) {
           if (r.id === relay.id) transportToRouterMap.delete(tid);
         }
@@ -323,26 +343,44 @@ export async function createWebRtcTransport(roomId: string, direction: 'send' | 
       }
 
       if (!selectedRelay) {
-        const worker = getWorker();
-        selectedRelay = await worker.createRouter({ mediaCodecs: config.mediasoup.router.mediaCodecs });
-        selectedRelay.appData.workerPid = worker.pid;
-        selectedRelay.appData.isRelay = true;
-        existingRelays.push(selectedRelay);
-        routers.set(selectedRelay.id, selectedRelay);
-        logger.info(`[MultiWorker] Spawned relay router ${selectedRelay.id} on worker ${worker.pid} for room ${roomId} (total relays: ${existingRelays.length})`);
+        if (relayCreationLocks.has(roomId)) {
+          selectedRelay = await relayCreationLocks.get(roomId)!;
+        } else {
+          const createRelayPromise = (async () => {
+            // Pick a worker distinct from primaryRouter's worker whenever possible
+            let worker = getWorker();
+            if (workers.length > 1 && worker.pid === primaryRouter.appData?.workerPid) {
+              worker = getWorker();
+            }
+            const newRelay = await worker.createRouter({ mediaCodecs: config.mediasoup.router.mediaCodecs });
+            newRelay.appData.workerPid = worker.pid;
+            newRelay.appData.isRelay = true;
+            existingRelays.push(newRelay);
+            routers.set(newRelay.id, newRelay);
+            pipedProducersPerRelay.set(newRelay.id, new Set<string>());
+            logger.info(`[MultiWorker] Spawned relay router ${newRelay.id} on worker ${worker.pid} for room ${roomId} (total relays: ${existingRelays.length})`);
 
-        // Pipe all existing producers on primary router to this new relay router
-        const existingProds = roomProducers.get(roomId);
-        if (existingProds && existingProds.size > 0) {
-          for (const prod of existingProds) {
-            if (!prod.closed) {
-              try {
-                await primaryRouter.pipeToRouter({ producerId: prod.id, router: selectedRelay });
-                logger.info(`[MultiWorker] Piped producer ${prod.id} to new relay router ${selectedRelay.id}`);
-              } catch (pipeErr) {
-                logger.warn(`[MultiWorker] Failed to pipe producer ${prod.id} to relay:`, pipeErr);
+            // Pipe all existing producers on primary router to this new relay router
+            const existingProds = roomProducers.get(roomId);
+            if (existingProds && existingProds.size > 0) {
+              for (const prod of existingProds) {
+                if (!prod.closed) {
+                  try {
+                    await pipeProducerToRelayOnce(primaryRouter, newRelay, prod.id);
+                    logger.info(`[MultiWorker] Piped producer ${prod.id} to new relay router ${newRelay.id}`);
+                  } catch (pipeErr) {
+                    logger.warn(`[MultiWorker] Failed to pipe producer ${prod.id} to relay:`, pipeErr);
+                  }
+                }
               }
             }
+            return newRelay;
+          })();
+          relayCreationLocks.set(roomId, createRelayPromise);
+          try {
+            selectedRelay = await createRelayPromise;
+          } finally {
+            relayCreationLocks.delete(roomId);
           }
         }
       }
@@ -511,7 +549,7 @@ export async function createProducer(
       if (primaryRouter) {
         for (const relay of relays) {
           if (!relay.closed) {
-            await primaryRouter.pipeToRouter({ producerId: producer.id, router: relay }).then(() => {
+            await pipeProducerToRelayOnce(primaryRouter, relay, producer.id).then(() => {
               logger.info(`[MultiWorker] Auto-piped new producer ${producer.id} (${kind}) to relay router ${relay.id}`);
             }).catch(pipeErr => {
               logger.warn(`[MultiWorker] Failed to auto-pipe new producer ${producer.id} to relay ${relay.id}:`, pipeErr);

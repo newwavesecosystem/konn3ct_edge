@@ -47,6 +47,7 @@ export function MeetingShell() {
     recordingStatus,
     meetingInfo,
     participants,
+    totalParticipantCount,
     meetingDuration,
     webrtcStatus,
     showDonationModal,
@@ -331,7 +332,7 @@ export function MeetingShell() {
             style={{ color: "var(--mt-text-faint)" }}
           >
             {meetingInfo.roomType === "webinar" ? "Webinar" : "Meeting"} ·{" "}
-            {getVisibleHumanParticipants(participants).length} participants
+            {Math.max(totalParticipantCount || 0, getVisibleHumanParticipants(participants).length)} participants
           </span>
         </div>
       </div>

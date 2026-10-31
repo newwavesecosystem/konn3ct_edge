@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { EventEmitter } from 'events';
 
 vi.mock('@deepgram/sdk', () => {
@@ -49,6 +49,13 @@ vi.mock('../../src/db', () => ({
   }
 }));
 
+vi.mock('../../src/redis', () => ({
+  redis: {
+    hget: vi.fn().mockResolvedValue(null),
+    hset: vi.fn().mockResolvedValue(1),
+  }
+}));
+
 describe('Transcriber', () => {
   let mockProducer: any;
   let mockRouter: any;
@@ -87,6 +94,14 @@ describe('Transcriber', () => {
       rtpCapabilities: {},
       createPlainTransport: vi.fn().mockResolvedValue(mockTransport)
     };
+  });
+
+  afterEach(() => {
+    try {
+      stopTranscription?.('prod-1');
+    } catch {}
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
   });
   
   it('cleans up resources and closes connection on ffmpeg exit', async () => {
@@ -143,4 +158,3 @@ describe('Transcriber', () => {
     expect(setTimeoutSpy).not.toHaveBeenCalledWith(expect.any(Function), 2000);
   });
 });
-
