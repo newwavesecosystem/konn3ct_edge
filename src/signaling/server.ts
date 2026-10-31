@@ -1956,7 +1956,7 @@ export function initializeSignaling(server: Server) {
       let data: any;
       try {
         data = JSON.parse(message.toString());
-        logger.info(`SERVER WS RECEIVED RAW MESSAGE: ${data.type}`);
+        logger.debug(`SERVER WS RECEIVED RAW MESSAGE: ${data.type}`);
       } catch (e) {
         logger.warn('Failed to parse websocket message', { error: e });
         return;
