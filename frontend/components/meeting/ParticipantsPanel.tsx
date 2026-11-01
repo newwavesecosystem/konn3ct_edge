@@ -46,11 +46,38 @@ const roleColor: Record<string, string> = {
 export type ParticipantFilter = 'all' | 'muted' | 'unmuted' | 'raised-hands' | 'screen-sharing';
 
 export function ParticipantsPanel() {
-  const { participants: allParticipants, currentUser, waitingUsers, admitUser, denyUser, admitAllUsers, denyAllUsers } = useMeeting();
+  const {
+    participants: allParticipants,
+    currentUser,
+    waitingUsers,
+    admitUser,
+    denyUser,
+    admitAllUsers,
+    denyAllUsers,
+    totalParticipantCount,
+    isLargeRoomRosterTruncated,
+    queriedParticipants,
+    queryParticipants,
+  } = useMeeting();
   const [searchQuery, setSearchQuery] = React.useState("");
   const [activeFilter, setActiveFilter] = React.useState<ParticipantFilter>("all");
 
-  const baseParticipants = allParticipants.filter(p => !isSystemParticipant(p));
+  React.useEffect(() => {
+    if (!isLargeRoomRosterTruncated && !searchQuery.trim()) return;
+    const timer = setTimeout(() => {
+      queryParticipants(searchQuery, 0, 100);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery, isLargeRoomRosterTruncated, queryParticipants]);
+
+  const effectiveSourceParticipants = (isLargeRoomRosterTruncated && searchQuery.trim() && queriedParticipants)
+    ? queriedParticipants
+    : allParticipants;
+  const baseParticipants = effectiveSourceParticipants.filter(p => !isSystemParticipant(p));
+  if (false) {
+
+  const baseParticipantsUnused = allParticipants.filter(p => !isSystemParticipant(p));
+  }
 
   const searchFiltered = baseParticipants.filter(p => 
     (p.name || '').toLowerCase().includes(searchQuery.toLowerCase())
@@ -100,7 +127,7 @@ export function ParticipantsPanel() {
           <h3 className="text-sm font-semibold" style={{ color: "var(--mt-text)" }}>
             Participants{" "}
             <span style={{ color: "var(--mt-text-faint)" }} className="font-normal">
-              ({totalVisibleParticipants})
+              ({isLargeRoomRosterTruncated ? Math.max(totalParticipantCount, totalVisibleParticipants) : totalVisibleParticipants})
             </span>
           </h3>
         </div>
@@ -162,6 +189,11 @@ export function ParticipantsPanel() {
       </div>
 
       <div className="flex-1 overflow-y-auto meeting-scrollbar">
+        {isLargeRoomRosterTruncated && (
+          <div className="mx-3 mt-2 px-3 py-2 rounded-lg bg-brand-green/10 border border-brand-green/20 text-[11px] text-[var(--mt-text-secondary)]">
+            Showing key speakers &amp; active participants ({totalVisibleParticipants} of {Math.max(totalParticipantCount, totalVisibleParticipants)}). Use the search bar above to find any audience member instantly.
+          </div>
+        )}
         {currentUser.role === 'host' && waitingUsers.length > 0 && (
           <div className="px-3 py-2">
             <div className="flex items-center justify-between px-1 mb-1">
@@ -372,6 +404,23 @@ function ParticipantRow({
       </div>
 
       {/* Status icons */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
+          <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
+            Reconnecting
+          </span>
+        )}
+        {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
+          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
+            Transcript Only
+          </span>
+        )}
+        {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
+          <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
+            Weak Link
+          </span>
+        )}
+      </div>
       <div className="flex items-center gap-1.5 shrink-0">
         {participant.isHandRaised && (
           <Hand className="w-3.5 h-3.5 text-yellow-400" />

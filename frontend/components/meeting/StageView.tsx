@@ -61,7 +61,39 @@ export function StageView() {
     });
   }, [participants]);
 
+  const activeSpeakerForStage = speakerSorted[0] || gridSorted[0];
+  let stageContent: React.ReactNode;
   if (eCinemaLink) {
+    stageContent = <ECinemaLayout eCinemaLink={eCinemaLink} participants={gridSorted} />;
+  } else if (isSomeoneSharing) {
+    stageContent = (
+      <ScreenShareLayout
+        participants={gridSorted}
+        screenSharer={screenSharer}
+        screenSharers={screenSharers}
+        activeScreenSharerId={activeScreenSharerId || screenSharer?.id}
+        setActiveScreenSharerId={setActiveScreenSharerId}
+        isCurrentUserSharing={isScreenSharing}
+        onStopSharing={toggleScreenShare}
+        currentUserId={currentUser.id}
+        clientParticipantId={clientParticipantId}
+      />
+    );
+  } else if (layoutMode === "grid") {
+    stageContent = <GridLayout participants={gridSorted} />;
+  } else if (layoutMode === "spotlight") {
+    stageContent = <SpotlightLayout participants={gridSorted} />;
+  } else {
+    stageContent = <SpeakerLayout activeSpeaker={activeSpeakerForStage} others={gridSorted} />;
+  }
+
+  return (
+    <div className="relative flex-1 flex flex-col min-h-0 overflow-hidden">
+      <ResilienceStageOverlay />
+      {stageContent}
+    </div>
+  );
+  /*
     return <ECinemaLayout eCinemaLink={eCinemaLink} participants={gridSorted} />;
   }
 
@@ -92,8 +124,156 @@ export function StageView() {
     return <SpotlightLayout participants={gridSorted} />;
   }
 
-  // Default: speaker layout
+  */ } function __unusedStage() { const activeSpeaker: any = null, others: any = [];
   return <SpeakerLayout activeSpeaker={activeSpeaker} others={others} />;
+}
+
+function ResilienceStageOverlay() {
+  const {
+    degradationStage,
+    degradationReason,
+    enterTranscriptOnlyMode,
+    exitTranscriptOnlyMode,
+    catchUpSummary,
+    dismissCatchUpSummary,
+    captions,
+    participants,
+    sendMessage,
+  } = useMeeting();
+  const [quickReply, setQuickReply] = useState("");
+
+  const activeSpeakers = participants.filter((p) => p.isSpeaking && !p.isMuted);
+
+  const handleSendQuickReply = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!quickReply.trim()) return;
+    sendMessage(quickReply.trim());
+    setQuickReply("");
+  };
+
+  return (
+    <>
+      {/* Stage 4: "While You Were Out" AI Catch-Up Summary Card */}
+      {catchUpSummary && (
+        <div className="mx-3 mt-2 z-30 rounded-2xl border border-brand-green/40 bg-zinc-900/95 backdrop-blur-md p-4 text-white shadow-2xl">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="px-2 py-0.5 rounded-full bg-brand-green/20 text-brand-green text-[11px] font-bold uppercase tracking-wide">
+                  AI Catch-Up
+                </span>
+                <h4 className="text-sm font-semibold">
+                  Welcome back! Here&apos;s what was discussed while your link was weak ({catchUpSummary.awayDurationSec}s)
+                </h4>
+                {catchUpSummary.mentionedYou && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/40 text-amber-300 text-[11px] font-semibold">
+                    ⚠️ Your name was mentioned
+                  </span>
+                )}
+              </div>
+              <ul className="mt-2 space-y-1 text-xs text-zinc-200 list-disc list-inside">
+                {catchUpSummary.bullets.map((b, idx) => (
+                  <li key={idx}>{b}</li>
+                ))}
+              </ul>
+              {catchUpSummary.mentionedYou && catchUpSummary.mentionSnippets.length > 0 && (
+                <div className="mt-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200">
+                  <span className="font-semibold">Direct mention: </span>
+                  {catchUpSummary.mentionSnippets[0]}
+                </div>
+              )}
+            </div>
+            <button
+              onClick={dismissCatchUpSummary}
+              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white/10 hover:bg-white/20 text-white shrink-0 transition-colors"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Stage 1: Dignified Audio-Protected Mode Banner */}
+      {degradationStage === "audio_only" && (
+        <div className="mx-3 mt-2 z-30 flex items-center justify-between gap-3 flex-wrap rounded-xl border border-amber-500/30 bg-amber-950/85 backdrop-blur-md px-3.5 py-2 text-xs text-amber-100 shadow-lg">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              {degradationReason || "Weak connection detected — video paused automatically to keep your voice crystal clear."}
+            </span>
+          </div>
+          <button
+            onClick={enterTranscriptOnlyMode}
+            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium transition-colors"
+          >
+            Audio breaking up? Switch to Live Transcript Mode
+          </button>
+        </div>
+      )}
+
+      {/* Stage 2: Dignified Transcript-Only Survival Mode ("Text Radio") */}
+      {degradationStage === "transcript_only" && (
+        <div className="mx-3 mt-2 z-30 rounded-2xl border border-amber-500/40 bg-zinc-950/95 backdrop-blur-xl p-4 text-white shadow-2xl flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
+              <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
+                Ultra-Low Bandwidth • Live Transcript Survival Mode (&lt;1 kbps)
+              </span>
+            </div>
+            <button
+              onClick={exitTranscriptOnlyMode}
+              className="px-3 py-1 rounded-lg bg-brand-green hover:bg-brand-green/90 text-white text-xs font-semibold transition-colors"
+            >
+              Restore Audio &amp; Video Now
+            </button>
+          </div>
+
+          <p className="text-xs text-zinc-400">
+            Your link is currently too weak for voice packets, so broken audio has been muted. Follow every word live below and reply via text—we&apos;ll also summarize everything when your signal recovers.
+          </p>
+
+          {activeSpeakers.length > 0 && (
+            <div className="flex items-center gap-2 text-xs text-brand-green font-medium">
+              <span>🎙️ Currently speaking:</span>
+              <span>{activeSpeakers.map((s) => s.name).join(", ")}</span>
+            </div>
+          )}
+
+          <div className="max-h-36 overflow-y-auto rounded-xl bg-black/60 border border-white/10 p-3 space-y-1.5">
+            {captions.length === 0 ? (
+              <p className="text-xs text-zinc-500 italic">
+                Listening for live speech transcripts...
+              </p>
+            ) : (
+              captions.map((c, i) => (
+                <div key={`${c.timestamp}-${i}`} className="text-xs leading-relaxed">
+                  <span className="font-semibold text-brand-green">{c.name}: </span>
+                  <span className="text-zinc-100">{c.text}</span>
+                </div>
+              ))
+            )}
+          </div>
+
+          <form onSubmit={handleSendQuickReply} className="flex items-center gap-2">
+            <input
+              type="text"
+              value={quickReply}
+              onChange={(e) => setQuickReply(e.target.value)}
+              placeholder="Type a message to the room while in Transcript Mode..."
+              className="flex-1 bg-white/5 border border-white/15 rounded-lg px-3 py-1.5 text-xs text-white outline-none focus:border-brand-green"
+            />
+            <button
+              type="submit"
+              className="px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition-colors"
+            >
+              Send to Room
+            </button>
+          </form>
+        </div>
+      )}
+    </>
+  );
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -110,11 +290,25 @@ function MotionTile({
   participant,
   isLarge,
   fixedAspect,
+  disableLayoutAnimation,
 }: {
   participant: Participant;
   isLarge?: boolean;
   fixedAspect?: boolean;
+  disableLayoutAnimation?: boolean;
 }) {
+  if (disableLayoutAnimation) {
+    return (
+      <div className="w-full h-full min-h-0 min-w-0 rounded-2xl overflow-hidden shadow-lg hover:shadow-2xl transition-shadow duration-300">
+        <ParticipantTile
+          participant={participant}
+          isLarge={isLarge}
+          fixedAspect={fixedAspect}
+        />
+      </div>
+    );
+  }
+
   return (
     <motion.div
       layout
@@ -240,10 +434,10 @@ function GridLayout({ participants }: { participants: Participant[] }) {
     return () => obs.disconnect();
   }, []);
 
-  // Reset page when count or mode changes
+  // Only reset page when gridOverflowMode changes; do NOT reset to page 0 when count changes (currentPage already clamps to totalPages - 1)
   useEffect(() => {
     setPage(0);
-  }, [count, gridOverflowMode]);
+  }, [gridOverflowMode]);
 
   // Can everything fit without scrolling/paging? (≤6 always fits; 7+ depends)
   const fitsInViewport = useMemo(() => {
@@ -392,7 +586,7 @@ function GridLayout({ participants }: { participants: Participant[] }) {
                 }}
               >
                 {rowParticipants.map((p) => (
-                  <MotionTile key={p.id} participant={p} />
+                  <MotionTile key={p.id} participant={p} disableLayoutAnimation={count > 25} />
                 ))}
               </div>
             );
@@ -499,7 +693,7 @@ function GridInner({
       >
         <AnimatePresence>
           {participants.map((p) => (
-            <MotionTile key={p.id} participant={p} />
+            <MotionTile key={p.id} participant={p} disableLayoutAnimation={count > 16} />
           ))}
         </AnimatePresence>
       </motion.div>

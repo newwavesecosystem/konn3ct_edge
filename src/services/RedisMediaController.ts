@@ -7,6 +7,9 @@ import { logger } from '../logger';
 
 export class RedisMediaController extends EventEmitter implements MediaControllerInterface {
   private responseWaiters = new Map<string, { resolve: (val: any) => void, reject: (err: any) => void, timeout: NodeJS.Timeout }>();
+  private roomPodCache = new Map<string, { podId: string; expiresAt: number }>();
+  private static readonly ROOM_POD_CACHE_TTL_MS = 2000;
+  private static readonly DEFAULT_RPC_TIMEOUT_MS = 15000;
 
   constructor() {
     super();
@@ -52,36 +55,57 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
   }
 
   private async getRoomMediaPod(roomId: string): Promise<string> {
+    const now = Date.now();
+    const cached = this.roomPodCache.get(roomId);
+    if (cached && cached.expiresAt > now) {
+      return cached.podId;
+    }
+
     let podId = await redis.get(`room:${roomId}:mediaPodId`);
     if (podId) {
       const alive = await redis.exists(`media:node:${podId}:heartbeat`);
       if (alive) {
+        this.roomPodCache.set(roomId, { podId, expiresAt: now + RedisMediaController.ROOM_POD_CACHE_TTL_MS });
         return podId;
       }
       logger.warn(`Media Pod ${podId} for room ${roomId} is no longer alive. Re-assigning room to an active Media Pod.`);
+      this.roomPodCache.delete(roomId);
       await redis.del(`room:${roomId}:mediaPodId`);
+      await redis.del(`room:${roomId}:producers`);
     }
 
-    const keys = await redis.keys('media:node:*:heartbeat');
+    const keys = (await redis.keys('media:node:*:heartbeat')).sort();
     if (keys.length === 0) {
       logger.warn('No active Media Pods found! Falling back to local/default routing for now.');
       return 'media-default';
     }
     
-    const chosenKey = keys[Math.floor(Math.random() * keys.length)];
+    // Round-robin / deterministic balanced selection across active media pods instead of pure random
+    let rrIndex = 0;
+    try {
+      rrIndex = await redis.incr('media:node:rr_index');
+    } catch {
+      rrIndex = Math.floor(Math.random() * keys.length);
+    }
+    const chosenKey = keys[Math.abs(rrIndex) % keys.length];
     podId = chosenKey.replace('media:node:', '').replace(':heartbeat', '');
     
     const set = await redis.setnx(`room:${roomId}:mediaPodId`, podId);
     if (!set) {
-        return (await redis.get(`room:${roomId}:mediaPodId`)) as string;
+      const existingPodId = (await redis.get(`room:${roomId}:mediaPodId`)) as string;
+      if (existingPodId) {
+        this.roomPodCache.set(roomId, { podId: existingPodId, expiresAt: now + RedisMediaController.ROOM_POD_CACHE_TTL_MS });
+        return existingPodId;
+      }
     }
+    this.roomPodCache.set(roomId, { podId, expiresAt: now + RedisMediaController.ROOM_POD_CACHE_TTL_MS });
     return podId;
   }
 
   /**
    * Directly sends an RPC call targeting a specific Media Pod ID.
    */
-  public async rpcCallToPod(targetPodId: string, method: string, args: any[], timeoutMs = 5000): Promise<any> {
+  public async rpcCallToPod(targetPodId: string, method: string, args: any[], timeoutMs = RedisMediaController.DEFAULT_RPC_TIMEOUT_MS): Promise<any> {
     const requestId = uuidv4();
 
     logger.info(JSON.stringify({
@@ -126,7 +150,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
     if (roomId) {
       podId = await this.getRoomMediaPod(roomId);
     } else {
-      const keys = await redis.keys('media:node:*:heartbeat');
+      const keys = (await redis.keys('media:node:*:heartbeat')).sort();
       if (keys.length > 0) {
         podId = keys[0].replace('media:node:', '').replace(':heartbeat', '');
         logger.warn(`RPC call ${method} lacks roomId! Dynamically routed to active media pod: ${podId}`);
@@ -139,10 +163,23 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
       const timeout = setTimeout(async () => {
         this.responseWaiters.delete(requestId);
         if (roomId) {
-          redis.del(`room:${roomId}:mediaPodId`).catch(e => logger.warn('Failed to clear stale mediaPodId on RPC timeout', e));
+          this.roomPodCache.delete(roomId);
+          try {
+            // Only evict the room->mediaPodId mapping if the media pod heartbeat has actually expired.
+            // Deleting the mapping while the pod is still alive causes Media Pod Split-Brain under burst load!
+            const stillAlive = podId !== 'media-default' ? await redis.exists(`media:node:${podId}:heartbeat`) : 0;
+            if (!stillAlive) {
+              await redis.del(`room:${roomId}:mediaPodId`);
+              logger.warn(`Evicted dead mediaPodId ${podId} for room ${roomId} after RPC timeout on ${method}`);
+            } else {
+              logger.warn(`RPC timeout on ${method} for room ${roomId}, but media pod ${podId} is still alive; preserving sticky pod affinity`);
+            }
+          } catch (e: any) {
+            logger.warn('Failed to check/clear stale mediaPodId on RPC timeout', e);
+          }
         }
         reject(new Error(`RPC Timeout for ${method}`));
-      }, 5000);
+      }, RedisMediaController.DEFAULT_RPC_TIMEOUT_MS);
 
       this.responseWaiters.set(requestId, { resolve, reject, timeout });
 
@@ -162,16 +199,16 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
   async getOrCreateRouter(roomId: string): Promise<{ id: string, rtpCapabilities: RtpCapabilities }> {
     return this.rpcCall('getOrCreateRouter', [roomId], roomId);
   }
-  async canConsume(roomId: string, producerId: string, rtpCapabilities: any): Promise<boolean> {
-    return this.rpcCall('canConsume', [roomId, producerId, rtpCapabilities], roomId);
+  async canConsume(roomId: string, producerId: string, rtpCapabilities: any, transportId?: string): Promise<boolean> {
+    return this.rpcCall('canConsume', [roomId, producerId, rtpCapabilities, transportId], roomId);
   }
   async closeRouter(roomId: string): Promise<void> {
     return this.rpcCall('closeRouter', [roomId], roomId);
   }
   
   // --- Transports ---
-  async createWebRtcTransport(roomId: string): Promise<{ id: string; iceParameters: any; iceCandidates: any[]; dtlsParameters: DtlsParameters; }> {
-    return this.rpcCall('createWebRtcTransport', [roomId], roomId);
+  async createWebRtcTransport(roomId: string, direction?: 'send' | 'recv'): Promise<{ id: string; iceParameters: any; iceCandidates: any[]; dtlsParameters: DtlsParameters; }> {
+    return this.rpcCall('createWebRtcTransport', [roomId, direction], roomId);
   }
   async connectTransport(transportId: string, dtlsParameters: DtlsParameters, roomId?: string): Promise<void> {
     return this.rpcCall('connectTransport', [transportId, dtlsParameters], roomId);
@@ -188,7 +225,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
     return this.rpcCall('createProducer', [transportId, kind, rtpParameters, roomId, userId, userName, clientData, appData, paused], roomId);
   }
   async closeProducer(producerId: string, roomId?: string): Promise<void> {
-    return this.rpcCall('closeProducer', [producerId], roomId);
+    return this.rpcCall('closeProducer', [producerId, roomId], roomId);
   }
   async pauseProducer(producerId: string, roomId?: string): Promise<void> {
     return this.rpcCall('pauseProducer', [producerId], roomId);
@@ -235,6 +272,9 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
   }
   async handleTranscriptionMute(producerId: string, roomId: string, userId: string, userName: string, isMuted: boolean, clientData?: { isBot?: boolean, role?: string }): Promise<void> {
     return this.rpcCall('handleTranscriptionMute', [producerId, roomId, userId, userName, isMuted, clientData], roomId);
+  }
+  async handleSpokenLanguageChange(roomId: string, userId: string, spokenLanguage: string): Promise<void> {
+    return this.rpcCall('handleSpokenLanguageChange', [roomId, userId, spokenLanguage], roomId);
   }
 }
 

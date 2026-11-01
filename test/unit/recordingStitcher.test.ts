@@ -22,6 +22,7 @@ vi.mock('ioredis', () => {
         del: mocks.redisDel,
         exists: mocks.redisExists,
         get: mocks.redisGet,
+        on: vi.fn(),
       };
     }
   };
@@ -119,5 +120,15 @@ describe('Recording Stitcher Service', () => {
 
     expect(result).toBe(true);
     expect(mocks.recordingUpdate).not.toHaveBeenCalled();
+  });
+
+  it('should configure public-read ACL in both transcoder and recordingStitcher', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const transcoderContent = fs.readFileSync(path.resolve(__dirname, '../../recorder/transcoder.js'), 'utf8');
+    const stitcherContent = fs.readFileSync(path.resolve(__dirname, '../../src/services/recordingStitcher.ts'), 'utf8');
+
+    expect(transcoderContent).toContain("ACL: 'public-read'");
+    expect(stitcherContent).toContain("ACL: 'public-read'");
   });
 });

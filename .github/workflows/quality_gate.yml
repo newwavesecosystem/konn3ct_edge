@@ -48,9 +48,12 @@ jobs:
         env:
           # Required dummy env vars so Prisma and Tests don't instantly crash
           DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/konn3ct_test"
-          JWT_SECRET: "test_secret"
+          JWT_SECRET: "${{ secrets.JWT_SECRET || 'test_jwt_secret_must_be_at_least_32_characters_long' }}"
+          TURN_SECRET: "${{ secrets.TURN_SECRET || 'test_turn_secret_must_be_at_least_32_characters_long' }}"
           REDIS_URL: "redis://localhost:6379"
           OPENAI_API_KEY: "dummy_key"
+          YARNGPT_API_KEY: "dummy_key"
+          SPITCH_API_KEY: "dummy_key"
 
       - name: Dependency Vulnerability Audit (SCA)
         run: npm audit --audit-level=critical

@@ -5,6 +5,7 @@ import { db } from '../db';
 import { logger } from '../logger';
 import { requireAuth } from '../middleware/auth';
 import { sendPushNotification } from '../notifications/push';
+import { hashPin } from '../utils/security';
 
 export const roomsRouter = Router();
 
@@ -58,6 +59,17 @@ const createRoomSchema = z.object({
   captionsEnabled: z.boolean().optional(),
   donationsEnabled: z.boolean().optional(),
   virtualBackgroundEnabled: z.boolean().optional(),
+  largeRoomMode: z.enum(['standard', 'large_webinar', 'large_interactive']).optional(),
+  largeRoomEnabled: z.boolean().optional(),
+  maxActiveVideoPublishers: z.number().int().min(1).optional(),
+  maxActiveAudioPublishers: z.number().int().min(1).optional(),
+  maxScreenShares: z.number().int().min(1).optional(),
+  maxViewersPerRelayRouter: z.number().int().min(10).optional(),
+  relayProvisionThresholdPercent: z.number().int().min(50).max(95).optional(),
+  networkDetectionEnabled: z.boolean().optional(),
+  poorNetworkRttMs: z.number().int().min(50).optional(),
+  poorNetworkLossPercent: z.number().min(0.5).optional(),
+  poorNetworkJitterMs: z.number().int().min(10).optional(),
 });
 
 const updateRoomSchema = z.object({
@@ -74,6 +86,17 @@ const updateRoomSchema = z.object({
   captionsEnabled: z.boolean().optional(),
   donationsEnabled: z.boolean().optional(),
   virtualBackgroundEnabled: z.boolean().optional(),
+  largeRoomMode: z.enum(['standard', 'large_webinar', 'large_interactive']).optional(),
+  largeRoomEnabled: z.boolean().optional(),
+  maxActiveVideoPublishers: z.number().int().min(1).optional(),
+  maxActiveAudioPublishers: z.number().int().min(1).optional(),
+  maxScreenShares: z.number().int().min(1).optional(),
+  maxViewersPerRelayRouter: z.number().int().min(10).optional(),
+  relayProvisionThresholdPercent: z.number().int().min(50).max(95).optional(),
+  networkDetectionEnabled: z.boolean().optional(),
+  poorNetworkRttMs: z.number().int().min(50).optional(),
+  poorNetworkLossPercent: z.number().min(0.5).optional(),
+  poorNetworkJitterMs: z.number().int().min(10).optional(),
 });
 
 function generateSlug() {
@@ -107,6 +130,8 @@ roomsRouter.post('/', async (req: Request, res: Response) => {
       ? true
       : (data.isWaitingRoomEnabled ?? true);
 
+    const hashedPin = data.accessPin ? await hashPin(data.accessPin) : null;
+
     const room = await db.room.create({
       data: {
         name: data.name,
@@ -116,7 +141,7 @@ roomsRouter.post('/', async (req: Request, res: Response) => {
         mode: data.mode,
         recordingSetting: data.recordingSetting,
         guestJoinAllowed: data.guestJoinAllowed,
-        accessPin: data.accessPin ?? null,
+        accessPin: hashedPin,
         isWaitingRoomEnabled,
         maxParticipants: data.maxParticipants ?? 100,
         maxWebinarAudience: data.maxWebinarAudience ?? 1000,
@@ -125,6 +150,17 @@ roomsRouter.post('/', async (req: Request, res: Response) => {
         captionsEnabled: data.captionsEnabled ?? true,
         donationsEnabled: data.donationsEnabled ?? true,
         virtualBackgroundEnabled: data.virtualBackgroundEnabled ?? true,
+        ...(data.largeRoomMode !== undefined ? { largeRoomMode: data.largeRoomMode } : {}),
+        ...(data.largeRoomEnabled !== undefined ? { largeRoomEnabled: data.largeRoomEnabled } : {}),
+        ...(data.maxActiveVideoPublishers !== undefined ? { maxActiveVideoPublishers: data.maxActiveVideoPublishers } : {}),
+        ...(data.maxActiveAudioPublishers !== undefined ? { maxActiveAudioPublishers: data.maxActiveAudioPublishers } : {}),
+        ...(data.maxScreenShares !== undefined ? { maxScreenShares: data.maxScreenShares } : {}),
+        ...(data.maxViewersPerRelayRouter !== undefined ? { maxViewersPerRelayRouter: data.maxViewersPerRelayRouter } : {}),
+        ...(data.relayProvisionThresholdPercent !== undefined ? { relayProvisionThresholdPercent: data.relayProvisionThresholdPercent } : {}),
+        ...(data.networkDetectionEnabled !== undefined ? { networkDetectionEnabled: data.networkDetectionEnabled } : {}),
+        ...(data.poorNetworkRttMs !== undefined ? { poorNetworkRttMs: data.poorNetworkRttMs } : {}),
+        ...(data.poorNetworkLossPercent !== undefined ? { poorNetworkLossPercent: data.poorNetworkLossPercent } : {}),
+        ...(data.poorNetworkJitterMs !== undefined ? { poorNetworkJitterMs: data.poorNetworkJitterMs } : {}),
       }
     });
 
@@ -242,6 +278,10 @@ roomsRouter.patch('/:id', async (req: Request, res: Response) => {
     }
 
     const updates = updateRoomSchema.parse(req.body);
+
+    if (typeof updates.accessPin === 'string') {
+      updates.accessPin = await hashPin(updates.accessPin);
+    }
 
     // Webinar mode automatically enables the waiting room
     const isWaitingRoomEnabled =

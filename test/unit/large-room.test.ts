@@ -214,4 +214,25 @@ describe('Phase 6A: Large Room Modes & Publishing Limits', () => {
       expect(screenCheck.allowed).toBe(true);
     });
   });
+
+  // Test I — Database Caps Respected Without Artificial Upper Clamping
+  describe('Test I: Database Caps Respected Without Artificial Clamping', () => {
+    it('respects high database values for publishers, screen shares, and relay viewers', () => {
+      const customDbCaps = validateLargeRoomConfig({
+        largeRoomMode: 'large_interactive',
+        largeRoomEnabled: true,
+        maxActiveVideoPublishers: 100,
+        maxActiveAudioPublishers: 250,
+        maxScreenShares: 10,
+        maxViewersPerRelayRouter: 5000,
+        relayProvisionThresholdPercent: 85,
+      });
+
+      expect(customDbCaps.maxActiveVideoPublishers).toBe(100);
+      expect(customDbCaps.maxActiveAudioPublishers).toBe(250);
+      expect(customDbCaps.maxScreenShares).toBe(10);
+      expect(customDbCaps.maxViewersPerRelayRouter).toBe(5000);
+      expect(customDbCaps.relayProvisionThresholdPercent).toBe(85);
+    });
+  });
 });

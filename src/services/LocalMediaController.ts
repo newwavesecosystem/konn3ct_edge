@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import { PipeTransport, Producer } from 'mediasoup/node/lib/types';
 import { logger } from '../logger';
 import * as sfu from '../media/sfu';
+import { transcriberEvents } from '../media/transcriber';
 import { LARGE_ROOM_CONFIG } from '../config/largeRoom';
 
 // Local storage for PipeTransports and PipedProducers created on this pod as Relay
@@ -11,6 +12,9 @@ const relayPipeProducers = new Map<string, Producer>();
 export class LocalMediaController extends EventEmitter {
   constructor() {
     super();
+    transcriberEvents.on('caption', (data) => {
+      this.emit('caption', data);
+    });
   }
 
   async getOrCreateRouter(roomId: string) {
@@ -89,8 +93,8 @@ export class LocalMediaController extends EventEmitter {
     return sfu.resumeProducer(producerId);
   }
 
-  async closeProducer(producerId: string) {
-    return sfu.closeProducer(producerId);
+  async closeProducer(producerId: string, roomId?: string) {
+    return sfu.closeProducer(producerId, roomId);
   }
 
   async pauseConsumer(consumerId: string) {
@@ -133,6 +137,10 @@ export class LocalMediaController extends EventEmitter {
 
   async handleTranscriptionMute(producerId: string, roomId: string, userId: string, userName: string, isMuted: boolean, clientData?: { isBot?: boolean, role?: string }): Promise<void> {
     await sfu.handleTranscriptionMute(producerId, roomId, userId, userName, isMuted, clientData);
+  }
+
+  async handleSpokenLanguageChange(roomId: string, userId: string, spokenLanguage: string): Promise<void> {
+    await sfu.handleSpokenLanguageChange(roomId, userId, spokenLanguage);
   }
 
   // --- Cross-Pod Redis RPC Handlers ---

@@ -5,26 +5,46 @@ import type { Participant } from '@/lib/types/meeting';
  */
 export function isSystemParticipant(p: Participant | any): boolean {
   if (!p) return false;
-  const role = (p.role || '').toLowerCase();
-  const name = (p.name || '').toLowerCase();
-  const id = (p.id || '').toLowerCase();
-  const userId = (p.userId || '').toLowerCase();
-  return (
-    role === 'bot' ||
+  const role = (p.role || '').toLowerCase().trim();
+  const name = (p.name || '').toLowerCase().trim();
+  const id = (p.id || '').toLowerCase().trim();
+  const userId = (p.userId || '').toLowerCase().trim();
+
+  // Explicit headless recorder / system participant markers
+  if (
     role === 'recorder' ||
-    p.isBot === true ||
     p.isRecorder === true ||
     p.isSystemParticipant === true ||
+    id === 'bot_recorder' ||
+    userId === 'bot_recorder' ||
+    id.startsWith('recorder_') ||
+    userId.startsWith('recorder_') ||
     name.includes('recordingbot') ||
     name.includes('recorder_bot') ||
     name === 'recorder bot' ||
-    name.includes('recorder') ||
-    name.includes('recording') ||
-    id.startsWith('bot_') ||
-    userId.startsWith('bot_') ||
-    userId.startsWith('recorder_') ||
-    (name === 'guest' && (id.startsWith('bot_') || userId.startsWith('bot_') || p.isBot))
-  );
+    name === 'recording bot' ||
+    name.includes('recorder')
+  ) {
+    return true;
+  }
+
+  // Headless system bots without a real human display name
+  const hasGenericBotName =
+    !name ||
+    name === 'guest' ||
+    name === 'bot' ||
+    name.startsWith('bot_') ||
+    name.startsWith('bot ') ||
+    name.includes('recording');
+
+  if (
+    hasGenericBotName &&
+    (role === 'bot' || p.isBot === true || id.startsWith('bot_') || userId.startsWith('bot_'))
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 /**

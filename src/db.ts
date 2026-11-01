@@ -9,12 +9,12 @@ function getDatabaseUrl(): string | undefined {
   let url = process.env.DATABASE_URL;
   if (!url) return undefined;
 
-  const limit = process.env.DB_CONNECTION_LIMIT || '5';
+  const limit = process.env.DB_CONNECTION_LIMIT || '2';
   const timeout = process.env.DB_POOL_TIMEOUT || '20';
 
   if (!url.includes('connection_limit=')) {
     const separator = url.includes('?') ? '&' : '?';
-    url = `${url}${separator}connection_limit=${limit}&pool_timeout=${timeout}`;
+    url = `${url}${separator}connection_limit=${limit}&pool_timeout=${timeout}&connect_timeout=30`;
   }
 
   if (url.includes(':25060') && !url.includes('pgbouncer=true')) {

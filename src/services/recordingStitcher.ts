@@ -4,14 +4,11 @@ import os from 'os';
 import { exec } from 'child_process';
 import { promisify } from 'util';
 import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
-import Redis from 'ioredis';
 import { db } from '../db';
 import { logger } from '../logger';
+import { redis } from '../redis';
 
 const execAsync = promisify(exec);
-
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl);
 
 // DigitalOcean Spaces / S3 Config
 const region = process.env.DO_SPACES_REGION || 'nyc3';
@@ -254,7 +251,7 @@ export async function stitchRecording(recordingId: string): Promise<boolean> {
       Key: storageKey,
       Body: fileStream,
       ContentType: 'video/mp4',
-      ACL: 'private'
+      ACL: 'public-read'
     });
 
     await s3Client.send(putCommand);

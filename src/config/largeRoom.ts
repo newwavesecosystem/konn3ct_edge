@@ -3,9 +3,13 @@ import { logger } from '../logger';
 export type LargeRoomMode = 'standard' | 'large_webinar' | 'large_interactive';
 
 export const LARGE_ROOM_CONFIG = {
-  largeRoomTopologyRegistryEnabled: false, // Default false: Phase 6B registry guard
-  pipeTransportMvpEnabled: false,          // Default false: Phase 6C PipeTransport MVP guard
-  crossPodRpcTimeoutMs: 5000,
+  largeRoomTopologyRegistryEnabled: process.env.LARGE_ROOM_TOPOLOGY_REGISTRY_ENABLED
+    ? process.env.LARGE_ROOM_TOPOLOGY_REGISTRY_ENABLED === 'true'
+    : process.env.NODE_ENV === 'production',
+  pipeTransportMvpEnabled: process.env.PIPE_TRANSPORT_MVP_ENABLED
+    ? process.env.PIPE_TRANSPORT_MVP_ENABLED === 'true'
+    : process.env.NODE_ENV === 'production',
+  crossPodRpcTimeoutMs: 15000,
   maxActiveVideoPublishers: 5,
   maxActiveAudioPublishers: 20,
   maxScreenShares: 1,
@@ -97,10 +101,10 @@ export function validateLargeRoomConfig(config: Partial<LargeRoomSettings>): Lar
     pipeTransportMvpEnabled: typeof config.pipeTransportMvpEnabled === 'boolean'
       ? config.pipeTransportMvpEnabled
       : LARGE_ROOM_CONFIG.pipeTransportMvpEnabled,
-    maxActiveVideoPublishers: Math.max(1, Math.min(config.maxActiveVideoPublishers ?? LARGE_ROOM_CONFIG.maxActiveVideoPublishers, 50)),
-    maxActiveAudioPublishers: Math.max(1, Math.min(config.maxActiveAudioPublishers ?? LARGE_ROOM_CONFIG.maxActiveAudioPublishers, 100)),
-    maxScreenShares: Math.max(1, Math.min(config.maxScreenShares ?? LARGE_ROOM_CONFIG.maxScreenShares, 5)),
-    maxViewersPerRelayRouter: Math.max(50, Math.min(config.maxViewersPerRelayRouter ?? LARGE_ROOM_CONFIG.maxViewersPerRelayRouter, 2000)),
+    maxActiveVideoPublishers: Math.max(1, config.maxActiveVideoPublishers ?? LARGE_ROOM_CONFIG.maxActiveVideoPublishers),
+    maxActiveAudioPublishers: Math.max(1, config.maxActiveAudioPublishers ?? LARGE_ROOM_CONFIG.maxActiveAudioPublishers),
+    maxScreenShares: Math.max(1, config.maxScreenShares ?? LARGE_ROOM_CONFIG.maxScreenShares),
+    maxViewersPerRelayRouter: Math.max(10, config.maxViewersPerRelayRouter ?? LARGE_ROOM_CONFIG.maxViewersPerRelayRouter),
     relayProvisionThresholdPercent: Math.max(50, Math.min(config.relayProvisionThresholdPercent ?? LARGE_ROOM_CONFIG.relayProvisionThresholdPercent, 95)),
     promotedSpeakers: Array.isArray(config.promotedSpeakers) ? config.promotedSpeakers : [],
     speakerRequests: Array.isArray(config.speakerRequests) ? config.speakerRequests : [],

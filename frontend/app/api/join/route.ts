@@ -244,8 +244,21 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    const token = jwt.sign(payload, process.env.JWT_SECRET!, { expiresIn: "24h" });
-    return NextResponse.json({ token });
+
+    const token = jwt.sign(payload, process.env.JWT_SECRET!, { expiresIn: "12h" });
+    const refreshedSessionToken = jwt.sign(
+      {
+        userId: finalUserId,
+        roomId,
+        name: finalName,
+        email: finalEmail,
+        role: finalRole,
+        isMobile: !!finalIsMobile,
+      },
+      process.env.JWT_SECRET!,
+      { expiresIn: "12h" }
+    );
+    return NextResponse.json({ token, refreshedSessionToken });
   } catch (error) {
     console.error("Token generation error:", error);
     return NextResponse.json(

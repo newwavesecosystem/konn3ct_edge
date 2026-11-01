@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import jwt from 'jsonwebtoken';
 
 const mocks = vi.hoisted(() => {
@@ -21,6 +21,7 @@ vi.mock('ioredis', () => {
         exists: mocks.exists,
         get: mocks.get,
         set: mocks.set,
+        on: vi.fn(),
       };
     }
   };
@@ -51,8 +52,16 @@ vi.mock('../../src/logger', () => ({
 describe('Recording Supervisor', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.JWT_SECRET = 'test-secret';
+    process.env.NODE_ENV = 'development';
+    process.env.JWT_SECRET = 'test_jwt_secret_must_be_at_least_32_characters_long';
     process.env.NEXT_PUBLIC_FRONTEND_DOMAIN = 'edge.konn3ct.net';
+    mocks.recordingFindMany.mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    process.env.NODE_ENV = 'test';
   });
 
   it('should format recovery job with valid URL and botToken containing all required fields', async () => {
@@ -77,6 +86,7 @@ describe('Recording Supervisor', () => {
     vi.useFakeTimers();
     startRecordingSupervisor();
     await vi.advanceTimersByTimeAsync(15000);
+    vi.clearAllTimers();
     vi.useRealTimers();
 
     expect(mocks.lpush).toHaveBeenCalledTimes(1);
@@ -92,7 +102,7 @@ describe('Recording Supervisor', () => {
     expect(job.url).toContain('https://edge.konn3ct.net/recording/test-room-slug?botToken=');
 
     // Verify token claims
-    const decoded: any = jwt.verify(job.botToken, 'test-secret');
+    const decoded: any = jwt.verify(job.botToken, process.env.JWT_SECRET!);
     expect(decoded.role).toBe('recorder');
     expect(decoded.purpose).toBe('recording_bot');
     expect(decoded.roomId).toBe('room-abc');

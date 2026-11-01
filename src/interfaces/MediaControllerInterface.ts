@@ -9,11 +9,11 @@ export interface MediaControllerInterface {
    * Returns serializable router data (not the internal C++ wrapper).
    */
   getOrCreateRouter(roomId: string): Promise<{ id: string, rtpCapabilities: RtpCapabilities }>;
-  canConsume(roomId: string, producerId: string, rtpCapabilities: any): Promise<boolean>;
+  canConsume(roomId: string, producerId: string, rtpCapabilities: any, transportId?: string): Promise<boolean>;
   closeRouter(roomId: string): Promise<void>;
   
   // --- Transports ---
-  createWebRtcTransport(roomId: string): Promise<{
+  createWebRtcTransport(roomId: string, direction?: 'send' | 'recv'): Promise<{
     id: string;
     iceParameters: any;
     iceCandidates: any[];
@@ -52,6 +52,7 @@ export interface MediaControllerInterface {
   setupAudioObserver(roomId: string): Promise<void>;
   cleanupAudioObserver(roomId: string): Promise<void>;
   handleTranscriptionMute(producerId: string, roomId: string, userId: string, userName: string, isMuted: boolean, clientData?: { isBot?: boolean, role?: string }): Promise<void>;
+  handleSpokenLanguageChange?(roomId: string, userId: string, spokenLanguage: string): Promise<void>;
 
   // --- Events ---
   // Replaces direct callbacks (like onProducerClose) with an event emitter paradigm

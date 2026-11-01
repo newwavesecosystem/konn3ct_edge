@@ -62,6 +62,7 @@ vi.mock('../../src/redis', () => {
       const prefix = pattern.replace('*', '');
       return Array.from(redisStore.keys()).filter(k => k.startsWith(prefix));
     }),
+    xadd: vi.fn(async () => '1-0'),
     smembers: vi.fn(async (key: string) => {
       const val = redisStore.get(key);
       return Array.isArray(val) ? val : [];

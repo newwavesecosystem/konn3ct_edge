@@ -384,7 +384,7 @@ export async function getMeetingInstanceSettings(
       return initial;
     }
     return {
-      waitingRoomEnabled: data.waitingRoomEnabled === 'true',
+      waitingRoomEnabled: data.waitingRoomEnabled !== undefined ? data.waitingRoomEnabled === 'true' : defaultWaitingRoom,
       settingsVersion: parseInt(data.settingsVersion || '1', 10),
       updatedAt: data.updatedAt ? parseInt(data.updatedAt, 10) : undefined,
       updatedBy: data.updatedBy
