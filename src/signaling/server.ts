@@ -2801,6 +2801,7 @@ export function initializeSignaling(server: Server) {
         client.ws.send(JSON.stringify({
           type: 'session_status',
           recovered: true,
+          ...(client.transports.length === 0 ? { mediaState: 'reset' } : {}),
           status: 'active',
           userId: client.userId,
           participantId: client.participantId,
@@ -5128,7 +5129,10 @@ export function initializeSignaling(server: Server) {
         const activeUidSet = new Set(activeParts.map(ap => ap.userId));
         const othersProducers = producers.filter((p: any) => p.participantId !== client.participantId && (activePidSet.has(p.participantId) || activeUidSet.has(p.userId)));
         // Include appData so late joiners know which producers are screen share vs camera
-        client.ws.send(JSON.stringify({ type: 'producersList', producers: othersProducers }));
+        const myProducerIds = producers
+          .filter((p: any) => p.participantId === client.participantId || (!!client.userId && p.userId === client.userId))
+          .map((p: any) => p.producerId);
+        client.ws.send(JSON.stringify({ type: 'producersList', producers: othersProducers, myProducerIds }));
         break;
       }
 
