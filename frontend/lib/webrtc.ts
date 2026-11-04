@@ -688,8 +688,11 @@ export class WebRTCClient {
               this.degradedSinceTimestamp = null;
               setTimeout(() => this.requestCatchUpSummary(sinceTs), 1200);
             }
-            if (this.degradationStage === 'disconnected') {
-              this.setDegradationStage('normal');
+            this.manualTranscriptSurvivalMode = false;
+            this.criticalStrikeCount = 0;
+            if (this.degradationStage === 'disconnected' || this.degradationStage === 'transcript_only') {
+              this.resumePausedAudioConsumers();
+              this.setDegradationStage('normal', 'Connection restored');
             }
             if (
               this.preferredCaptionLanguage &&
@@ -708,10 +711,25 @@ export class WebRTCClient {
 
               if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy) {
                 console.log("[WebRTC] Session resumed with healthy existing transports. Reconciling remote producers without duplicate republish...");
+                if (!this.isRecorderMode) {
+                  this.sendMuteState(this.desiredMicMuted);
+                }
+                this.resumePausedAudioConsumers();
                 if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
                   this.refreshTurnCredentials().catch(() => {});
                 }
                 this.request('getProducers', 'producersList').then((res) => {
+                  if (
+                    !this.isRecorderMode &&
+                    this.localAudioProducer &&
+                    !this.localAudioProducer.closed &&
+                    Array.isArray(res?.myProducerIds) &&
+                    !res.myProducerIds.includes(this.localAudioProducer.id)
+                  ) {
+                    console.warn('[WebRTC] Local audio producer missing from server registry after reconnect. Forcing media republish...');
+                    this.republishMedia().catch(console.error);
+                    return;
+                  }
                   if (res?.producers && Array.isArray(res.producers)) {
                     const sortedProducers = this.sortProducersByPriority(res.producers);
                     for (const p of sortedProducers) {
@@ -1040,6 +1058,26 @@ export class WebRTCClient {
   }
 
   public manualReconnect(): Promise<void> {
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = null;
+    }
+    if (this.statsInterval) {
+      clearInterval(this.statsInterval);
+      this.statsInterval = null;
+    }
+    this.manualTranscriptSurvivalMode = false;
+    this.criticalStrikeCount = 0;
+    if (this.ws) {
+      try {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
+        this.ws.onerror = null;
+        this.ws.onclose = null;
+        this.ws.close();
+      } catch {}
+      this.ws = null;
+    }
     if (this.reconnectTimeoutId) {
       clearTimeout(this.reconnectTimeoutId);
       this.reconnectTimeoutId = undefined;
@@ -1663,6 +1701,35 @@ export class WebRTCClient {
         }
 
         // 5. Emit directional telemetry and UI callbacks
+        // 4b. Outbound audio health & self-healing watchdog (prevents long-session silent mic / VAD-only drift)
+        if (!this.isRecorderMode && !this.isRepublishing && !this.desiredMicMuted) {
+          const rawEnded = !!this.rawAudioTrack && this.rawAudioTrack.readyState === 'ended';
+          const prodTrackEnded = !!this.localAudioProducer?.track && this.localAudioProducer.track.readyState === 'ended';
+          if (rawEnded || prodTrackEnded) {
+            console.warn('[WebRTC] Outbound audio watchdog detected ended microphone track while unmuted. Re-acquiring...');
+            this.enableMic(true, false).catch((err) => {
+              console.error('[WebRTC] Outbound audio watchdog failed to re-acquire mic:', err);
+            });
+          } else if (this.localAudioProducer && !this.localAudioProducer.closed) {
+            if (this.localAudioProducer.paused) {
+              console.warn('[WebRTC] Outbound audio watchdog detected paused localAudioProducer while desiredMicMuted=false. Resuming...');
+              try {
+                this.localAudioProducer.resume();
+                if (this.rawAudioTrack) this.rawAudioTrack.enabled = true;
+                if (this.localAudioProducer.track) this.localAudioProducer.track.enabled = true;
+                this.sendMuteState(false);
+              } catch {}
+            } else {
+              if (this.rawAudioTrack && !this.rawAudioTrack.enabled) this.rawAudioTrack.enabled = true;
+              if (this.localAudioProducer.track && !this.localAudioProducer.track.enabled) this.localAudioProducer.track.enabled = true;
+            }
+          }
+          if (this.isAINoiseSuppressionEnabled && (this.purifyInstance as any)?.audioContext?.state === 'suspended') {
+            (this.purifyInstance as any).audioContext.resume().catch(() => {});
+          }
+        }
+
+        // 5. Emit directional telemetry and UI callbacks
         this.onDirectionalNetworkQualityChange?.(directionalStats);
 
         const mappedLabel: NetworkQualityLabel = 
@@ -1717,6 +1784,31 @@ export class WebRTCClient {
     }
   }
 
+  public resumePausedAudioConsumers() {
+    for (const [consumerId, consumer] of this.consumers.entries()) {
+      if (consumer.kind === 'audio' && !consumer.closed) {
+        const reasons = this.consumerPauseReasons.get(consumerId);
+        if (reasons) {
+          reasons.delete('NETWORK');
+        }
+        const hasExplicitPause = reasons && (reasons.has('USER') || reasons.has('PRODUCER') || reasons.has('POLICY'));
+        if (!hasExplicitPause) {
+          try {
+            if (consumer.paused) {
+              consumer.resume();
+            }
+            if (consumer.track) {
+              consumer.track.enabled = true;
+            }
+          } catch {}
+          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.request('resume', 'resumed', { consumerId: consumer.id }).catch(() => {});
+          }
+        }
+      }
+    }
+  }
+
   private evaluateDegradationLadder(directionalStats: DirectionalNetworkStats, iceState: string) {
     if (this.manualTranscriptSurvivalMode) return;
 
@@ -1744,11 +1836,7 @@ export class WebRTCClient {
       if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
       if (this.degradationStage === 'transcript_only') {
         // Restore audio consumers when stepping up from transcript_only to audio_only
-        for (const [, consumer] of this.consumers.entries()) {
-          if (consumer.kind === 'audio' && consumer.paused) {
-            try { consumer.resume(); } catch {}
-          }
-        }
+        this.resumePausedAudioConsumers();
       }
       if (this.degradationStage !== 'audio_only') {
         this.setDegradationStage('audio_only', 'Weak connection — video paused to keep voice clear');
@@ -1759,11 +1847,7 @@ export class WebRTCClient {
         this.recoveryStrikeCount++;
         if (this.recoveryStrikeCount >= 2) {
           this.recoveryStrikeCount = 0;
-          for (const [, consumer] of this.consumers.entries()) {
-            if (consumer.kind === 'audio' && consumer.paused) {
-              try { consumer.resume(); } catch {}
-            }
-          }
+          this.resumePausedAudioConsumers();
           if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
             const sinceTs = this.degradedSinceTimestamp;
             this.degradedSinceTimestamp = null;
@@ -1792,11 +1876,7 @@ export class WebRTCClient {
   public exitTranscriptOnlyMode() {
     this.manualTranscriptSurvivalMode = false;
     this.criticalStrikeCount = 0;
-    for (const [, consumer] of this.consumers.entries()) {
-      if (consumer.kind === 'audio' && consumer.paused) {
-        try { consumer.resume(); } catch {}
-      }
-    }
+    this.resumePausedAudioConsumers();
     this.disableAudioOnlyMode();
     if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 10000)) {
       const sinceTs = this.degradedSinceTimestamp;
@@ -2184,6 +2264,24 @@ export class WebRTCClient {
     
     if (shouldRecoverAudio) {
       if (audioTrack && audioTrack.readyState === 'live') {
+        const handleAudioEnded = async () => {
+          const onendedSnapshotVersion = this.micIntentVersion;
+          console.warn(`[WebRTC] [MIC_INTENT: TRACK_ENDED] Microphone track ended unexpectedly after republish. Re-initializing hardware while preserving desiredMicMuted=${this.desiredMicMuted} (v${onendedSnapshotVersion})`);
+          try {
+            await this.enableMic(true, this.desiredMicMuted);
+            if (this.desiredMicMuted) {
+              this.pauseMic();
+            }
+          } catch (err) {
+            console.error('Failed to re-initialize mic after track ended:', err);
+          }
+        };
+        if (!audioTrack.onended) {
+          audioTrack.onended = handleAudioEnded;
+        }
+        if (this.rawAudioTrack && this.rawAudioTrack !== audioTrack && !this.rawAudioTrack.onended) {
+          this.rawAudioTrack.onended = handleAudioEnded;
+        }
         const opusCodec = this.device?.rtpCapabilities?.codecs?.find(
           (c: any) => c.mimeType.toLowerCase() === 'audio/opus'
         );
@@ -2310,6 +2408,11 @@ export class WebRTCClient {
       consumer.close();
     });
     this.consumers.clear();
+    this.producerToConsumer.clear();
+    this.inFlightConsumes.clear();
+    this.consumerMetadata.clear();
+    this.consumerPauseReasons.clear();
+    this.consumeQueue = [];
 
     // Re-fetch consumers
     try {
@@ -2794,6 +2897,9 @@ export class WebRTCClient {
         }
       };
 
+      if (this.rawAudioTrack && this.rawAudioTrack !== activeTrack) {
+        this.rawAudioTrack.onended = activeTrack.onended;
+      }
       this.emitTelemetry('audio_connection_ready');
       this.onAudioTrackReplaced?.();
       if (this.audioConnectionTimeoutId) {

@@ -616,6 +616,14 @@ export function MeetingProvider({
 
   const exitTranscriptOnlyMode = useCallback(() => {
     webrtcClient.current?.exitTranscriptOnlyMode();
+    setAudioPlaybackError(false);
+    const audioElements = document.querySelectorAll('audio[data-participant-audio="true"]');
+    audioElements.forEach(audio => {
+      const el = audio as HTMLAudioElement;
+      if (el.srcObject) {
+        el.play().catch(e => console.warn("Resume play failed:", e));
+      }
+    });
   }, []);
 
   const dismissCatchUpSummary = useCallback(() => {
@@ -1563,10 +1571,12 @@ export function MeetingProvider({
               toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
             }
           } else if (stage === 'audio_only') {
+            resumeAudioPlayback();
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
               toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
             }
           } else if (stage === 'normal') {
+            resumeAudioPlayback();
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
               toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
             }
@@ -3413,6 +3423,16 @@ export function MeetingProvider({
         }
       } else {
         const currentlySpeaking = average > 5;
+        if (
+          currentlySpeaking &&
+          webrtcClient.current?.localAudioProducer &&
+          !webrtcClient.current.localAudioProducer.closed &&
+          webrtcClient.current.localAudioProducer.paused &&
+          !webrtcClient.current.getDesiredMicMuted()
+        ) {
+          webrtcClient.current.resumeMic();
+          webrtcClient.current.sendMuteState(false);
+        }
         if (currentlySpeaking !== localIsSpeakingRef.current) {
           localIsSpeakingRef.current = currentlySpeaking;
           setParticipants((prev) => prev.map(p =>
@@ -4571,8 +4591,9 @@ export function AudioRenderer({
       if (audioRef.current.srcObject) {
         const stream = audioRef.current.srcObject as MediaStream;
         if (stream.getAudioTracks()[0] !== track) {
-          stream.getAudioTracks().forEach(t => stream.removeTrack(t));
-          stream.addTrack(track);
+          audioRef.current.srcObject = new MediaStream([track]);
+
+
         }
       } else {
         audioRef.current.srcObject = new MediaStream([track]);
