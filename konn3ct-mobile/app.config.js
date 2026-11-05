@@ -5,7 +5,7 @@ module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
-    version: '1.0.0',
+    version: '1.2.2',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
@@ -18,7 +18,7 @@ module.exports = {
       icon: './assets/konn3ct-icon.png',
       supportsTablet: true,
       bundleIdentifier: 'com.konn3ct',
-      buildNumber: '3',
+      buildNumber: '1',
       infoPlist: {
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
@@ -26,8 +26,8 @@ module.exports = {
       },
     },
     android: {
-      package: 'com.onegov.govmeeting',
-      versionCode: 3,
+      package: 'com.konn3ct',
+      versionCode: 1,
       googleServicesFile: './google-services.json',
       adaptiveIcon: {
         backgroundColor: '#ffffff',
