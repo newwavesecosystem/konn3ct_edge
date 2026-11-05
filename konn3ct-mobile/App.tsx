@@ -6,13 +6,29 @@ if (Platform.OS !== 'web') {
 }
 
 import React, { useEffect, useRef } from 'react';
-import { View, Text, ScrollView, Alert, Image, ActivityIndicator } from 'react-native';
+import { View, Text, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
-import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { SafeAreaProvider, initialWindowMetrics, type Metrics } from 'react-native-safe-area-context';
 import { NavigationContainer, NavigationContainerRef } from '@react-navigation/native';
 import { useAlertStore } from './src/store/useAlertStore';
 import { CustomAlert } from './src/components/CustomAlert';
 import FirebaseService from './src/services/FirebaseService';
+
+const windowDims = Dimensions.get('window');
+const SAFE_INITIAL_METRICS: Metrics = initialWindowMetrics ?? {
+  frame: {
+    x: 0,
+    y: 0,
+    width: windowDims.width || 360,
+    height: windowDims.height || 800,
+  },
+  insets: {
+    top: Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 44,
+    left: 0,
+    right: 0,
+    bottom: 0,
+  },
+};
 
 // Override React Native's default Alert.alert globally with modern custom modal dialogs
 Alert.alert = (title, message, buttons) => {
@@ -45,17 +61,6 @@ import SettingsScreen from './src/screens/SettingsScreen';
 import { useAuthStore, registerForPushNotificationsAsync } from './src/store/useAuthStore';
 import { useSettingsStore } from './src/store/useSettingsStore';
 import NotificationSoundService from './src/services/NotificationSoundService';
-import * as Notifications from 'expo-notifications';
-
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowAlert: true,
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
-    shouldSetBadge: false,
-  }),
-});
 
 export type RootStackParamList = {
   MainTabs: undefined;
@@ -107,13 +112,31 @@ export default function App() {
   useEffect(() => {
     FirebaseService.initialize();
 
+    try {
+      // Stop expo-notifications from auto-posting device push tokens to exp.host on every JS reload
+      const autoReg = require('expo-notifications/build/DevicePushTokenAutoRegistration.fx');
+      autoReg?.setAutoServerRegistrationEnabledAsync?.(false)?.catch?.(() => {});
+      const Notifications = require('expo-notifications');
+      Notifications.setNotificationHandler({
+        handleNotification: async () => ({
+          shouldShowAlert: true,
+          shouldShowBanner: true,
+          shouldShowList: true,
+          shouldPlaySound: true,
+          shouldSetBadge: false,
+        }),
+      });
+    } catch {
+      // Ignore if expo-notifications native module is unavailable
+    }
+
     // Safety fallback so a hanging native module during JS reload can never leave the screen blank
     const fallbackTimer = setTimeout(() => {
       if (!useAuthStore.getState().isHydrated) {
         useAuthStore.setState({ isHydrated: true });
       }
       SplashScreen.hideAsync().catch(() => {});
-    }, 2500);
+    }, 1500);
 
     // Restore saved session from SecureStore, then hide the splash screen
     Promise.allSettled([
@@ -137,23 +160,19 @@ export default function App() {
     }
   }, [token]);
 
-  // Render branded splash fallback while hydrating so JS reloads never flash a blank white screen
-  if (!isHydrated) {
-    return (
-      <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center' }}>
-        <Image
-          source={require('./assets/konn3ct-splash.jpeg')}
-          style={{ width: 240, height: 240 }}
-          resizeMode="contain"
-        />
-        <ActivityIndicator size="small" color="#10b981" style={{ marginTop: 16 }} />
-      </View>
-    );
-  }
-
   return (
     <ErrorBoundary>
-      <SafeAreaProvider>
+      <SafeAreaProvider initialMetrics={SAFE_INITIAL_METRICS}>
+        {!isHydrated ? (
+          <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center' }}>
+            <Image
+              source={require('./assets/konn3ct-splash.jpeg')}
+              style={{ width: 240, height: 240 }}
+              resizeMode="contain"
+            />
+            <ActivityIndicator size="small" color="#10b981" style={{ marginTop: 16 }} />
+          </View>
+        ) : (
         <NavigationContainer
           ref={navigationRef}
           onReady={() => {
@@ -254,6 +273,7 @@ export default function App() {
             <AuthStackNavigator />
           )}
         </NavigationContainer>
+        )}
         <CustomAlert />
       </SafeAreaProvider>
     </ErrorBoundary>

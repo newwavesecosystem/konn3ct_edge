@@ -5,7 +5,20 @@ import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useSettingsStore } from '../../store/useSettingsStore';
+import { useSettingsStore, AudioOutputMode, VideoQualityMode } from '../../store/useSettingsStore';
+
+const AUDIO_OUTPUT_OPTIONS: { value: AudioOutputMode; label: string; desc: string }[] = [
+  { value: 'speaker', label: 'Speaker', desc: 'Speakerphone (Loudspeaker)' },
+  { value: 'earpiece', label: 'Earpiece', desc: 'Phone Receiver / Earpiece' },
+  { value: 'bluetooth', label: 'Bluetooth', desc: 'Bluetooth / Wired Headset' },
+  { value: 'auto', label: 'Auto', desc: 'System Default' },
+];
+
+const VIDEO_QUALITY_OPTIONS: { value: VideoQualityMode; label: string; desc: string }[] = [
+  { value: 'auto', label: 'Auto', desc: 'Optimized for your network' },
+  { value: 'hd', label: 'HD 720p', desc: 'High definition (720p @ 30fps)' },
+  { value: 'sd', label: 'SD 360p', desc: 'Standard definition (saves data)' },
+];
 
 interface SettingsPanelProps {
   service: MediasoupService | null;
@@ -26,6 +39,7 @@ const CAPTION_LANGUAGES = [
 ];
 
 const SPOKEN_LANGUAGES = [
+  { code: 'auto', label: 'Auto-detect' },
   { code: 'en', label: 'English' },
   { code: 'fr', label: 'French' },
   { code: 'es', label: 'Spanish' },
@@ -45,6 +59,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setCaptionLanguage = useMeetingStore(state => state.setCaptionLanguage);
   const spokenLanguage = useMeetingStore(state => state.spokenLanguage);
   const setSpokenLanguage = useMeetingStore(state => state.setSpokenLanguage);
+  const isVoiceTranslationEnabled = useMeetingStore(state => state.isVoiceTranslationEnabled);
+  const setIsVoiceTranslationEnabled = useMeetingStore(state => state.setIsVoiceTranslationEnabled);
 
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
@@ -53,6 +69,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setChatNotificationSound = useSettingsStore(state => state.setChatNotificationSound);
   const chatToastEnabled = useSettingsStore(state => state.chatToastEnabled);
   const setChatToastEnabled = useSettingsStore(state => state.setChatToastEnabled);
+  const audioOutputMode = useSettingsStore(state => state.audioOutputMode);
+  const setAudioOutputMode = useSettingsStore(state => state.setAudioOutputMode);
+  const videoQualityMode = useSettingsStore(state => state.videoQualityMode);
+  const setVideoQualityMode = useSettingsStore(state => state.setVideoQualityMode);
 
   const insets = useSafeAreaInsets();
   const safeBottom = Platform.OS === 'android' ? Math.max(insets.bottom, 24) : insets.bottom;
@@ -63,6 +83,56 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
     }
   };
 
+  const handleSelectAudioOutput = (mode: AudioOutputMode) => {
+    setAudioOutputMode(mode);
+    if (service) {
+      service.setAudioOutput(mode);
+    } else if (Platform.OS !== 'web') {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const InCallManager = require('react-native-incall-manager')?.default;
+        if (InCallManager) {
+          if (mode === 'speaker') {
+            InCallManager.setForceSpeakerphoneOn?.(true);
+            InCallManager.chooseAudioRoute?.('SPEAKER_PHONE');
+          } else if (mode === 'earpiece') {
+            InCallManager.setForceSpeakerphoneOn?.(false);
+            InCallManager.chooseAudioRoute?.('EARPIECE');
+          } else if (mode === 'bluetooth') {
+            InCallManager.setForceSpeakerphoneOn?.(null);
+            InCallManager.chooseAudioRoute?.('BLUETOOTH');
+          } else {
+            InCallManager.setForceSpeakerphoneOn?.(null);
+          }
+        }
+      } catch (_) {}
+    }
+  };
+
+  const handleCycleAudioOutput = () => {
+    const idx = AUDIO_OUTPUT_OPTIONS.findIndex(o => o.value === audioOutputMode);
+    const next = AUDIO_OUTPUT_OPTIONS[(idx + 1) % AUDIO_OUTPUT_OPTIONS.length];
+    handleSelectAudioOutput(next.value);
+  };
+
+  const handleSelectVideoQuality = (mode: VideoQualityMode) => {
+    setVideoQualityMode(mode);
+    if (service) {
+      void service.setVideoQuality(mode);
+    }
+  };
+
+  const handleCycleVideoQuality = () => {
+    const idx = VIDEO_QUALITY_OPTIONS.findIndex(o => o.value === videoQualityMode);
+    const next = VIDEO_QUALITY_OPTIONS[(idx + 1) % VIDEO_QUALITY_OPTIONS.length];
+    handleSelectVideoQuality(next.value);
+  };
+
+  const currentAudioOutputMeta =
+    AUDIO_OUTPUT_OPTIONS.find(o => o.value === audioOutputMode) || AUDIO_OUTPUT_OPTIONS[0];
+  const currentVideoQualityMeta =
+    VIDEO_QUALITY_OPTIONS.find(o => o.value === videoQualityMode) || VIDEO_QUALITY_OPTIONS[0];
+
   const handleSelectTranslationLang = (code: string) => {
     setTranslationLanguage(code);
     setCaptionLanguage(code);
@@ -72,6 +142,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const handleSelectSpokenLang = (code: string) => {
     setSpokenLanguage(code);
     service?.setSpokenLanguage(code);
+  };
+
+  const handleToggleVoiceTranslation = (enabled: boolean) => {
+    setIsVoiceTranslationEnabled(enabled);
+    if (enabled && (!translationLanguage || translationLanguage === 'original')) {
+      handleSelectTranslationLang('en');
+    }
   };
 
   const handleToggleAudioOnly = (enabled: boolean) => {
@@ -210,6 +287,30 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
                 })}
               </ScrollView>
             </View>
+
+            <View style={styles.dividerFull} />
+
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <Volume2 size={20} color={isVoiceTranslationEnabled ? tokens.primary : tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Translate to Speech (Voice Interpreter)</Text>
+                  <Text style={styles.settingDesc}>
+                    Speaks translated captions aloud in your selected language
+                  </Text>
+                </View>
+              </View>
+              <Switch
+                value={isVoiceTranslationEnabled}
+                onValueChange={handleToggleVoiceTranslation}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                accessibilityLabel="Toggle live voice translation"
+                testID="voice-translation-switch"
+              />
+            </View>
           </View>
         </View>
 
@@ -281,19 +382,48 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
 
             <View style={styles.divider} />
 
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <Volume2 size={20} color={tokens.textSecondary} />
+            <View style={styles.expandableSettingBlock}>
+              <TouchableOpacity
+                style={styles.settingRow}
+                activeOpacity={0.75}
+                onPress={handleCycleAudioOutput}
+                testID="audio-output-cycle-btn"
+              >
+                <View style={styles.settingInfo}>
+                  <View style={[styles.iconWrapper, { backgroundColor: tokens.bgActiveBadge }]}>
+                    <Volume2 size={20} color={tokens.primary} />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>Audio Output</Text>
+                    <Text style={styles.settingDesc}>{currentAudioOutputMeta.desc}</Text>
+                  </View>
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>Audio Output</Text>
-                  <Text style={styles.settingDesc}>System Default</Text>
+                <View style={styles.actionBtn}>
+                  <Text style={styles.actionBtnText}>{currentAudioOutputMeta.label}</Text>
                 </View>
-              </View>
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>Auto</Text>
-              </View>
+              </TouchableOpacity>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.inlineOptionPillsRow}
+              >
+                {AUDIO_OUTPUT_OPTIONS.map(opt => {
+                  const active = audioOutputMode === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectAudioOutput(opt.value)}
+                      testID={`audio-output-${opt.value}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             </View>
           </View>
         </View>
@@ -303,19 +433,48 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
           <Text style={styles.sectionTitle}>QUALITY</Text>
           
           <View style={styles.cardGroup}>
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <Video size={20} color={tokens.textSecondary} />
+            <View style={styles.expandableSettingBlock}>
+              <TouchableOpacity
+                style={styles.settingRow}
+                activeOpacity={0.75}
+                onPress={handleCycleVideoQuality}
+                testID="hd-video-cycle-btn"
+              >
+                <View style={styles.settingInfo}>
+                  <View style={[styles.iconWrapper, { backgroundColor: tokens.bgActiveBadge }]}>
+                    <Video size={20} color={tokens.primary} />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>HD Video</Text>
+                    <Text style={styles.settingDesc}>{currentVideoQualityMeta.desc}</Text>
+                  </View>
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>HD Video</Text>
-                  <Text style={styles.settingDesc}>Optimized for your network</Text>
+                <View style={styles.actionBtn}>
+                  <Text style={styles.actionBtnText}>{currentVideoQualityMeta.label}</Text>
                 </View>
-              </View>
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>Auto</Text>
-              </View>
+              </TouchableOpacity>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.inlineOptionPillsRow}
+              >
+                {VIDEO_QUALITY_OPTIONS.map(opt => {
+                  const active = videoQualityMode === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectVideoQuality(opt.value)}
+                      testID={`video-quality-${opt.value}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             </View>
           </View>
         </View>
@@ -461,6 +620,14 @@ const getStyles = (t: any) => StyleSheet.create({
   langPillsRow: {
     flexDirection: 'row',
     gap: 8,
+  },
+  expandableSettingBlock: {
+    paddingBottom: 14,
+  },
+  inlineOptionPillsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 16,
   },
   langPill: {
     paddingHorizontal: 14,

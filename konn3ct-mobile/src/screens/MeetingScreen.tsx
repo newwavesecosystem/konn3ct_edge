@@ -22,6 +22,7 @@ import {
   AppState,
   Vibration,
   Share,
+  StatusBar,
 } from "react-native";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../App";
@@ -52,7 +53,11 @@ if (Platform.OS !== "web") {
 }
 
 import * as Clipboard from "expo-clipboard";
-import { useMeetingStore } from "../store/useMeetingStore";
+import {
+  useMeetingStore,
+  isSystemParticipant,
+  getVisibleHumanParticipants,
+} from "../store/useMeetingStore";
 import {
   Settings,
   Users,
@@ -85,6 +90,10 @@ import {
   Sparkles,
   WifiOff,
   Clock,
+  AlertTriangle,
+  Maximize2,
+  Minimize2,
+  ArrowLeftRight,
 } from "lucide-react-native";
 import { useAuthStore } from "../store/useAuthStore";
 import PipService from "../native/KonnPip";
@@ -136,6 +145,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const [selectedScreenShareUserId, setSelectedScreenShareUserId] = useState<string | null>(null);
+  const [isScreenShareFullScreen, setIsScreenShareFullScreen] = useState(false);
+  const [screenShareFitMode, setScreenShareFitMode] = useState<"contain" | "cover">("contain");
+  const [showFullScreenChrome, setShowFullScreenChrome] = useState(true);
   const [chatToastMessages, setChatToastMessages] = useState<ChatToastMessage[]>([]);
   const chatToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -147,6 +160,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const serviceRef = useRef<MediasoupService | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null); // Fix 10: ref for cleanup
   const recordingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recordingStoppingRef = useRef<boolean>(false);
+  const hadBotRef = useRef<boolean>(false);
   const toggleMicRef = useRef<(() => void) | null>(null);
   const handleLeaveRef = useRef<(() => void) | null>(null);
   const doLeaveRef = useRef<(() => void) | null>(null);
@@ -177,6 +192,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     askToUnmuteHostName,
     setAskToUnmuteHostName,
     totalParticipantCount,
+    isDonationActive,
   } = useMeetingStore();
   const currentUserId = useMeetingStore((state) => state.currentUserId);
   const isLocalUserSpeaking = useMeetingStore(
@@ -215,7 +231,49 @@ export default function MeetingScreen({ route, navigation }: Props) {
     Platform.OS === "android" ? Math.max(insets.bottom, 24) : insets.bottom;
   const safeTop = insets.top > 0 ? insets.top + 8 : 16;
 
-  const activeScreenShare = remoteStreams.find((p) => p.screenStream != null);
+  const activeScreenShares = useMemo(
+    () =>
+      remoteStreams
+        .filter((p) => p.screenStream != null)
+        .map((p) => {
+          const storeP = participants.find((sp) => sp.userId === p.id);
+          return {
+            ...p,
+            name: storeP?.name || p.name || `User ${p.id?.substring(0, 4)}`,
+          };
+        }),
+    [remoteStreams, participants],
+  );
+
+  const activeScreenShare = useMemo(() => {
+    if (activeScreenShares.length === 0) return undefined;
+    if (selectedScreenShareUserId) {
+      const matched = activeScreenShares.find(
+        (s) => s.id === selectedScreenShareUserId,
+      );
+      if (matched) return matched;
+    }
+    return activeScreenShares[0];
+  }, [activeScreenShares, selectedScreenShareUserId]);
+
+  useEffect(() => {
+    if (activeScreenShares.length === 0) {
+      if (selectedScreenShareUserId !== null) {
+        setSelectedScreenShareUserId(null);
+      }
+      if (isScreenShareFullScreen) {
+        setIsScreenShareFullScreen(false);
+        setShowFullScreenChrome(true);
+      }
+      return;
+    }
+    const stillExists = activeScreenShares.some(
+      (s) => s.id === selectedScreenShareUserId,
+    );
+    if (!stillExists) {
+      setSelectedScreenShareUserId(activeScreenShares[0].id);
+    }
+  }, [activeScreenShares, selectedScreenShareUserId, isScreenShareFullScreen]);
 
   // Fix 13: Network quality monitoring
   const { quality: networkQuality } = useNetworkQuality({
@@ -242,6 +300,204 @@ export default function MeetingScreen({ route, navigation }: Props) {
     if (serviceRef.current) serviceRef.current.denyUser(userId);
     useMeetingStore.getState().removeWaitingRoomUser(userId);
   };
+
+  // ── Live Caption Translation & Voice Interpreter (TTS) ────────────────────
+  const translationLanguage = useMeetingStore((s) => s.translationLanguage);
+  const isVoiceTranslationEnabled = useMeetingStore((s) => s.isVoiceTranslationEnabled);
+  const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
+  const lastClientInterimTransAtRef = useRef<Map<string, number>>(new Map());
+  const ttsQueueRef = useRef<Array<{ userId: string; name: string; text: string; targetLang: string }>>([]);
+  const isTtsPlayingRef = useRef(false);
+  const ttsPlayerRef = useRef<any>(null);
+  const lastSpokenTtsKeyRef = useRef<string>("");
+
+  const stopAndCleanupTts = useCallback(() => {
+    ttsQueueRef.current = [];
+    isTtsPlayingRef.current = false;
+    if (ttsPlayerRef.current) {
+      try {
+        ttsPlayerRef.current.pause?.();
+        ttsPlayerRef.current.remove?.();
+      } catch (_) {}
+      ttsPlayerRef.current = null;
+    }
+    useMeetingStore.getState().setActiveInterpretingSpeaker(null);
+  }, []);
+
+  useEffect(() => {
+    if (!isVoiceTranslationEnabled) {
+      stopAndCleanupTts();
+    }
+  }, [isVoiceTranslationEnabled, stopAndCleanupTts]);
+
+  const translateCaptionClientSide = useCallback(
+    async (rawText: string, targetLang: string, sourceLang?: string): Promise<string | null> => {
+      const clean = rawText?.trim();
+      if (!clean || !targetLang || targetLang === "original" || targetLang === "off") {
+        return null;
+      }
+      const baseLang = targetLang.toLowerCase().split("-")[0];
+      const baseSource = sourceLang ? sourceLang.toLowerCase().split("-")[0] : undefined;
+      if (baseSource && baseLang === baseSource) {
+        return null;
+      }
+      const cacheKey = `${baseLang}:${clean}`;
+      const cached = clientTranslationCacheRef.current.get(cacheKey);
+      if (cached) return cached;
+
+      const tl = baseLang === "zh" ? "zh-CN" : baseLang;
+      try {
+        const res = await fetch(
+          `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(clean)}`
+        );
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (Array.isArray(data) && Array.isArray(data[0])) {
+          const translated = data[0]
+            .map((seg: any) => (Array.isArray(seg) && typeof seg[0] === "string" ? seg[0] : ""))
+            .join("")
+            .trim();
+          if (translated) {
+            if (clientTranslationCacheRef.current.size > 1000) {
+              clientTranslationCacheRef.current.clear();
+            }
+            clientTranslationCacheRef.current.set(cacheKey, translated);
+            return translated;
+          }
+        }
+      } catch (_) {
+        // Ignore fallback network errors
+      }
+      return null;
+    },
+    []
+  );
+
+  // Re-translate any currently visible captions immediately when the user switches target language
+  useEffect(() => {
+    const currCaptions = useMeetingStore.getState().captions;
+    if (!currCaptions || currCaptions.length === 0) return;
+
+    if (!translationLanguage || translationLanguage === "original") {
+      useMeetingStore.getState().setCaptions((list) =>
+        list.map((c) => ({ ...c, text: c.originalText || c.text }))
+      );
+      return;
+    }
+
+    const activeLang = translationLanguage;
+    currCaptions.forEach((cap) => {
+      const srcText = cap.originalText || cap.text;
+      if (!srcText) return;
+      void translateCaptionClientSide(srcText, activeLang, cap.lang).then((translated) => {
+        if (translated && useMeetingStore.getState().translationLanguage === activeLang) {
+          useMeetingStore.getState().setCaptions((list) =>
+            list.map((c) =>
+              c.userId === cap.userId && c.timestamp === cap.timestamp
+                ? { ...c, text: translated }
+                : c
+            )
+          );
+        }
+      });
+    });
+  }, [translationLanguage, translateCaptionClientSide]);
+
+  const processTtsQueue = useCallback(async () => {
+    if (isTtsPlayingRef.current) return;
+    if (!useMeetingStore.getState().isVoiceTranslationEnabled) {
+      stopAndCleanupTts();
+      return;
+    }
+
+    if (ttsQueueRef.current.length > 4) {
+      ttsQueueRef.current = ttsQueueRef.current.slice(ttsQueueRef.current.length - 3);
+    }
+
+    const nextItem = ttsQueueRef.current.shift();
+    if (!nextItem) {
+      isTtsPlayingRef.current = false;
+      useMeetingStore.getState().setActiveInterpretingSpeaker(null);
+      return;
+    }
+
+    isTtsPlayingRef.current = true;
+    useMeetingStore.getState().setActiveInterpretingSpeaker(nextItem.name);
+
+    const tl = nextItem.targetLang === "zh" ? "zh-CN" : nextItem.targetLang;
+    const truncated = nextItem.text.slice(0, 200);
+    const fallbackTtsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(truncated)}`;
+
+    const finishCurrentUtterance = () => {
+      if (ttsPlayerRef.current) {
+        try {
+          ttsPlayerRef.current.remove?.();
+        } catch (_) {}
+        ttsPlayerRef.current = null;
+      }
+      isTtsPlayingRef.current = false;
+      if (ttsQueueRef.current.length > 0 && useMeetingStore.getState().isVoiceTranslationEnabled) {
+        void processTtsQueue();
+      } else {
+        useMeetingStore.getState().setActiveInterpretingSpeaker(null);
+      }
+    };
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const expoAudio = require("expo-audio");
+      if (expoAudio && typeof expoAudio.createAudioPlayer === "function") {
+        const player = expoAudio.createAudioPlayer({ uri: fallbackTtsUrl });
+        ttsPlayerRef.current = player;
+
+        const wordCount = Math.max(1, truncated.split(/\s+/).length);
+        const estimatedMs = Math.min(9000, Math.max(1800, wordCount * 420));
+        let finished = false;
+        const onDone = () => {
+          if (finished) return;
+          finished = true;
+          finishCurrentUtterance();
+        };
+
+        try {
+          player.addListener?.("playbackStatusUpdate", (status: any) => {
+            if (status?.didJustFinish) {
+              onDone();
+            }
+          });
+        } catch (_) {}
+
+        player.play?.();
+        setTimeout(onDone, estimatedMs);
+        return;
+      }
+    } catch (err) {
+      console.warn("[VoiceInterpreter] TTS playback warning:", err);
+    }
+
+    finishCurrentUtterance();
+  }, [stopAndCleanupTts]);
+
+  const enqueueVoiceTranslation = useCallback(
+    (userId: string, name: string, text: string, targetLang: string) => {
+      if (!useMeetingStore.getState().isVoiceTranslationEnabled) return;
+      const cleanText = text?.trim();
+      if (!cleanText || cleanText.length < 2) return;
+
+      const dedupKey = `${userId}:${targetLang}:${cleanText.toLowerCase()}`;
+      if (lastSpokenTtsKeyRef.current === dedupKey) return;
+      lastSpokenTtsKeyRef.current = dedupKey;
+
+      ttsQueueRef.current.push({
+        userId,
+        name,
+        text: cleanText,
+        targetLang,
+      });
+      void processTtsQueue();
+    },
+    [processTtsQueue]
+  );
 
   useEffect(() => {
     let isMounted = true;
@@ -308,6 +564,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
         const service = handedOffService ?? new MediasoupService(roomId);
         serviceRef.current = service;
 
+        const savedSettings = useSettingsStore.getState();
+        service.videoQualityMode = savedSettings.videoQualityMode;
+        service.setAudioOutput(savedSettings.audioOutputMode);
+
         // Setup Media Callbacks
         service.onStreamUpdate((participants) => {
           if (isMounted) setRemoteStreams(participants);
@@ -349,9 +609,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
             const newAudioTrack = replacementStream.getAudioTracks()[0];
             const newVideoTrack = replacementStream.getVideoTracks()[0];
             if (newAudioTrack && localStreamRef.current) {
-              // Replace audio track in local stream
+              // Stop and replace stale audio track in local stream
               const oldAudioTracks = localStreamRef.current.getAudioTracks();
-              oldAudioTracks.forEach(t => localStreamRef.current?.removeTrack(t));
+              oldAudioTracks.forEach(t => {
+                if (t !== newAudioTrack) {
+                  try { t.stop(); } catch (_) {}
+                }
+                localStreamRef.current?.removeTrack(t);
+              });
               localStreamRef.current.addTrack(newAudioTrack);
             }
             if (newVideoTrack) {
@@ -365,9 +630,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
             }
             setLocalStream(localStreamRef.current);
           }
-          // Reassert audio route
+          // Reassert communication audio mode and configured audio output route after interruption/call
           try {
-            InCallManager.setForceSpeakerphoneOn(false);
+            InCallManager.start({ media: "video" });
+            serviceRef.current?.setAudioOutput(useSettingsStore.getState().audioOutputMode);
           } catch (e) {
             console.warn('[MeetingScreen] Failed to reassert audio route:', e);
           }
@@ -440,6 +706,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
               audioOnlyMode: p.audioOnlyMode ?? existing?.audioOnlyMode,
               videoSuspendedReason:
                 p.videoSuspendedReason ?? existing?.videoSuspendedReason,
+              networkQuality: p.networkQuality ?? existing?.networkQuality,
+              degradationMode: p.degradationMode ?? existing?.degradationMode,
+              audioConnectionStatus:
+                p.audioConnectionStatus ?? existing?.audioConnectionStatus,
               status: p.status,
             };
           };
@@ -483,52 +753,130 @@ export default function MeetingScreen({ route, navigation }: Props) {
             `Participant ${userId.substring(0, 6)}`;
 
           const targetLang = storeState.translationLanguage;
-          const resolvedText =
-            targetLang !== "original" && translations?.[targetLang]
-              ? translations[targetLang]
-              : text;
+          const baseLang = targetLang ? targetLang.toLowerCase().split("-")[0] : "original";
+          const sourceLang = (lang || "en").toLowerCase().split("-")[0];
+          const isTranslating = Boolean(
+            targetLang &&
+              targetLang !== "original" &&
+              targetLang !== "off" &&
+              baseLang !== "original" &&
+              baseLang !== sourceLang
+          );
+          const isSelfSpeaker =
+            userId === storeState.currentUserId ||
+            userId === service.currentUserId ||
+            userId === service.participantId;
 
-          const now = Date.now();
-          storeState.setCaptions((currCaptions: any[]) => {
-            // Auto-prune captions older than 8s
-            const fresh = currCaptions.filter(
-              (c) => now - (c.timestamp || now) < 8000,
-            );
-            // Deduplicate identical final text within 4s
-            if (
-              isFinal &&
-              fresh.some(
-                (c) =>
-                  c.userId === userId &&
-                  c.isFinal &&
-                  (c.originalText === text || c.text === resolvedText) &&
-                  now - (c.timestamp || now) < 4000,
-              )
-            ) {
-              return fresh;
+          const serverTranslated =
+            isTranslating && translations
+              ? translations[targetLang] || translations[baseLang]
+              : undefined;
+          const cachedClientTranslated = isTranslating
+            ? clientTranslationCacheRef.current.get(`${baseLang}:${text.trim()}`)
+            : undefined;
+
+          if (serverTranslated && isTranslating) {
+            clientTranslationCacheRef.current.set(`${baseLang}:${text.trim()}`, serverTranslated);
+          }
+
+          const resolvedTranslation = serverTranslated || cachedClientTranslated;
+          const displayText = resolvedTranslation || text;
+
+          const upsertCaption = (captionText: string, preserveTranslatedInterim: boolean) => {
+            const now = Date.now();
+            useMeetingStore.getState().setCaptions((currCaptions: any[]) => {
+              // Auto-prune captions older than 8s
+              const fresh = currCaptions.filter(
+                (c) => now - (c.timestamp || now) < 8000,
+              );
+              // Deduplicate identical final text within 4s
+              if (
+                isFinal &&
+                fresh.some(
+                  (c) =>
+                    c.userId === userId &&
+                    c.isFinal &&
+                    (c.originalText === text || c.text === captionText) &&
+                    now - (c.timestamp || now) < 4000,
+                )
+              ) {
+                return fresh.map((c) =>
+                  c.userId === userId && c.originalText === text
+                    ? { ...c, text: captionText, isFinal: true }
+                    : c
+                );
+              }
+              const newCaptions = [...fresh];
+              const lastIdx = newCaptions.findIndex(
+                (c) => c.userId === userId && !c.isFinal,
+              );
+              const existingInterim = lastIdx >= 0 ? newCaptions[lastIdx] : null;
+              const effectiveText =
+                preserveTranslatedInterim &&
+                !isFinal &&
+                existingInterim?.originalText &&
+                existingInterim.text !== existingInterim.originalText
+                  ? existingInterim.text
+                  : captionText;
+              const entry = {
+                userId,
+                name: senderName,
+                text: effectiveText,
+                originalText: text,
+                lang: sourceLang,
+                isFinal,
+                timestamp: now,
+              };
+              if (lastIdx >= 0) {
+                newCaptions[lastIdx] = entry;
+              } else {
+                newCaptions.push(entry);
+              }
+              if (newCaptions.length > 4)
+                return newCaptions.slice(newCaptions.length - 4);
+              return newCaptions;
+            });
+          };
+
+          const needsClientFallback = isTranslating && !resolvedTranslation;
+          upsertCaption(displayText, needsClientFallback);
+
+          // Speak translated final caption if Voice Translation is enabled
+          if (
+            isFinal &&
+            isTranslating &&
+            resolvedTranslation &&
+            !isSelfSpeaker &&
+            useMeetingStore.getState().isVoiceTranslationEnabled
+          ) {
+            enqueueVoiceTranslation(userId, senderName, resolvedTranslation, baseLang);
+          }
+
+          // Client-side translation fallback when server payload does not include targetLang
+          if (needsClientFallback) {
+            const nowMs = Date.now();
+            const lastInterimTs = lastClientInterimTransAtRef.current.get(userId) || 0;
+            if (isFinal || nowMs - lastInterimTs >= 300) {
+              if (!isFinal) lastClientInterimTransAtRef.current.set(userId, nowMs);
+              void translateCaptionClientSide(text, targetLang, sourceLang).then(
+                (fallbackTranslated) => {
+                  if (
+                    fallbackTranslated &&
+                    useMeetingStore.getState().translationLanguage === targetLang
+                  ) {
+                    upsertCaption(fallbackTranslated, false);
+                    if (
+                      isFinal &&
+                      !isSelfSpeaker &&
+                      useMeetingStore.getState().isVoiceTranslationEnabled
+                    ) {
+                      enqueueVoiceTranslation(userId, senderName, fallbackTranslated, baseLang);
+                    }
+                  }
+                }
+              );
             }
-            const newCaptions = [...fresh];
-            const lastIdx = newCaptions.findIndex(
-              (c) => c.userId === userId && !c.isFinal,
-            );
-            const entry = {
-              userId,
-              name: senderName,
-              text: resolvedText,
-              originalText: text,
-              lang,
-              isFinal,
-              timestamp: now,
-            };
-            if (lastIdx >= 0) {
-              newCaptions[lastIdx] = entry;
-            } else {
-              newCaptions.push(entry);
-            }
-            if (newCaptions.length > 4)
-              return newCaptions.slice(newCaptions.length - 4);
-            return newCaptions;
-          });
+          }
         };
         service.onUserLeft = (userId) => {
           useMeetingStore.getState().removeParticipant(userId);
@@ -615,6 +963,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           useMeetingStore.getState().updateParticipantSpeaking(userIds);
         };
         service.onRecordingStarted = () => {
+          recordingStoppingRef.current = false;
           setIsRecording(true);
           setRecordingTime(0);
           if (recordingIntervalRef.current)
@@ -624,10 +973,22 @@ export default function MeetingScreen({ route, navigation }: Props) {
           }, 1000);
           Alert.alert("Recording Started", "Cloud recording has started.");
         };
-        service.onRecordingStopped = () => {
+        service.onRecordingStopping = () => {
+          recordingStoppingRef.current = true;
           setIsRecording(false);
-          if (recordingIntervalRef.current)
+          if (recordingIntervalRef.current) {
             clearInterval(recordingIntervalRef.current);
+            recordingIntervalRef.current = null;
+          }
+          setRecordingTime(0);
+        };
+        service.onRecordingStopped = () => {
+          recordingStoppingRef.current = false;
+          setIsRecording(false);
+          if (recordingIntervalRef.current) {
+            clearInterval(recordingIntervalRef.current);
+            recordingIntervalRef.current = null;
+          }
           setRecordingTime(0);
           Alert.alert("Recording Stopped", "Cloud recording has been stopped.");
         };
@@ -636,10 +997,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
         service.onScreenShareStarted = (userId, producerId) => {
           console.log(`[MeetingScreen] Screen share started by ${userId}`);
           useMeetingStore.getState().setScreenSharing(userId);
+          if (userId && userId !== service.currentUserId) {
+            setSelectedScreenShareUserId(userId);
+          }
         };
         service.onScreenShareStopped = (userId, producerId) => {
           console.log(`[MeetingScreen] Screen share stopped by ${userId}`);
-          useMeetingStore.getState().setScreenSharing(null);
+          if (useMeetingStore.getState().screenSharingUserId === userId) {
+            useMeetingStore.getState().setScreenSharing(null);
+          }
           // If it was the local user's share that stopped (e.g. OS killed it)
           if (userId === service.currentUserId) {
             setIsScreenSharing(false);
@@ -669,16 +1035,42 @@ export default function MeetingScreen({ route, navigation }: Props) {
           );
         };
 
-        // Sync active panel from host
+        // Sync active panel from host (Q&A, Whiteboard, Docs disabled on mobile)
         service.onSyncPanel = (panel) => {
-          if (panel === "whiteboard") {
-            useMeetingStore.getState().setActivePane("whiteboard");
-          } else if (panel === "notes" || panel === "docs") {
-            useMeetingStore.getState().setActivePane("docs");
-          } else if (panel === "qa") {
-            useMeetingStore.getState().setActivePane("qa");
-          } else if (panel === "none") {
+          if (panel === "none") {
             useMeetingStore.getState().setActivePane("none");
+          }
+        };
+
+        // Donation status & live donation celebration notifications (matches Web meeting-context.tsx)
+        service.onDonationStatusReceived = (active) => {
+          if (!isMounted) return;
+          const toastMsg: ChatToastMessage = {
+            id: `donation-status-${Date.now()}`,
+            senderName: "Support & Offering 🎁",
+            content: active
+              ? "The host has enabled Donations/Offerings."
+              : "Donations/Offerings have been disabled.",
+            isFile: false,
+            isImage: false,
+            timestamp: Date.now(),
+          };
+          setChatToastMessages((prev) => [toastMsg, ...prev].slice(0, 5));
+        };
+
+        service.onDonationSuccessReceived = (userId, name, amount, currency) => {
+          if (!isMounted) return;
+          const toastMsg: ChatToastMessage = {
+            id: `donation-success-${Date.now()}`,
+            senderName: "New Donation 🎁",
+            content: `${name || "Supporter"} just donated ${currency || "NGN"} ${Number(amount || 0).toLocaleString()}!`,
+            isFile: false,
+            isImage: false,
+            timestamp: Date.now(),
+          };
+          setChatToastMessages((prev) => [toastMsg, ...prev].slice(0, 5));
+          if (useSettingsStore.getState().chatNotificationSound) {
+            NotificationSoundService.playNotificationSound();
           }
         };
 
@@ -812,6 +1204,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
     return () => {
       isMounted = false;
+      stopAndCleanupTts();
       InCallManager.stop();
       NotificationSoundService.cleanup();
       if (serviceRef.current) {
@@ -995,6 +1388,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
     // Android hardware back button
     const backSub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (isScreenShareFullScreen) {
+        setIsScreenShareFullScreen(false);
+        setShowFullScreenChrome(true);
+        return true;
+      }
       handleLeave();
       return true; // prevent default back behaviour
     });
@@ -1003,7 +1401,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       unsubscribe();
       backSub.remove();
     };
-  }, [navigation, handleLeave]);
+  }, [navigation, handleLeave, isScreenShareFullScreen]);
 
   const copyMeetingLink = async () => {
     const edgeFrontendUrl =
@@ -1066,9 +1464,18 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
 
       try {
-        // Fast-path: if an audio producer already exists and its track is live, resume it directly
+        // Re-assert audio session & route in case an OS/cellular phone call preempted AudioManager
+        try {
+          InCallManager.start({ media: "video" });
+          serviceRef.current?.setAudioOutput(useSettingsStore.getState().audioOutputMode);
+        } catch (_) {}
+
+        // Fast-path: if an audio producer already exists, its track is live, and no interruption
+        // invalidated the native AudioRecord, resume it directly
         const existingTrack = localStream.getAudioTracks()[0];
+        const needsFreshTrack = serviceRef.current?.needsFreshMicTrack?.() ?? false;
         if (
+          !needsFreshTrack &&
           serviceRef.current?.localAudioProducer &&
           !serviceRef.current.localAudioProducer.closed &&
           existingTrack &&
@@ -1080,16 +1487,26 @@ export default function MeetingScreen({ route, navigation }: Props) {
           return;
         }
 
-        const stream = await mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          } as any,
+        // Stop and remove any stale pre-call audio tracks before requesting a new AudioRecord
+        localStream.getAudioTracks().forEach((t) => {
+          try { t.stop(); } catch (_) {}
+          localStream.removeTrack(t);
         });
+
+        let stream: any;
+        try {
+          stream = await mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            } as any,
+          });
+        } catch (_firstErr) {
+          stream = await mediaDevices.getUserMedia({ audio: true } as any);
+        }
         const track = stream.getAudioTracks()[0];
         if (track) {
-          localStream.getAudioTracks().forEach((t) => localStream.removeTrack(t));
           localStream.addTrack(track);
           if (serviceRef.current) await serviceRef.current.enableMic(track, false);
           setIsMicMuted(false);
@@ -1135,13 +1552,26 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
 
       try {
+        const qualityMode = useSettingsStore.getState().videoQualityMode;
+        const videoConstraints =
+          qualityMode === "sd"
+            ? {
+                width: { ideal: 640 },
+                height: { ideal: 360 },
+                frameRate: { ideal: 20, max: 24 },
+                facingMode: "user",
+              }
+            : {
+                width: { ideal: 1280 },
+                height: { ideal: 720 },
+                frameRate: {
+                  ideal: qualityMode === "hd" ? 30 : 24,
+                  max: 30,
+                },
+                facingMode: "user",
+              };
         const stream = await mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 24, max: 30 },
-            facingMode: "user",
-          },
+          video: videoConstraints,
         });
         const track = stream.getVideoTracks()[0];
         if (track) {
@@ -1280,33 +1710,48 @@ export default function MeetingScreen({ route, navigation }: Props) {
     return () => clearTimeout(cdTimer);
   }, [idleCountdown, doLeave]);
 
-  // Additive bot-presence sync: if the server includes a recording bot in the
-  // participants list, automatically activate the recording UI. This handles
-  // late-joiners and reconnections where the recording_started WS event was missed.
-  // NOTE: We only turn recording ON here — turning it OFF is handled exclusively by
-  // the onRecordingStopped WS callback, because the server may not include bots
-  // in the participants list on all platforms.
+  // Sync recording state with the presence of a recording bot participant (matches Web meeting-context.tsx).
+  // - Activates recording UI if a bot is present and recording is not currently stopping.
+  // - Stops recording UI and clears the REC timer when the bot leaves the meeting.
   useEffect(() => {
-    const hasBot = participants.some(
-      (p) => p.role === "bot" || p.role === "recorder",
-    );
-    if (hasBot && !isRecording) {
-      setIsRecording(true);
-      setRecordingTime(0);
-      if (recordingIntervalRef.current)
+    const hasBot = participants.some((p) => isSystemParticipant(p));
+    if (hasBot) {
+      hadBotRef.current = true;
+      if (!isRecording && !recordingStoppingRef.current) {
+        setIsRecording(true);
+        setRecordingTime(0);
+        if (recordingIntervalRef.current)
+          clearInterval(recordingIntervalRef.current);
+        recordingIntervalRef.current = setInterval(() => {
+          setRecordingTime((prev) => prev + 1);
+        }, 1000);
+      }
+    } else if (hadBotRef.current) {
+      hadBotRef.current = false;
+      recordingStoppingRef.current = false;
+      setIsRecording(false);
+      if (recordingIntervalRef.current) {
         clearInterval(recordingIntervalRef.current);
-      recordingIntervalRef.current = setInterval(() => {
-        setRecordingTime((prev) => prev + 1);
-      }, 1000);
+        recordingIntervalRef.current = null;
+      }
+      setRecordingTime(0);
     }
-  }, [participants]);
+  }, [participants, isRecording]);
 
   const toggleRecording = () => {
     if (serviceRef.current) {
       if (!isRecording) {
+        recordingStoppingRef.current = false;
         serviceRef.current.sendStartRecording();
       } else {
+        recordingStoppingRef.current = true;
         serviceRef.current.sendStopRecording();
+        setIsRecording(false);
+        if (recordingIntervalRef.current) {
+          clearInterval(recordingIntervalRef.current);
+          recordingIntervalRef.current = null;
+        }
+        setRecordingTime(0);
       }
     }
   };
@@ -1350,15 +1795,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
   // Build a unified list of remote participants by merging the Zustand store
   // (authoritative list of who is in the meeting) with remoteStreams (media tracks).
   // This ensures participants with mic+camera OFF still get a visible card.
+  // Excludes system/recorder bots (matches Web getVisibleHumanParticipants).
   const mergedRemoteParticipants = useMemo(() => {
-    // Start with store participants, excluding the local user
+    // Start with store participants, excluding the local user and any system/recorder bots
     const remoteParticipants = participants.filter(
-      (p) => p.userId !== currentUserId,
+      (p) => p.userId !== currentUserId && !isSystemParticipant(p),
     );
     return remoteParticipants.map((p) => {
       const stream = remoteStreams.find((rs) => rs.id === p.userId);
       return {
         userId: p.userId,
+        participantId: p.participantId,
         name: p.name || stream?.name || `User ${p.userId?.substring(0, 4)}`,
         stream: stream?.stream || null,
         screenStream: stream?.screenStream || null,
@@ -1367,11 +1814,25 @@ export default function MeetingScreen({ route, navigation }: Props) {
         isHandRaised: p.isHandRaised,
         isSpeaking: p.isSpeaking,
         role: p.role,
+        networkQuality: p.networkQuality,
+        degradationMode: p.degradationMode,
+        audioConnectionStatus: p.audioConnectionStatus,
+        audioOnlyMode: p.audioOnlyMode,
+        videoSuspendedReason: p.videoSuspendedReason,
       };
     });
   }, [participants, remoteStreams, currentUserId]);
 
   const totalItems = mergedRemoteParticipants.length + (isPipMode ? 0 : 1);
+  const botParticipantCount = useMemo(
+    () => participants.filter((p) => isSystemParticipant(p)).length,
+    [participants],
+  );
+  const displayedHumanCount = Math.max(
+    Math.max(0, totalParticipantCount - botParticipantCount),
+    getVisibleHumanParticipants(participants).length,
+    totalItems,
+  );
   const isHorizontalLayout = !!activeScreenShare;
 
   const getCardStyle = () => {
@@ -1400,6 +1861,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
     return parts[0].substring(0, 1).toUpperCase();
   };
 
+  const localParticipantEntry = useMemo(
+    () => participants.find((p) => p.userId === currentUserId),
+    [participants, currentUserId],
+  );
+
   const renderCards = () => (
     <>
       {mergedRemoteParticipants.map((p) => {
@@ -1419,6 +1885,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
             ? p.isMuted
             : !p.stream || p.stream.getAudioTracks().length === 0;
 
+        const isPeerReconnecting =
+          p.networkQuality === "reconnecting" ||
+          p.degradationMode === "reconnecting" ||
+          p.degradationMode === "disconnected";
+
+        const audioStatus =
+          p.audioConnectionStatus || (isRemoteMicMuted ? "muted" : "connected");
+        const hasAudioIssue = audioStatus === "failed";
+        const isAudioReconnecting =
+          audioStatus === "connecting" || audioStatus === "reconnecting";
+
         return (
           <View
             key={p.userId}
@@ -1429,6 +1906,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 <View style={styles.avatarCircle}>
                   <Text style={styles.avatarText}>{getInitials(p.name)}</Text>
                 </View>
+                {p.audioOnlyMode && !isPeerReconnecting && (
+                  <View style={styles.audioOnlyPill}>
+                    <WifiOff size={10} color="#fbbf24" />
+                    <Text style={styles.audioOnlyPillText}>Audio Only</Text>
+                  </View>
+                )}
               </View>
             ) : (
               <RTCView
@@ -1445,6 +1928,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 style={styles.videoGradient}
                 pointerEvents="none"
               />
+            )}
+            {isPeerReconnecting && (
+              <View
+                style={styles.tileReconnectOverlay}
+                testID={`tile-reconnecting-overlay-${p.userId}`}
+              >
+                <ActivityIndicator size="small" color="#10b981" />
+                <Text style={styles.tileReconnectOverlayText}>
+                  Reconnecting...
+                </Text>
+              </View>
             )}
             <View style={styles.nameBadgeContainer}>
               <Text style={styles.nameText} numberOfLines={1}>
@@ -1471,6 +1965,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   </Text>
                 </View>
               )}
+              {isPeerReconnecting && (
+                <View
+                  style={styles.tileReconnectPill}
+                  testID={`tile-reconnecting-pill-${p.userId}`}
+                >
+                  <Text style={styles.tileReconnectPillText}>
+                    Reconnecting...
+                  </Text>
+                </View>
+              )}
+              {!isPeerReconnecting &&
+                p.degradationMode === "transcript_only" && (
+                  <View style={styles.transcriptModePill}>
+                    <Text style={styles.transcriptModePillText}>
+                      Transcript Mode
+                    </Text>
+                  </View>
+                )}
+              {!isPeerReconnecting &&
+                p.networkQuality === "poor_network" &&
+                p.degradationMode !== "transcript_only" && (
+                  <View style={styles.weakLinkPill}>
+                    <WifiOff size={10} color="#f87171" />
+                    <Text style={styles.weakLinkPillText}>Weak Link</Text>
+                  </View>
+                )}
             </View>
             {p.isHandRaised && (
               <View style={styles.raisedHandBadge}>
@@ -1483,10 +2003,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 <Volume2 size={12} color="#0b57d0" />
               </View>
             )}
-            {isRemoteMicMuted && (
-              <View style={styles.mutedBadge}>
-                <MicOff size={14} color="white" />
+            {hasAudioIssue ? (
+              <View
+                style={styles.audioIssueBadge}
+                testID={`tile-audio-issue-${p.userId}`}
+              >
+                <AlertTriangle size={12} color="#f87171" />
+                <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
               </View>
+            ) : isAudioReconnecting ? (
+              <View
+                style={styles.audioReconnectingBadge}
+                testID={`tile-audio-reconnecting-${p.userId}`}
+              >
+                <Mic size={12} color="#fbbf24" />
+                <Text style={styles.audioReconnectingBadgeText}>
+                  {audioStatus === "connecting"
+                    ? "Connecting Audio..."
+                    : "Reconnecting Audio..."}
+                </Text>
+              </View>
+            ) : (
+              isRemoteMicMuted && (
+                <View style={styles.mutedBadge}>
+                  <MicOff size={14} color="white" />
+                </View>
+              )
             )}
           </View>
         );
@@ -1526,6 +2068,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
               pointerEvents="none"
             />
           )}
+          {isReconnecting && (
+            <View
+              style={styles.tileReconnectOverlay}
+              testID="tile-reconnecting-overlay-local"
+            >
+              <ActivityIndicator size="small" color="#10b981" />
+              <Text style={styles.tileReconnectOverlayText}>
+                Reconnecting...
+              </Text>
+            </View>
+          )}
           <View style={styles.nameBadgeContainer}>
             <Text style={styles.nameText}>{localUserName}</Text>
             {(currentUserRole === "host" || currentUserRole === "co-host") && (
@@ -1549,6 +2102,16 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 </Text>
               </View>
             )}
+            {isReconnecting && (
+              <View
+                style={styles.tileReconnectPill}
+                testID="tile-reconnecting-pill-local"
+              >
+                <Text style={styles.tileReconnectPillText}>
+                  Reconnecting...
+                </Text>
+              </View>
+            )}
           </View>
           {isHandRaisedLocally && (
             <View style={styles.raisedHandBadge}>
@@ -1561,10 +2124,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
               <Volume2 size={12} color="#0b57d0" />
             </View>
           )}
-          {isMicMuted && (
-            <View style={styles.mutedBadge}>
-              <MicOff size={14} color="white" />
+          {localParticipantEntry?.audioConnectionStatus === "failed" ? (
+            <View
+              style={styles.audioIssueBadge}
+              testID="tile-audio-issue-local"
+            >
+              <AlertTriangle size={12} color="#f87171" />
+              <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
             </View>
+          ) : localParticipantEntry?.audioConnectionStatus === "connecting" ||
+            localParticipantEntry?.audioConnectionStatus === "reconnecting" ? (
+            <View
+              style={styles.audioReconnectingBadge}
+              testID="tile-audio-reconnecting-local"
+            >
+              <Mic size={12} color="#fbbf24" />
+              <Text style={styles.audioReconnectingBadgeText}>
+                {localParticipantEntry.audioConnectionStatus === "connecting"
+                  ? "Connecting Audio..."
+                  : "Reconnecting Audio..."}
+              </Text>
+            </View>
+          ) : (
+            isMicMuted && (
+              <View style={styles.mutedBadge}>
+                <MicOff size={14} color="white" />
+              </View>
+            )
           )}
         </View>
       )}
@@ -1618,10 +2204,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
   return (
     <SafeAreaView style={styles.container} edges={["left", "right"]}>
+      <StatusBar hidden={isScreenShareFullScreen} />
       {!isPipMode && <ReactionsLayer />}
 
       {/* Header Bar */}
-      {!isPipMode && (
+      {!isPipMode && !isScreenShareFullScreen && (
         <View style={[styles.headerBar, { marginTop: safeTop + 6 }]}>
           <View style={styles.headerRow}>
             {/* Meeting Info */}
@@ -1664,7 +2251,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   <Users size={10} color={tokens.textMuted} strokeWidth={2.5} />
                   <Text style={styles.headerMetaText}>
                     {" "}
-                    {Math.max(totalParticipantCount, totalItems)}
+                    {displayedHumanCount}
                   </Text>
 
                   {isRecording && (
@@ -1693,6 +2280,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
             {/* Actions */}
             <View style={styles.headerActions}>
+              {!APP_CONFIG.GOV_LOGIN && isDonationActive && (
+                <TouchableOpacity
+                  style={[
+                    styles.headerInviteBtn,
+                    { backgroundColor: tokens.primarySoft },
+                  ]}
+                  activeOpacity={0.7}
+                  onPress={() =>
+                    setActivePane(activePane === "donation" ? "none" : "donation")
+                  }
+                  testID="header-donate-btn"
+                >
+                  <Gift size={14} color={tokens.primary} strokeWidth={2.5} />
+                </TouchableOpacity>
+              )}
               <TouchableOpacity
                 style={styles.headerInviteBtn}
                 activeOpacity={0.7}
@@ -1821,28 +2423,185 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {activeScreenShare && activeScreenShare.screenStream && (
-        <View style={styles.screenShareContainer}>
-          <RTCView
-            key={`screen-share-${activeScreenShare.screenStream.id}`}
-            streamURL={
-              activeScreenShare.screenStream.toURL
-                ? activeScreenShare.screenStream.toURL()
-                : ""
-            }
-            style={styles.screenShareView}
-            objectFit="contain"
-            zOrder={1}
-          />
-          <View style={styles.screenShareLabel}>
-            <Text style={styles.screenShareName}>
-              {activeScreenShare.name}'s Screen
-            </Text>
+        <View
+          style={[
+            styles.screenShareContainer,
+            isScreenShareFullScreen && styles.screenShareContainerFullScreen,
+          ]}
+          testID="remote-screenshare-container"
+        >
+          <TouchableWithoutFeedback
+            onPress={() => {
+              if (isScreenShareFullScreen) {
+                setShowFullScreenChrome((prev) => !prev);
+              }
+            }}
+          >
+            <View style={styles.screenShareView}>
+              <RTCView
+                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}`}
+                streamURL={
+                  activeScreenShare.screenStream.toURL
+                    ? activeScreenShare.screenStream.toURL()
+                    : ""
+                }
+                style={styles.screenShareView}
+                objectFit={screenShareFitMode}
+                zOrder={1}
+              />
+            </View>
+          </TouchableWithoutFeedback>
+
+          {/* Multi-Screen-Share Pill Switcher Bar (matches Web UI) */}
+          {activeScreenShares.length > 1 &&
+            (!isScreenShareFullScreen || showFullScreenChrome) && (
+              <View
+                style={[
+                  styles.screenShareTabsWrapper,
+                  {
+                    top: isScreenShareFullScreen ? safeTop + 8 : safeTop + 56,
+                  },
+                ]}
+                testID="screenshare-tabs-bar"
+              >
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={styles.screenShareTabsPill}
+                >
+                  {activeScreenShares.map((sharer) => {
+                    const isSelected = sharer.id === activeScreenShare.id;
+                    return (
+                      <TouchableOpacity
+                        key={sharer.id}
+                        style={[
+                          styles.screenShareTabBtn,
+                          isSelected && styles.screenShareTabBtnActive,
+                        ]}
+                        activeOpacity={0.85}
+                        onPress={() => setSelectedScreenShareUserId(sharer.id)}
+                        testID={`screenshare-tab-${sharer.id}`}
+                      >
+                        <Text
+                          style={[
+                            styles.screenShareTabText,
+                            isSelected && styles.screenShareTabTextActive,
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {sharer.name}'s Screen
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            )}
+
+          {(!isScreenShareFullScreen || showFullScreenChrome) && (
+            <View
+              style={[
+                styles.screenShareLabel,
+                isScreenShareFullScreen &&
+                  activeScreenShares.length <= 1 && {
+                    top: safeTop + 8,
+                    bottom: undefined,
+                  },
+              ]}
+            >
+              <Text style={styles.screenShareName} numberOfLines={1}>
+                {activeScreenShare.name}'s Screen
+              </Text>
+            </View>
+          )}
+
+          <View
+            style={[
+              styles.screenShareControlsRow,
+              isScreenShareFullScreen &&
+                activeScreenShares.length <= 1 && {
+                  top: safeTop + 8,
+                  bottom: undefined,
+                },
+            ]}
+          >
+            {activeScreenShares.length > 1 &&
+              (!isScreenShareFullScreen || showFullScreenChrome) && (
+                <TouchableOpacity
+                  style={styles.screenShareActionBtn}
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    const currentIdx = activeScreenShares.findIndex(
+                      (s) => s.id === activeScreenShare.id,
+                    );
+                    const nextIdx =
+                      (currentIdx + 1) % activeScreenShares.length;
+                    setSelectedScreenShareUserId(
+                      activeScreenShares[nextIdx].id,
+                    );
+                  }}
+                  testID="cycle-screenshare-btn"
+                >
+                  <ArrowLeftRight size={14} color="#ffffff" strokeWidth={2.3} />
+                </TouchableOpacity>
+              )}
+
+            {(!isScreenShareFullScreen || showFullScreenChrome) && (
+              <TouchableOpacity
+                style={styles.screenShareActionBtn}
+                activeOpacity={0.8}
+                onPress={() =>
+                  setScreenShareFitMode((prev) =>
+                    prev === "contain" ? "cover" : "contain",
+                  )
+                }
+                testID="toggle-screenshare-fit"
+              >
+                <Text style={styles.screenShareActionBtnText}>
+                  {screenShareFitMode === "contain" ? "Fill" : "Fit"}
+                </Text>
+              </TouchableOpacity>
+            )}
+
+            <TouchableOpacity
+              style={[
+                styles.screenShareActionBtn,
+                isScreenShareFullScreen && styles.screenShareExitFullBtn,
+              ]}
+              activeOpacity={0.8}
+              onPress={() => {
+                setIsScreenShareFullScreen((prev) => {
+                  const next = !prev;
+                  if (next) setShowFullScreenChrome(true);
+                  return next;
+                });
+              }}
+              testID="toggle-screenshare-fullscreen"
+            >
+              {isScreenShareFullScreen ? (
+                <>
+                  <Minimize2 size={14} color="#ffffff" strokeWidth={2.3} />
+                  {showFullScreenChrome && (
+                    <Text style={styles.screenShareActionBtnText}>
+                      Exit Full Screen
+                    </Text>
+                  )}
+                </>
+              ) : (
+                <>
+                  <Maximize2 size={14} color="#ffffff" strokeWidth={2.3} />
+                  <Text style={styles.screenShareActionBtnText}>
+                    Full Screen
+                  </Text>
+                </>
+              )}
+            </TouchableOpacity>
           </View>
         </View>
       )}
 
       {/* Local screen share active banner */}
-      {isScreenSharing && !isPipMode && (
+      {isScreenSharing && !isPipMode && !isScreenShareFullScreen && (
         <View style={[styles.screenShareBanner, { bottom: safeBottom + 80 }]}>
           <View style={styles.screenShareBannerContent}>
             <MonitorUp size={16} color="#60a5fa" strokeWidth={2.5} />
@@ -1861,48 +2620,50 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      <View
-        style={[styles.videoGrid, activeScreenShare && styles.videoGridShrunk]}
-      >
-        {totalItems <= 4 && !activeScreenShare ? (
-          <View
-            style={[
-              styles.gridInner,
-              styles.remoteGrid,
-              { height: "100%" },
-              !activeScreenShare &&
-                !isPipMode && {
-                  paddingBottom: safeBottom + 78,
-                },
-            ]}
-          >
-            {renderCards()}
-          </View>
-        ) : (
-          <ScrollView
-            style={styles.remoteGrid}
-            contentContainerStyle={[
-              styles.gridInnerScroll,
-              !activeScreenShare &&
-                !isPipMode && {
-                  paddingBottom: safeBottom + 120,
-                },
-            ]}
-            horizontal={!!activeScreenShare}
-          >
+      {!isScreenShareFullScreen && (
+        <View
+          style={[styles.videoGrid, activeScreenShare && styles.videoGridShrunk]}
+        >
+          {totalItems <= 4 && !activeScreenShare ? (
             <View
               style={[
                 styles.gridInner,
-                activeScreenShare && styles.gridInnerHorizontal,
+                styles.remoteGrid,
+                { height: "100%" },
+                !activeScreenShare &&
+                  !isPipMode && {
+                    paddingBottom: safeBottom + 78,
+                  },
               ]}
             >
               {renderCards()}
             </View>
-          </ScrollView>
-        )}
-      </View>
+          ) : (
+            <ScrollView
+              style={styles.remoteGrid}
+              contentContainerStyle={[
+                styles.gridInnerScroll,
+                !activeScreenShare &&
+                  !isPipMode && {
+                    paddingBottom: safeBottom + 120,
+                  },
+              ]}
+              horizontal={!!activeScreenShare}
+            >
+              <View
+                style={[
+                  styles.gridInner,
+                  activeScreenShare && styles.gridInnerHorizontal,
+                ]}
+              >
+                {renderCards()}
+              </View>
+            </ScrollView>
+          )}
+        </View>
+      )}
 
-      {!isPipMode && (
+      {!isPipMode && (!isScreenShareFullScreen || showFullScreenChrome) && (
         <View
           style={[styles.bottomToolbarContainer, { bottom: safeBottom + 16 }]}
         >
@@ -2031,7 +2792,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {!isPipMode && activePane === "docs" && (
         <DocsPanel service={serviceRef.current} />
       )}
-      {!isPipMode && activePane === "donation" && <DonationPanel />}
+      {!isPipMode && activePane === "donation" && (
+        <DonationPanel service={serviceRef.current} roomId={roomId} />
+      )}
       {!isPipMode && activePane === "settings" && (
         <SettingsPanel service={serviceRef.current} />
       )}
@@ -2306,68 +3069,77 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     <Text style={styles.optionLabel}>Polls</Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={styles.gridOption}
-                    onPress={() => {
-                      setIsMoreMenuVisible(false);
-                      setActivePane(activePane === "qa" ? "none" : "qa");
-                    }}
-                    testID="qa-menu-button"
-                  >
-                    <View style={styles.optionIconContainer}>
-                      <HelpCircle size={22} color={tokens.textSecondary} />
-                    </View>
-                    <Text style={styles.optionLabel}>Q&A</Text>
-                  </TouchableOpacity>
-
                   {!APP_CONFIG.GOV_LOGIN && (
                     <>
-                      <TouchableOpacity
-                        style={styles.gridOption}
-                        onPress={() => {
-                          setIsMoreMenuVisible(false);
-                          setActivePane(
-                            activePane === "whiteboard" ? "none" : "whiteboard",
-                          );
-                        }}
-                      >
-                        <View style={styles.optionIconContainer}>
-                          <Presentation
-                            size={22}
-                            color={tokens.textSecondary}
-                          />
-                        </View>
-                        <Text style={styles.optionLabel}>Whiteboard</Text>
-                      </TouchableOpacity>
+                      {isHost && (
+                        <TouchableOpacity
+                          style={[
+                            styles.gridOption,
+                            isDonationActive && styles.gridOptionActive,
+                          ]}
+                          onPress={() => {
+                            const nextActive = !isDonationActive;
+                            if (serviceRef.current) {
+                              serviceRef.current.sendDonationStatus(nextActive);
+                            } else {
+                              useMeetingStore.getState().setIsDonationActive(nextActive);
+                            }
+                            setIsMoreMenuVisible(false);
+                          }}
+                          testID="toggle-donation-option"
+                        >
+                          <View
+                            style={[
+                              styles.optionIconContainer,
+                              isDonationActive && styles.optionIconContainerActive,
+                            ]}
+                          >
+                            <Gift
+                              size={22}
+                              color={
+                                isDonationActive
+                                  ? tokens.textInverse
+                                  : tokens.textSecondary
+                              }
+                            />
+                          </View>
+                          <Text style={styles.optionLabel}>
+                            {isDonationActive ? "Stop Donation" : "Start Donation"}
+                          </Text>
+                        </TouchableOpacity>
+                      )}
 
                       <TouchableOpacity
-                        style={styles.gridOption}
-                        onPress={() => {
-                          setIsMoreMenuVisible(false);
-                          setActivePane(
-                            activePane === "docs" ? "none" : "docs",
-                          );
-                        }}
-                      >
-                        <View style={styles.optionIconContainer}>
-                          <FileText size={22} color={tokens.textSecondary} />
-                        </View>
-                        <Text style={styles.optionLabel}>Docs</Text>
-                      </TouchableOpacity>
-
-                      <TouchableOpacity
-                        style={styles.gridOption}
+                        style={[
+                          styles.gridOption,
+                          isDonationActive && !isHost && styles.gridOptionActive,
+                        ]}
                         onPress={() => {
                           setIsMoreMenuVisible(false);
                           setActivePane(
                             activePane === "donation" ? "none" : "donation",
                           );
                         }}
+                        testID="donation-menu-button"
                       >
-                        <View style={styles.optionIconContainer}>
-                          <Gift size={22} color={tokens.textSecondary} />
+                        <View
+                          style={[
+                            styles.optionIconContainer,
+                            isDonationActive && !isHost && styles.optionIconContainerActive,
+                          ]}
+                        >
+                          <Gift
+                            size={22}
+                            color={
+                              isDonationActive && !isHost
+                                ? tokens.textInverse
+                                : tokens.textSecondary
+                            }
+                          />
                         </View>
-                        <Text style={styles.optionLabel}>Donation</Text>
+                        <Text style={styles.optionLabel}>
+                          {isDonationActive ? "Donate" : "Donation"}
+                        </Text>
                       </TouchableOpacity>
                     </>
                   )}
@@ -2403,21 +3175,6 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   )}
 
                   {/* Options items */}
-
-                  <TouchableOpacity
-                    style={styles.gridOption}
-                    onPress={() => {
-                      setIsMoreMenuVisible(false);
-                      setActivePane(
-                        activePane === "streaming" ? "none" : "streaming",
-                      );
-                    }}
-                  >
-                    <View style={styles.optionIconContainer}>
-                      <Radio size={22} color={tokens.textSecondary} />
-                    </View>
-                    <Text style={styles.optionLabel}>Streaming</Text>
-                  </TouchableOpacity>
 
                   {(currentUserRole === "host" || currentUserRole === "co-host") && (
                     <TouchableOpacity
@@ -2608,18 +3365,95 @@ const getStyles = (t: any) =>
       height: 340,
       backgroundColor: "#000",
       width: "100%",
+      position: "relative",
+    },
+    screenShareContainerFullScreen: {
+      flex: 1,
+      height: "100%",
+      width: "100%",
+      zIndex: 15,
     },
     screenShareView: { width: "100%", height: "100%" },
     screenShareLabel: {
       position: "absolute",
-      bottom: 16,
-      left: 16,
-      backgroundColor: "rgba(25, 27, 35, 0.8)",
+      bottom: 14,
+      left: 14,
+      maxWidth: "52%",
+      backgroundColor: "rgba(15, 23, 42, 0.82)",
       paddingHorizontal: 12,
       paddingVertical: 7,
       borderRadius: 10,
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.14)",
+      zIndex: 16,
     },
     screenShareName: { color: "white", fontSize: 12, fontWeight: "600" },
+    screenShareControlsRow: {
+      position: "absolute",
+      bottom: 14,
+      right: 14,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      zIndex: 16,
+    },
+    screenShareActionBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "rgba(15, 23, 42, 0.85)",
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.18)",
+    },
+    screenShareExitFullBtn: {
+      backgroundColor: "rgba(30, 41, 59, 0.92)",
+      borderColor: "rgba(96, 165, 250, 0.45)",
+    },
+    screenShareActionBtnText: {
+      color: "#ffffff",
+      fontSize: 12,
+      fontWeight: "600",
+      fontFamily: "Inter",
+    },
+    screenShareTabsWrapper: {
+      position: "absolute",
+      left: 12,
+      right: 12,
+      alignItems: "center",
+      zIndex: 18,
+    },
+    screenShareTabsPill: {
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: "rgba(30, 34, 42, 0.85)",
+      borderRadius: 24,
+      padding: 4,
+      gap: 4,
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.14)",
+    },
+    screenShareTabBtn: {
+      paddingHorizontal: 14,
+      paddingVertical: 7,
+      borderRadius: 20,
+      maxWidth: 170,
+    },
+    screenShareTabBtnActive: {
+      backgroundColor: t.primary,
+    },
+    screenShareTabText: {
+      color: "rgba(255, 255, 255, 0.78)",
+      fontSize: 12,
+      fontWeight: "600",
+      fontFamily: "Inter",
+    },
+    screenShareTabTextActive: {
+      color: "#ffffff",
+      fontWeight: "700",
+    },
 
     // Grid
     videoGrid: { flex: 1, backgroundColor: t.bg },
@@ -2780,6 +3614,128 @@ const getStyles = (t: any) =>
       backgroundColor: "rgba(0, 0, 0, 0.45)",
       padding: 6,
       borderRadius: 14,
+    },
+    audioIssueBadge: {
+      position: "absolute",
+      bottom: 10,
+      right: 10,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      backgroundColor: "rgba(127, 29, 29, 0.9)",
+      borderWidth: 1,
+      borderColor: "rgba(239, 68, 68, 0.45)",
+      paddingHorizontal: 8,
+      paddingVertical: 5,
+      borderRadius: 12,
+      zIndex: 12,
+    },
+    audioIssueBadgeText: {
+      color: "#fca5a5",
+      fontSize: 10,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    audioReconnectingBadge: {
+      position: "absolute",
+      bottom: 10,
+      right: 10,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      backgroundColor: "rgba(120, 53, 15, 0.9)",
+      borderWidth: 1,
+      borderColor: "rgba(245, 158, 11, 0.45)",
+      paddingHorizontal: 8,
+      paddingVertical: 5,
+      borderRadius: 12,
+      zIndex: 12,
+    },
+    audioReconnectingBadgeText: {
+      color: "#fde68a",
+      fontSize: 10,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    tileReconnectOverlay: {
+      ...StyleSheet.absoluteFillObject,
+      backgroundColor: "rgba(15, 23, 42, 0.68)",
+      justifyContent: "center",
+      alignItems: "center",
+      zIndex: 10,
+      gap: 6,
+    },
+    tileReconnectOverlayText: {
+      color: "#e2e8f0",
+      fontSize: 12,
+      fontWeight: "600",
+      fontFamily: "Inter",
+    },
+    tileReconnectPill: {
+      marginLeft: 6,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 8,
+      backgroundColor: "rgba(239, 68, 68, 0.25)",
+      borderWidth: 1,
+      borderColor: "rgba(239, 68, 68, 0.45)",
+    },
+    tileReconnectPillText: {
+      color: "#fca5a5",
+      fontSize: 9,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    transcriptModePill: {
+      marginLeft: 6,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 8,
+      backgroundColor: "rgba(245, 158, 11, 0.22)",
+      borderWidth: 1,
+      borderColor: "rgba(245, 158, 11, 0.4)",
+    },
+    transcriptModePillText: {
+      color: "#fde68a",
+      fontSize: 9,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    weakLinkPill: {
+      marginLeft: 6,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 3,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 8,
+      backgroundColor: "rgba(239, 68, 68, 0.22)",
+      borderWidth: 1,
+      borderColor: "rgba(239, 68, 68, 0.4)",
+    },
+    weakLinkPillText: {
+      color: "#fca5a5",
+      fontSize: 9,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    audioOnlyPill: {
+      marginTop: 8,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 10,
+      backgroundColor: "rgba(245, 158, 11, 0.18)",
+      borderWidth: 1,
+      borderColor: "rgba(245, 158, 11, 0.35)",
+    },
+    audioOnlyPillText: {
+      color: "#fbbf24",
+      fontSize: 10,
+      fontWeight: "700",
+      fontFamily: "Inter",
     },
     cameraOff: {
       flex: 1,

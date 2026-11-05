@@ -3,13 +3,13 @@ import {
   View, Text, TouchableOpacity, ScrollView, TextInput,
   StyleSheet, Platform, Modal, TouchableWithoutFeedback, Alert
 } from 'react-native';
-import { useMeetingStore } from '../../store/useMeetingStore';
+import { useMeetingStore, getVisibleHumanParticipants, isSystemParticipant } from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Mic, MicOff, Video, VideoOff, Shield, ShieldOff, UserMinus,
-  ChevronRight, Search, Bell, Monitor, MonitorOff
+  ChevronRight, Search, Bell, Monitor, MonitorOff, AlertTriangle, WifiOff
 } from 'lucide-react-native';
 
 interface ParticipantsPanelProps {
@@ -244,6 +244,49 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
             ) : (
               <Text style={styles.roleText}>{ROLE_LABEL[user.role] ?? user.role}</Text>
             )}
+            {(user.networkQuality === 'reconnecting' ||
+              user.degradationMode === 'reconnecting' ||
+              user.degradationMode === 'disconnected') && (
+              <View
+                style={[styles.roleBadge, styles.statusBadgeReconnecting]}
+                testID={`participant-row-reconnecting-${user.userId}`}
+              >
+                <Text style={styles.statusBadgeTextDanger}>Reconnecting</Text>
+              </View>
+            )}
+            {user.audioConnectionStatus === 'failed' && (
+              <View
+                style={[styles.roleBadge, styles.statusBadgeAudioIssue]}
+                testID={`participant-row-audio-issue-${user.userId}`}
+              >
+                <AlertTriangle size={10} color="#f87171" style={{ marginRight: 3 }} />
+                <Text style={styles.statusBadgeTextDanger}>Audio Issue</Text>
+              </View>
+            )}
+            {(user.audioConnectionStatus === 'reconnecting' ||
+              user.audioConnectionStatus === 'connecting') && (
+              <View
+                style={[styles.roleBadge, styles.statusBadgeWarning]}
+                testID={`participant-row-audio-reconnecting-${user.userId}`}
+              >
+                <Text style={styles.statusBadgeTextWarning}>
+                  {user.audioConnectionStatus === 'connecting' ? 'Connecting Audio' : 'Reconnecting Audio'}
+                </Text>
+              </View>
+            )}
+            {user.degradationMode === 'transcript_only' &&
+              user.networkQuality !== 'reconnecting' && (
+                <View style={[styles.roleBadge, styles.statusBadgeWarning]}>
+                  <Text style={styles.statusBadgeTextWarning}>Transcript Only</Text>
+                </View>
+              )}
+            {user.networkQuality === 'poor_network' &&
+              user.degradationMode !== 'transcript_only' && (
+                <View style={[styles.roleBadge, styles.statusBadgeReconnecting]}>
+                  <WifiOff size={10} color="#f87171" style={{ marginRight: 3 }} />
+                  <Text style={styles.statusBadgeTextDanger}>Weak Link</Text>
+                </View>
+              )}
           </View>
         </View>
 
@@ -388,10 +431,11 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   };
 
   /* ── main render ──────────────────────────────────────────────────────── */
-  const effectiveSource =
+  const rawSource =
     isLargeRoomRosterTruncated && searchQuery.trim().length > 0 && queriedParticipants
       ? queriedParticipants
       : participants;
+  const effectiveSource = getVisibleHumanParticipants(rawSource);
 
   const filteredList = searchQuery.trim().length > 0 && !isLargeRoomRosterTruncated
     ? effectiveSource.filter(p => p.name?.toLowerCase().includes(searchQuery.trim().toLowerCase()))
@@ -401,7 +445,9 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   const presenters = filteredList.filter(p => p.role === 'presenter');
   const attendees  = filteredList.filter(p => p.role === 'attendee' || p.role === 'guest' || !ROLE_LABEL[p.role]);
 
-  const displayedTotal = Math.max(totalParticipantCount, participants.length);
+  const botCount = participants.filter(p => isSystemParticipant(p)).length;
+  const humanParticipants = getVisibleHumanParticipants(participants);
+  const displayedTotal = Math.max(Math.max(0, totalParticipantCount - botCount), humanParticipants.length);
 
   return (
     <View style={styles.container}>
@@ -574,13 +620,42 @@ const getStyles = (t: any) => StyleSheet.create({
   userInfo: { flex: 1 },
   nameRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 2 },
   userName: { color: t.textPrimary, fontSize: 14, fontWeight: '600', fontFamily: 'Inter', flexShrink: 1 },
-  roleRow: { flexDirection: 'row', alignItems: 'center' },
+  roleRow: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 4 },
   roleText: { color: t.textMuted, fontSize: 11, marginTop: 0 },
   roleBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
     paddingHorizontal: 6, paddingVertical: 2,
     borderRadius: 4,
   },
   roleBadgeText: { fontSize: 10, fontWeight: '700', fontFamily: 'Inter' },
+  statusBadgeReconnecting: {
+    backgroundColor: 'rgba(239,68,68,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(239,68,68,0.35)',
+  },
+  statusBadgeAudioIssue: {
+    backgroundColor: 'rgba(239,68,68,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(239,68,68,0.35)',
+  },
+  statusBadgeWarning: {
+    backgroundColor: 'rgba(245,158,11,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(245,158,11,0.35)',
+  },
+  statusBadgeTextDanger: {
+    color: '#f87171',
+    fontSize: 10,
+    fontWeight: '700',
+    fontFamily: 'Inter',
+  },
+  statusBadgeTextWarning: {
+    color: '#fbbf24',
+    fontSize: 10,
+    fontWeight: '700',
+    fontFamily: 'Inter',
+  },
 
   actions: { flexDirection: 'row' },
   actionBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 6, marginLeft: 8 },

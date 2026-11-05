@@ -33,8 +33,69 @@ export interface Participant {
   audioOnlyMode?: boolean;
   videoSuspendedReason?: 'network' | 'user_off' | 'network_auto' | 'low_bandwidth_mode' | null;
   networkQuality?: 'good' | 'unstable_network' | 'poor_network' | 'reconnecting';
-  degradationMode?: 'normal' | 'audio_only' | 'transcript_only' | 'reconnecting';
-  audioConnectionStatus?: 'connected' | 'reconnecting' | 'failed';
+  degradationMode?: 'normal' | 'audio_only' | 'transcript_only' | 'reconnecting' | 'disconnected';
+  audioConnectionStatus?: 'connected' | 'connecting' | 'reconnecting' | 'failed' | 'muted';
+  isRecorder?: boolean;
+  isSystemParticipant?: boolean;
+  isBot?: boolean;
+}
+
+/**
+ * Returns true if the participant is an internal bot, recorder, or system entity.
+ * Matches Web frontend/lib/participants.ts.
+ */
+export function isSystemParticipant(p: Partial<Participant> | any): boolean {
+  if (!p) return false;
+  const role = String(p.role || '').toLowerCase().trim();
+  const name = String(p.name || '').toLowerCase().trim();
+  const id = String(p.id || p.participantId || '').toLowerCase().trim();
+  const userId = String(p.userId || '').toLowerCase().trim();
+
+  if (
+    role === 'recorder' ||
+    role === 'bot' ||
+    p.isRecorder === true ||
+    p.isSystemParticipant === true ||
+    p.isBot === true ||
+    id === 'bot_recorder' ||
+    userId === 'bot_recorder' ||
+    id.startsWith('recorder_') ||
+    userId.startsWith('recorder_') ||
+    id.startsWith('bot_') ||
+    userId.startsWith('bot_') ||
+    name.includes('recordingbot') ||
+    name.includes('recorder_bot') ||
+    name === 'recorder bot' ||
+    name === 'recording bot' ||
+    name.includes('recorder')
+  ) {
+    return true;
+  }
+
+  const hasGenericBotName =
+    !name ||
+    name === 'guest' ||
+    name === 'bot' ||
+    name.startsWith('bot_') ||
+    name.startsWith('bot ') ||
+    name.includes('recording');
+
+  if (
+    hasGenericBotName &&
+    (role === 'bot' || p.isBot === true || id.startsWith('bot_') || userId.startsWith('bot_'))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Canonical selector for visible human participants in meeting surfaces (excludes bots/recorders).
+ */
+export function getVisibleHumanParticipants<T = Participant>(participants: T[]): T[] {
+  if (!Array.isArray(participants)) return [];
+  return participants.filter((p) => !isSystemParticipant(p));
 }
 
 export interface Reaction {
@@ -155,6 +216,8 @@ interface MeetingState {
   captionLanguage: string;
   translationLanguage: string;
   spokenLanguage: string;
+  isVoiceTranslationEnabled: boolean;
+  activeInterpretingSpeaker: string | null;
   sharedNoteContent: string;
   qaMessages: QAMessage[];
   eCinemaLink: string | null;
@@ -201,6 +264,11 @@ interface MeetingState {
     participantId?: string,
     degradationMode?: string
   ) => void;
+  updateParticipantAudioConnectionStatus: (
+    userId: string,
+    status: 'connected' | 'connecting' | 'reconnecting' | 'failed' | 'muted',
+    participantId?: string
+  ) => void;
   updateParticipantRole: (userId: string, newRole: string, participantId?: string) => void;
   setIsHandRaisedLocally: (isRaised: boolean) => void;
   addWaitingRoomUser: (user: Participant) => void;
@@ -238,6 +306,8 @@ interface MeetingState {
   setCaptionLanguage: (lang: string) => void;
   setTranslationLanguage: (lang: string) => void;
   setSpokenLanguage: (lang: string) => void;
+  setIsVoiceTranslationEnabled: (enabled: boolean) => void;
+  setActiveInterpretingSpeaker: (speaker: string | null) => void;
   setSharedNoteContent: (content: string) => void;
   setQaMessages: (msgs: QAMessage[]) => void;
   handleQaUpdated: (msg: { action: string; message?: QAMessage; questionId?: string }) => void;
@@ -286,6 +356,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   captionLanguage: 'en-US',
   translationLanguage: 'original',
   spokenLanguage: 'auto',
+  isVoiceTranslationEnabled: false,
+  activeInterpretingSpeaker: null,
   sharedNoteContent: '',
   qaMessages: [],
   eCinemaLink: null,
@@ -391,6 +463,9 @@ export const useMeetingStore = create<MeetingState>((set) => ({
           isScreenSharing: p.isScreenSharing !== undefined ? p.isScreenSharing : existing.isScreenSharing,
           audioOnlyMode: p.audioOnlyMode !== undefined ? p.audioOnlyMode : existing.audioOnlyMode,
           videoSuspendedReason: p.videoSuspendedReason !== undefined ? p.videoSuspendedReason : existing.videoSuspendedReason,
+          networkQuality: p.networkQuality !== undefined ? p.networkQuality : existing.networkQuality,
+          degradationMode: p.degradationMode !== undefined ? p.degradationMode : existing.degradationMode,
+          audioConnectionStatus: p.audioConnectionStatus !== undefined ? p.audioConnectionStatus : existing.audioConnectionStatus,
         });
       } else {
         merged.push(p);
@@ -446,6 +521,9 @@ export const useMeetingStore = create<MeetingState>((set) => ({
         ...participant,
         isCameraOn: participant.isCameraOn ?? updated[existingIdx].isCameraOn,
         isMuted: participant.isMuted ?? updated[existingIdx].isMuted,
+        networkQuality: participant.networkQuality ?? updated[existingIdx].networkQuality,
+        degradationMode: participant.degradationMode ?? updated[existingIdx].degradationMode,
+        audioConnectionStatus: participant.audioConnectionStatus ?? updated[existingIdx].audioConnectionStatus,
       };
       return { participants: updated };
     }
@@ -509,6 +587,17 @@ export const useMeetingStore = create<MeetingState>((set) => ({
             ...p,
             networkQuality: quality,
             degradationMode: (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode),
+          }
+        : p
+    )
+  })),
+
+  updateParticipantAudioConnectionStatus: (userId, status, participantId) => set((state) => ({
+    participants: state.participants.map(p =>
+      (p.userId === userId || (participantId && (p.participantId === participantId || p.userId === participantId)))
+        ? {
+            ...p,
+            audioConnectionStatus: status,
           }
         : p
     )
@@ -605,6 +694,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   setCaptionLanguage: (captionLanguage) => set({ captionLanguage }),
   setTranslationLanguage: (translationLanguage) => set({ translationLanguage }),
   setSpokenLanguage: (spokenLanguage) => set({ spokenLanguage }),
+  setIsVoiceTranslationEnabled: (isVoiceTranslationEnabled) => set({ isVoiceTranslationEnabled }),
+  setActiveInterpretingSpeaker: (activeInterpretingSpeaker) => set({ activeInterpretingSpeaker }),
   setSharedNoteContent: (sharedNoteContent) => set({ sharedNoteContent }),
   setQaMessages: (qaMessages) => set({ qaMessages }),
   handleQaUpdated: (msg) => set((state) => {
@@ -671,6 +762,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       captionLanguage: 'en-US',
       translationLanguage: 'original',
       spokenLanguage: 'auto',
+      isVoiceTranslationEnabled: false,
+      activeInterpretingSpeaker: null,
       sharedNoteContent: '',
       qaMessages: [],
       eCinemaLink: null,

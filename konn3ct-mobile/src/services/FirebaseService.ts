@@ -79,6 +79,33 @@ class FirebaseServiceClass {
       }
     } catch (_) {}
   }
+
+  public async getFcmToken(): Promise<string | null> {
+    try {
+      if (Platform.OS === 'android' && NativeFirebase?.getFcmToken) {
+        return await NativeFirebase.getFcmToken();
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  public async subscribeToTopic(topic: string): Promise<boolean> {
+    try {
+      if (Platform.OS === 'android' && NativeFirebase?.subscribeToTopic) {
+        return await NativeFirebase.subscribeToTopic(topic);
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  public async unsubscribeFromTopic(topic: string): Promise<boolean> {
+    try {
+      if (Platform.OS === 'android' && NativeFirebase?.unsubscribeFromTopic) {
+        return await NativeFirebase.unsubscribeFromTopic(topic);
+      }
+    } catch (_) {}
+    return false;
+  }
 }
 
 export const FirebaseService = new FirebaseServiceClass();

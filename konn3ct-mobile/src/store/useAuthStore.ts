@@ -1,6 +1,5 @@
 import { create } from 'zustand';
 import * as Device from 'expo-device';
-import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import * as SecureStore from './secureStore';
@@ -79,7 +78,14 @@ export const useAuthStore = create<AuthState>((set) => ({
 }));
 
 export async function registerForPushNotificationsAsync() {
-  let token;
+  let token: string | undefined;
+  const Notifications = require('expo-notifications');
+  try {
+    const autoReg = require('expo-notifications/build/DevicePushTokenAutoRegistration.fx');
+    await autoReg?.setAutoServerRegistrationEnabledAsync?.(false);
+  } catch {
+    // Ignore if unavailable
+  }
 
   if (Platform.OS === 'android') {
     await Notifications.setNotificationChannelAsync('default', {
@@ -110,20 +116,34 @@ export async function registerForPushNotificationsAsync() {
     try {
       let fcmToken: string | undefined;
       try {
-        const devicePushToken = await Notifications.getDevicePushTokenAsync();
-        if (devicePushToken?.data) {
-          fcmToken = String(devicePushToken.data);
+        const nativeFcm = await FirebaseService.getFcmToken();
+        if (nativeFcm) {
+          fcmToken = nativeFcm;
+        } else {
+          const devicePushToken = await Notifications.getDevicePushTokenAsync();
+          if (devicePushToken?.data) {
+            fcmToken = String(devicePushToken.data);
+          }
+        }
+        if (fcmToken) {
           console.log('[Push] Firebase/Device Push Token:', fcmToken);
         }
       } catch (fcmErr) {
         console.warn('[Push] Could not retrieve native FCM device token:', fcmErr);
       }
 
-      try {
-        token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
-        console.log('[Push] Expo Push Token:', token);
-      } catch (expoTokenErr) {
-        console.warn('[Push] Could not retrieve Expo push token:', expoTokenErr);
+      if (!fcmToken && projectId) {
+        try {
+          token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
+          // Ensure expo-notifications does not persist background auto-registration to exp.host
+          const autoReg = require('expo-notifications/build/DevicePushTokenAutoRegistration.fx');
+          await autoReg?.setAutoServerRegistrationEnabledAsync?.(false)?.catch?.(() => {});
+          console.log('[Push] Expo Push Token:', token);
+        } catch (expoTokenErr) {
+          console.warn('[Push] Could not retrieve Expo push token:', expoTokenErr);
+        }
+      } else if (fcmToken) {
+        token = fcmToken;
       }
 
       if (token || fcmToken) {

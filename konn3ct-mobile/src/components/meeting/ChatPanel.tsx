@@ -4,7 +4,7 @@ import {
   StyleSheet, Platform, Image, Alert, Linking, Animated,
   Keyboard, ActivityIndicator, Modal, FlatList
 } from 'react-native';
-import { useMeetingStore } from '../../store/useMeetingStore';
+import { useMeetingStore, isSystemParticipant } from '../../store/useMeetingStore';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { Smile, Paperclip, Send, Download, Lock, ChevronDown, Search, X, Trash2 } from 'lucide-react-native';
 import * as DocumentPicker from 'expo-document-picker';
@@ -84,7 +84,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
   }, []);
 
   const otherParticipants = participants
-    .filter(p => p.userId !== currentUserId)
+    .filter(p => p.userId !== currentUserId && !isSystemParticipant(p))
     .map(p => ({ ...p, routingId: p.participantId || p.userId }));
 
   const filteredParticipants = recipientSearch.trim()

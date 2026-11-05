@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { NetworkAdaptationController } from '../NetworkAdaptationController';
-import { useMeetingStore } from '../../store/useMeetingStore';
+import { useMeetingStore, getParticipantIdentityKey } from '../../store/useMeetingStore';
 
 describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
   let controller: NetworkAdaptationController;
@@ -31,6 +31,31 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
     const dl = controller.getDownlinkStats();
     expect(['POOR', 'CRITICAL']).toContain(dl.tier);
     expect(controller.getOverallQualityIndicator()).toBe('poor_network');
+  });
+
+  it('recovers from CRITICAL back to GOOD/FAIR after sustained healthy samples beyond upgradeHoldWindowMs', () => {
+    const baseNow = 10000;
+    for (let i = 0; i < 5; i++) {
+      controller.ingestDownlinkSample({
+        rttMs: 650,
+        packetLossPercent: 25,
+        jitterMs: 110,
+        availableBitrateBps: 50000,
+        now: baseNow + i * 1000,
+      });
+    }
+    expect(controller.getDownlinkStats().tier).toBe('CRITICAL');
+
+    for (let i = 1; i <= 12; i++) {
+      controller.ingestDownlinkSample({
+        rttMs: 25,
+        packetLossPercent: 0,
+        jitterMs: 3,
+        availableBitrateBps: 2500000,
+        now: baseNow + 5000 + i * 1000,
+      });
+    }
+    expect(['GOOD', 'FAIR']).toContain(controller.getDownlinkStats().tier);
   });
 
   it('protects audio and screen share consumers while pausing non-speaker cameras in CRITICAL downlink', () => {
@@ -98,15 +123,13 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
       emittedActions.push(...stepActions);
     }
 
-    // Audio consumer is never paused
-    const audioAction = emittedActions.find(a => a.consumerId === 'c-audio-1');
+    const audioAction = emittedActions.find((a) => a.consumerId === 'c-audio-1');
     expect(audioAction?.paused).not.toBe(true);
-    // Idle camera consumer is paused under POOR/CRITICAL network
-    const idleCamAction = emittedActions.find(a => a.consumerId === 'c-cam-idle' && a.paused === true);
+    const idleCamAction = emittedActions.find((a) => a.consumerId === 'c-cam-idle' && a.paused === true);
     expect(idleCamAction?.paused).toBe(true);
   });
 
-  it('computes uplink camera suppression in CRITICAL tier', () => {
+  it('computes uplink camera suppression in CRITICAL tier and resets cleanly', () => {
     const baseNow = 10000;
     let lastAction = null;
     for (let i = 0; i < 5; i++) {
@@ -121,6 +144,11 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
     }
     expect(lastAction?.suppressCamera).toBe(true);
     expect(controller.getCurrentStats().cameraSuppressedByNetwork).toBe(true);
+
+    controller.reset();
+    expect(controller.getUplinkStats().tier).toBe('GOOD');
+    expect(controller.getDownlinkStats().tier).toBe('GOOD');
+    expect(controller.getCurrentStats().cameraSuppressedByNetwork).toBe(false);
   });
 });
 
@@ -129,7 +157,14 @@ describe('Mobile Meeting Parity — useMeetingStore', () => {
     useMeetingStore.getState().reset();
   });
 
-  it('enforces Monotonic Roster Guard against sudden >75% shrink from anomalous snapshots', () => {
+  it('normalizes participant identity keys across guests and authenticated users', () => {
+    expect(getParticipantIdentityKey(undefined)).toBe('guest:unknown');
+    expect(getParticipantIdentityKey('guest-abc')).toBe('guest:abc');
+    expect(getParticipantIdentityKey('anon_xyz')).toBe('guest:xyz');
+    expect(getParticipantIdentityKey('42')).toBe('user:42');
+  });
+
+  it('enforces Monotonic Roster Guard against sudden >75% shrink on first snapshot and allows confirmed shrink on second', () => {
     const fullRoster = Array.from({ length: 25 }, (_, idx) => ({
       userId: `u-${idx}`,
       participantId: `p-${idx}`,
@@ -145,7 +180,6 @@ describe('Mobile Meeting Parity — useMeetingStore', () => {
     });
     expect(useMeetingStore.getState().participants.length).toBe(25);
 
-    // Simulate a sudden anomalous snapshot of only 2 users (>75% shrink)
     const anomalousSubset = [
       { userId: 'u-0', participantId: 'p-0', name: 'User 0 Updated', role: 'host', isMuted: false, isCameraOn: true },
       { userId: 'u-1', participantId: 'p-1', name: 'User 1', role: 'attendee', isMuted: true, isCameraOn: false },
@@ -153,13 +187,15 @@ describe('Mobile Meeting Parity — useMeetingStore', () => {
 
     useMeetingStore.getState().setParticipantsWithGuard(anomalousSubset);
     const guarded = useMeetingStore.getState().participants;
-    // Should preserve existing participants on first anomalous shrink while merging updates
     expect(guarded.length).toBe(25);
-    expect(guarded.find(p => p.userId === 'u-0')?.isCameraOn).toBe(true);
-    expect(guarded.find(p => p.userId === 'u-0')?.role).toBe('host');
+    expect(guarded.find((p) => p.userId === 'u-0')?.isCameraOn).toBe(true);
+    expect(guarded.find((p) => p.userId === 'u-0')?.role).toBe('host');
+
+    useMeetingStore.getState().setParticipantsWithGuard(anomalousSubset);
+    expect(useMeetingStore.getState().participants.length).toBe(2);
   });
 
-  it('updates remote participant camera state, audioOnlyMode, and videoSuspendedReason', () => {
+  it('updates remote participant camera state, audioOnlyMode, videoSuspendedReason, and networkQuality', () => {
     useMeetingStore.getState().setParticipants([
       { userId: 'u-1', participantId: 'p-1', name: 'Alice', role: 'attendee', isMuted: false, isCameraOn: false },
     ]);
@@ -172,6 +208,17 @@ describe('Mobile Meeting Parity — useMeetingStore', () => {
     expect(updated.isCameraOn).toBe(false);
     expect(updated.audioOnlyMode).toBe(true);
     expect(updated.videoSuspendedReason).toBe('network_auto');
+
+    useMeetingStore.getState().updateParticipantNetworkQuality('u-1', 'poor_network', 'p-1', 'audio_only');
+    expect(useMeetingStore.getState().participants[0].networkQuality).toBe('poor_network');
+    expect(useMeetingStore.getState().participants[0].degradationMode).toBe('audio_only');
+
+    useMeetingStore.getState().updateParticipantAudioConnectionStatus('u-1', 'failed', 'p-1');
+    expect(useMeetingStore.getState().participants[0].audioConnectionStatus).toBe('failed');
+
+    useMeetingStore.getState().updateParticipantNetworkQuality('u-1', 'reconnecting', 'p-1', 'reconnecting');
+    expect(useMeetingStore.getState().participants[0].networkQuality).toBe('reconnecting');
+    expect(useMeetingStore.getState().participants[0].degradationMode).toBe('reconnecting');
   });
 
   it('handles Q&A lifecycle (ask, upvote, answer, delete)', () => {
