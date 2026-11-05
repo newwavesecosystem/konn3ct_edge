@@ -1,20 +1,51 @@
 import React from 'react';
-import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Switch } from 'react-native';
-import { Settings, Camera, Video, Mic, Smartphone, Volume2, X, MessageSquare } from 'lucide-react-native';
+import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Switch, Platform } from 'react-native';
+import { Settings, Camera, Video, Volume2, X, MessageSquare, Globe, Wifi } from 'lucide-react-native';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Platform } from 'react-native';
 import { useSettingsStore } from '../../store/useSettingsStore';
 
 interface SettingsPanelProps {
   service: MediasoupService | null;
 }
 
+const CAPTION_LANGUAGES = [
+  { code: 'original', label: 'Original' },
+  { code: 'en', label: 'English' },
+  { code: 'fr', label: 'French' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'ar', label: 'Arabic' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'de', label: 'German' },
+  { code: 'zh', label: 'Chinese' },
+  { code: 'ha', label: 'Hausa' },
+  { code: 'yo', label: 'Yoruba' },
+  { code: 'ig', label: 'Igbo' },
+];
+
+const SPOKEN_LANGUAGES = [
+  { code: 'en', label: 'English' },
+  { code: 'fr', label: 'French' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'ar', label: 'Arabic' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'ha', label: 'Hausa' },
+  { code: 'yo', label: 'Yoruba' },
+  { code: 'ig', label: 'Igbo' },
+];
+
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setActivePane = useMeetingStore(state => state.setActivePane);
   const theme = useMeetingStore(state => state.theme);
+  const degradationStage = useMeetingStore(state => state.degradationStage);
+  const translationLanguage = useMeetingStore(state => state.translationLanguage);
+  const setTranslationLanguage = useMeetingStore(state => state.setTranslationLanguage);
+  const setCaptionLanguage = useMeetingStore(state => state.setCaptionLanguage);
+  const spokenLanguage = useMeetingStore(state => state.spokenLanguage);
+  const setSpokenLanguage = useMeetingStore(state => state.setSpokenLanguage);
+
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
 
@@ -29,6 +60,33 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const handleSwitchCamera = () => {
     if (service) {
       service.switchCamera();
+    }
+  };
+
+  const handleSelectTranslationLang = (code: string) => {
+    setTranslationLanguage(code);
+    setCaptionLanguage(code);
+    service?.setCaptionLanguage(code);
+  };
+
+  const handleSelectSpokenLang = (code: string) => {
+    setSpokenLanguage(code);
+    service?.setSpokenLanguage(code);
+  };
+
+  const handleToggleAudioOnly = (enabled: boolean) => {
+    if (enabled) {
+      service?.enterAudioOnlyMode('Low bandwidth mode enabled');
+    } else {
+      service?.exitAudioOnlyMode();
+    }
+  };
+
+  const handleToggleTranscriptOnly = (enabled: boolean) => {
+    if (enabled) {
+      service?.enterTranscriptOnlyMode(true, 'Transcript-Only Mode enabled manually');
+    } else {
+      service?.exitTranscriptOnlyMode();
     }
   };
 
@@ -94,6 +152,108 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
                 trackColor={{ false: tokens.border, true: tokens.primary }}
                 thumbColor="#fff"
                 accessibilityLabel="Toggle chat toast notifications"
+              />
+            </View>
+          </View>
+        </View>
+
+        {/* Captions & Multi-Language Translation */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>CAPTIONS & TRANSLATION</Text>
+          <View style={styles.cardGroup}>
+            <View style={styles.langBlock}>
+              <View style={styles.langHeaderRow}>
+                <Globe size={16} color={tokens.primary} />
+                <Text style={styles.settingTitle}>Translate Captions Into</Text>
+              </View>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
+                {CAPTION_LANGUAGES.map(lang => {
+                  const active = translationLanguage === lang.code;
+                  return (
+                    <TouchableOpacity
+                      key={lang.code}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectTranslationLang(lang.code)}
+                      testID={`caption-lang-${lang.code}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {lang.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            <View style={styles.dividerFull} />
+
+            <View style={styles.langBlock}>
+              <View style={styles.langHeaderRow}>
+                <Globe size={16} color={tokens.textSecondary} />
+                <Text style={styles.settingTitle}>My Spoken Language</Text>
+              </View>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
+                {SPOKEN_LANGUAGES.map(lang => {
+                  const active = spokenLanguage === lang.code;
+                  return (
+                    <TouchableOpacity
+                      key={lang.code}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectSpokenLang(lang.code)}
+                      testID={`spoken-lang-${lang.code}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {lang.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+          </View>
+        </View>
+
+        {/* Network & Survival Modes */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>BANDWIDTH & SURVIVAL MODES</Text>
+          <View style={styles.cardGroup}>
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <Wifi size={20} color={tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Audio-Only (Low Data)</Text>
+                  <Text style={styles.settingDesc}>Pause incoming & outgoing video to save data</Text>
+                </View>
+              </View>
+              <Switch
+                value={degradationStage === 'audio_only'}
+                onValueChange={handleToggleAudioOnly}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                testID="audio-only-mode-switch"
+              />
+            </View>
+
+            <View style={styles.divider} />
+
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <MessageSquare size={20} color={tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Transcript-Only Survival Mode</Text>
+                  <Text style={styles.settingDesc}>Ultra-low bandwidth live text captions only</Text>
+                </View>
+              </View>
+              <Switch
+                value={degradationStage === 'transcript_only'}
+                onValueChange={handleToggleTranscriptOnly}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                testID="transcript-only-mode-switch"
               />
             </View>
           </View>
@@ -169,7 +329,7 @@ const getStyles = (t: any) => StyleSheet.create({
   container: {
     position: 'absolute',
     bottom: 0, left: 0, right: 0,
-    height: '65%',
+    height: '75%',
     backgroundColor: t.bgElevated,
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
@@ -229,7 +389,7 @@ const getStyles = (t: any) => StyleSheet.create({
     padding: 20,
   },
   section: {
-    marginBottom: 28,
+    marginBottom: 24,
   },
   sectionTitle: {
     color: t.textMuted,
@@ -256,6 +416,10 @@ const getStyles = (t: any) => StyleSheet.create({
     height: 1,
     backgroundColor: t.border,
     marginLeft: 72,
+  },
+  dividerFull: {
+    height: 1,
+    backgroundColor: t.border,
   },
   settingInfo: {
     flexDirection: 'row',
@@ -285,6 +449,39 @@ const getStyles = (t: any) => StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
+  langBlock: {
+    padding: 16,
+  },
+  langHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  langPillsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  langPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 16,
+    backgroundColor: t.bgElevated,
+    borderWidth: 1,
+    borderColor: t.border,
+  },
+  langPillActive: {
+    backgroundColor: t.primary,
+    borderColor: t.primary,
+  },
+  langPillText: {
+    color: t.textSecondary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  langPillTextActive: {
+    color: '#fff',
+  },
   actionBtn: {
     backgroundColor: t.primary,
     paddingHorizontal: 16,
@@ -302,17 +499,14 @@ const getStyles = (t: any) => StyleSheet.create({
     fontSize: 14,
   },
   badge: {
-    backgroundColor: t.bgElevated,
-    borderWidth: 1,
-    borderColor: t.border,
+    backgroundColor: t.border,
     paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: 16,
+    borderRadius: 12,
   },
   badgeText: {
-    color: t.textSecondary,
-    fontSize: 13,
+    color: t.textMuted,
+    fontSize: 12,
     fontWeight: 'bold',
-  },
+  }
 });
-

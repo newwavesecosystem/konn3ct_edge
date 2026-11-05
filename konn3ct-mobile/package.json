@@ -62,7 +62,15 @@
   "overrides": {
     "@config-plugins/react-native-webrtc": {
       "expo": "$expo"
-    }
+    },
+    "deepmerge": "4.0.0",
+    "glob": "^14.0.2",
+    "image-size": "^2.0.3",
+    "metro": "0.84.5",
+    "metro-config": "0.84.5",
+    "metro-transform-worker": "0.84.5",
+    "minimatch": "^11.0.1",
+    "zod": "^4.6.6"
   },
   "scripts": {
     "start": "expo start",

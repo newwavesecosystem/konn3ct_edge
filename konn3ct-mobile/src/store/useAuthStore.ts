@@ -4,7 +4,7 @@ import * as Notifications from 'expo-notifications';
 import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 import * as SecureStore from './secureStore';
-import { apiClient } from '../api/client';
+import FirebaseService from '../services/FirebaseService';
 
 interface User {
   id: string;
@@ -24,22 +24,42 @@ interface AuthState {
   hydrate: () => Promise<void>;
 }
 
+const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(fallback);
+      });
+  });
+
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
   token: null,
   isLoading: false,
   isHydrated: false,
-  login: (user, token) => set({ user, token }),
+  login: (user, token) => {
+    FirebaseService.setUser(user);
+    FirebaseService.logEvent('login', { method: 'credentials' });
+    set({ user, token });
+  },
   logout: () => {
     // Clear persisted credentials on explicit logout
     SecureStore.deleteItemAsync('konn3ct_token').catch(() => {});
     SecureStore.deleteItemAsync('konn3ct_user').catch(() => {});
+    FirebaseService.logEvent('logout');
+    FirebaseService.setUser(null);
     set({ user: null, token: null });
   },
   hydrate: async () => {
     try {
-      const savedToken = await SecureStore.getItemAsync('konn3ct_token');
-      const savedUserStr = await SecureStore.getItemAsync('konn3ct_user');
+      const savedToken = await withTimeout(SecureStore.getItemAsync('konn3ct_token'), 2000, null);
+      const savedUserStr = await withTimeout(SecureStore.getItemAsync('konn3ct_user'), 2000, null);
       if (savedToken && savedUserStr) {
         const parsed = JSON.parse(savedUserStr);
         const safeUser: User = {
@@ -47,6 +67,7 @@ export const useAuthStore = create<AuthState>((set) => ({
           email: parsed?.email || '',
           name: parsed?.name || parsed?.email || 'User',
         };
+        FirebaseService.setUser(safeUser);
         set({ user: safeUser, token: savedToken });
       }
     } catch (e) {
@@ -87,14 +108,41 @@ export async function registerForPushNotificationsAsync() {
     }
     
     try {
-      token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
-      console.log('Expo Push Token:', token);
-      
-      // Send token to backend
-      await apiClient.post('/auth/push-token', { expoPushToken: token });
-      console.log('Push token sent to backend successfully');
+      let fcmToken: string | undefined;
+      try {
+        const devicePushToken = await Notifications.getDevicePushTokenAsync();
+        if (devicePushToken?.data) {
+          fcmToken = String(devicePushToken.data);
+          console.log('[Push] Firebase/Device Push Token:', fcmToken);
+        }
+      } catch (fcmErr) {
+        console.warn('[Push] Could not retrieve native FCM device token:', fcmErr);
+      }
+
+      try {
+        token = (await Notifications.getExpoPushTokenAsync({ projectId })).data;
+        console.log('[Push] Expo Push Token:', token);
+      } catch (expoTokenErr) {
+        console.warn('[Push] Could not retrieve Expo push token:', expoTokenErr);
+      }
+
+      if (token || fcmToken) {
+        // Lazy require apiClient to avoid circular dependency with src/api/client.ts
+        const { apiClient } = require('../api/client');
+        await apiClient.post('/auth/push-token', {
+          expoPushToken: token || fcmToken,
+          fcmToken,
+          platform: Platform.OS,
+        });
+        FirebaseService.logEvent('push_token_registered', {
+          has_expo_token: !!token,
+          has_fcm_token: !!fcmToken,
+        });
+        console.log('[Push] Push token sent to backend successfully');
+      }
     } catch (e) {
       console.log('Error getting push token', e);
+      FirebaseService.recordError(e, 'registerForPushNotificationsAsync');
     }
   } else {
     console.log('Must use physical device for Push Notifications');

@@ -24,6 +24,20 @@ interface SettingsState {
   hydrate: () => Promise<void>;
 }
 
+const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+  new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(fallback);
+      });
+  });
+
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   chatNotificationSound: true,
   chatToastEnabled: true,
@@ -41,7 +55,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
 
   hydrate: async () => {
     try {
-      const raw = await AsyncStorage.getItem(STORAGE_KEY);
+      const raw = await withTimeout(AsyncStorage.getItem(STORAGE_KEY), 2000, null);
       if (raw) {
         const parsed = JSON.parse(raw);
         set({

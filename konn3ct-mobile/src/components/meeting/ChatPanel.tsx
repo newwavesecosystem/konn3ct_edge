@@ -6,7 +6,7 @@ import {
 } from 'react-native';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { MediasoupService } from '../../webrtc/MediasoupService';
-import { Smile, Paperclip, Send, Download, Lock, ChevronDown, Search, X } from 'lucide-react-native';
+import { Smile, Paperclip, Send, Download, Lock, ChevronDown, Search, X, Trash2 } from 'lucide-react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
@@ -179,9 +179,32 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>Meeting Chat</Text>
-        <TouchableOpacity onPress={() => setActivePane('none')} style={styles.closeBtn}>
-          <Text style={styles.closeText}>✕</Text>
-        </TouchableOpacity>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+          {isPrivilegedRole && messages.length > 0 && (
+            <TouchableOpacity
+              onPress={() => {
+                Alert.alert('Clear Chat', 'Clear all chat messages for everyone?', [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Clear All',
+                    style: 'destructive',
+                    onPress: () => {
+                      useMeetingStore.getState().clearChatMessages();
+                      service?.clearChat();
+                    }
+                  }
+                ]);
+              }}
+              style={styles.closeBtn}
+              testID="clear-chat-btn"
+            >
+              <Trash2 size={18} color={tokens.danger} />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity onPress={() => setActivePane('none')} style={styles.closeBtn}>
+            <Text style={styles.closeText}>✕</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* Messages */}

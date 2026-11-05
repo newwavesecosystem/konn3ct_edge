@@ -27,12 +27,12 @@ class NativeNotificationSoundModule(private val reactContext: ReactApplicationCo
     private fun initSoundPool() {
         try {
             val audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
 
             soundPool = SoundPool.Builder()
-                .setMaxStreams(1)
+                .setMaxStreams(2)
                 .setAudioAttributes(audioAttributes)
                 .build()
 
@@ -65,19 +65,30 @@ class NativeNotificationSoundModule(private val reactContext: ReactApplicationCo
         lastPlayTime = now
 
         try {
-            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            if (audioManager != null) {
-                val mode = audioManager.ringerMode
-                if (mode != AudioManager.RINGER_MODE_NORMAL) {
-                    return
-                }
-            }
-
             if (soundLoaded && soundId != 0 && soundPool != null) {
                 soundPool?.play(soundId, 1.0f, 1.0f, 1, 0, 1.0f)
             } else {
-                val toneGen = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80)
+                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80)
                 toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 200)
+            }
+        } catch (e: Exception) {}
+    }
+
+    @ReactMethod
+    fun playHandRaiseSound() {
+        val now = System.currentTimeMillis()
+        if (now - lastPlayTime < 300) {
+            return
+        }
+        lastPlayTime = now
+
+        try {
+            if (soundLoaded && soundId != 0 && soundPool != null) {
+                // Slightly higher pitch (1.2f) to match the 880Hz hand-raise chime on web
+                soundPool?.play(soundId, 0.9f, 0.9f, 1, 0, 1.2f)
+            } else {
+                val toneGen = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 85)
+                toneGen.startTone(ToneGenerator.TONE_PROP_ACK, 200)
             }
         } catch (e: Exception) {}
     }

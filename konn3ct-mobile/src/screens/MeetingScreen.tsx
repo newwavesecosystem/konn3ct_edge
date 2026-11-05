@@ -20,6 +20,8 @@ import {
   TouchableWithoutFeedback,
   BackHandler,
   AppState,
+  Vibration,
+  Share,
 } from "react-native";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../App";
@@ -79,6 +81,10 @@ import {
   Lock,
   MonitorUp,
   MonitorOff,
+  HelpCircle,
+  Sparkles,
+  WifiOff,
+  Clock,
 } from "lucide-react-native";
 import { useAuthStore } from "../store/useAuthStore";
 import PipService from "../native/KonnPip";
@@ -94,6 +100,7 @@ import { StreamingPanel } from "../components/meeting/StreamingPanel";
 import { WhiteboardPanel } from "../components/meeting/WhiteboardPanel";
 import { DocsPanel } from "../components/meeting/DocsPanel";
 import { DonationPanel } from "../components/meeting/DonationPanel";
+import { QAPanel } from "../components/meeting/QAPanel";
 import { ReactionsLayer } from "../components/meeting/ReactionsLayer";
 import { CaptionsOverlay } from "../components/meeting/CaptionsOverlay";
 import { APP_CONFIG } from "../config/appConfig";
@@ -122,6 +129,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [cameraKey, setCameraKey] = useState(0); // bumped on every toggle to force RTCView remount
   const [isRecording, setIsRecording] = useState(false);
   const [recordingTime, setRecordingTime] = useState(0);
+  const [meetingElapsedSeconds, setMeetingElapsedSeconds] = useState(0);
+  const [idleCountdown, setIdleCountdown] = useState<number | null>(null);
   const [isPipMode, setIsPipMode] = useState(false);
   const [isMoreMenuVisible, setIsMoreMenuVisible] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
@@ -137,9 +146,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const insets = useSafeAreaInsets();
   const serviceRef = useRef<MediasoupService | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null); // Fix 10: ref for cleanup
-  const recordingIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const recordingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const toggleMicRef = useRef<(() => void) | null>(null);
   const handleLeaveRef = useRef<(() => void) | null>(null);
+  const doLeaveRef = useRef<(() => void) | null>(null);
 
   // Zustand Store
   const {
@@ -155,6 +165,18 @@ export default function MeetingScreen({ route, navigation }: Props) {
     setIsHandRaisedLocally,
     theme,
     setTheme,
+    meetingStartedAt,
+    degradationStage,
+    degradationReason,
+    catchUpSummary,
+    setCatchUpSummary,
+    sleepDisconnectReason,
+    setSleepDisconnectReason,
+    screenSharePolicyMode,
+    participantScreenSharePermissions,
+    askToUnmuteHostName,
+    setAskToUnmuteHostName,
+    totalParticipantCount,
   } = useMeetingStore();
   const currentUserId = useMeetingStore((state) => state.currentUserId);
   const isLocalUserSpeaking = useMeetingStore(
@@ -165,6 +187,29 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const localUserName = localParticipant?.name || user?.name || "Me";
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
+
+  const effectiveScreenSharePermission = useMemo(() => {
+    if (
+      isHost ||
+      currentUserRole === "host" ||
+      currentUserRole === "co-host" ||
+      currentUserRole === "presenter"
+    ) {
+      return true;
+    }
+    const override = currentUserId
+      ? participantScreenSharePermissions[currentUserId]
+      : undefined;
+    if (override === "ALLOW") return true;
+    if (override === "BLOCK") return false;
+    return screenSharePolicyMode === "EVERYONE";
+  }, [
+    isHost,
+    currentUserRole,
+    currentUserId,
+    participantScreenSharePermissions,
+    screenSharePolicyMode,
+  ]);
 
   const safeBottom =
     Platform.OS === "android" ? Math.max(insets.bottom, 24) : insets.bottom;
@@ -224,11 +269,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
           }
         }
       });
-      // Listen for PiP action button presses (mute/unmute toggle and leave)
+      // Listen for PiP and Ongoing Notification action button presses (mute/unmute toggle and leave)
       pipActionListener = PipService.onPipAction((data: { action: string }) => {
         if (!isMounted) return;
         if (data.action === 'toggle_mute') {
           toggleMicRef.current?.();
+        } else if (data.action === 'leave_immediate') {
+          doLeaveRef.current?.();
         } else if (data.action === 'leave') {
           handleLeaveRef.current?.();
         }
@@ -376,24 +423,35 @@ export default function MeetingScreen({ route, navigation }: Props) {
           };
           state.addReaction(reactionObj);
         };
-        service.onParticipantsList = (list) => {
-          const mapP = (p: any) => ({
-            userId: p.userId,
-            participantId: p.participantId || p.userId, // session routing ID
-            name: p.name,
-            role: p.role,
-            isMobile: p.isMobile,
-            isMuted: p.isMuted,
-            isCameraOn: p.isCameraOn,
-            status: p.status,
-          });
+        service.onParticipantsList = (list, meta) => {
+          const existingParticipants = useMeetingStore.getState().participants;
+          const mapP = (p: any) => {
+            const existing = existingParticipants.find(
+              (ep) => ep.userId === p.userId,
+            );
+            return {
+              userId: p.userId,
+              participantId: p.participantId || existing?.participantId || p.userId,
+              name: p.name,
+              role: p.role,
+              isMobile: p.isMobile,
+              isMuted: p.isMuted ?? existing?.isMuted ?? true,
+              isCameraOn: p.isCameraOn ?? existing?.isCameraOn ?? false,
+              audioOnlyMode: p.audioOnlyMode ?? existing?.audioOnlyMode,
+              videoSuspendedReason:
+                p.videoSuspendedReason ?? existing?.videoSuspendedReason,
+              status: p.status,
+            };
+          };
           const inMeeting = list
             .filter((p: any) => p.status !== "waiting")
             .map(mapP);
           const waiting = list
             .filter((p: any) => p.status === "waiting")
             .map(mapP);
-          useMeetingStore.getState().setParticipants(inMeeting);
+          useMeetingStore
+            .getState()
+            .setParticipantsWithGuard(inMeeting, meta);
           useMeetingStore.getState().setWaitingRoom(waiting);
         };
         service.onUserJoined = (user) => {
@@ -409,34 +467,63 @@ export default function MeetingScreen({ route, navigation }: Props) {
           });
           useMeetingStore.getState().removeWaitingRoomUser(user.userId);
         };
-        service.onCaptionReceived = (userId, text, isFinal, lang) => {
-          const sender = useMeetingStore
-            .getState()
-            .participants.find((p) => p.userId === userId);
+        service.onCaptionReceived = (
+          userId,
+          text,
+          isFinal,
+          lang,
+          translations,
+          senderNameFromServer,
+        ) => {
+          const storeState = useMeetingStore.getState();
+          const sender = storeState.participants.find((p) => p.userId === userId);
           const senderName =
-            sender?.name || `Participant ${userId.substring(5, 9)}`;
+            senderNameFromServer ||
+            sender?.name ||
+            `Participant ${userId.substring(0, 6)}`;
 
-          useMeetingStore.getState().setCaptions((currCaptions: any) => {
-            const newCaptions = [...currCaptions];
+          const targetLang = storeState.translationLanguage;
+          const resolvedText =
+            targetLang !== "original" && translations?.[targetLang]
+              ? translations[targetLang]
+              : text;
+
+          const now = Date.now();
+          storeState.setCaptions((currCaptions: any[]) => {
+            // Auto-prune captions older than 8s
+            const fresh = currCaptions.filter(
+              (c) => now - (c.timestamp || now) < 8000,
+            );
+            // Deduplicate identical final text within 4s
+            if (
+              isFinal &&
+              fresh.some(
+                (c) =>
+                  c.userId === userId &&
+                  c.isFinal &&
+                  (c.originalText === text || c.text === resolvedText) &&
+                  now - (c.timestamp || now) < 4000,
+              )
+            ) {
+              return fresh;
+            }
+            const newCaptions = [...fresh];
             const lastIdx = newCaptions.findIndex(
               (c) => c.userId === userId && !c.isFinal,
             );
+            const entry = {
+              userId,
+              name: senderName,
+              text: resolvedText,
+              originalText: text,
+              lang,
+              isFinal,
+              timestamp: now,
+            };
             if (lastIdx >= 0) {
-              newCaptions[lastIdx] = {
-                userId,
-                name: senderName,
-                text,
-                isFinal,
-                timestamp: Date.now(),
-              };
+              newCaptions[lastIdx] = entry;
             } else {
-              newCaptions.push({
-                userId,
-                name: senderName,
-                text,
-                isFinal,
-                timestamp: Date.now(),
-              });
+              newCaptions.push(entry);
             }
             if (newCaptions.length > 4)
               return newCaptions.slice(newCaptions.length - 4);
@@ -477,14 +564,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
           useMeetingStore.getState().addWaitingRoomUser(user);
         service.onForceMute = () => {
           setIsMicMuted(true);
-          if (localStreamRef.current) {
-            const track = localStreamRef.current.getAudioTracks()[0];
-            if (track) {
-              track.stop();
-              localStreamRef.current.removeTrack(track);
-            }
+          useMeetingStore.getState().setMicExempted(false);
+          if (serviceRef.current?.localAudioProducer) {
+            serviceRef.current.pauseMic();
+          } else if (serviceRef.current) {
+            serviceRef.current.disableMic();
           }
-          if (serviceRef.current) serviceRef.current.disableMic();
+          if (PipService.isAvailable()) {
+            PipService.updateMuteState(true);
+          }
           Alert.alert("Muted by Host", "The host has muted your microphone.");
         };
         service.onForceVideoOff = () => {
@@ -505,9 +593,22 @@ export default function MeetingScreen({ route, navigation }: Props) {
         };
         service.onHandRaise = (msg) => {
           if (msg.userId) {
-            useMeetingStore
-              .getState()
-              .updateParticipantHandRaise(msg.userId, msg.isHandRaised);
+            const state = useMeetingStore.getState();
+            const isLocal =
+              msg.userId === state.currentUserId ||
+              msg.userId === service.currentUserId;
+            state.updateParticipantHandRaise(msg.userId, msg.isHandRaised);
+
+            if (msg.isHandRaised && !isLocal) {
+              const isLargeRoom = state.participants.length > 25;
+              const isLocalHostOrMod =
+                state.isHost ||
+                state.currentUserRole === "host" ||
+                state.currentUserRole === "co-host";
+              if (!isLargeRoom || isLocalHostOrMod) {
+                void NotificationSoundService.playHandRaiseSound();
+              }
+            }
           }
         };
         service.onActiveSpeaker = (userIds) => {
@@ -542,6 +643,42 @@ export default function MeetingScreen({ route, navigation }: Props) {
           // If it was the local user's share that stopped (e.g. OS killed it)
           if (userId === service.currentUserId) {
             setIsScreenSharing(false);
+          }
+        };
+        service.onScreenShareStoppedByHost = (reason) => {
+          setIsScreenSharing(false);
+          useMeetingStore.getState().setScreenSharing(null);
+          Alert.alert(
+            "Screen Share Stopped",
+            reason || "The host has stopped your screen share.",
+          );
+        };
+
+        // Participant attention ping / nudge
+        service.onParticipantPingReceived = (data) => {
+          try {
+            Vibration.vibrate([0, 300, 150, 300]);
+          } catch (_) {}
+          if (useSettingsStore.getState().chatNotificationSound) {
+            NotificationSoundService.playNotificationSound();
+          }
+          service.pingDeliveryAck(data.pingId, data.roomId);
+          Alert.alert(
+            "Attention Nudge 👋",
+            `${data.fromName || data.senderDisplayName || "Host"} is requesting your attention in the meeting.`,
+          );
+        };
+
+        // Sync active panel from host
+        service.onSyncPanel = (panel) => {
+          if (panel === "whiteboard") {
+            useMeetingStore.getState().setActivePane("whiteboard");
+          } else if (panel === "notes" || panel === "docs") {
+            useMeetingStore.getState().setActivePane("docs");
+          } else if (panel === "qa") {
+            useMeetingStore.getState().setActivePane("qa");
+          } else if (panel === "none") {
+            useMeetingStore.getState().setActivePane("none");
           }
         };
 
@@ -612,11 +749,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
             }
           }
 
-          // Start foreground service with appropriate type flags
-          let serviceFlags = FG_TYPE_MEDIA_PLAYBACK;
-          if (audioTrack) serviceFlags |= FG_TYPE_MICROPHONE;
-          if (videoTrack) serviceFlags |= FG_TYPE_CAMERA;
-          MeetingService.start('Gov Conference', serviceFlags);
+          // Start foreground service with appropriate type flags (only if meeting is still active)
+          if (isMounted && !leavingRef.current) {
+            let serviceFlags = FG_TYPE_MEDIA_PLAYBACK;
+            if (audioTrack) serviceFlags |= FG_TYPE_MICROPHONE;
+            if (videoTrack) serviceFlags |= FG_TYPE_CAMERA;
+            MeetingService.start(roomId ? `Konn3ct • ${roomId}` : 'Konn3ct Meeting', serviceFlags);
+            MeetingService.updateMuteState(!audioTrack);
+          }
         };
 
         if (handedOffService) {
@@ -697,6 +837,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
     };
   }, []);
 
+  // Keep native PiP and ongoing call notification mute action synchronized whenever isMicMuted changes
+  useEffect(() => {
+    if (PipService.isAvailable()) {
+      PipService.updateMuteState(isMicMuted);
+    }
+    MeetingService.updateMuteState(isMicMuted);
+  }, [isMicMuted]);
+
   // ── AppState foreground/background handler ────────────────────────────────
   // When the app comes back from background, the WebSocket may have been
   // killed by the OS. This proactively checks and reconnects if needed.
@@ -708,9 +856,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
         appStateRef.current === 'active' &&
         nextAppState.match(/inactive|background/)
       ) {
-        // Going to background — preserve media state
+        // Going to background — preserve media state and ensure PiP enters if eligible
         console.log('[MeetingScreen] App going to background, preserving media state...');
         serviceRef.current?.preserveMediaState();
+        if (!leavingRef.current && PipService.isAvailable()) {
+          PipService.enter();
+        }
       }
       if (
         appStateRef.current.match(/inactive|background/) &&
@@ -772,11 +923,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
   const doLeave = useCallback(() => {
     leavingRef.current = true; // signal the beforeRemove guard to allow this navigation
+    if (PipService.isAvailable()) {
+      PipService.setMeetingActive(false);
+    }
+    MeetingService.stop();
     if (serviceRef.current) {
+      serviceRef.current.sendLeaveMeeting();
       serviceRef.current.disconnect();
       serviceRef.current = null;
     }
-    MeetingService.stop();
     // Guest users (no token) go back to the GuestJoin screen; logged-in users go to MainTabs
     const isGuest = !useAuthStore.getState().token;
     if (isGuest) {
@@ -785,6 +940,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
       navigation.replace("MainTabs");
     }
   }, [navigation]);
+
+  doLeaveRef.current = doLeave;
 
   const handleLeave = useCallback(() => {
     if (currentUserRole === "host" || currentUserRole === "co-host") {
@@ -854,10 +1011,39 @@ export default function MeetingScreen({ route, navigation }: Props) {
       "https://meetingapp.konn3ct.net";
     const meetingUrl = `${edgeFrontendUrl}/join/${roomId}`;
     await Clipboard.setStringAsync(meetingUrl);
+
+    const shareMeetingInvite = async () => {
+      const inviter = localUserName && localUserName !== "Me" ? localUserName : "Your colleague";
+      const shareMessage =
+        `🎥 You're invited to join a live Konn3ct Meeting!\n\n` +
+        `✨ Room: ${roomId}\n` +
+        `👤 Invited by: ${inviter}\n` +
+        `🟢 Status: Live now — we're waiting for you!\n\n` +
+        `🔗 Tap below to join instantly:\n${meetingUrl}`;
+
+      try {
+        if (PipService.isAvailable()) PipService.setSuppressPip(true);
+        await Share.share({
+          title: `Join Live Meeting: ${roomId}`,
+          message: shareMessage,
+          url: meetingUrl,
+        });
+      } catch (error) {
+        console.error("[MeetingScreen] Error sharing meeting link:", error);
+      } finally {
+        setTimeout(() => {
+          if (PipService.isAvailable()) PipService.setSuppressPip(false);
+        }, 500);
+      }
+    };
+
     Alert.alert(
       "Meeting Link Copied! 🎉",
       `${meetingUrl}\n\nShare this link with others so they can join your meeting.`,
-      [{ text: "OK" }],
+      [
+        { text: "OK", style: "cancel" },
+        { text: "Share", onPress: () => { void shareMeetingInvite(); } },
+      ],
     );
   };
 
@@ -867,13 +1053,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
     if (isMicMuted) {
       // Turning ON
       const state = useMeetingStore.getState();
-      const isPrivileged = state.currentUserRole === "host" || state.currentUserRole === "co-host";
-      if (state.micLocked && !isPrivileged) {
+      const isPrivileged =
+        state.currentUserRole === "host" || state.currentUserRole === "co-host";
+      if (state.micLocked && !isPrivileged && !state.micExempted) {
         Alert.alert("Microphones Locked", "Microphones are locked by the host.");
         return;
       }
 
+      // Clear host ask-to-unmute prompt if active
+      if (state.askToUnmuteHostName) {
+        state.setAskToUnmuteHostName(null);
+      }
+
       try {
+        // Fast-path: if an audio producer already exists and its track is live, resume it directly
+        const existingTrack = localStream.getAudioTracks()[0];
+        if (
+          serviceRef.current?.localAudioProducer &&
+          !serviceRef.current.localAudioProducer.closed &&
+          existingTrack &&
+          existingTrack.readyState === "live"
+        ) {
+          await serviceRef.current.resumeMic(existingTrack as any);
+          setIsMicMuted(false);
+          if (PipService.isAvailable()) PipService.updateMuteState(false);
+          return;
+        }
+
         const stream = await mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
@@ -883,23 +1089,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
         });
         const track = stream.getAudioTracks()[0];
         if (track) {
+          localStream.getAudioTracks().forEach((t) => localStream.removeTrack(t));
           localStream.addTrack(track);
-          if (serviceRef.current) await serviceRef.current.enableMic(track);
+          if (serviceRef.current) await serviceRef.current.enableMic(track, false);
           setIsMicMuted(false);
+          if (PipService.isAvailable()) PipService.updateMuteState(false);
         }
       } catch (err) {
         console.error("Failed to get mic", err);
         Alert.alert("Microphone Error", "Could not access the microphone.");
       }
     } else {
-      // Turning OFF
-      const track = localStream.getAudioTracks()[0];
-      if (track) {
-        track.stop();
-        localStream.removeTrack(track);
+      // Turning OFF — fast-path pause producer without tearing it down on the server
+      if (
+        serviceRef.current?.localAudioProducer &&
+        !serviceRef.current.localAudioProducer.closed
+      ) {
+        serviceRef.current.pauseMic();
+      } else {
+        const track = localStream.getAudioTracks()[0];
+        if (track) {
+          track.stop();
+          localStream.removeTrack(track);
+        }
+        if (serviceRef.current) serviceRef.current.disableMic();
       }
-      if (serviceRef.current) serviceRef.current.disableMic();
       setIsMicMuted(true);
+      if (PipService.isAvailable()) PipService.updateMuteState(true);
     }
   };
 
@@ -970,29 +1186,47 @@ export default function MeetingScreen({ route, navigation }: Props) {
       return;
     }
 
+    if (!isScreenSharing && !effectiveScreenSharePermission) {
+      Alert.alert(
+        "Screen Share Restricted",
+        "The host has restricted screen sharing in this meeting.",
+      );
+      return;
+    }
+
     try {
       if (isScreenSharing) {
         // Stop sharing
+        console.log("[ScreenShare-Diag] User requested stop screen share from MeetingScreen");
         serviceRef.current.disableScreenShare();
         setIsScreenSharing(false);
         useMeetingStore.getState().setScreenSharing(null);
       } else {
         // Start sharing
+        console.log("[ScreenShare-Diag] User requested start screen share from MeetingScreen");
         const screenTrack = await serviceRef.current.enableScreenShare();
         if (screenTrack) {
           setIsScreenSharing(true);
           useMeetingStore
             .getState()
             .setScreenSharing(serviceRef.current.currentUserId || "local");
-          // Auto-stop when the OS ends the capture
-          screenTrack.onended = () => {
+          // Chain onto MediasoupService's onended handler instead of overwriting it
+          const prevOnEnded = screenTrack.onended;
+          screenTrack.onended = (ev?: any) => {
+            if (typeof prevOnEnded === "function") {
+              prevOnEnded.call(screenTrack, ev);
+            } else {
+              serviceRef.current?.disableScreenShare();
+            }
             setIsScreenSharing(false);
             useMeetingStore.getState().setScreenSharing(null);
           };
         }
       }
     } catch (err: any) {
-      console.error("[MeetingScreen] Screen share error:", err);
+      console.error("[ScreenShare-Diag] MeetingScreen toggleScreenShare error:", err);
+      setIsScreenSharing(false);
+      useMeetingStore.getState().setScreenSharing(null);
       if (err?.message !== "Screen share already active") {
         Alert.alert(
           "Screen Share Failed",
@@ -1001,6 +1235,50 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
     }
   };
+
+  // Synchronized Meeting Duration Timer (based on server meetingStartedAt or local join time)
+  useEffect(() => {
+    if (!isConnected) return;
+    const baseStart = meetingStartedAt || Date.now();
+    const tick = () => {
+      const elapsed = Math.max(0, Math.floor((Date.now() - baseStart) / 1000));
+      setMeetingElapsedSeconds(elapsed);
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [isConnected, meetingStartedAt]);
+
+  // Alone-in-Room Idle Timeout (30 minutes alone -> 60s countdown prompt)
+  useEffect(() => {
+    if (!isConnected) return;
+    const nonBotParticipants = participants.filter(
+      (p) => p.role !== "bot" && p.role !== "recorder",
+    );
+    const isAlone = nonBotParticipants.length <= 1 && remoteStreams.length === 0;
+    if (!isAlone) {
+      setIdleCountdown(null);
+      return;
+    }
+
+    const idleTimer = setTimeout(() => {
+      setIdleCountdown(60);
+    }, 30 * 60 * 1000);
+
+    return () => clearTimeout(idleTimer);
+  }, [isConnected, participants, remoteStreams.length]);
+
+  useEffect(() => {
+    if (idleCountdown === null) return;
+    if (idleCountdown <= 0) {
+      doLeave();
+      return;
+    }
+    const cdTimer = setTimeout(() => {
+      setIdleCountdown((prev) => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(cdTimer);
+  }, [idleCountdown, doLeave]);
 
   // Additive bot-presence sync: if the server includes a recording bot in the
   // participants list, automatically activate the recording UI. This handles
@@ -1155,7 +1433,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
             ) : (
               <RTCView
                 key={`remote-video-${p.userId}-${p.stream!.id}`}
-                streamURL={p.stream!.toURL ? p.stream!.toURL() : ""}
+                streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
                 style={styles.rtcView}
                 objectFit="cover"
                 zOrder={0}
@@ -1372,9 +1650,22 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   >
                     {isConnected ? "Live" : "Waiting"}
                   </Text>
+                  {isConnected && (
+                    <>
+                      <View style={styles.metaDivider} />
+                      <Clock size={10} color={tokens.textMuted} strokeWidth={2.5} />
+                      <Text style={styles.headerMetaText}>
+                        {" "}
+                        {formatTime(meetingElapsedSeconds)}
+                      </Text>
+                    </>
+                  )}
                   <View style={styles.metaDivider} />
                   <Users size={10} color={tokens.textMuted} strokeWidth={2.5} />
-                  <Text style={styles.headerMetaText}> {totalItems}</Text>
+                  <Text style={styles.headerMetaText}>
+                    {" "}
+                    {Math.max(totalParticipantCount, totalItems)}
+                  </Text>
 
                   {isRecording && (
                     <>
@@ -1429,6 +1720,64 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
+      {/* Survival Mode Banner */}
+      {!isPipMode && degradationStage !== "normal" && (
+        <View style={[styles.survivalBanner, { top: safeTop + 62 }]} testID="survival-mode-banner">
+          <View style={styles.survivalBannerInfo}>
+            <WifiOff size={14} color="#f59e0b" />
+            <Text style={styles.survivalBannerText} numberOfLines={2}>
+              {degradationReason ||
+                (degradationStage === "transcript_only"
+                  ? "Transcript-Only Survival Mode active"
+                  : "Audio-Only Low Bandwidth Mode active")}
+            </Text>
+          </View>
+          <TouchableOpacity
+            style={styles.survivalExitBtn}
+            onPress={() => {
+              if (degradationStage === "transcript_only") {
+                serviceRef.current?.exitTranscriptOnlyMode();
+              } else {
+                serviceRef.current?.exitAudioOnlyMode();
+              }
+            }}
+            testID="exit-survival-mode-btn"
+          >
+            <Text style={styles.survivalExitBtnText}>Exit</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* AI Catch-Up Summary Card */}
+      {!isPipMode && catchUpSummary && (
+        <View style={[styles.catchUpCard, { top: safeTop + 110 }]} testID="catchup-summary-card">
+          <View style={styles.catchUpHeader}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Sparkles size={15} color={tokens.primary} />
+              <Text style={styles.catchUpTitle}>
+                AI Catch-Up ({catchUpSummary.awayDurationSec}s missed)
+              </Text>
+              {catchUpSummary.mentionedYou && (
+                <View style={styles.mentionPill}>
+                  <Text style={styles.mentionPillText}>@You</Text>
+                </View>
+              )}
+            </View>
+            <TouchableOpacity
+              onPress={() => setCatchUpSummary(null)}
+              testID="dismiss-catchup-btn"
+            >
+              <Text style={styles.catchUpClose}>✕</Text>
+            </TouchableOpacity>
+          </View>
+          {catchUpSummary.bullets.slice(0, 4).map((b, idx) => (
+            <Text key={idx} style={styles.catchUpBullet}>
+              • {b}
+            </Text>
+          ))}
+        </View>
+      )}
+
       {/* Waiting Room Prompt overlay */}
       {!isPipMode && isHost && waitingRoom && waitingRoom.length > 0 && (
         <View style={styles.waitingRoomPrompt}>
@@ -1447,6 +1796,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
             >
               <Text style={styles.waitingRoomPromptBtnTextDeny}>Deny</Text>
             </TouchableOpacity>
+            {waitingRoom.length > 1 && (
+              <TouchableOpacity
+                style={styles.waitingRoomPromptBtnAdmit}
+                onPress={() => {
+                  serviceRef.current?.admitAllUsers();
+                  useMeetingStore.getState().clearWaitingRoom();
+                }}
+                testID="waiting-prompt-admit-all"
+              >
+                <Text style={styles.waitingRoomPromptBtnTextAdmit}>
+                  Admit All
+                </Text>
+              </TouchableOpacity>
+            )}
             <TouchableOpacity
               style={styles.waitingRoomPromptBtnAdmit}
               onPress={() => handleAdmitUser(waitingRoom[0].userId)}
@@ -1600,8 +1963,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
               />
             </TouchableOpacity>
 
-            {/* Screen sharing icon - commented out */}
-            {false && Platform.OS === "android" && (
+            {/* Screen sharing icon (Android) governed by effectiveScreenSharePermission */}
+            {Platform.OS === "android" && effectiveScreenSharePermission && (
               <TouchableOpacity
                 style={
                   isScreenSharing
@@ -1661,8 +2024,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {!isPipMode && activePane === "polls" && (
         <PollsPanel service={serviceRef.current} />
       )}
+      {!isPipMode && activePane === "qa" && (
+        <QAPanel service={serviceRef.current} />
+      )}
       {!isPipMode && activePane === "whiteboard" && <WhiteboardPanel />}
-      {!isPipMode && activePane === "docs" && <DocsPanel />}
+      {!isPipMode && activePane === "docs" && (
+        <DocsPanel service={serviceRef.current} />
+      )}
       {!isPipMode && activePane === "donation" && <DonationPanel />}
       {!isPipMode && activePane === "settings" && (
         <SettingsPanel service={serviceRef.current} />
@@ -1680,6 +2048,119 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {/* Overlays */}
       {!isPipMode && <CaptionsOverlay />}
 
+      {/* Ask-to-Unmute Modal */}
+      <Modal
+        visible={!!askToUnmuteHostName && isMicMuted}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setAskToUnmuteHostName(null)}
+      >
+        <View style={styles.dialogBackdrop}>
+          <View style={styles.dialogCard} testID="ask-to-unmute-modal">
+            <Text style={styles.dialogTitle}>Unmute Request</Text>
+            <Text style={styles.dialogBody}>
+              {askToUnmuteHostName} would like you to unmute your microphone.
+            </Text>
+            <View style={styles.dialogActions}>
+              <TouchableOpacity
+                style={styles.dialogSecondaryBtn}
+                onPress={() => setAskToUnmuteHostName(null)}
+                testID="stay-muted-btn"
+              >
+                <Text style={styles.dialogSecondaryText}>Stay Muted</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.dialogPrimaryBtn}
+                onPress={() => {
+                  setAskToUnmuteHostName(null);
+                  void toggleMic();
+                }}
+                testID="unmute-now-btn"
+              >
+                <Text style={styles.dialogPrimaryText}>Unmute Now</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Sleep / New Meeting Instance Rejoin Modal */}
+      <Modal
+        visible={!!sleepDisconnectReason}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSleepDisconnectReason(null)}
+      >
+        <View style={styles.dialogBackdrop}>
+          <View style={styles.dialogCard} testID="sleep-rejoin-modal">
+            <Text style={styles.dialogTitle}>
+              {sleepDisconnectReason === "new_meeting_instance"
+                ? "Meeting Restarted"
+                : "Session Paused"}
+            </Text>
+            <Text style={styles.dialogBody}>
+              {sleepDisconnectReason === "new_meeting_instance"
+                ? "A new session of this meeting has started. Rejoin to connect to the live room."
+                : "Your device was asleep or inactive for an extended period. Would you like to rejoin?"}
+            </Text>
+            <View style={styles.dialogActions}>
+              <TouchableOpacity
+                style={styles.dialogSecondaryBtn}
+                onPress={() => {
+                  setSleepDisconnectReason(null);
+                  doLeave();
+                }}
+              >
+                <Text style={styles.dialogSecondaryText}>Leave</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.dialogPrimaryBtn}
+                onPress={() => {
+                  setSleepDisconnectReason(null);
+                  navigation.replace("Meeting", route.params as any);
+                }}
+                testID="rejoin-after-sleep-btn"
+              >
+                <Text style={styles.dialogPrimaryText}>Rejoin Now</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Alone-in-Room Idle Timeout Modal */}
+      <Modal
+        visible={idleCountdown !== null}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setIdleCountdown(null)}
+      >
+        <View style={styles.dialogBackdrop}>
+          <View style={styles.dialogCard} testID="idle-timeout-modal">
+            <Text style={styles.dialogTitle}>Still in the meeting?</Text>
+            <Text style={styles.dialogBody}>
+              You have been the only participant for 30 minutes. Leaving
+              automatically in {idleCountdown ?? 0}s.
+            </Text>
+            <View style={styles.dialogActions}>
+              <TouchableOpacity
+                style={styles.dialogSecondaryBtn}
+                onPress={doLeave}
+              >
+                <Text style={styles.dialogSecondaryText}>Leave Now</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.dialogPrimaryBtn}
+                onPress={() => setIdleCountdown(null)}
+                testID="idle-stay-btn"
+              >
+                <Text style={styles.dialogPrimaryText}>I'm Still Here</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       {/* Reconnection Overlay (state-machine driven) */}
       <ReconnectionOverlay
         isInPipMode={isPipMode}
@@ -1690,14 +2171,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         onRestoreAudio={() => {
           serviceRef.current?.restoreReceiveMedia();
         }}
-        onLeave={() => {
-          const isGuest = !useAuthStore.getState().token;
-          if (isGuest) {
-            navigation.reset({ index: 0, routes: [{ name: 'GuestJoin' as any }] });
-          } else {
-            navigation.replace('MainTabs');
-          }
-        }}
+        onLeave={doLeave}
       />
 
       {/* Chat Toast Notification */}
@@ -1830,6 +2304,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
                       <BarChart2 size={22} color={tokens.textSecondary} />
                     </View>
                     <Text style={styles.optionLabel}>Polls</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.gridOption}
+                    onPress={() => {
+                      setIsMoreMenuVisible(false);
+                      setActivePane(activePane === "qa" ? "none" : "qa");
+                    }}
+                    testID="qa-menu-button"
+                  >
+                    <View style={styles.optionIconContainer}>
+                      <HelpCircle size={22} color={tokens.textSecondary} />
+                    </View>
+                    <Text style={styles.optionLabel}>Q&A</Text>
                   </TouchableOpacity>
 
                   {!APP_CONFIG.GOV_LOGIN && (
@@ -2666,5 +3154,152 @@ const getStyles = (t: any) =>
       fontSize: 12,
       fontWeight: "700",
       fontFamily: "Inter",
+    },
+    // Survival Mode Banner
+    survivalBanner: {
+      position: "absolute",
+      left: 16,
+      right: 16,
+      zIndex: 30,
+      backgroundColor: "rgba(120, 53, 15, 0.92)",
+      borderRadius: 12,
+      paddingVertical: 8,
+      paddingHorizontal: 12,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      borderWidth: 1,
+      borderColor: "rgba(245, 158, 11, 0.45)",
+    },
+    survivalBannerInfo: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      flex: 1,
+      marginRight: 8,
+    },
+    survivalBannerText: {
+      color: "#fef3c7",
+      fontSize: 12,
+      fontWeight: "600",
+      flex: 1,
+    },
+    survivalExitBtn: {
+      backgroundColor: "#f59e0b",
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 8,
+    },
+    survivalExitBtnText: {
+      color: "#111827",
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    // AI Catch-Up Summary Card
+    catchUpCard: {
+      position: "absolute",
+      left: 16,
+      right: 16,
+      zIndex: 35,
+      backgroundColor: t.bgElevated,
+      borderRadius: 16,
+      padding: 14,
+      borderWidth: 1,
+      borderColor: t.primary,
+      shadowColor: "#000",
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.3,
+      shadowRadius: 10,
+      elevation: 8,
+    },
+    catchUpHeader: {
+      flexDirection: "row",
+      justifyContent: "space-between",
+      alignItems: "center",
+      marginBottom: 8,
+    },
+    catchUpTitle: {
+      color: t.textPrimary,
+      fontSize: 13,
+      fontWeight: "700",
+    },
+    catchUpClose: {
+      color: t.textMuted,
+      fontSize: 16,
+      paddingHorizontal: 4,
+    },
+    catchUpBullet: {
+      color: t.textSecondary,
+      fontSize: 12,
+      lineHeight: 18,
+      marginBottom: 4,
+    },
+    mentionPill: {
+      backgroundColor: "rgba(239, 68, 68, 0.2)",
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 6,
+    },
+    mentionPillText: {
+      color: "#f87171",
+      fontSize: 10,
+      fontWeight: "700",
+    },
+    // Dialog Modals (Ask to Unmute, Sleep Rejoin, Idle Timeout)
+    dialogBackdrop: {
+      flex: 1,
+      backgroundColor: "rgba(0, 0, 0, 0.55)",
+      justifyContent: "center",
+      alignItems: "center",
+      paddingHorizontal: 24,
+    },
+    dialogCard: {
+      width: "100%",
+      maxWidth: 360,
+      backgroundColor: t.bgElevated,
+      borderRadius: 20,
+      padding: 20,
+      borderWidth: 1,
+      borderColor: t.border,
+    },
+    dialogTitle: {
+      color: t.textPrimary,
+      fontSize: 17,
+      fontWeight: "700",
+      marginBottom: 8,
+    },
+    dialogBody: {
+      color: t.textSecondary,
+      fontSize: 14,
+      lineHeight: 20,
+      marginBottom: 18,
+    },
+    dialogActions: {
+      flexDirection: "row",
+      justifyContent: "flex-end",
+      gap: 10,
+    },
+    dialogSecondaryBtn: {
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: t.border,
+    },
+    dialogSecondaryText: {
+      color: t.textSecondary,
+      fontSize: 13,
+      fontWeight: "600",
+    },
+    dialogPrimaryBtn: {
+      paddingHorizontal: 16,
+      paddingVertical: 10,
+      borderRadius: 10,
+      backgroundColor: t.primary,
+    },
+    dialogPrimaryText: {
+      color: "#ffffff",
+      fontSize: 13,
+      fontWeight: "700",
     },
   });

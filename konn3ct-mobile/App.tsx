@@ -5,13 +5,14 @@ if (Platform.OS !== 'web') {
   registerGlobals();
 }
 
-import React, { useEffect } from 'react';
-import { View, Text, ScrollView, Alert } from 'react-native';
+import React, { useEffect, useRef } from 'react';
+import { View, Text, ScrollView, Alert, Image, ActivityIndicator } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { NavigationContainer } from '@react-navigation/native';
+import { NavigationContainer, NavigationContainerRef } from '@react-navigation/native';
 import { useAlertStore } from './src/store/useAlertStore';
 import { CustomAlert } from './src/components/CustomAlert';
+import FirebaseService from './src/services/FirebaseService';
 
 // Override React Native's default Alert.alert globally with modern custom modal dialogs
 Alert.alert = (title, message, buttons) => {
@@ -49,6 +50,8 @@ import * as Notifications from 'expo-notifications';
 Notifications.setNotificationHandler({
   handleNotification: async () => ({
     shouldShowAlert: true,
+    shouldShowBanner: true,
+    shouldShowList: true,
     shouldPlaySound: true,
     shouldSetBadge: false,
   }),
@@ -74,10 +77,13 @@ export type RootStackParamList = {
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-class ErrorBoundary extends React.Component {
+class ErrorBoundary extends React.Component<{ children?: React.ReactNode }> {
   state = { hasError: false, error: null };
   static getDerivedStateFromError(error: any) { return { hasError: true, error }; }
-  componentDidCatch(error: any, errorInfo: any) { console.error("FATAL ERROR:", error, errorInfo); }
+  componentDidCatch(error: any, errorInfo: any) {
+    console.error("FATAL ERROR:", error, errorInfo);
+    FirebaseService.recordError(error, 'ErrorBoundary');
+  }
   render() {
     if (this.state.hasError) {
       return (
@@ -95,16 +101,34 @@ export default function App() {
   const token       = useAuthStore((state) => state.token);
   const isHydrated  = useAuthStore((state) => state.isHydrated);
   const hydrate     = useAuthStore((state) => state.hydrate);
+  const navigationRef = useRef<NavigationContainerRef<RootStackParamList>>(null);
+  const routeNameRef  = useRef<string | undefined>(undefined);
 
   useEffect(() => {
+    FirebaseService.initialize();
+
+    // Safety fallback so a hanging native module during JS reload can never leave the screen blank
+    const fallbackTimer = setTimeout(() => {
+      if (!useAuthStore.getState().isHydrated) {
+        useAuthStore.setState({ isHydrated: true });
+      }
+      SplashScreen.hideAsync().catch(() => {});
+    }, 2500);
+
     // Restore saved session from SecureStore, then hide the splash screen
-    Promise.all([
+    Promise.allSettled([
       hydrate(),
       useSettingsStore.getState().hydrate(),
       NotificationSoundService.initialize(),
     ]).finally(() => {
-      SplashScreen.hideAsync().catch(console.warn);
+      clearTimeout(fallbackTimer);
+      if (!useAuthStore.getState().isHydrated) {
+        useAuthStore.setState({ isHydrated: true });
+      }
+      SplashScreen.hideAsync().catch(() => {});
     });
+
+    return () => clearTimeout(fallbackTimer);
   }, []);
 
   useEffect(() => {
@@ -113,13 +137,41 @@ export default function App() {
     }
   }, [token]);
 
-  // Keep splash visible until we know whether the user is logged in
-  if (!isHydrated) return null;
+  // Render branded splash fallback while hydrating so JS reloads never flash a blank white screen
+  if (!isHydrated) {
+    return (
+      <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center' }}>
+        <Image
+          source={require('./assets/konn3ct-splash.jpeg')}
+          style={{ width: 240, height: 240 }}
+          resizeMode="contain"
+        />
+        <ActivityIndicator size="small" color="#10b981" style={{ marginTop: 16 }} />
+      </View>
+    );
+  }
 
   return (
     <ErrorBoundary>
       <SafeAreaProvider>
-        <NavigationContainer>
+        <NavigationContainer
+          ref={navigationRef}
+          onReady={() => {
+            const currentRouteName = navigationRef.current?.getCurrentRoute()?.name;
+            routeNameRef.current = currentRouteName;
+            if (currentRouteName) {
+              FirebaseService.logScreenView(currentRouteName);
+            }
+          }}
+          onStateChange={() => {
+            const previousRouteName = routeNameRef.current;
+            const currentRouteName = navigationRef.current?.getCurrentRoute()?.name;
+            if (currentRouteName && previousRouteName !== currentRouteName) {
+              FirebaseService.logScreenView(currentRouteName);
+            }
+            routeNameRef.current = currentRouteName;
+          }}
+        >
           {token ? (
             <Stack.Navigator initialRouteName="MainTabs">
               <Stack.Screen 
