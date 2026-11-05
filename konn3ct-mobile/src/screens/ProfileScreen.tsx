@@ -33,6 +33,8 @@ import { useNavigation } from '@react-navigation/native';
 import { fetchProfile, updateProfile, updatePassword, ProfileData } from '../api/profile';
 import { useAuthStore } from '../store/useAuthStore';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 import * as Device from 'expo-device';
 
 const { width } = Dimensions.get('window');
@@ -54,6 +56,7 @@ export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
   const { user, login } = useAuthStore();
+  const { lang } = useLanguageStore();
   
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -164,7 +167,7 @@ export default function ProfileScreen() {
               <Text style={styles.avatarBadgeText}>2</Text>
             </View>
           </TouchableOpacity>
-          <Text style={styles.stickyHeaderName}>Hi, {firstName.toUpperCase()}</Text>
+          <Text style={styles.stickyHeaderName}>{t(lang, 'hi')}, {firstName.toUpperCase()}</Text>
         </View>
 
         <View style={styles.stickyHeaderRight}>
@@ -192,8 +195,8 @@ export default function ProfileScreen() {
       >
         {/* Page Header */}
         <View style={styles.pageHeader}>
-          <Text style={styles.pageTitle}>Profile</Text>
-          <Text style={styles.pageSubtitle}>Manage your account preferences and profile.</Text>
+          <Text style={styles.pageTitle}>{t(lang, 'profile')}</Text>
+          <Text style={styles.pageSubtitle}>{t(lang, 'profileSubtitle')}</Text>
         </View>
 
         {/* --- Profile Info & Plan Card --- */}
@@ -203,8 +206,8 @@ export default function ProfileScreen() {
               <User color={COLORS.brandBlue} size={20} />
             </View>
             <View style={styles.cardHeaderTextGroup}>
-              <Text style={styles.cardTitle}>Profile Information</Text>
-              <Text style={styles.cardSubtitle}>Your personal details and active plan</Text>
+              <Text style={styles.cardTitle}>{t(lang, 'profileInfo')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'profileInfoDesc')}</Text>
             </View>
           </View>
           
@@ -218,7 +221,7 @@ export default function ProfileScreen() {
                 <Text style={styles.profileEmail}>{email}</Text>
               </View>
               <TouchableOpacity testID="edit-profile-btn" style={styles.outlineBtnSmall} onPress={handleEditProfilePress}>
-                <Text style={styles.outlineBtnSmallText}>Edit</Text>
+                <Text style={styles.outlineBtnSmallText}>{t(lang, 'edit')}</Text>
               </TouchableOpacity>
             </View>
 
@@ -231,11 +234,11 @@ export default function ProfileScreen() {
                     <CreditCard color={COLORS.textPrimary} size={18} />
                     <View style={{ marginLeft: 12 }}>
                       <Text style={styles.planName}>{plan}</Text>
-                      <Text style={styles.planDesc}>Current subscription plan</Text>
+                      <Text style={styles.planDesc}>{t(lang, 'currentSubscriptionPlan')}</Text>
                     </View>
                   </View>
                   <View style={styles.planBadge}>
-                    <Text style={styles.planBadgeText}>ACTIVE</Text>
+                    <Text style={styles.planBadgeText}>{t(lang, 'activePlan')}</Text>
                   </View>
                 </View>
               </>
@@ -248,7 +251,7 @@ export default function ProfileScreen() {
           <View style={styles.card}>
             <View style={styles.cardBody}>
               <View style={styles.referralHeaderRow}>
-                <Text style={styles.cardTitle}>Referral Program</Text>
+                <Text style={styles.cardTitle}>{t(lang, 'referralProgram')}</Text>
                 <View style={styles.referralCodeBox}>
                   <Text style={styles.referralCodeText}>{referralCode}</Text>
                   <TouchableOpacity onPress={() => handleCopy(referralCode)} style={styles.iconBtnSmall}>
@@ -258,7 +261,7 @@ export default function ProfileScreen() {
               </View>
               
               <View style={{ marginTop: 16 }}>
-                <Text style={styles.inputLabel}>Referral Link</Text>
+                <Text style={styles.inputLabel}>{t(lang, 'referralLink')}</Text>
                 <View style={styles.inputRow}>
                   <TextInput
                     style={styles.textInput}
@@ -282,8 +285,8 @@ export default function ProfileScreen() {
               <Shield color={COLORS.brandBlue} size={20} />
             </View>
             <View style={styles.cardHeaderTextGroup}>
-              <Text style={styles.cardTitle}>Security</Text>
-              <Text style={styles.cardSubtitle}>Manage your password and authentication</Text>
+              <Text style={styles.cardTitle}>{t(lang, 'security')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'securityDesc')}</Text>
             </View>
           </View>
           
@@ -294,12 +297,12 @@ export default function ProfileScreen() {
                   <Lock color={COLORS.textMuted} size={18} />
                 </View>
                 <View>
-                  <Text style={styles.actionRowTitle}>Password</Text>
-                  <Text style={styles.actionRowSubtitle}>Keep your account secure</Text>
+                  <Text style={styles.actionRowTitle}>{t(lang, 'password')}</Text>
+                  <Text style={styles.actionRowSubtitle}>{t(lang, 'keepAccountSecure')}</Text>
                 </View>
               </View>
               <View style={styles.outlineBtnSmall}>
-                <Text style={styles.outlineBtnSmallText}>Change</Text>
+                <Text style={styles.outlineBtnSmallText}>{t(lang, 'change')}</Text>
               </View>
             </TouchableOpacity>
           </View>
@@ -313,8 +316,8 @@ export default function ProfileScreen() {
               <Monitor color={COLORS.amber} size={20} />
             </View>
             <View style={styles.cardHeaderTextGroup}>
-              <Text style={styles.cardTitle}>Active Sessions</Text>
-              <Text style={styles.cardSubtitle}>Manage devices logged into your account</Text>
+              <Text style={styles.cardTitle}>{t(lang, 'activeSessions')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'activeSessionsDesc')}</Text>
             </View>
           </View>
           
@@ -326,11 +329,11 @@ export default function ProfileScreen() {
                 </View>
                 <View>
                   <Text style={styles.actionRowTitle}>{Device.modelName || Device.deviceName || (Platform.OS === 'ios' ? 'iOS Device' : 'Android Device')} - App</Text>
-                  <Text style={styles.actionRowSubtitle}>Lagos, Nigeria • <Text style={{ color: COLORS.brandGreen }}>This device</Text></Text>
+                  <Text style={styles.actionRowSubtitle}>Lagos, Nigeria • <Text style={{ color: COLORS.brandGreen }}>{t(lang, 'thisDevice')}</Text></Text>
                 </View>
               </View>
               <TouchableOpacity style={[styles.outlineBtnSmall, { borderColor: `${COLORS.danger}30` }]}>
-                <Text style={[styles.outlineBtnSmallText, { color: COLORS.danger }]}>Sign Out</Text>
+                <Text style={[styles.outlineBtnSmallText, { color: COLORS.danger }]}>{t(lang, 'signOut')}</Text>
               </TouchableOpacity>
             </View>
           </View>

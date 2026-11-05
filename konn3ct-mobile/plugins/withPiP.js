@@ -4,6 +4,7 @@ const path = require('path');
 
 const PIP_MODULE_CODE = `package com.onegov.govmeeting.pip
 
+import android.content.pm.ActivityInfo
 import android.os.Build
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -66,6 +67,18 @@ class PipModule(private val reactContext: ReactApplicationContext) : ReactContex
         val activity = reactContext.currentActivity as? MainActivity ?: return
         activity.runOnUiThread {
             activity.updatePipActions(isMuted)
+        }
+    }
+
+    @ReactMethod
+    fun setOrientation(landscape: Boolean) {
+        val activity = reactContext.currentActivity ?: return
+        activity.runOnUiThread {
+            activity.requestedOrientation = if (landscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
     }
 

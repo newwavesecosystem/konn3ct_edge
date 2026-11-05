@@ -72,6 +72,15 @@ const PipService = {
   },
 
   /**
+   * Lock screen orientation to landscape (when true) or restore portrait (when false).
+   */
+  setOrientation(landscape: boolean): void {
+    if (KonnPip && KonnPip.setOrientation) {
+      KonnPip.setOrientation(landscape);
+    }
+  },
+
+  /**
    * Subscribe to PiP actions (e.g. mute toggle, leave meeting).
    * @param listener Called with { action: 'toggle_mute' | 'leave' }
    * @returns An EmitterSubscription you must call .remove() on to unsubscribe.

@@ -149,16 +149,23 @@ export async function registerForPushNotificationsAsync() {
       if (token || fcmToken) {
         // Lazy require apiClient to avoid circular dependency with src/api/client.ts
         const { apiClient } = require('../api/client');
-        await apiClient.post('/auth/push-token', {
-          expoPushToken: token || fcmToken,
-          fcmToken,
-          platform: Platform.OS,
-        });
-        FirebaseService.logEvent('push_token_registered', {
-          has_expo_token: !!token,
-          has_fcm_token: !!fcmToken,
-        });
-        console.log('[Push] Push token sent to backend successfully');
+        try {
+          await apiClient.post('/auth/push-token', {
+            expoPushToken: token || fcmToken,
+            fcmToken,
+            platform: Platform.OS,
+          });
+          FirebaseService.logEvent('push_token_registered', {
+            has_expo_token: !!token,
+            has_fcm_token: !!fcmToken,
+          });
+          console.log('[Push] Push token sent to backend successfully');
+        } catch (pushErr: any) {
+          const status = pushErr?.response?.status;
+          if (status !== 404) {
+            console.warn('[Push] Could not register push token with backend:', pushErr?.message || pushErr);
+          }
+        }
       }
     } catch (e) {
       console.log('Error getting push token', e);

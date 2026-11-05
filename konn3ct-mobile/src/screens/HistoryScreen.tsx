@@ -19,6 +19,8 @@ import {
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import { LinearGradient } from 'expo-linear-gradient';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const COLORS = {
   pageBg: '#f4f6f9',
@@ -71,6 +73,7 @@ const MOCK_HISTORY = [
 export default function HistoryScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { lang } = useLanguageStore();
   const [resendingId, setResendingId] = useState<number | null>(null);
 
   const handleResend = (id: number) => {
@@ -86,8 +89,8 @@ export default function HistoryScreen() {
       {/* ===== HEADER ===== */}
       <View style={[styles.modalHeaderTop, { paddingTop: Platform.OS === 'android' ? Math.max(insets.top, 24) : 24 }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
-          <Text style={styles.modalTitle}>Invite History</Text>
-          <Text style={styles.modalSubtitle}>Review past meeting invitations and easily resend them to your guests.</Text>
+          <Text style={styles.modalTitle}>{t(lang, 'inviteHistory')}</Text>
+          <Text style={styles.modalSubtitle}>{t(lang, 'historyPageSubtitle')}</Text>
         </View>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeBtn}>
           <X size={24} color="#64748b" />
@@ -103,7 +106,7 @@ export default function HistoryScreen() {
             style={styles.sendNewBtn}
           >
             <Send color="#fff" size={16} />
-            <Text style={styles.sendNewBtnText}>Send New Invite</Text>
+            <Text style={styles.sendNewBtnText}>{t(lang, 'sendNewInvite')}</Text>
           </LinearGradient>
         </TouchableOpacity>
       </View>

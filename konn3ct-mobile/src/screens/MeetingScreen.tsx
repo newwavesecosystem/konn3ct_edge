@@ -23,6 +23,7 @@ import {
   Vibration,
   Share,
   StatusBar,
+  PanResponder,
 } from "react-native";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../App";
@@ -34,8 +35,28 @@ import {
 import {
   MediasoupService,
   RemoteParticipant,
+  SIGNAL_SERVER_DOMAIN,
 } from "../webrtc/MediasoupService";
 import { consumeActiveMeetingService } from "../webrtc/activeMeetingService";
+import * as FileSystem from "expo-file-system/legacy";
+import { WebView } from "react-native-webview";
+
+const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let output = "";
+  const len = bytes.length;
+  for (let i = 0; i < len; i += 3) {
+    const b1 = bytes[i];
+    const b2 = i + 1 < len ? bytes[i + 1] : 0;
+    const b3 = i + 2 < len ? bytes[i + 2] : 0;
+    output += BASE64_CHARS[b1 >> 2];
+    output += BASE64_CHARS[((b1 & 3) << 4) | (b2 >> 4)];
+    output += i + 1 < len ? BASE64_CHARS[((b2 & 15) << 2) | (b3 >> 6)] : "=";
+    output += i + 2 < len ? BASE64_CHARS[b3 & 63] : "=";
+  }
+  return output;
+}
 
 let RTCView: any = View;
 let mediaDevices: any = null;
@@ -94,6 +115,8 @@ import {
   Maximize2,
   Minimize2,
   ArrowLeftRight,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react-native";
 import { useAuthStore } from "../store/useAuthStore";
 import PipService from "../native/KonnPip";
@@ -149,6 +172,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isScreenShareFullScreen, setIsScreenShareFullScreen] = useState(false);
   const [screenShareFitMode, setScreenShareFitMode] = useState<"contain" | "cover">("contain");
   const [showFullScreenChrome, setShowFullScreenChrome] = useState(true);
+  const [screenShareZoom, setScreenShareZoom] = useState<number>(1);
+  const [screenSharePan, setScreenSharePan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const screenShareZoomRef = useRef<number>(1);
+  const screenSharePanRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const pinchInitialDistRef = useRef<number | null>(null);
+  const pinchInitialZoomRef = useRef<number>(1);
+  const panStartOffsetRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastScreenShareTapRef = useRef<number>(0);
   const [chatToastMessages, setChatToastMessages] = useState<ChatToastMessage[]>([]);
   const chatToastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -265,6 +296,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
         setIsScreenShareFullScreen(false);
         setShowFullScreenChrome(true);
       }
+      setScreenShareZoom(1);
+      screenShareZoomRef.current = 1;
+      setScreenSharePan({ x: 0, y: 0 });
+      screenSharePanRef.current = { x: 0, y: 0 };
       return;
     }
     const stillExists = activeScreenShares.some(
@@ -274,6 +309,121 @@ export default function MeetingScreen({ route, navigation }: Props) {
       setSelectedScreenShareUserId(activeScreenShares[0].id);
     }
   }, [activeScreenShares, selectedScreenShareUserId, isScreenShareFullScreen]);
+
+  // Reset zoom/pan when switching between screen sharers
+  useEffect(() => {
+    setScreenShareZoom(1);
+    screenShareZoomRef.current = 1;
+    setScreenSharePan({ x: 0, y: 0 });
+    screenSharePanRef.current = { x: 0, y: 0 };
+  }, [selectedScreenShareUserId]);
+
+  // Lock screen orientation to Landscape when entering Full Screen, and restore Portrait on exit/unmount
+  useEffect(() => {
+    PipService.setOrientation(isScreenShareFullScreen);
+    return () => {
+      if (isScreenShareFullScreen) {
+        PipService.setOrientation(false);
+      }
+    };
+  }, [isScreenShareFullScreen]);
+
+  const applyScreenShareZoom = useCallback((nextZoom: number) => {
+    const clamped = Math.max(1, Math.min(4, Math.round(nextZoom * 100) / 100));
+    screenShareZoomRef.current = clamped;
+    setScreenShareZoom(clamped);
+    if (clamped <= 1.01) {
+      screenSharePanRef.current = { x: 0, y: 0 };
+      setScreenSharePan({ x: 0, y: 0 });
+    } else {
+      const maxOffset = (clamped - 1) * 160;
+      const clampedPan = {
+        x: Math.max(-maxOffset, Math.min(maxOffset, screenSharePanRef.current.x)),
+        y: Math.max(-maxOffset, Math.min(maxOffset, screenSharePanRef.current.y)),
+      };
+      screenSharePanRef.current = clampedPan;
+      setScreenSharePan(clampedPan);
+    }
+  }, []);
+
+  const handleScreenShareZoomIn = useCallback(() => {
+    applyScreenShareZoom(screenShareZoomRef.current + 0.5);
+  }, [applyScreenShareZoom]);
+
+  const handleScreenShareZoomOut = useCallback(() => {
+    applyScreenShareZoom(screenShareZoomRef.current - 0.5);
+  }, [applyScreenShareZoom]);
+
+  const handleScreenShareZoomReset = useCallback(() => {
+    applyScreenShareZoom(1);
+  }, [applyScreenShareZoom]);
+
+  const screenSharePanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: (_, gestureState) => {
+          return (
+            gestureState.numberActiveTouches >= 2 ||
+            (screenShareZoomRef.current > 1 &&
+              (Math.abs(gestureState.dx) > 4 || Math.abs(gestureState.dy) > 4))
+          );
+        },
+        onPanResponderGrant: (evt) => {
+          const touches = evt.nativeEvent.touches;
+          if (touches && touches.length >= 2) {
+            const dx = touches[0].pageX - touches[1].pageX;
+            const dy = touches[0].pageY - touches[1].pageY;
+            pinchInitialDistRef.current = Math.hypot(dx, dy);
+            pinchInitialZoomRef.current = screenShareZoomRef.current;
+          } else {
+            pinchInitialDistRef.current = null;
+            panStartOffsetRef.current = { ...screenSharePanRef.current };
+          }
+        },
+        onPanResponderMove: (evt, gestureState) => {
+          const touches = evt.nativeEvent.touches;
+          if (touches && touches.length >= 2) {
+            const dx = touches[0].pageX - touches[1].pageX;
+            const dy = touches[0].pageY - touches[1].pageY;
+            const dist = Math.hypot(dx, dy);
+            if (!pinchInitialDistRef.current || pinchInitialDistRef.current < 10) {
+              pinchInitialDistRef.current = dist;
+              pinchInitialZoomRef.current = screenShareZoomRef.current;
+              return;
+            }
+            const scaleRatio = dist / pinchInitialDistRef.current;
+            applyScreenShareZoom(pinchInitialZoomRef.current * scaleRatio);
+          } else if (screenShareZoomRef.current > 1 && pinchInitialDistRef.current === null) {
+            const maxOffset = (screenShareZoomRef.current - 1) * 160;
+            const nextPan = {
+              x: Math.max(-maxOffset, Math.min(maxOffset, panStartOffsetRef.current.x + gestureState.dx)),
+              y: Math.max(-maxOffset, Math.min(maxOffset, panStartOffsetRef.current.y + gestureState.dy)),
+            };
+            screenSharePanRef.current = nextPan;
+            setScreenSharePan(nextPan);
+          }
+        },
+        onPanResponderRelease: (_, gestureState) => {
+          const wasTap =
+            pinchInitialDistRef.current === null &&
+            Math.abs(gestureState.dx) < 8 &&
+            Math.abs(gestureState.dy) < 8;
+          pinchInitialDistRef.current = null;
+          if (wasTap) {
+            const now = Date.now();
+            if (now - lastScreenShareTapRef.current < 280) {
+              lastScreenShareTapRef.current = 0;
+              applyScreenShareZoom(screenShareZoomRef.current > 1.05 ? 1 : 2);
+            } else {
+              lastScreenShareTapRef.current = now;
+              setShowFullScreenChrome((prev) => !prev);
+            }
+          }
+        },
+      }),
+    [applyScreenShareZoom],
+  );
 
   // Fix 13: Network quality monitoring
   const { quality: networkQuality } = useNetworkQuality({
@@ -309,11 +459,29 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const ttsQueueRef = useRef<Array<{ userId: string; name: string; text: string; targetLang: string }>>([]);
   const isTtsPlayingRef = useRef(false);
   const ttsPlayerRef = useRef<any>(null);
+  const ttsCurrentFileRef = useRef<string | null>(null);
+  const ttsOnDoneRef = useRef<(() => void) | null>(null);
   const lastSpokenTtsKeyRef = useRef<string>("");
+  const [ttsWebFallbackPayload, setTtsWebFallbackPayload] = useState<{
+    id: number;
+    dataUri?: string;
+    text: string;
+    lang: string;
+    rate: number;
+  } | null>(null);
+
+  const cleanupTtsTempFile = useCallback((fileUri: string | null) => {
+    if (!fileUri) return;
+    try {
+      void FileSystem.deleteAsync(fileUri, { idempotent: true }).catch(() => {});
+    } catch (_) {}
+  }, []);
 
   const stopAndCleanupTts = useCallback(() => {
     ttsQueueRef.current = [];
     isTtsPlayingRef.current = false;
+    ttsOnDoneRef.current = null;
+    setTtsWebFallbackPayload(null);
     if (ttsPlayerRef.current) {
       try {
         ttsPlayerRef.current.pause?.();
@@ -321,8 +489,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
       } catch (_) {}
       ttsPlayerRef.current = null;
     }
+    if (ttsCurrentFileRef.current) {
+      cleanupTtsTempFile(ttsCurrentFileRef.current);
+      ttsCurrentFileRef.current = null;
+    }
     useMeetingStore.getState().setActiveInterpretingSpeaker(null);
-  }, []);
+  }, [cleanupTtsTempFile]);
 
   useEffect(() => {
     if (!isVoiceTranslationEnabled) {
@@ -424,16 +596,35 @@ export default function MeetingScreen({ route, navigation }: Props) {
     isTtsPlayingRef.current = true;
     useMeetingStore.getState().setActiveInterpretingSpeaker(nextItem.name);
 
+    const queueDepth = ttsQueueRef.current.length;
+    const playbackRate = queueDepth >= 2 ? 1.22 : queueDepth === 1 ? 1.12 : 1.0;
     const tl = nextItem.targetLang === "zh" ? "zh-CN" : nextItem.targetLang;
-    const truncated = nextItem.text.slice(0, 200);
-    const fallbackTtsUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(truncated)}`;
+    const truncated = nextItem.text.slice(0, 260);
+    const wordCount = Math.max(1, truncated.split(/\s+/).length);
+    const estimatedMs = Math.min(10000, Math.max(2200, wordCount * 450));
+
+    let finished = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
     const finishCurrentUtterance = () => {
+      if (finished) return;
+      finished = true;
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      ttsOnDoneRef.current = null;
+      setTtsWebFallbackPayload(null);
       if (ttsPlayerRef.current) {
         try {
+          ttsPlayerRef.current.pause?.();
           ttsPlayerRef.current.remove?.();
         } catch (_) {}
         ttsPlayerRef.current = null;
+      }
+      if (ttsCurrentFileRef.current) {
+        cleanupTtsTempFile(ttsCurrentFileRef.current);
+        ttsCurrentFileRef.current = null;
       }
       isTtsPlayingRef.current = false;
       if (ttsQueueRef.current.length > 0 && useMeetingStore.getState().isVoiceTranslationEnabled) {
@@ -443,40 +634,161 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
     };
 
+    ttsOnDoneRef.current = finishCurrentUtterance;
+
+    // 1. Synthesize speech via backend /api/ai/tts (supports Yoruba, Igbo, Hausa, French, Spanish, etc.)
+    let base64Audio: string | null = null;
+    let mimeType = "audio/mpeg";
+    let fileExt = "mp3";
+
+    const sessionToken =
+      meetingToken ||
+      serviceRef.current?.getSessionToken?.() ||
+      (serviceRef.current as any)?._lastMeetingToken ||
+      useAuthStore.getState().token ||
+      "";
     try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const expoAudio = require("expo-audio");
-      if (expoAudio && typeof expoAudio.createAudioPlayer === "function") {
-        const player = expoAudio.createAudioPlayer({ uri: fallbackTtsUrl });
-        ttsPlayerRef.current = player;
+      const ttsRes = await fetch(`https://${SIGNAL_SERVER_DOMAIN}/api/ai/tts`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
+        body: JSON.stringify({
+          text: nextItem.text,
+          targetLanguage: nextItem.targetLang,
+          speakerId: nextItem.userId,
+        }),
+      });
 
-        const wordCount = Math.max(1, truncated.split(/\s+/).length);
-        const estimatedMs = Math.min(9000, Math.max(1800, wordCount * 420));
-        let finished = false;
-        const onDone = () => {
-          if (finished) return;
-          finished = true;
-          finishCurrentUtterance();
-        };
-
-        try {
-          player.addListener?.("playbackStatusUpdate", (status: any) => {
-            if (status?.didJustFinish) {
-              onDone();
-            }
-          });
-        } catch (_) {}
-
-        player.play?.();
-        setTimeout(onDone, estimatedMs);
-        return;
+      if (ttsRes.ok) {
+        const buf = await ttsRes.arrayBuffer();
+        if (buf && buf.byteLength > 64) {
+          const headerBytes = new Uint8Array(buf, 0, Math.min(4, buf.byteLength));
+          const isWav =
+            (headerBytes.length === 4 &&
+              headerBytes[0] === 0x52 && // 'R'
+              headerBytes[1] === 0x49 && // 'I'
+              headerBytes[2] === 0x46 && // 'F'
+              headerBytes[3] === 0x46) || // 'F'
+            Boolean(ttsRes.headers?.get?.("content-type")?.includes("wav"));
+          mimeType = isWav ? "audio/wav" : "audio/mpeg";
+          fileExt = isWav ? "wav" : "mp3";
+          base64Audio = arrayBufferToBase64(buf);
+        }
       }
     } catch (err) {
-      console.warn("[VoiceInterpreter] TTS playback warning:", err);
+      console.warn("[VoiceInterpreter] Backend /api/ai/tts request failed, trying fallback:", err);
     }
 
-    finishCurrentUtterance();
-  }, [stopAndCleanupTts]);
+    // 2. Fallback to Google GTX TTS endpoint with browser User-Agent if backend TTS is unavailable
+    if (!base64Audio) {
+      try {
+        const fallbackUrl = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(truncated)}`;
+        const fallbackRes = await fetch(fallbackUrl, {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+          },
+        });
+        if (fallbackRes.ok) {
+          const buf = await fallbackRes.arrayBuffer();
+          if (buf && buf.byteLength > 64) {
+            mimeType = "audio/mpeg";
+            fileExt = "mp3";
+            base64Audio = arrayBufferToBase64(buf);
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (!useMeetingStore.getState().isVoiceTranslationEnabled) {
+      finishCurrentUtterance();
+      return;
+    }
+
+    const triggerWebAudioFallback = () => {
+      if (finished) return;
+      const dataUri = base64Audio ? `data:${mimeType};base64,${base64Audio}` : undefined;
+      setTtsWebFallbackPayload({
+        id: Date.now(),
+        dataUri,
+        text: truncated,
+        lang: tl,
+        rate: playbackRate,
+      });
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      fallbackTimer = setTimeout(finishCurrentUtterance, estimatedMs + 1500);
+    };
+
+    // 3. Primary playback via expo-audio using local cache file + mixWithOthers audio focus mode
+    if (base64Audio) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const expoAudio = require("expo-audio");
+        if (expoAudio && typeof expoAudio.createAudioPlayer === "function") {
+          const isEarpiece = useSettingsStore.getState().audioOutputMode === "earpiece";
+          try {
+            await expoAudio.setAudioModeAsync?.({
+              playsInSilentMode: true,
+              interruptionMode: "mixWithOthers",
+              shouldRouteThroughEarpiece: isEarpiece,
+            });
+            InCallManager.setForceSpeakerphoneOn(isEarpiece ? false : true);
+          } catch (_) {}
+
+          let playUri = `data:${mimeType};base64,${base64Audio}`;
+          const cacheDir = FileSystem.cacheDirectory || FileSystem.documentDirectory;
+          if (cacheDir && typeof FileSystem.writeAsStringAsync === "function") {
+            const localFileUri = `${cacheDir}tts_interp_${Date.now()}_${Math.random()
+              .toString(36)
+              .slice(2, 7)}.${fileExt}`;
+            await FileSystem.writeAsStringAsync(localFileUri, base64Audio, {
+              encoding: (FileSystem as any).EncodingType?.Base64 || "base64",
+            });
+            ttsCurrentFileRef.current = localFileUri;
+            playUri = localFileUri;
+          }
+
+          const player = expoAudio.createAudioPlayer(
+            { uri: playUri },
+            { updateInterval: 200, keepAudioSessionActive: true }
+          );
+          ttsPlayerRef.current = player;
+
+          try {
+            player.volume = 1.0;
+            if (playbackRate > 1.0 && typeof player.setPlaybackRate === "function") {
+              player.setPlaybackRate(playbackRate);
+            }
+          } catch (_) {}
+
+          let switchedToWebFallback = false;
+          try {
+            player.addListener?.("playbackStatusUpdate", (status: any) => {
+              if (status?.error && !switchedToWebFallback) {
+                switchedToWebFallback = true;
+                triggerWebAudioFallback();
+                return;
+              }
+              if (status?.didJustFinish) {
+                finishCurrentUtterance();
+              }
+            });
+          } catch (_) {}
+
+          player.play?.();
+          fallbackTimer = setTimeout(finishCurrentUtterance, estimatedMs);
+          return;
+        }
+      } catch (err) {
+        console.warn("[VoiceInterpreter] expo-audio playback failed, using WebView fallback:", err);
+      }
+    }
+
+    // 4. Secondary fallback via hidden WebView HTML5 Audio / SpeechSynthesis
+    triggerWebAudioFallback();
+  }, [cleanupTtsTempFile, meetingToken, stopAndCleanupTts]);
 
   const enqueueVoiceTranslation = useCallback(
     (userId: string, name: string, text: string, targetLang: string) => {
@@ -2426,109 +2738,56 @@ export default function MeetingScreen({ route, navigation }: Props) {
         <View
           style={[
             styles.screenShareContainer,
+            !isScreenShareFullScreen && { marginTop: safeTop + 54 },
             isScreenShareFullScreen && styles.screenShareContainerFullScreen,
           ]}
           testID="remote-screenshare-container"
         >
-          <TouchableWithoutFeedback
-            onPress={() => {
-              if (isScreenShareFullScreen) {
-                setShowFullScreenChrome((prev) => !prev);
-              }
-            }}
-          >
-            <View style={styles.screenShareView}>
-              <RTCView
-                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}`}
-                streamURL={
-                  activeScreenShare.screenStream.toURL
-                    ? activeScreenShare.screenStream.toURL()
-                    : ""
-                }
-                style={styles.screenShareView}
-                objectFit={screenShareFitMode}
-                zOrder={1}
-              />
-            </View>
-          </TouchableWithoutFeedback>
-
-          {/* Multi-Screen-Share Pill Switcher Bar (matches Web UI) */}
-          {activeScreenShares.length > 1 &&
-            (!isScreenShareFullScreen || showFullScreenChrome) && (
-              <View
-                style={[
-                  styles.screenShareTabsWrapper,
-                  {
-                    top: isScreenShareFullScreen ? safeTop + 8 : safeTop + 56,
-                  },
-                ]}
-                testID="screenshare-tabs-bar"
-              >
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={styles.screenShareTabsPill}
-                >
-                  {activeScreenShares.map((sharer) => {
-                    const isSelected = sharer.id === activeScreenShare.id;
-                    return (
-                      <TouchableOpacity
-                        key={sharer.id}
-                        style={[
-                          styles.screenShareTabBtn,
-                          isSelected && styles.screenShareTabBtnActive,
-                        ]}
-                        activeOpacity={0.85}
-                        onPress={() => setSelectedScreenShareUserId(sharer.id)}
-                        testID={`screenshare-tab-${sharer.id}`}
-                      >
-                        <Text
-                          style={[
-                            styles.screenShareTabText,
-                            isSelected && styles.screenShareTabTextActive,
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {sharer.name}'s Screen
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </ScrollView>
-              </View>
-            )}
-
+          {/* Top Bar: Docked ABOVE the video canvas in normal mode so it never blocks the presentation;
+              floating & auto-hidden at the top edge in Full Screen Landscape mode */}
           {(!isScreenShareFullScreen || showFullScreenChrome) && (
             <View
               style={[
-                styles.screenShareLabel,
-                isScreenShareFullScreen &&
-                  activeScreenShares.length <= 1 && {
-                    top: safeTop + 8,
-                    bottom: undefined,
-                  },
+                styles.screenShareTopBar,
+                isScreenShareFullScreen && styles.screenShareTopBarFullScreen,
               ]}
+              testID="screenshare-tabs-bar"
             >
-              <Text style={styles.screenShareName} numberOfLines={1}>
-                {activeScreenShare.name}'s Screen
-              </Text>
-            </View>
-          )}
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.screenShareTabsPill}
+              >
+                {activeScreenShares.map((sharer) => {
+                  const isSelected = sharer.id === activeScreenShare.id;
+                  return (
+                    <TouchableOpacity
+                      key={sharer.id}
+                      style={[
+                        styles.screenShareTabBtn,
+                        isSelected && styles.screenShareTabBtnActive,
+                      ]}
+                      activeOpacity={0.85}
+                      onPress={() => setSelectedScreenShareUserId(sharer.id)}
+                      testID={`screenshare-tab-${sharer.id}`}
+                    >
+                      <Text
+                        style={[
+                          styles.screenShareTabText,
+                          isSelected && styles.screenShareTabTextActive,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {sharer.name}'s Screen
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
 
-          <View
-            style={[
-              styles.screenShareControlsRow,
-              isScreenShareFullScreen &&
-                activeScreenShares.length <= 1 && {
-                  top: safeTop + 8,
-                  bottom: undefined,
-                },
-            ]}
-          >
-            {activeScreenShares.length > 1 &&
-              (!isScreenShareFullScreen || showFullScreenChrome) && (
+              {activeScreenShares.length > 1 && (
                 <TouchableOpacity
-                  style={styles.screenShareActionBtn}
+                  style={styles.screenShareSwitchCompactBtn}
                   activeOpacity={0.8}
                   onPress={() => {
                     const currentIdx = activeScreenShares.findIndex(
@@ -2542,11 +2801,83 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   }}
                   testID="cycle-screenshare-btn"
                 >
-                  <ArrowLeftRight size={14} color="#ffffff" strokeWidth={2.3} />
+                  <ArrowLeftRight size={13} color="#ffffff" strokeWidth={2.3} />
                 </TouchableOpacity>
               )}
+            </View>
+          )}
 
-            {(!isScreenShareFullScreen || showFullScreenChrome) && (
+          {/* Presentation Viewport with Pinch-to-Zoom, Pan & Double-Tap Zoom */}
+          <View
+            style={styles.screenShareViewport}
+            {...screenSharePanResponder.panHandlers}
+          >
+            <View
+              style={[
+                styles.screenShareView,
+                {
+                  transform: [
+                    { scale: screenShareZoom },
+                    { translateX: screenSharePan.x / screenShareZoom },
+                    { translateY: screenSharePan.y / screenShareZoom },
+                  ],
+                },
+              ]}
+            >
+              <RTCView
+                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}`}
+                streamURL={
+                  activeScreenShare.screenStream.toURL
+                    ? activeScreenShare.screenStream.toURL()
+                    : ""
+                }
+                style={styles.screenShareView}
+                objectFit={screenShareFitMode}
+                zOrder={1}
+              />
+            </View>
+          </View>
+
+          {/* Bottom-Right Zoom, Fit/Fill & Full Screen Controls */}
+          {(!isScreenShareFullScreen || showFullScreenChrome) && (
+            <View style={styles.screenShareControlsRow}>
+              {/* Zoom Group (- 100% +) */}
+              <View style={styles.screenShareZoomPill}>
+                <TouchableOpacity
+                  style={[
+                    styles.screenShareZoomBtn,
+                    screenShareZoom <= 1.01 && { opacity: 0.45 },
+                  ]}
+                  disabled={screenShareZoom <= 1.01}
+                  onPress={handleScreenShareZoomOut}
+                  testID="screenshare-zoom-out"
+                >
+                  <ZoomOut size={13} color="#ffffff" strokeWidth={2.3} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.screenShareZoomResetBtn}
+                  onPress={handleScreenShareZoomReset}
+                  testID="screenshare-zoom-reset"
+                >
+                  <Text style={styles.screenShareZoomText}>
+                    {Math.round(screenShareZoom * 100)}%
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.screenShareZoomBtn,
+                    screenShareZoom >= 3.99 && { opacity: 0.45 },
+                  ]}
+                  disabled={screenShareZoom >= 3.99}
+                  onPress={handleScreenShareZoomIn}
+                  testID="screenshare-zoom-in"
+                >
+                  <ZoomIn size={13} color="#ffffff" strokeWidth={2.3} />
+                </TouchableOpacity>
+              </View>
+
               <TouchableOpacity
                 style={styles.screenShareActionBtn}
                 activeOpacity={0.8}
@@ -2561,42 +2892,40 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   {screenShareFitMode === "contain" ? "Fill" : "Fit"}
                 </Text>
               </TouchableOpacity>
-            )}
 
-            <TouchableOpacity
-              style={[
-                styles.screenShareActionBtn,
-                isScreenShareFullScreen && styles.screenShareExitFullBtn,
-              ]}
-              activeOpacity={0.8}
-              onPress={() => {
-                setIsScreenShareFullScreen((prev) => {
-                  const next = !prev;
-                  if (next) setShowFullScreenChrome(true);
-                  return next;
-                });
-              }}
-              testID="toggle-screenshare-fullscreen"
-            >
-              {isScreenShareFullScreen ? (
-                <>
-                  <Minimize2 size={14} color="#ffffff" strokeWidth={2.3} />
-                  {showFullScreenChrome && (
+              <TouchableOpacity
+                style={[
+                  styles.screenShareActionBtn,
+                  isScreenShareFullScreen && styles.screenShareExitFullBtn,
+                ]}
+                activeOpacity={0.8}
+                onPress={() => {
+                  setIsScreenShareFullScreen((prev) => {
+                    const next = !prev;
+                    if (next) setShowFullScreenChrome(true);
+                    return next;
+                  });
+                }}
+                testID="toggle-screenshare-fullscreen"
+              >
+                {isScreenShareFullScreen ? (
+                  <>
+                    <Minimize2 size={14} color="#ffffff" strokeWidth={2.3} />
                     <Text style={styles.screenShareActionBtnText}>
                       Exit Full Screen
                     </Text>
-                  )}
-                </>
-              ) : (
-                <>
-                  <Maximize2 size={14} color="#ffffff" strokeWidth={2.3} />
-                  <Text style={styles.screenShareActionBtnText}>
-                    Full Screen
-                  </Text>
-                </>
-              )}
-            </TouchableOpacity>
-          </View>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 size={14} color="#ffffff" strokeWidth={2.3} />
+                    <Text style={styles.screenShareActionBtnText}>
+                      Full Screen
+                    </Text>
+                  </>
+                )}
+              </TouchableOpacity>
+            </View>
+          )}
         </View>
       )}
 
@@ -2810,6 +3139,71 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
       {/* Overlays */}
       {!isPipMode && <CaptionsOverlay />}
+      {isVoiceTranslationEnabled && ttsWebFallbackPayload && (
+        <View
+          style={{ width: 0, height: 0, opacity: 0, position: "absolute" }}
+          pointerEvents="none"
+        >
+          <WebView
+            key={`tts-fallback-${ttsWebFallbackPayload.id}`}
+            originWhitelist={["*"]}
+            mediaPlaybackRequiresUserAction={false}
+            allowsInlineMediaPlayback
+            javaScriptEnabled
+            source={{
+              html: `<!DOCTYPE html><html><body><script>
+                (function() {
+                  var done = function() {
+                    if (window.ReactNativeWebView) {
+                      window.ReactNativeWebView.postMessage("tts_done");
+                    }
+                  };
+                  var dataUri = ${JSON.stringify(ttsWebFallbackPayload.dataUri || "")};
+                  var text = ${JSON.stringify(ttsWebFallbackPayload.text || "")};
+                  var lang = ${JSON.stringify(ttsWebFallbackPayload.lang || "en")};
+                  var rate = ${Number(ttsWebFallbackPayload.rate || 1.0)};
+                  var playSpeechSynthesis = function() {
+                    try {
+                      if (window.speechSynthesis && window.SpeechSynthesisUtterance) {
+                        window.speechSynthesis.cancel();
+                        var u = new SpeechSynthesisUtterance(text);
+                        u.lang = lang;
+                        u.rate = rate;
+                        u.onend = done;
+                        u.onerror = done;
+                        window.speechSynthesis.speak(u);
+                        return;
+                      }
+                    } catch (e) {}
+                    done();
+                  };
+                  if (dataUri) {
+                    try {
+                      var a = new Audio(dataUri);
+                      a.playbackRate = rate;
+                      a.onended = done;
+                      a.onerror = playSpeechSynthesis;
+                      var p = a.play();
+                      if (p && p.catch) {
+                        p.catch(playSpeechSynthesis);
+                      }
+                    } catch (e) {
+                      playSpeechSynthesis();
+                    }
+                  } else {
+                    playSpeechSynthesis();
+                  }
+                })();
+              </script></body></html>`,
+            }}
+            onMessage={(e) => {
+              if (e?.nativeEvent?.data === "tts_done") {
+                ttsOnDoneRef.current?.();
+              }
+            }}
+          />
+        </View>
+      )}
 
       {/* Ask-to-Unmute Modal */}
       <Modal
@@ -3362,7 +3756,7 @@ const getStyles = (t: any) =>
 
     // Screen Share
     screenShareContainer: {
-      height: 340,
+      height: 310,
       backgroundColor: "#000",
       width: "100%",
       position: "relative",
@@ -3373,36 +3767,89 @@ const getStyles = (t: any) =>
       width: "100%",
       zIndex: 15,
     },
-    screenShareView: { width: "100%", height: "100%" },
-    screenShareLabel: {
-      position: "absolute",
-      bottom: 14,
-      left: 14,
-      maxWidth: "52%",
-      backgroundColor: "rgba(15, 23, 42, 0.82)",
-      paddingHorizontal: 12,
-      paddingVertical: 7,
-      borderRadius: 10,
-      borderWidth: 1,
-      borderColor: "rgba(255, 255, 255, 0.14)",
-      zIndex: 16,
-    },
-    screenShareName: { color: "white", fontSize: 12, fontWeight: "600" },
-    screenShareControlsRow: {
-      position: "absolute",
-      bottom: 14,
-      right: 14,
+    screenShareTopBar: {
       flexDirection: "row",
       alignItems: "center",
-      gap: 8,
+      justifyContent: "space-between",
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      backgroundColor: t.bgElevated,
+      borderBottomWidth: 1,
+      borderBottomColor: t.border,
+      zIndex: 18,
+    },
+    screenShareTopBarFullScreen: {
+      position: "absolute",
+      top: 10,
+      left: 14,
+      right: 14,
+      backgroundColor: "rgba(15, 23, 42, 0.78)",
+      borderRadius: 20,
+      borderBottomWidth: 0,
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.14)",
+    },
+    screenShareViewport: {
+      flex: 1,
+      width: "100%",
+      overflow: "hidden",
+      backgroundColor: "#000",
+    },
+    screenShareView: { width: "100%", height: "100%" },
+    screenShareSwitchCompactBtn: {
+      marginLeft: 8,
+      paddingHorizontal: 9,
+      paddingVertical: 6,
+      borderRadius: 14,
+      backgroundColor: "rgba(15, 23, 42, 0.85)",
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.16)",
+    },
+    screenShareControlsRow: {
+      position: "absolute",
+      bottom: 10,
+      right: 12,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
       zIndex: 16,
+    },
+    screenShareZoomPill: {
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: "rgba(15, 23, 42, 0.85)",
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.18)",
+      overflow: "hidden",
+    },
+    screenShareZoomBtn: {
+      paddingHorizontal: 8,
+      paddingVertical: 7,
+      justifyContent: "center",
+      alignItems: "center",
+    },
+    screenShareZoomResetBtn: {
+      paddingHorizontal: 6,
+      paddingVertical: 7,
+      borderLeftWidth: 1,
+      borderRightWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.12)",
+      minWidth: 44,
+      alignItems: "center",
+    },
+    screenShareZoomText: {
+      color: "#ffffff",
+      fontSize: 11,
+      fontWeight: "700",
+      fontFamily: "Inter",
     },
     screenShareActionBtn: {
       flexDirection: "row",
       alignItems: "center",
       gap: 6,
       backgroundColor: "rgba(15, 23, 42, 0.85)",
-      paddingHorizontal: 12,
+      paddingHorizontal: 11,
       paddingVertical: 7,
       borderRadius: 10,
       borderWidth: 1,
@@ -3418,27 +3865,20 @@ const getStyles = (t: any) =>
       fontWeight: "600",
       fontFamily: "Inter",
     },
-    screenShareTabsWrapper: {
-      position: "absolute",
-      left: 12,
-      right: 12,
-      alignItems: "center",
-      zIndex: 18,
-    },
     screenShareTabsPill: {
       flexDirection: "row",
       alignItems: "center",
-      backgroundColor: "rgba(30, 34, 42, 0.85)",
-      borderRadius: 24,
-      padding: 4,
+      backgroundColor: "rgba(30, 34, 42, 0.88)",
+      borderRadius: 20,
+      padding: 3,
       gap: 4,
       borderWidth: 1,
       borderColor: "rgba(255, 255, 255, 0.14)",
     },
     screenShareTabBtn: {
-      paddingHorizontal: 14,
-      paddingVertical: 7,
-      borderRadius: 20,
+      paddingHorizontal: 12,
+      paddingVertical: 5,
+      borderRadius: 16,
       maxWidth: 170,
     },
     screenShareTabBtnActive: {
@@ -3446,7 +3886,7 @@ const getStyles = (t: any) =>
     },
     screenShareTabText: {
       color: "rgba(255, 255, 255, 0.78)",
-      fontSize: 12,
+      fontSize: 11,
       fontWeight: "600",
       fontFamily: "Inter",
     },

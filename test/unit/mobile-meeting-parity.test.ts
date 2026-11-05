@@ -899,14 +899,31 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(height).toBe(1024);
   });
 
-  it('pins security overrides in package.json for transitive CLI dependencies', () => {
+  it('pins security overrides in package.json for transitive CLI dependencies and verifies lockfile & runtime compatibility for Deepmerge, Zod, Glob, Minimatch, and Metro', () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pkg = require('../../konn3ct-mobile/package.json');
     expect(pkg.overrides.deepmerge).toBe('4.0.0');
     expect(pkg.overrides.glob).toBe('^14.0.2');
     expect(pkg.overrides['image-size']).toBe('^2.0.3');
+    expect(pkg.overrides.metro).toBe('0.84.5');
+    expect(pkg.overrides['metro-config']).toBe('0.84.5');
+    expect(pkg.overrides['metro-transform-worker']).toBe('0.84.5');
     expect(pkg.overrides.minimatch).toBe('^11.0.1');
     expect(pkg.overrides.zod).toBe('^4.6.6');
+
+    // Verify konn3ct-mobile/package-lock.json resolved versions
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const lock = require('../../konn3ct-mobile/package-lock.json');
+    const packages = lock.packages || {};
+    expect(packages['node_modules/@expo/config/node_modules/deepmerge']?.version).toBe('4.0.0');
+    expect(packages['node_modules/@react-native-community/cli/node_modules/deepmerge']?.version).toBe('4.0.0');
+    expect(packages['node_modules/glob']?.version).toBe('14.0.3');
+    expect(packages['node_modules/minimatch']?.version).toBe('11.0.4');
+    expect(packages['node_modules/zod']?.version).toBe('4.6.7');
+    expect(packages['node_modules/metro']?.version).toBe('0.84.5');
+    expect(packages['node_modules/metro-config']?.version).toBe('0.84.5');
+    expect(packages['node_modules/metro-transform-worker']?.version).toBe('0.84.5');
+    expect(packages['node_modules/image-size']).toBeUndefined();
   });
 
   it('defines opaque bgSurface, borderStrong, and primarySoft tokens in meetingTheme so DonationPanel never renders transparent over participant tiles', async () => {
@@ -1254,12 +1271,35 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('screenShareContainerFullScreen');
     expect(meetingScreenSrc).toContain('Exit Full Screen');
 
-    // Multi-screen-share tab switcher parity with web
+    // Multi-screen-share tab switcher docked above presentation viewport (non-blocking UX)
     expect(meetingScreenSrc).toContain('activeScreenShares');
     expect(meetingScreenSrc).toContain('selectedScreenShareUserId');
     expect(meetingScreenSrc).toContain('testID="screenshare-tabs-bar"');
     expect(meetingScreenSrc).toContain('screenshare-tab-');
     expect(meetingScreenSrc).toContain('testID="cycle-screenshare-btn"');
+    expect(meetingScreenSrc).toContain('styles.screenShareTopBar');
+    expect(meetingScreenSrc).toContain('styles.screenShareViewport');
+    expect(
+      meetingScreenSrc.indexOf('testID="screenshare-tabs-bar"')
+    ).toBeLessThan(meetingScreenSrc.indexOf('styles.screenShareViewport'));
+
+    // Presentation Zoom In / Zoom Out / Reset & Pinch-Pan gesture support
+    expect(meetingScreenSrc).toContain('testID="screenshare-zoom-in"');
+    expect(meetingScreenSrc).toContain('testID="screenshare-zoom-out"');
+    expect(meetingScreenSrc).toContain('testID="screenshare-zoom-reset"');
+    expect(meetingScreenSrc).toContain('screenSharePanResponder');
+
+    // Landscape orientation lock on entering Full Screen
+    expect(meetingScreenSrc).toContain('PipService.setOrientation(isScreenShareFullScreen)');
+    const pipNativeSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
+      ),
+      'utf8'
+    );
+    expect(pipNativeSrc).toContain('fun setOrientation(landscape: Boolean)');
+    expect(pipNativeSrc).toContain('SCREEN_ORIENTATION_SENSOR_LANDSCAPE');
 
     const mediasoupSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
@@ -1547,6 +1587,34 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(meetingScreenSrc).toContain('translateCaptionClientSide');
     expect(meetingScreenSrc).toContain('enqueueVoiceTranslation');
+    expect(meetingScreenSrc).toContain('`https://${SIGNAL_SERVER_DOMAIN}/api/ai/tts`');
+    expect(meetingScreenSrc).toContain('Authorization: `Bearer ${sessionToken}`');
+    expect(meetingScreenSrc).toContain('serviceRef.current?.getSessionToken?.()');
+    expect(meetingScreenSrc).toContain('interruptionMode: "mixWithOthers"');
+    expect(meetingScreenSrc).toContain('FileSystem.writeAsStringAsync');
+
+    const lobbyScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LobbyScreen.tsx'),
+      'utf8'
+    );
+    expect(lobbyScreenSrc).toContain('meetingToken: service.getSessionToken() || meetingToken');
+
+    // 5. Verify MediasoupService.getSessionToken() returns the session token passed to connect()
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      send() {}
+      close() {
+        if (this.onclose) this.onclose({ code: 1000, reason: 'closed' });
+      }
+    };
+    void svc.connect('jwt-meeting-session-token-xyz').catch(() => {});
+    expect(svc.getSessionToken()).toBe('jwt-meeting-session-token-xyz');
+    svc.disconnect();
   });
 
   it('synchronizes Donation status (msg.active & msg.isActive), updates totalDonations on sendDonationSuccess, and matches Web DonationModal flow', async () => {
@@ -1739,5 +1807,340 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(chatPanelSrc).toContain('p.userId !== currentUserId && !isSystemParticipant(p)');
 
     svc.disconnect();
+  });
+
+  it('immediately reconnects WebSocket and recovers ICE transport failures while in Picture-in-Picture (PiP) mode', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-pip-reconnect-test');
+
+    let wsOnCloseHandler: ((ev: { code: number; reason: string }) => void) | null = null;
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      constructor() {
+        setTimeout(() => {
+          wsOnCloseHandler = this.onclose;
+        }, 0);
+      }
+      send() {}
+      close() {
+        if (this.onclose) this.onclose({ code: 1000, reason: 'closed' });
+      }
+    };
+
+    void svc.connect('jwt-pip-session-token').catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    expect(wsOnCloseHandler).toBeTypeOf('function');
+
+    // Simulate active loaded session entering PiP
+    svc.device = { loaded: true };
+    svc.notifyPipEntered();
+    expect(svc._isInPiP).toBe(true);
+
+    // Mid-session WebSocket drop (1006 Connection reset) while in PiP must immediately start reconnecting
+    const attemptReconnectSpy = vi.spyOn(svc, 'attemptReconnect');
+    wsOnCloseHandler!({ code: 1006, reason: 'Connection reset' });
+
+    expect(attemptReconnectSpy).toHaveBeenCalledTimes(1);
+    expect(svc.getConnectionState()).toBe('reconnecting');
+
+    svc.disconnect();
+  });
+
+  it('safely normalizes non-array pricing plan / payment responses, nested plan objects, and numeric cost values across PaymentsScreen, DonationsScreen, and RefereesScreen', async () => {
+    const {
+      normalizeListResponse,
+      normalizePaymentItem,
+      getPlanLabel,
+      toSafeText,
+    } = await import('../../konn3ct-mobile/src/api/payments');
+    const { normalizeDonationItem, normalizeDonationStats } = await import('../../konn3ct-mobile/src/api/donations');
+    const { normalizeRefereeItem } = await import('../../konn3ct-mobile/src/api/referees');
+
+    // 1. Single plan object in res.data.data.plan is normalized to a 1-element array instead of raw object
+    const singlePlanRes = {
+      data: {
+        plan: { id: 1, name: 'Basic', monthly_cost: 0, yearly_cost: 0 },
+      },
+    };
+    const normalizedSingle = normalizeListResponse<any>(singlePlanRes, ['plans', 'plan']);
+    expect(Array.isArray(normalizedSingle)).toBe(true);
+    expect(normalizedSingle).toHaveLength(1);
+    expect(normalizedSingle[0].name).toBe('Basic');
+
+    // 2. Keyed object map of plans is normalized to an array
+    const keyedPlansRes = {
+      data: {
+        plan: {
+          0: { id: 1, name: 'Basic', monthly_cost: 0 },
+          1: { id: 2, name: 'Lite', monthly_cost: 5000 },
+        },
+      },
+    };
+    const normalizedKeyed = normalizeListResponse<any>(keyedPlansRes, ['plans', 'plan']);
+    expect(Array.isArray(normalizedKeyed)).toBe(true);
+    expect(normalizedKeyed).toHaveLength(2);
+
+    // 3. Paginated payments response with eager-loaded Plan object does NOT leak raw Plan object as React child
+    const fullPlanObject = {
+      id: 2,
+      name: 'lite',
+      monthly_cost: '5000/5',
+      yearly_cost: '50000/50',
+      recording: 1,
+      duration: 60,
+      participant: 100,
+      rooms: 5,
+      customize_link: 1,
+      breakout_rooms: 1,
+      access_code: 1,
+      dialin: 0,
+      cloud_storage: 1,
+      audio_video_preview: 1,
+      screen_sharing: 1,
+      whiteboard: 1,
+      user_status: 1,
+      admin_controls: 1,
+      share_webcam: 1,
+      shared_notes: 1,
+      youtube_sharing: 1,
+      attendance: 1,
+      status: 'active',
+      created_at: '2026-01-01',
+      updated_at: '2026-01-01',
+    };
+    const paginatedPaymentsRes = {
+      data: {
+        payments: {
+          current_page: 1,
+          data: [{ id: 'inv-1', amount: 5000, plan: fullPlanObject }],
+        },
+        plan: fullPlanObject,
+      },
+    };
+    const normalizedPayments = normalizeListResponse<any>(paginatedPaymentsRes, ['payments', 'history', 'invoices', 'data']);
+    expect(Array.isArray(normalizedPayments)).toBe(true);
+    expect(normalizedPayments).toHaveLength(1);
+
+    const normalizedInvoice = normalizePaymentItem(normalizedPayments[0]);
+    expect(typeof normalizedInvoice.plan).toBe('string');
+    expect(normalizedInvoice.plan).toBe('lite');
+    expect(getPlanLabel(fullPlanObject)).toBe('lite');
+    expect(toSafeText(fullPlanObject)).toBe('lite');
+
+    // 4. Empty payments envelope with sibling plan object does not return the plan object as a payment item
+    const emptyPaymentsEnvelope = {
+      data: {
+        payments: null,
+        plan: fullPlanObject,
+      },
+    };
+    expect(normalizeListResponse<any>(emptyPaymentsEnvelope, ['payments', 'history', 'invoices', 'data'])).toEqual([]);
+
+    // 5. Referee and Donation normalizers convert nested objects to safe strings
+    const refereeWithPlanObj = normalizeRefereeItem({
+      id: 9,
+      firstname: 'Sam',
+      lastname: 'Odejinmi',
+      plan: fullPlanObject,
+    });
+    expect(refereeWithPlanObj.plan).toBe('lite');
+
+    const donationStats = normalizeDonationStats({
+      donation_sum: 25000,
+      donation_count: 3,
+      settlement_sum: 20000,
+      settlement_count: 2,
+      pending_sum: 5000,
+      pending_count: 1,
+    });
+    expect(donationStats?.donation_sum).toBe('25000');
+
+    const donationItem = normalizeDonationItem({
+      id: 1,
+      donor: { name: 'John Doe' },
+      amount: 5000,
+      status: 'successful',
+    });
+    expect(donationItem.donor).toBe('John Doe');
+    expect(donationItem.amount).toBe('5000');
+
+    // 6. Verify PaymentsScreen, DonationsScreen, and RefereesScreen use safe text/plan helpers
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    const paymentsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/PaymentsScreen.tsx'),
+      'utf8'
+    );
+    expect(paymentsScreenSrc).toContain('const raw = toSafeText(costStr, \'\').trim();');
+    expect(paymentsScreenSrc).toContain('const planLabel = getPlanLabel(inv?.plan ?? inv?.plan_name, \'Payment\');');
+    expect(paymentsScreenSrc).toContain('const safePlans = Array.isArray(plans) ? plans : [];');
+    expect(paymentsScreenSrc).toContain('const safePayments = Array.isArray(payments) ? payments : [];');
+
+    // 7. Verify RecordingsScreen and normalizeRecordingItem guarantee unique keys and normalized IDs/formats
+    const { normalizeRecordingItem } = await import('../../konn3ct-mobile/src/api/recordings');
+    const recMissingId1 = normalizeRecordingItem({ title: 'Team Sync', url: 'https://example.com/rec1.mp4' }, 0);
+    const recMissingId2 = normalizeRecordingItem({ id: 42, name: 'Product Review', playback: { format: [{ url: 'https://example.com/rec2.mp4' }] } }, 1);
+    expect(recMissingId1.recordID).toBe('rec-0');
+    expect(recMissingId1.name).toBe('Team Sync');
+    expect(recMissingId1.playback?.format?.url).toBe('https://example.com/rec1.mp4');
+    expect(recMissingId2.recordID).toBe('42');
+    expect(recMissingId2.playback?.format?.url).toBe('https://example.com/rec2.mp4');
+
+    const recordingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/RecordingsScreen.tsx'),
+      'utf8'
+    );
+    expect(recordingsScreenSrc).toContain("const uniqueKey = `${toSafeText(rec?.recordID ?? rec?.id, 'rec')}-${index}`;");
+    expect(recordingsScreenSrc).toContain('<View key={uniqueKey} style={styles.recCard}>');
+  });
+
+  it('synchronizes and persists app language (en, fr, sw) across navigation tabs and mobile screens', async () => {
+    const { translations, t } = await import('../../konn3ct-mobile/src/config/translations');
+    const { useLanguageStore } = await import('../../konn3ct-mobile/src/store/useLanguageStore');
+
+    // Verify translation keys exist in English, French, and Swahili
+    expect(t('en', 'explore_hub')).toBe('Explore Hub');
+    expect(t('fr', 'explore_hub')).toBe('Hub Exploration');
+    expect(t('sw', 'explore_hub')).toBe('Kituo cha Ugunduzi');
+
+    expect(t('en', 'tools_features')).toBe('Tools & Features');
+    expect(t('fr', 'tools_features')).toBe('Outils & Fonctionnalités');
+    expect(t('sw', 'tools_features')).toBe('Zana & Vipengele');
+
+    expect(t('en', 'account_preferences')).toBe('Account & Preferences');
+    expect(t('fr', 'account_preferences')).toBe('Compte & Préférences');
+    expect(t('sw', 'account_preferences')).toBe('Akaunti & Mapendeleo');
+
+    // Also verify camelCase alias resolution in t()
+    expect(t('fr', 'totalRooms')).toBe('Salles totales');
+    expect(t('sw', 'totalRooms')).toBe('Jumla ya Vyumba');
+    expect(t('fr', 'instantMeeting')).toBe('Réunion instantanée');
+    expect(t('sw', 'instantMeeting')).toBe('Mkutano wa Haraka');
+
+    expect(t('fr', 'rooms')).toBe('Salles');
+    expect(t('sw', 'rooms')).toBe('Vyumba');
+    expect(t('fr', 'events')).toBe('Événements');
+    expect(t('sw', 'events')).toBe('Matukio');
+    expect(t('fr', 'more')).toBe('Plus');
+    expect(t('sw', 'more')).toBe('Zaidi');
+
+    // Verify useLanguageStore state updates
+    useLanguageStore.getState().setLang('fr');
+    expect(useLanguageStore.getState().lang).toBe('fr');
+    useLanguageStore.getState().setLang('sw');
+    expect(useLanguageStore.getState().lang).toBe('sw');
+    useLanguageStore.getState().setLang('en');
+    expect(useLanguageStore.getState().lang).toBe('en');
+
+    // Verify all key mobile components and screens subscribe to useLanguageStore and use t(lang, ...)
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const localizedFiles = [
+      'src/components/CustomTabBar.tsx',
+      'src/screens/SettingsScreen.tsx',
+      'src/screens/MoreScreen.tsx',
+      'src/screens/DashboardScreen.tsx',
+      'src/screens/RoomsScreen.tsx',
+      'src/screens/EventsScreen.tsx',
+      'src/screens/ProfileScreen.tsx',
+      'src/screens/RecordingsScreen.tsx',
+      'src/screens/AttendanceScreen.tsx',
+      'src/screens/PaymentsScreen.tsx',
+      'src/screens/DonationsScreen.tsx',
+      'src/screens/RefereesScreen.tsx',
+      'src/screens/HistoryScreen.tsx',
+      'src/screens/ScheduleScreen.tsx',
+    ];
+
+    for (const relPath of localizedFiles) {
+      const src = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile', relPath), 'utf8');
+      expect(src).toContain('useLanguageStore');
+      expect(src).toContain('t(lang,');
+    }
+
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'), 'utf8');
+    expect(appSrc).toContain('useLanguageStore.getState().hydrate()');
+  });
+
+  it('sends periodic WebSocket ping every 10s, records pingRtt on pong, and enforces 45s dead-socket watchdog like Web', async () => {
+    vi.useFakeTimers();
+    try {
+      const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+      const svc = new MediasoupService('room-ping-test') as any;
+
+      const sentPayloads: any[] = [];
+      let closeCalled = false;
+      const OriginalWS = (globalThis as any).WebSocket;
+
+      class MockPingWS {
+        static OPEN = 1;
+        static CLOSED = 3;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((ev: { data: string }) => void) | null = null;
+        onerror: ((err: any) => void) | null = null;
+        onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+        constructor(public url: string) {
+          setTimeout(() => {
+            this.onopen?.();
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'session_status',
+                status: 'admitted',
+                role: 'host',
+                userId: 'u-ping-1',
+              }),
+            });
+          }, 0);
+        }
+        send(data: string) {
+          sentPayloads.push(JSON.parse(data));
+        }
+        close() {
+          closeCalled = true;
+          this.readyState = 3;
+          this.onclose?.({ code: 1006, reason: 'Watchdog timeout' });
+        }
+      }
+
+      (globalThis as any).WebSocket = MockPingWS;
+
+      void svc.connect('jwt-token', 'wss://edge-test.konn3ct.net').catch(() => {});
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Advance 10s -> 1st periodic ping sent
+      await vi.advanceTimersByTimeAsync(10000);
+      const pingsAfter10s = sentPayloads.filter((p) => p.type === 'ping');
+      expect(pingsAfter10s.length).toBe(1);
+      expect(typeof pingsAfter10s[0].timestamp).toBe('number');
+      expect(svc.lastPingAt).toBe(pingsAfter10s[0].timestamp);
+
+      // Simulate server pong 45ms later -> updates lastPongAt and pingRtt
+      await vi.advanceTimersByTimeAsync(45);
+      svc.ws.onmessage({
+        data: JSON.stringify({ type: 'pong', timestamp: pingsAfter10s[0].timestamp }),
+      });
+      expect(svc.pingRtt).toBeGreaterThanOrEqual(45);
+
+      // Advance > 45s without any pong -> watchdog closes dead socket
+      await vi.advanceTimersByTimeAsync(50000);
+      expect(closeCalled).toBe(true);
+
+      svc._intentionalDisconnect = true;
+      if (svc.pingInterval) clearInterval(svc.pingInterval);
+      (globalThis as any).WebSocket = OriginalWS;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

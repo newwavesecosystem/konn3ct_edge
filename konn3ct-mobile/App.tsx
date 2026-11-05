@@ -60,6 +60,7 @@ import HistoryScreen from './src/screens/HistoryScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { useAuthStore, registerForPushNotificationsAsync } from './src/store/useAuthStore';
 import { useSettingsStore } from './src/store/useSettingsStore';
+import { useLanguageStore } from './src/store/useLanguageStore';
 import NotificationSoundService from './src/services/NotificationSoundService';
 
 export type RootStackParamList = {
@@ -142,6 +143,7 @@ export default function App() {
     Promise.allSettled([
       hydrate(),
       useSettingsStore.getState().hydrate(),
+      useLanguageStore.getState().hydrate(),
       NotificationSoundService.initialize(),
     ]).finally(() => {
       clearTimeout(fallbackTimer);

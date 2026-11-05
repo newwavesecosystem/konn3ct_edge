@@ -53,6 +53,8 @@ import {
   type CreateRoomPayload,
 } from '../api/rooms';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const EDGE_FRONTEND_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meetingapp.konn3ct.net';
 
@@ -141,6 +143,7 @@ export default function RoomsScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
   const { user } = useAuthStore();
+  const { lang } = useLanguageStore();
 
   // ── Data state ──
   const [rooms, setRooms] = useState<Room[]>([]);
@@ -356,10 +359,10 @@ export default function RoomsScreen() {
   // ─── Render: Stat cards ───────────────────────────────────────────────────
 
   const STAT_ITEMS = [
-    { label: 'Total Rooms', value: stats.total, icon: Video, color: COLORS.brandBlue },
-    { label: 'Active', value: stats.active, icon: Play, color: COLORS.brandGreen },
-    { label: 'Scheduled', value: stats.scheduled, icon: Globe, color: COLORS.amber },
-    { label: 'Inactive', value: stats.inactive, icon: Ban, color: COLORS.textMuted },
+    { label: t(lang, 'totalRooms'), value: stats.total, icon: Video, color: COLORS.brandBlue },
+    { label: t(lang, 'active'), value: stats.active, icon: Play, color: COLORS.brandGreen },
+    { label: t(lang, 'scheduled'), value: stats.scheduled, icon: Globe, color: COLORS.amber },
+    { label: t(lang, 'inactive'), value: stats.inactive, icon: Ban, color: COLORS.textMuted },
   ];
 
   const renderStatCard = (item: typeof STAT_ITEMS[0], idx: number) => {
@@ -394,10 +397,10 @@ export default function RoomsScreen() {
         : COLORS.textMuted;
     const statusLabel =
       room.status === 'active' || room.status === '1' || Number(room.status) === 1
-        ? 'Active'
+        ? t(lang, 'active')
         : room.status === 'scheduled'
-        ? 'Scheduled'
-        : 'Inactive';
+        ? t(lang, 'scheduled')
+        : t(lang, 'inactive');
 
     return (
       <View key={room.id} style={styles.roomCard}>
@@ -441,12 +444,12 @@ export default function RoomsScreen() {
             {isLocked ? (
               <View style={[styles.statusBadge, { backgroundColor: COLORS.dangerBg }]}>
                 <Lock color={COLORS.danger} size={11} />
-                <Text style={[styles.statusText, { color: COLORS.danger }]}>Locked</Text>
+                <Text style={[styles.statusText, { color: COLORS.danger }]}>{t(lang, 'locked')}</Text>
               </View>
             ) : (
               <View style={[styles.statusBadge, { backgroundColor: COLORS.brandGreenLight }]}>
                 <Globe color={COLORS.brandGreen} size={11} />
-                <Text style={[styles.statusText, { color: COLORS.brandGreen }]}>Open</Text>
+                <Text style={[styles.statusText, { color: COLORS.brandGreen }]}>{t(lang, 'open')}</Text>
               </View>
             )}
 
@@ -759,7 +762,7 @@ export default function RoomsScreen() {
           <View style={styles.avatarRing}>
             <Text style={styles.avatarInitial}>{firstName.charAt(0).toUpperCase()}</Text>
           </View>
-          <Text style={styles.stickyHeaderName}>Hi, {firstName.toUpperCase()}</Text>
+          <Text style={styles.stickyHeaderName}>{t(lang, 'hi')}, {firstName.toUpperCase()}</Text>
         </View>
 
         <View style={styles.stickyHeaderRight}>
@@ -790,8 +793,8 @@ export default function RoomsScreen() {
       >
         {/* Page header */}
         <View style={styles.pageHeader}>
-          <Text style={styles.pageTitle}>Rooms</Text>
-          <Text style={styles.pageSubtitle}>Create and manage your meeting rooms.</Text>
+          <Text style={styles.pageTitle}>{t(lang, 'rooms')}</Text>
+          <Text style={styles.pageSubtitle}>{t(lang, 'roomsSubtitle')}</Text>
         </View>
 
         {/* Action buttons */}
@@ -807,7 +810,7 @@ export default function RoomsScreen() {
             }}
           >
             <Plus color="#ffffff" size={16} />
-            <Text style={styles.btnPrimaryText}>Create Room</Text>
+            <Text style={styles.btnPrimaryText}>{t(lang, 'createRoom')}</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -816,7 +819,7 @@ export default function RoomsScreen() {
             onPress={() => loadRooms(true)}
           >
             <RefreshCw color={COLORS.textPrimary} size={16} />
-            <Text style={styles.btnOutlineText}>Refresh</Text>
+            <Text style={styles.btnOutlineText}>{t(lang, 'refresh')}</Text>
           </TouchableOpacity>
         </View>
 

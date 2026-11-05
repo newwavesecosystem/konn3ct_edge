@@ -53,6 +53,9 @@ export class MediasoupService {
   private pingInterval: ReturnType<typeof setInterval> | null = null;
   private _lastPongTime: number = Date.now();
   private _lastPingWallClockTime: number = Date.now();
+  public lastPingAt: number = 0;
+  public lastPongAt: number = 0;
+  public pingRtt: number = 0;
 
   // Session resumption & generation fencing (matches Web webrtc.ts)
   public meetingInstanceId: string | null = null;
@@ -109,6 +112,10 @@ export class MediasoupService {
   private _intentionalDisconnect = false;
   private _lastMeetingToken?: string;
   private _lastSignalUrl?: string;
+
+  public getSessionToken(): string | undefined {
+    return this._lastMeetingToken;
+  }
   private _connectionState: ConnectionState = 'connected';
   private _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private _inCallManagerStarted = false;
@@ -959,10 +966,18 @@ export class MediasoupService {
           }));
         }
 
-        this._lastPongTime = Date.now();
-        this._lastPingWallClockTime = Date.now();
+        const openNow = Date.now();
+        this.lastPingAt = 0;
+        this.lastPongAt = openNow;
+        this._lastPongTime = openNow;
+        this._lastPingWallClockTime = openNow;
 
-        // Keep-alive to prevent DO Load Balancer from dropping idle connections
+        if (this.pingInterval) {
+          clearInterval(this.pingInterval);
+          this.pingInterval = null;
+        }
+
+        // Keep-alive to prevent DO Load Balancer from dropping idle connections & watchdog (matches Web 10s interval)
         this.pingInterval = setInterval(() => {
           const now = Date.now();
           const wallGap = now - this._lastPingWallClockTime;
@@ -976,9 +991,16 @@ export class MediasoupService {
           }
 
           if (newWs.readyState === WebSocket.OPEN && socketGen === this._socketGeneration) {
-            newWs.send(JSON.stringify({ type: 'ping', timestamp: now }));
+            // Watchdog: If we sent pings and haven't received a pong for >45s, socket is dead
+            if (this.lastPingAt > 0 && this._lastPongTime > 0 && (now - this._lastPongTime > 45000)) {
+              console.warn(`[WS] Watchdog: No pong received in ${now - this._lastPongTime}ms (threshold 45000ms). Forcing reconnect.`);
+              newWs.close();
+              return;
+            }
+            this.lastPingAt = now;
+            newWs.send(JSON.stringify({ type: 'ping', timestamp: this.lastPingAt }));
           }
-        }, 15000); // Reduced from 25s to 15s for better background survival
+        }, 10000);
       };
 
       newWs.onerror = (err) => {
@@ -1008,13 +1030,13 @@ export class MediasoupService {
           // network for PiP apps and attempts will likely fail.
           // Instead, set a flag so the user returns with full retry budget.
           if (this._isInPiP) {
-            console.log('[WS onclose] Mid-session drop while in PiP \u2014 deferring reconnect until foreground return');
-            this._needsReconnectOnForeground = true;
+            console.log('[WS onclose] Mid-session drop while in PiP \u2014 reconnecting immediately in PiP');
             this.preserveMediaState();
-            this._setConnectionState('temporarily_disconnected');
+            this.attemptReconnect();
             return;
           }
           console.log('Mid-session WebSocket drop detected, attempting reconnection...');
+          this.preserveMediaState();
           this.attemptReconnect();
           return;
         }
@@ -1033,10 +1055,17 @@ export class MediasoupService {
         } catch (e) { return; }
 
         // Any message from the server proves the connection is alive
-        this._lastPongTime = Date.now();
+        const msgNow = Date.now();
+        this._lastPongTime = msgNow;
+        this.lastPongAt = msgNow;
 
-        // Silently consume pong responses
-        if (msg.type === 'pong') return;
+        // Consume pong responses and record RTT like Web
+        if (msg.type === 'pong') {
+          if (typeof msg.timestamp === 'number') {
+            this.pingRtt = msgNow - msg.timestamp;
+          }
+          return;
+        }
 
         // 1. Correlate responses by requestId first, with FIFO fallback by msg.type
         if (this.pendingRequests.has(msg.type)) {
@@ -1740,22 +1769,9 @@ export class MediasoupService {
     });
 
     // Monitor Send Transport ICE connection state
-    // Log all transitions. If transport reaches 'failed' while WS is open,
-    // mark as temporarily disconnected — the WS close handler owns full reconnection.
     this.sendTransport.on('connectionstatechange', (state: string) => {
       console.log(`[Transport] Send transport ICE state: ${state}`);
-      // Suppress state changes during PiP — banner is hidden anyway,
-      // and state changes here can corrupt the recovery flow.
-      if (this._isInPiP) return;
-      if (state === 'disconnected' && this._connectionState === 'connected') {
-        this._setConnectionState('temporarily_disconnected');
-      } else if (state === 'failed' && !this._isReconnecting) {
-        console.warn('[Transport] Send transport ICE failed — will wait for WS close or foreground check');
-        this._setConnectionState('temporarily_disconnected');
-      } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
-        // ICE recovered on its own
-        this._setConnectionState('connected');
-      }
+      this._handleTransportIceStateChange('send', state);
     });
 
     // Recv Transport
@@ -1777,17 +1793,7 @@ export class MediasoupService {
     // Monitor Recv Transport ICE connection state
     this.recvTransport.on('connectionstatechange', (state: string) => {
       console.log(`[Transport] Recv transport ICE state: ${state}`);
-      // Suppress state changes during PiP — banner is hidden anyway,
-      // and state changes here can corrupt the recovery flow.
-      if (this._isInPiP) return;
-      if (state === 'disconnected' && this._connectionState === 'connected') {
-        this._setConnectionState('temporarily_disconnected');
-      } else if (state === 'failed' && !this._isReconnecting) {
-        console.warn('[Transport] Recv transport ICE failed — will wait for WS close or foreground check');
-        this._setConnectionState('temporarily_disconnected');
-      } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
-        this._setConnectionState('connected');
-      }
+      this._handleTransportIceStateChange('recv', state);
     });
 
     // Fetch existing producers and populate authoritative remote snapshot
@@ -1933,14 +1939,7 @@ export class MediasoupService {
       this.sendTransport.on('connectionstatechange', (state: string) => {
         if (this._sendTransportGeneration !== sendTransportGen) return;
         console.log(`[Transport] Send transport ICE state: ${state} (gen=${sendTransportGen})`);
-        if (this._isInPiP) return;
-        if (state === 'disconnected' && this._connectionState === 'connected') {
-          this._setConnectionState('temporarily_disconnected');
-        } else if (state === 'failed' && !this._isReconnecting) {
-          this._setConnectionState('temporarily_disconnected');
-        } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
-          this._setConnectionState('connected');
-        }
+        this._handleTransportIceStateChange('send', state);
       });
 
       // ── 4. Create new recv transport ────────────────────────────────────
@@ -1968,14 +1967,7 @@ export class MediasoupService {
       this.recvTransport.on('connectionstatechange', (state: string) => {
         if (this._recvTransportGeneration !== recvTransportGen) return;
         console.log(`[Transport] Recv transport ICE state: ${state} (gen=${recvTransportGen})`);
-        if (this._isInPiP) return;
-        if (state === 'disconnected' && this._connectionState === 'connected') {
-          this._setConnectionState('temporarily_disconnected');
-        } else if (state === 'failed' && !this._isReconnecting) {
-          this._setConnectionState('temporarily_disconnected');
-        } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
-          this._setConnectionState('connected');
-        }
+        this._handleTransportIceStateChange('recv', state);
       });
 
       // ── 5. Fetch current producers and consume them ─────────────────────
@@ -3696,6 +3688,44 @@ export class MediasoupService {
   }
 
   /**
+   * Handle ICE connection state changes for send/recv transports, including active recovery
+   * while in Picture-in-Picture (PiP) mode so audio/video self-heal without exiting PiP.
+   */
+  private _handleTransportIceStateChange(direction: 'send' | 'recv', state: string): void {
+    if (state === 'disconnected' && this._connectionState === 'connected') {
+      this._setConnectionState('temporarily_disconnected');
+    } else if (state === 'failed' && !this._isReconnecting) {
+      console.warn(`[Transport] ${direction} transport ICE failed (inPiP=${this._isInPiP})`);
+      this._setConnectionState('temporarily_disconnected');
+      if (this._isInPiP && !this._isRebuildingMedia && !this._intentionalDisconnect) {
+        setTimeout(() => {
+          if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
+          const currentIceState =
+            direction === 'send' ? this._getSendTransportState() : this._getRecvTransportState();
+          if (currentIceState !== 'failed') return;
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            this.preserveMediaState();
+            void this.attemptReconnect();
+          } else {
+            const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+            this._activeRecoveryId = recoveryId;
+            void this.rebuildMediaSession(`pip_${direction}_ice_failed`, recoveryId).then(() => {
+              if (this._activeRecoveryId === recoveryId) {
+                this._setConnectionState('connected');
+              }
+            });
+          }
+        }, 1500);
+      }
+    } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
+      const otherState = direction === 'send' ? this._getRecvTransportState() : this._getSendTransportState();
+      if (otherState === 'connected' || otherState === 'new') {
+        this._setConnectionState('connected');
+      }
+    }
+  }
+
+  /**
    * Force a clean reconnection by resetting attempt counters first.
    * Preserves media state if not already preserved.
    */
@@ -3825,6 +3855,11 @@ export class MediasoupService {
 
       // All attempts exhausted or deadline exceeded
       console.error('[Reconnect] All reconnection attempts failed');
+      if (this._isInPiP) {
+        // If all attempts failed while in PiP (e.g. prolonged total signal loss),
+        // set _needsReconnectOnForeground so returning to full screen gets a fresh retry budget.
+        this._needsReconnectOnForeground = true;
+      }
       this._setConnectionState('failed');
       if (this.onReconnectFailed) this.onReconnectFailed();
     } finally {
@@ -4377,7 +4412,7 @@ export class MediasoupService {
   private _startNetworkMonitor(): void {
     this._stopNetworkMonitor();
     this._networkMonitorInterval = setInterval(() => {
-      if (this._intentionalDisconnect || this._isInPiP) return;
+      if (this._intentionalDisconnect) return;
       void this._pollAndAdaptNetwork();
     }, 3000);
   }
