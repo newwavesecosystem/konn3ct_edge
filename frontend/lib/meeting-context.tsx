@@ -36,6 +36,15 @@ let leaveBatchCount = 0;
 let leaveBatchTimeout: ReturnType<typeof setTimeout> | null = null;
 export const REACTION_DURATION = 10000;
 
+function getParticipantIdentityKey(userId?: string): string {
+  if (!userId) return 'guest:unknown';
+  if (userId.startsWith('guest-') || userId.startsWith('guest_') || userId.startsWith('anon-') || userId.startsWith('anon_')) {
+    const cleanId = userId.replace(/^(guest[-_]|anon[-_])/, '');
+    return `guest:${cleanId}`;
+  }
+  return `user:${userId}`;
+}
+
 interface MeetingContextValue {
   // State
   participants: Participant[];
@@ -54,13 +63,22 @@ interface MeetingContextValue {
   isMuted: boolean;
   isCameraOn: boolean;
   isScreenSharing: boolean;
+  screenSharePolicyMode: 'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED';
+  participantScreenSharePermissions: Record<string, 'DEFAULT' | 'ALLOW' | 'BLOCK'>;
+  effectiveScreenSharePermission: {
+    allowed: boolean;
+    reason: 'ALLOWED' | 'PARTICIPANT_BLOCKED' | 'HOST_DISABLED_SCREEN_SHARING' | 'NOT_SELECTED_FOR_SCREEN_SHARING' | 'ROLE_NOT_AUTHORIZED';
+  };
   isRecording: boolean;
-  recordingStatus: 'idle' | 'starting' | 'recording' | 'processing' | 'ready' | 'failed';
+  recordingStatus: 'idle' | 'starting' | 'recording' | 'stopping' | 'processing' | 'ready' | 'failed';
   isHandRaised: boolean;
   showLeaveDialog: boolean;
   showReactionPicker: boolean;
   showDonationModal: boolean;
-  meetingDuration: number; // seconds
+  meetingDuration: number; // seconds (overall meeting session)
+  userDuration: number; // seconds (individual user's time in meeting)
+  meetingStartedAt: number | null; // ms timestamp
+  clientParticipantId: string | null;
   isMobilePanelOpen: boolean;
   webrtcStatus: string;
   eCinemaLink: string | null;
@@ -74,6 +92,9 @@ interface MeetingContextValue {
     virtualBackgroundEnabled: boolean;
   };
   translationLanguage: string;
+  spokenLanguage: string;
+  isVoiceTranslationEnabled: boolean;
+  activeInterpretingSpeaker: string | null;
   isDonationActive: boolean;
   totalDonations: number;
   captionSize: number;
@@ -83,6 +104,10 @@ interface MeetingContextValue {
   toggleMute: () => void;
   toggleCamera: () => void;
   toggleScreenShare: () => void;
+  setScreenSharePolicy: (mode: 'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED', stopExistingShares: boolean) => void;
+  setParticipantScreenSharePermission: (targetParticipantId: string, permission: 'DEFAULT' | 'ALLOW' | 'BLOCK') => void;
+  stopParticipantScreenShare: (targetParticipantId: string) => void;
+  stopAllParticipantScreenShares: () => void;
   toggleRecording: () => void;
   toggleHandRaise: () => void;
   toggleCaptions: () => void;
@@ -90,6 +115,8 @@ interface MeetingContextValue {
   sendDonationSuccess: (amount: number, currency: string) => void;
   setCaptionLanguage: (lang: string) => void;
   setTranslationLanguage: (lang: string) => void;
+  setSpokenLanguage: (lang: string) => void;
+  setIsVoiceTranslationEnabled: (enabled: boolean) => void;
   setCaptionSize: (size: number) => void;
   setActivePanel: (panel: SidePanel) => void;
   setHasUnreadChat: (has: boolean) => void;
@@ -116,6 +143,7 @@ interface MeetingContextValue {
   forceMuteUser: (userId?: string, target?: 'all' | 'all_except_presenters' | 'all_except_hosts') => void;
   endMeetingForAll: () => void;
   leaveMeeting: () => void;
+  retryConnection: () => Promise<void>;
   broadcastECinema: (link: string | null) => void;
   ecinemaAction: { action: 'play' | 'pause'; time?: number } | null;
   sendECinemaAction: (action: 'play' | 'pause', time?: number) => void;
@@ -190,6 +218,28 @@ interface MeetingContextValue {
   webrtcClientRef?: React.MutableRefObject<WebRTCClient | null>;
   isRecorderMode: boolean;
   playNotificationSound: (frequency: number, duration?: number, vol?: number) => void;
+  pingParticipant: (targetUserId: string) => void;
+  degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected';
+  degradationReason: string | null;
+  enterTranscriptOnlyMode: () => void;
+  exitTranscriptOnlyMode: () => void;
+  catchUpSummary: {
+    bullets: string[];
+    mentionedYou: boolean;
+    mentionSnippets: string[];
+    utteranceCount: number;
+    awayDurationSec: number;
+    sinceTimestamp: number;
+  } | null;
+  dismissCatchUpSummary: () => void;
+  totalParticipantCount: number;
+  isLargeRoomRosterTruncated: boolean;
+  queriedParticipants: Participant[] | null;
+  queriedParticipantsTotal: number;
+  queryParticipants: (search: string, offset?: number, limit?: number, roleFilter?: string) => void;
+  idleWarningCountdown: number | null;
+  confirmStillHere: () => void;
+  sleepDisconnectReason: 'sleep_timeout' | 'new_meeting_instance' | null;
 }
 
 const MeetingContext = createContext<MeetingContextValue | null>(null);
@@ -234,7 +284,7 @@ export function MeetingProvider({
     // Fallback if not wrapped (e.g. recorder mode)
   }
 
-  // Extract user info from sessionStorage (passed from Join screen)
+  // Extract user info from sessionStorage/localStorage (passed from Join screen or URL)
   let storedJoinInfo: any = null;
   let initialUrlParams: URLSearchParams | null = null;
   
@@ -245,11 +295,22 @@ export function MeetingProvider({
       
       if (sessionToken) {
         sessionStorage.setItem("conn3ct_session_token", sessionToken);
+        try {
+          localStorage.setItem(`konn3ct:session:${roomSlug}`, sessionToken);
+        } catch (e) {}
         // Clean the URL without triggering a page reload
         const newUrl = window.location.pathname;
         window.history.replaceState({}, document.title, newUrl);
       } else {
         sessionToken = sessionStorage.getItem("conn3ct_session_token");
+        if (!sessionToken) {
+          try {
+            sessionToken = localStorage.getItem(`konn3ct:session:${roomSlug}`);
+            if (sessionToken) {
+              sessionStorage.setItem("conn3ct_session_token", sessionToken);
+            }
+          } catch (e) {}
+        }
       }
       
       if (sessionToken) {
@@ -260,6 +321,17 @@ export function MeetingProvider({
             return '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2);
         }).join(''));
         storedJoinInfo = JSON.parse(jsonPayload);
+
+        // Keep last user info updated in localStorage for quick lobby form restoration
+        if (storedJoinInfo?.name && storedJoinInfo?.email) {
+          try {
+            localStorage.setItem("konn3ct:last_user_info", JSON.stringify({
+              name: storedJoinInfo.name,
+              email: storedJoinInfo.email,
+              role: storedJoinInfo.role
+            }));
+          } catch (e) {}
+        }
       }
     } catch (e) {
       console.error("Failed to parse session token", e);
@@ -271,8 +343,21 @@ export function MeetingProvider({
   const queryName = storedJoinInfo?.name || searchParams.get("name") || "Guest";
   const queryEmail = storedJoinInfo?.email || "guest@conn3ct.com";
   const queryRole = storedJoinInfo?.role || (searchParams.get("role") as ParticipantRole) || "attendee";
-  const initialCameraOn = storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false";
-  const initialMuted = storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false";
+  let storedMediaState: { isMuted?: boolean; isCameraOn?: boolean } | null = null;
+  if (typeof window !== "undefined") {
+    try {
+      const rawMediaState = sessionStorage.getItem(`konn3ct:media_state:${roomSlug}`);
+      if (rawMediaState) {
+        storedMediaState = JSON.parse(rawMediaState);
+      }
+    } catch (e) {}
+  }
+  const initialCameraOn = typeof storedMediaState?.isCameraOn === "boolean"
+    ? storedMediaState.isCameraOn
+    : (storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false");
+  const initialMuted = typeof storedMediaState?.isMuted === "boolean"
+    ? storedMediaState.isMuted
+    : (storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false");
   const [logoutUrl, setLogoutUrl] = useState<string | null>(storedJoinInfo?.logoutUrl || null);
 
   // ── State ────────────────────────────────────────────
@@ -368,6 +453,19 @@ export function MeetingProvider({
   const isMobileClient = typeof navigator !== 'undefined' ? 
     /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) : false;
 
+  // ── WebRTC & Media Instance Refs ─────────────────────
+  const webrtcClient = useRef<WebRTCClient | null>(null);
+  const localCameraTrackRef = useRef<MediaStreamTrack | null>(null);
+  const localAudioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const localScreenAudioTrackRef = useRef<MediaStreamTrack | null>(null);
+  const localScreenTrackRef = useRef<MediaStreamTrack | null>(null);
+  const localCaptureRegistryRef = useRef<Set<string>>(new Set());
+  const notifiedWaitingUsersRef = useRef<Set<string>>(new Set());
+  const localIsSpeakingRef = useRef<boolean>(false);
+  const hasLeftMeetingRef = useRef<boolean>(false);
+  const pingDedupeRef = useRef<Set<string>>(new Set());
+  const lastPingSoundTimeRef = useRef<number>(0);
+
   const [clientParticipantId, setClientParticipantId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -426,6 +524,11 @@ export function MeetingProvider({
 
   // Start with only the current user, so real users are dynamically added
   const [participants, setParticipants] = useState<Participant[]>([initialCurrentUser]);
+  const participantsRef = useRef<Participant[]>(participants);
+
+  useEffect(() => {
+    participantsRef.current = participants;
+  }, [participants]);
 
   useEffect(() => {
     if (clientParticipantId) {
@@ -433,12 +536,107 @@ export function MeetingProvider({
     }
   }, [clientParticipantId]);
 
-  const currentUser = useMemo(() => participants.find(p => p.id === clientParticipantId) || initialCurrentUser, [participants, clientParticipantId, initialCurrentUser]);
+  const currentUser = useMemo(() => {
+    return (
+      participants.find(p =>
+        p.id === clientParticipantId ||
+        p.id === initialCurrentUser.id ||
+        (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId) ||
+        (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) ||
+        (!!webrtcClient.current?.userId && p.userId === webrtcClient.current.userId)
+      ) || initialCurrentUser
+    );
+  }, [participants, clientParticipantId, initialCurrentUser]);
+
+  const isLocalIdentifier = useCallback((id?: string | null): boolean => {
+    if (!id) return false;
+    return (
+      id === webrtcClient.current?.userId ||
+      id === webrtcClient.current?.participantId ||
+      id === clientParticipantId ||
+      id === initialCurrentUser.id ||
+      id === initialCurrentUser.userId ||
+      id === currentUser.id ||
+      id === currentUser.userId
+    );
+  }, [clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId, currentUser.id, currentUser.userId]);
+
+  const isLocalCapture = useCallback((track?: MediaStreamTrack | null): boolean => {
+    if (!track) return false;
+    if (localCaptureRegistryRef.current.has(track.id)) return true;
+    if (localAudioTrackRef.current && localAudioTrackRef.current.id === track.id) return true;
+    if (localScreenAudioTrackRef.current && localScreenAudioTrackRef.current.id === track.id) return true;
+    if (localCameraTrackRef.current && localCameraTrackRef.current.id === track.id) return true;
+    if (localScreenTrackRef.current && localScreenTrackRef.current.id === track.id) return true;
+    if (webrtcClient.current && (webrtcClient.current as any).isLocalTrack?.(track)) return true;
+    return false;
+  }, []);
+
+  const registerLocalTrack = useCallback((track?: MediaStreamTrack | null) => {
+    if (track && track.id) {
+      localCaptureRegistryRef.current.add(track.id);
+    }
+  }, []);
+
   const [waitingUsers, setWaitingUsers] = useState<Array<{ userId: string, name: string }>>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [qaMessages, setQaMessages] = useState<any[]>([]);
   const [polls, setPolls] = useState<Poll[]>([]);
   const [audioPlaybackError, setAudioPlaybackError] = useState(false);
+  const [degradationStage, setDegradationStage] = useState<'normal' | 'audio_only' | 'transcript_only' | 'disconnected'>('normal');
+  const [degradationReason, setDegradationReason] = useState<string | null>(null);
+  const [catchUpSummary, setCatchUpSummary] = useState<{
+    bullets: string[];
+    mentionedYou: boolean;
+    mentionSnippets: string[];
+    utteranceCount: number;
+    awayDurationSec: number;
+    sinceTimestamp: number;
+  } | null>(null);
+  const [totalParticipantCount, setTotalParticipantCount] = useState<number>(1);
+  const [isLargeRoomRosterTruncated, setIsLargeRoomRosterTruncated] = useState<boolean>(false);
+  const [queriedParticipants, setQueriedParticipants] = useState<Participant[] | null>(null);
+  const [queriedParticipantsTotal, setQueriedParticipantsTotal] = useState<number>(0);
+  const [idleWarningCountdown, setIdleWarningCountdown] = useState<number | null>(null);
+  const [sleepDisconnectReason, setSleepDisconnectReason] = useState<'sleep_timeout' | 'new_meeting_instance' | null>(null);
+  const lastUserInteractionRef = useRef<number>(Date.now());
+  const aloneSinceRef = useRef<number | null>(null);
+  const peerPoorLinkToastRef = useRef<Map<string, number>>(new Map());
+
+  const confirmStillHere = useCallback(() => {
+    lastUserInteractionRef.current = Date.now();
+    aloneSinceRef.current = Date.now();
+    setIdleWarningCountdown(null);
+  }, []);
+
+  const enterTranscriptOnlyMode = useCallback(() => {
+    webrtcClient.current?.enterTranscriptOnlyMode();
+    setIsCaptionsEnabled(true);
+  }, []);
+
+  const exitTranscriptOnlyMode = useCallback(() => {
+    webrtcClient.current?.exitTranscriptOnlyMode();
+    setAudioPlaybackError(false);
+    const audioElements = document.querySelectorAll('audio[data-participant-audio="true"]');
+    audioElements.forEach(audio => {
+      const el = audio as HTMLAudioElement;
+      if (el.srcObject) {
+        el.play().catch(e => console.warn("Resume play failed:", e));
+      }
+    });
+  }, []);
+
+  const dismissCatchUpSummary = useCallback(() => {
+    setCatchUpSummary(null);
+  }, []);
+
+  const queryParticipants = useCallback((search: string, offset: number = 0, limit: number = 50, roleFilter: string = 'all') => {
+    if (!search.trim() && offset === 0 && roleFilter === 'all' && !isLargeRoomRosterTruncated) {
+      setQueriedParticipants(null);
+      return;
+    }
+    webrtcClient.current?.queryParticipants(search, offset, limit, roleFilter);
+  }, [isLargeRoomRosterTruncated]);
   
   const resumeAudioPlayback = useCallback(() => {
     setAudioPlaybackError(false);
@@ -472,6 +670,7 @@ export function MeetingProvider({
     ...mockMeetingInfo,
     roomName: formattedTitle,
     roomSlug,
+    isWaitingRoomEnabled: storedJoinInfo?.isWaitingRoomEnabled !== undefined ? storedJoinInfo.isWaitingRoomEnabled : true,
   });
   const [reactions, setReactions] = useState<Reaction[]>([]);
   const [activePanel, setActivePanel] = useState<SidePanel>(null);
@@ -482,23 +681,89 @@ export function MeetingProvider({
   const [gridOverflowMode, setGridOverflowMode] = useState<GridOverflowMode>("paginate");
   const [isMuted, setIsMuted] = useState(initialMuted);
   const [isCameraOn, setIsCameraOn] = useState(initialCameraOn);
+  useEffect(() => {
+    if (typeof window === "undefined" || effectiveIsRecorderMode) return;
+    try {
+      sessionStorage.setItem(`konn3ct:media_state:${roomSlug}`, JSON.stringify({ isMuted, isCameraOn }));
+    } catch (e) {}
+  }, [roomSlug, isMuted, isCameraOn, effectiveIsRecorderMode]);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
-  const [recordingStatus, setRecordingStatus] = useState<'idle' | 'starting' | 'recording' | 'processing' | 'ready' | 'failed'>('idle');
+  const [screenSharePolicyMode, setScreenSharePolicyMode] = useState<'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED'>('EVERYONE');
+  const [participantScreenSharePermissions, setParticipantScreenSharePermissions] = useState<Record<string, 'DEFAULT' | 'ALLOW' | 'BLOCK'>>({});
+  
+  const effectiveScreenSharePermission = useMemo<MeetingContextValue['effectiveScreenSharePermission']>(() => {
+    const role = currentUser.role || webrtcClient.current?.userRole || 'attendee';
+    const isHost = ['host', 'admin'].includes(role);
+    const isCoHost = role === 'co-host';
+    const rawIds = [
+      clientParticipantId,
+      initialCurrentUser.id,
+      initialCurrentUser.userId,
+      currentUser.id,
+      currentUser.userId,
+      webrtcClient.current?.participantId,
+      webrtcClient.current?.userId
+    ].filter(Boolean) as string[];
+
+    const myIds: string[] = [];
+    for (const id of rawIds) {
+      if (!myIds.includes(id)) myIds.push(id);
+      const identityKey = getParticipantIdentityKey(id);
+      if (!myIds.includes(identityKey)) myIds.push(identityKey);
+    }
+
+    let explicit: 'DEFAULT' | 'ALLOW' | 'BLOCK' = 'DEFAULT';
+    for (const id of myIds) {
+      if (participantScreenSharePermissions[id] && participantScreenSharePermissions[id] !== 'DEFAULT') {
+        explicit = participantScreenSharePermissions[id];
+        break;
+      }
+    }
+
+    if (isHost) return { allowed: true, reason: 'ALLOWED' };
+    if (explicit === 'BLOCK') return { allowed: false, reason: 'PARTICIPANT_BLOCKED' };
+    if (explicit === 'ALLOW') return { allowed: true, reason: 'ALLOWED' };
+    if (isCoHost) return { allowed: true, reason: 'ALLOWED' }; // Configurable co-host policy mapped here as true by default
+
+    switch (screenSharePolicyMode) {
+      case 'EVERYONE':
+        return { allowed: true, reason: 'ALLOWED' };
+      case 'HOSTS_ONLY':
+        return { allowed: false, reason: 'HOST_DISABLED_SCREEN_SHARING' };
+      case 'SELECTED':
+        return { allowed: false, reason: 'NOT_SELECTED_FOR_SCREEN_SHARING' };
+      default:
+        return { allowed: true, reason: 'ALLOWED' };
+    }
+  }, [screenSharePolicyMode, participantScreenSharePermissions, currentUser.role, currentUser.id, currentUser.userId, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
+
+  const [recordingStatus, setRecordingStatus] = useState<'idle' | 'starting' | 'recording' | 'stopping' | 'processing' | 'ready' | 'failed'>('idle');
   const [isRecording, setIsRecording] = useState(false);
 
   // Sync isRecording with the presence of a bot participant
   useEffect(() => {
-    const hasBot = participants.some((p) => p.role === "bot");
-    setIsRecording(hasBot);
+    const hasBot = participants.some((p) => p.role === "bot" || p.role === "recorder" || p.name?.toLowerCase().includes("recording"));
     setRecordingStatus((prev) => {
       if (hasBot) {
-        // Prevent aggressive override if the user already initiated a stop ('processing') or start ('starting')
-        if (prev !== 'processing' && prev !== 'starting') {
+        if (prev !== 'stopping' && prev !== 'processing') {
+           setIsRecording(true);
+        }
+        if (prev !== 'stopping' && prev !== 'processing' && prev !== 'starting') {
           return 'recording';
         }
         return prev;
+      } else {
+        // If we are starting or recording (via server signaling), do NOT reset to idle while bot is spinning up
+        if (prev === 'starting' || prev === 'recording') {
+          return prev;
+        }
+        // If stopping or processing, we keep the status but drop the visual red badge
+        setIsRecording(false);
+        if (prev === 'stopping' || prev === 'processing') {
+           return prev;
+        }
+        return 'idle';
       }
-      return prev === 'processing' ? 'processing' : 'idle';
     });
   }, [participants]);
   const [isHandRaised, setIsHandRaised] = useState(false);
@@ -510,9 +775,19 @@ export function MeetingProvider({
   const [camError, setCamError] = useState<{ name: string; message: string } | null>(null);
   const [showReactionPicker, setShowReactionPicker] = useState(false);
   const [showDonationModal, setShowDonationModal] = useState(false);
+  const [meetingStartedAt, setMeetingStartedAt] = useState<number | null>(null);
   const [meetingDuration, setMeetingDuration] = useState(0);
+  const [userDuration, setUserDuration] = useState(0);
+  const userJoinedAtRef = useRef<number>(Date.now());
   const [isMobilePanelOpen, setIsMobilePanelOpen] = useState(false);
   const [webrtcStatus, setWebrtcStatus] = useState("disconnected");
+  const webrtcStatusRef = useRef("disconnected");
+  const lastServerLoadToastAtRef = useRef(0);
+  const lastHandRaiseSoundAtRef = useRef(0);
+  const consecutiveShrinkSnapshotsRef = useRef(0);
+  useEffect(() => {
+    webrtcStatusRef.current = webrtcStatus;
+  }, [webrtcStatus]);
   const [eCinemaLink, setECinemaLink] = useState<string | null>(null);
   const [ecinemaAction, setEcinemaAction] = useState<{ action: 'play' | 'pause'; time?: number } | null>(null);
   const [isCaptionsEnabled, setIsCaptionsEnabled] = useState(false);
@@ -521,8 +796,61 @@ export function MeetingProvider({
   const [captions, setCaptions] = useState<CaptionMessage[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState("en-US");
   const [translationLanguage, setTranslationLanguage] = useState("original");
+  const [spokenLanguage, setSpokenLanguageState] = useState("auto");
+  const [isVoiceTranslationEnabled, setIsVoiceTranslationEnabledState] = useState(false);
+  const [activeInterpretingSpeaker, setActiveInterpretingSpeaker] = useState<string | null>(null);
+  const [duckedSpeakerIds, setDuckedSpeakerIds] = useState<Set<string>>(new Set());
   const [captionSize, setCaptionSize] = useState(1.0);
   const translationLanguageRef = useRef("original");
+  const spokenLanguageRef = useRef("auto");
+  const isVoiceTranslationEnabledRef = useRef(false);
+  const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
+  const lastClientInterimTransAtRef = useRef<Map<string, number>>(new Map());
+  const duckSpeakerHoldTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const ttsQueueRef = useRef<Array<{ userId: string; name: string; text: string; targetLang: string }>>([]);
+  const isTtsPlayingRef = useRef(false);
+  const ttsAudioElementRef = useRef<HTMLAudioElement | null>(null);
+  const lastSpokenTtsKeyRef = useRef<string>("");
+
+  const translateCaptionClientSide = useCallback(async (rawText: string, targetLang: string, sourceLang?: string): Promise<string | null> => {
+    const clean = rawText?.trim();
+    if (!clean || !targetLang || targetLang === 'original' || targetLang === 'off') {
+      return null;
+    }
+    const baseLang = targetLang.toLowerCase().split('-')[0];
+    const baseSource = sourceLang ? sourceLang.toLowerCase().split('-')[0] : undefined;
+    if (baseSource && baseLang === baseSource) {
+      return null;
+    }
+    const cacheKey = `${baseLang}:${clean}`;
+    const cached = clientTranslationCacheRef.current.get(cacheKey);
+    if (cached) return cached;
+
+    const tl = baseLang === 'zh' ? 'zh-CN' : baseLang;
+    try {
+      const res = await fetch(
+        `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(clean)}`
+      );
+      if (!res.ok) return null;
+      const data = await res.json();
+      if (Array.isArray(data) && Array.isArray(data[0])) {
+        const translated = data[0]
+          .map((seg: any) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('')
+          .trim();
+        if (translated) {
+          if (clientTranslationCacheRef.current.size > 1000) {
+            clientTranslationCacheRef.current.clear();
+          }
+          clientTranslationCacheRef.current.set(cacheKey, translated);
+          return translated;
+        }
+      }
+    } catch {
+      // Ignore client-side fallback network errors
+    }
+    return null;
+  }, []);
   const [isAINoiseSuppressionEnabled, setIsAINoiseSuppressionEnabled] = useState(false);
   
   const [roomFeatureFlags, setRoomFeatureFlags] = useState({
@@ -535,11 +863,181 @@ export function MeetingProvider({
   useEffect(() => {
     translationLanguageRef.current = translationLanguage;
   }, [translationLanguage]);
+
+  useEffect(() => {
+    spokenLanguageRef.current = spokenLanguage;
+  }, [spokenLanguage]);
+
+  useEffect(() => {
+    isVoiceTranslationEnabledRef.current = isVoiceTranslationEnabled;
+    if (!isVoiceTranslationEnabled) {
+      if (ttsAudioElementRef.current) {
+        try {
+          ttsAudioElementRef.current.pause();
+          ttsAudioElementRef.current.src = '';
+        } catch {}
+        ttsAudioElementRef.current = null;
+      }
+      ttsQueueRef.current = [];
+      isTtsPlayingRef.current = false;
+      setActiveInterpretingSpeaker(null);
+      setDuckedSpeakerIds(new Set());
+    }
+  }, [isVoiceTranslationEnabled]);
+
+  const outputVolumeRef = useRef(75);
+
+  const holdSpeakerDucked = useCallback((speakerUserId: string, holdMs = 2500) => {
+    if (!speakerUserId) return;
+    setDuckedSpeakerIds((prev) => {
+      if (prev.has(speakerUserId)) return prev;
+      const next = new Set(prev);
+      next.add(speakerUserId);
+      return next;
+    });
+    const existingTimer = duckSpeakerHoldTimersRef.current.get(speakerUserId);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      duckSpeakerHoldTimersRef.current.delete(speakerUserId);
+      setDuckedSpeakerIds((prev) => {
+        if (!prev.has(speakerUserId)) return prev;
+        const next = new Set(prev);
+        next.delete(speakerUserId);
+        return next;
+      });
+    }, holdMs);
+    duckSpeakerHoldTimersRef.current.set(speakerUserId, timer);
+  }, []);
+
+  const processTtsQueue = useCallback(async () => {
+    if (isTtsPlayingRef.current) return;
+    if (!isVoiceTranslationEnabledRef.current) {
+      ttsQueueRef.current = [];
+      setActiveInterpretingSpeaker(null);
+      return;
+    }
+
+    // Drop oldest if queue gets too deep (> 4) so live conversation never lags behind
+    if (ttsQueueRef.current.length > 4) {
+      ttsQueueRef.current = ttsQueueRef.current.slice(ttsQueueRef.current.length - 3);
+    }
+
+    const nextItem = ttsQueueRef.current.shift();
+    if (!nextItem) {
+      isTtsPlayingRef.current = false;
+      setActiveInterpretingSpeaker(null);
+      return;
+    }
+
+    isTtsPlayingRef.current = true;
+    setActiveInterpretingSpeaker(nextItem.name);
+    holdSpeakerDucked(nextItem.userId, 4500);
+
+    try {
+      const sessionToken = typeof window !== 'undefined' ? sessionStorage.getItem('conn3ct_session_token') : null;
+      const res = await fetch('/api/ai/tts', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+        },
+        body: JSON.stringify({
+          text: nextItem.text,
+          targetLanguage: nextItem.targetLang,
+          speakerId: nextItem.userId,
+        }),
+      });
+
+      if (!res.ok || !isVoiceTranslationEnabledRef.current) {
+        isTtsPlayingRef.current = false;
+        setActiveInterpretingSpeaker(null);
+        if (ttsQueueRef.current.length > 0) {
+          void processTtsQueue();
+        }
+        return;
+      }
+
+      const blob = await res.blob();
+      if (!blob || blob.size === 0 || !isVoiceTranslationEnabledRef.current) {
+        isTtsPlayingRef.current = false;
+        setActiveInterpretingSpeaker(null);
+        if (ttsQueueRef.current.length > 0) {
+          void processTtsQueue();
+        }
+        return;
+      }
+
+      const objectUrl = URL.createObjectURL(blob);
+      const audio = new Audio(objectUrl);
+      ttsAudioElementRef.current = audio;
+
+      // Adaptive playback rate catch-up based on queue depth
+      const queueDepth = ttsQueueRef.current.length;
+      if (queueDepth >= 2) {
+        audio.playbackRate = 1.22;
+      } else if (queueDepth === 1) {
+        audio.playbackRate = 1.12;
+      } else {
+        audio.playbackRate = 1.0;
+      }
+
+      audio.volume = Math.min(1, Math.max(0, outputVolumeRef.current / 100));
+
+      const cleanupAndNext = () => {
+        try { URL.revokeObjectURL(objectUrl); } catch {}
+        if (ttsAudioElementRef.current === audio) {
+          ttsAudioElementRef.current = null;
+        }
+        isTtsPlayingRef.current = false;
+        holdSpeakerDucked(nextItem.userId, 1800);
+        if (ttsQueueRef.current.length > 0) {
+          void processTtsQueue();
+        } else {
+          setActiveInterpretingSpeaker(null);
+        }
+      };
+
+      audio.onended = cleanupAndNext;
+      audio.onerror = cleanupAndNext;
+
+      await audio.play();
+    } catch (err) {
+      console.warn('[VoiceInterpreter] Audio synthesis or playback failed:', err);
+      isTtsPlayingRef.current = false;
+      setActiveInterpretingSpeaker(null);
+      if (ttsQueueRef.current.length > 0) {
+        void processTtsQueue();
+      }
+    }
+  }, [holdSpeakerDucked]);
+
+  const enqueueVoiceTranslation = useCallback((userId: string, name: string, text: string, targetLang: string) => {
+    if (!isVoiceTranslationEnabledRef.current) return;
+    const cleanText = text?.trim();
+    if (!cleanText || cleanText.length < 2) return;
+
+    // Dedup identical consecutive utterance
+    const dedupKey = `${userId}:${targetLang}:${cleanText.toLowerCase()}`;
+    if (lastSpokenTtsKeyRef.current === dedupKey) return;
+    lastSpokenTtsKeyRef.current = dedupKey;
+
+    holdSpeakerDucked(userId, 3500);
+    ttsQueueRef.current.push({
+      userId,
+      name,
+      text: cleanText,
+      targetLang,
+    });
+    void processTtsQueue();
+  }, [holdSpeakerDucked, processTtsQueue]);
   
   // Settings State
   const [isHDVideoEnabled, setIsHDVideoEnabled] = useState(true);
   const [isWidescreenEnabled, setIsWidescreenEnabled] = useState(true);
   const [outputVolume, setOutputVolume] = useState(75);
+  useEffect(() => {
+    outputVolumeRef.current = outputVolume;
+  }, [outputVolume]);
   const [isMirrorVideoEnabled, setIsMirrorVideoEnabled] = useState(true);
   const [isOriginalRatioEnabled, setIsOriginalRatioEnabled] = useState(false);
   const [isLowBandwidthEnabled, setIsLowBandwidthEnabled] = useState(false);
@@ -603,7 +1101,7 @@ export function MeetingProvider({
           setIsMuted(true);
           setParticipants((prev) =>
             prev.map((p) =>
-              p.userId === initialCurrentUser.userId ? { ...p, isMuted: true } : p
+              p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isMuted: true } : p
             )
           );
         }
@@ -713,13 +1211,20 @@ export function MeetingProvider({
     audioOutput: "default",
   });
 
-  // ── WebRTC Instance ──────────────────────────────────
-  const webrtcClient = useRef<WebRTCClient | null>(null);
-  const localCameraTrackRef = useRef<MediaStreamTrack | null>(null);
-  const localAudioTrackRef = useRef<MediaStreamTrack | null>(null);
-  const notifiedWaitingUsersRef = useRef<Set<string>>(new Set());
-  const localIsSpeakingRef = useRef<boolean>(false);
-  const hasLeftMeetingRef = useRef<boolean>(false);
+  const [connectionRetryCount, setConnectionRetryCount] = useState(0);
+
+  const retryConnection = useCallback(async () => {
+    if (webrtcClient.current) {
+      try {
+        setWebrtcStatus("connecting");
+        await webrtcClient.current.manualReconnect();
+        return;
+      } catch (e) {
+        console.warn("manualReconnect failed, falling back to full token fetch & connect:", e);
+      }
+    }
+    setConnectionRetryCount(prev => prev + 1);
+  }, []);
 
   useEffect(() => {
     if (
@@ -745,7 +1250,15 @@ export function MeetingProvider({
         const searchParamsData = new URLSearchParams(window.location.search);
         const isBot = searchParamsData.get('bot') === 'true';
         const botToken = searchParamsData.get('botToken');
-        const sessionToken = typeof window !== "undefined" ? sessionStorage.getItem("conn3ct_session_token") : null;
+        let sessionToken = typeof window !== "undefined" ? sessionStorage.getItem("conn3ct_session_token") : null;
+        if (!sessionToken && typeof window !== "undefined") {
+          try {
+            sessionToken = localStorage.getItem(`konn3ct:session:${roomSlug}`);
+            if (sessionToken) {
+              sessionStorage.setItem("conn3ct_session_token", sessionToken);
+            }
+          } catch (e) {}
+        }
 
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
@@ -767,19 +1280,88 @@ export function MeetingProvider({
 
         const data = await res.json();
 
-        if (res.status === 403) {
+        let finalJoinRes = res;
+        let finalJoinData = data;
+        if (res.status === 403 && !botToken && typeof window !== "undefined") {
+          try {
+            let fallbackName = storedJoinInfo?.name || "Guest";
+            let fallbackEmail = storedJoinInfo?.email || "guest@conn3ct.com";
+            const savedInfoStr = localStorage.getItem("konn3ct:last_user_info");
+            if (savedInfoStr) {
+              const savedInfo = JSON.parse(savedInfoStr);
+              if (savedInfo?.name) fallbackName = savedInfo.name;
+              if (savedInfo?.email) fallbackEmail = savedInfo.email;
+            }
+            const prejoinRes = await fetch("/api/prejoin", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                roomId: roomSlug,
+                name: fallbackName,
+                email: fallbackEmail,
+                isMobile: isMobileClient,
+                camera: false,
+                mic: false,
+              }),
+            });
+            if (prejoinRes.ok) {
+              const prejoinData = await prejoinRes.json();
+              if (prejoinData?.sessionToken) {
+                sessionStorage.setItem("conn3ct_session_token", prejoinData.sessionToken);
+                localStorage.setItem(`konn3ct:session:${roomSlug}`, prejoinData.sessionToken);
+                const retryRes = await fetch("/api/join", {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({
+                    roomId: roomSlug,
+                    sessionToken: prejoinData.sessionToken,
+                    isBot: false,
+                  }),
+                });
+                finalJoinRes = retryRes;
+                finalJoinData = await retryRes.json();
+              }
+            }
+          } catch (renewErr) {
+            console.warn("Session token auto-renewal failed", renewErr);
+          }
+        }
+
+        if (finalJoinRes.status === 403) {
           toast.error("Your join session is invalid or expired. Please join again.");
           setWebrtcStatus("invalid-session");
           return;
         }
 
-        if (!res.ok || !data.token) {
+        if (!finalJoinRes.ok || !finalJoinData.token) {
+          toast.error(finalJoinData.error || "Failed to get connection token");
+          setWebrtcStatus("failed");
+          return;
+        }
+        if (finalJoinData.refreshedSessionToken && typeof window !== "undefined") {
+          try {
+            sessionStorage.setItem("conn3ct_session_token", finalJoinData.refreshedSessionToken);
+            localStorage.setItem(`konn3ct:session:${roomSlug}`, finalJoinData.refreshedSessionToken);
+          } catch (e) {}
+        }
+        data.token = finalJoinData.token;
+        if (false && (!res.ok || !data.token)) {
           toast.error(data.error || "Failed to get connection token");
           setWebrtcStatus("failed");
           return;
         }
 
+        if (data.refreshedSessionToken && typeof window !== "undefined") {
+          try {
+            sessionStorage.setItem("conn3ct_session_token", data.refreshedSessionToken);
+            localStorage.setItem(`konn3ct:session:${roomSlug}`, data.refreshedSessionToken);
+          } catch (e) {}
+        }
         client = new WebRTCClient(roomSlug, data.token, clientParticipantId, isRecorderMode);
+        webrtcClient.current = client;
+        if (typeof window !== 'undefined') {
+          (window as any).__KONN3CT_WEBRTC__ = client;
+        }
         client.isHDVideo = isHDVideoEnabled;
         client.isWidescreenEnabled = isWidescreenEnabled;
         client.isLowBandwidth = isLowBandwidthEnabled;
@@ -831,11 +1413,18 @@ export function MeetingProvider({
         };
 
         client.onServerLoadHigh = () => {
-          toast.warning("Server is under heavy load. Optimizing video feeds to maintain stability...");
+          const now = Date.now();
+          if (webrtcStatusRef.current === 'connected' && now - lastServerLoadToastAtRef.current > 120000) {
+            lastServerLoadToastAtRef.current = now;
+            toast.warning("Server is under heavy load. Optimizing video feeds to maintain stability...", {
+              id: "server-load-high",
+              duration: 5000,
+            });
+          }
           if (client) {
             client.pauseCamera();
             setIsCameraOn(false);
-            setParticipants(prev => prev.map(p => p.userId === initialCurrentUser.userId ? { ...p, isCameraOn: false } : p));
+            setParticipants(prev => prev.map(p => p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isCameraOn: false } : p));
           }
         };
 
@@ -844,11 +1433,23 @@ export function MeetingProvider({
           if (client) {
             client.pauseCamera();
             setIsCameraOn(false);
-            setParticipants(prev => prev.map(p => p.userId === initialCurrentUser.userId ? { ...p, isCameraOn: false } : p));
+            setParticipants(prev => prev.map(p => p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isCameraOn: false } : p));
           }
         };
 
         client.onAudioTrackReplaced = () => {
+          const updatedTrack = client?.localAudioProducer?.track || client?.rawAudioTrack || null;
+          if (updatedTrack) {
+            localAudioTrackRef.current = updatedTrack;
+            registerLocalTrack(updatedTrack);
+            const currentDesiredMuted = client ? client.getDesiredMicMuted() : true;
+            setIsMuted(currentDesiredMuted);
+            setParticipants(prev => prev.map(p =>
+              (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!client?.participantId && p.id === client.participantId))
+                ? { ...p, audioTrack: updatedTrack, isMuted: currentDesiredMuted }
+                : p
+            ));
+          }
           setAudioTrackVersion(v => v + 1);
         };
         let lastNetworkToastTime = 0;
@@ -893,6 +1494,17 @@ export function MeetingProvider({
           setParticipants(prev => prev.map(p => p.id === currentUser.id ? { ...p, networkQuality: quality } : p));
         };
 
+        client.onDirectionalNetworkQualityChange = (stats) => {
+          // Provide subtle feedback if downlink or uplink enters CRITICAL
+          const now = Date.now();
+          if (stats.downlink === 'CRITICAL' || stats.uplink === 'CRITICAL') {
+            if (now - lastNetworkToastTime > 30000 && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.error("Severe network degradation detected. Preserving audio and meeting controls.", { duration: 5000 });
+              lastNetworkToastTime = now;
+            }
+          }
+        };
+
         client.onDonationStatusReceived = (active) => {
           setIsDonationActive(active);
           if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
@@ -917,7 +1529,99 @@ export function MeetingProvider({
           }
         };
 
-        client.onParticipantNetworkQuality = (userId, quality) => {
+        client.onParticipantNetworkQuality = (userId, quality, participantId, degradationMode) => {
+          setParticipants(prev => {
+            const target = prev.find(p => (participantId && p.id === participantId) || p.userId === userId || p.id === userId);
+            if (
+              webrtcStatusRef.current === 'connected' &&
+              target &&
+              !isLocalIdentifier(target.id) &&
+              !isLocalIdentifier(target.userId)
+            ) {
+              const now = Date.now();
+              const lastToast = peerPoorLinkToastRef.current.get(target.id) || 0;
+              const isSevere = quality === 'reconnecting' || quality === 'poor_network' || degradationMode === 'transcript_only' || degradationMode === 'reconnecting';
+              // World-class standard (Zoom / Meet / Teams): only toast peer network drops if the room is small (<= 10)
+              // OR if that peer is actively speaking / screen sharing. Never toast for 500 silent unmuted participants.
+              if (isSevere && (target.isSpeaking || target.isScreenSharing || prev.length <= 10) && (now - lastToast > 60000)) {
+                peerPoorLinkToastRef.current.set(target.id, now);
+                if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+                  const statusMsg = quality === 'reconnecting' || degradationMode === 'reconnecting'
+                    ? `${target.name}'s connection dropped — reconnecting (they cannot hear you right now).`
+                    : `${target.name}'s connection is weak — they may not hear you clearly.`;
+                  toast.warning(statusMsg, { id: `peer-net-${target.id}`, duration: 4500 });
+                }
+              }
+            }
+            return prev.map(p =>
+              ((participantId && p.id === participantId) || p.userId === userId || p.id === userId)
+                ? { ...p, networkQuality: quality, degradationMode: (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode) }
+                : p
+            );
+          });
+        };
+
+        client.onDegradationStageChange = (stage, reason) => {
+          setDegradationStage(stage);
+          setDegradationReason(reason || null);
+          if (webrtcStatusRef.current !== 'connected') return;
+          if (stage === 'transcript_only') {
+            setIsCaptionsEnabled(true);
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
+            }
+          } else if (stage === 'audio_only') {
+            resumeAudioPlayback();
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
+            }
+          } else if (stage === 'normal') {
+            resumeAudioPlayback();
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
+            }
+          }
+        };
+
+        client.onCatchUpSummaryReceived = (summary) => {
+          // Do not display the "Welcome back! Here's what was discussed" banner when no spoken discussion occurred (utteranceCount === 0)
+          if (
+            summary &&
+            typeof summary.utteranceCount === 'number' &&
+            summary.utteranceCount > 0 &&
+            Array.isArray(summary.bullets) &&
+            summary.bullets.length > 0
+          ) {
+            setCatchUpSummary(summary);
+          }
+        };
+
+        client.onSessionExpiredOrSlept = (reason) => {
+          setSleepDisconnectReason(reason);
+          setWebrtcStatus('ended');
+        };
+
+        client.onParticipantsQueryResult = (res) => {
+          if (res && Array.isArray(res.participants)) {
+            const mapped: Participant[] = res.participants.map((p: any) => ({
+              id: p.participantId || p.id,
+              userId: p.userId,
+              name: p.name || 'Guest',
+              role: (p.role as any) || 'attendee',
+              isMuted: p.isMuted ?? true,
+              isCameraOn: p.isCameraOn ?? false,
+              isScreenSharing: false,
+              isHandRaised: false,
+              isSpeaking: false,
+              networkQuality: 'good',
+              joinedAt: new Date().toISOString(),
+              isMobile: p.isMobile,
+            }));
+            setQueriedParticipants(mapped);
+            setQueriedParticipantsTotal(res.filteredCount ?? mapped.length);
+          }
+        };
+        const __oldNetworkQuality = (userId: any, quality: any) => {
           setParticipants(prev => prev.map(p => p.id === userId ? { ...p, networkQuality: quality } : p));
         };
 
@@ -944,53 +1648,131 @@ export function MeetingProvider({
           }
         };
 
-        client.onCaptionReceived = (userId, name, text, isFinal, lang) => {
-          console.log(`[MeetingContext] onCaptionReceived: ${name} said "${text}" (isFinal: ${isFinal})`);
+        client.onCaptionReceived = (userId, name, text, isFinal, lang, translations) => {
           const tLang = translationLanguageRef.current;
-          
-          const updateLocalCaption = (newText: string) => {
-            setParticipants((prev) => {
-              setCaptions(currCaptions => {
-                const newCaptions = [...currCaptions];
-                const lastIdx = newCaptions.findIndex(c => c.userId === userId && !c.isFinal);
-                const now = Date.now();
-                if (lastIdx >= 0) {
-                  // If the previous un-finalized caption is more than 5 seconds old, 
-                  // don't overwrite it. Push a new one instead.
-                  if (now - newCaptions[lastIdx].timestamp > 5000) {
-                    newCaptions[lastIdx].isFinal = true;
-                    newCaptions.push({ userId, name, text: newText, isFinal, timestamp: now });
-                  } else {
-                    newCaptions[lastIdx] = { userId, name, text: newText, isFinal, timestamp: now };
-                  }
-                } else {
-                  newCaptions.push({ userId, name, text: newText, isFinal, timestamp: now });
-                }
-                if (newCaptions.length > 4) return newCaptions.slice(newCaptions.length - 4);
+          const baseLang = tLang ? tLang.toLowerCase().split('-')[0] : 'original';
+          const sourceLang = (lang || 'en').toLowerCase().split('-')[0];
+          const isTranslating = !!(
+            tLang &&
+            tLang !== 'original' &&
+            tLang !== 'off' &&
+            baseLang !== 'original' &&
+            baseLang !== sourceLang
+          );
+          const isSelfSpeaker =
+            userId === initialCurrentUser.id ||
+            userId === initialCurrentUser.userId ||
+            (!!clientParticipantId && userId === clientParticipantId) ||
+            (!!client?.participantId && userId === client.participantId);
+
+          // If voice translation is enabled and a remote speaker is talking in a foreign language, start ducking immediately
+          if (isVoiceTranslationEnabledRef.current && isTranslating && !isSelfSpeaker && !effectiveIsRecorderMode) {
+            holdSpeakerDucked(userId, 4500);
+          }
+
+          // 1. Check server-side pre-computed translation or local client cache
+          const serverTranslated = isTranslating && translations
+            ? (translations[tLang] || translations[baseLang])
+            : undefined;
+          const cachedClientTranslated = isTranslating
+            ? clientTranslationCacheRef.current.get(`${baseLang}:${text.trim()}`)
+            : undefined;
+
+          if (serverTranslated && isTranslating) {
+            clientTranslationCacheRef.current.set(`${baseLang}:${text.trim()}`, serverTranslated);
+          }
+
+          const resolvedTranslation = serverTranslated || cachedClientTranslated;
+          let displayText = resolvedTranslation || text;
+
+          const upsertCaption = (captionText: string, preserveTranslatedInterim: boolean) => {
+            setCaptions(currCaptions => {
+              const now = Date.now();
+              const normalizedOriginal = text.trim().toLowerCase();
+              const normalizedDisplay = captionText.trim().toLowerCase();
+              // Auto-prune stale captions older than 8s so active speakers in multi-user meetings are never blocked
+              const newCaptions = currCaptions.filter(c => now - c.timestamp <= 8000);
+
+              // 1. Deduplicate identical consecutive captions from the same speaker within 4s (by originalText or displayed text)
+              const duplicateIdx = newCaptions.findIndex(
+                c =>
+                  (c.userId === userId || c.name === name) &&
+                  (((c.originalText || c.text).trim().toLowerCase() === normalizedOriginal) ||
+                    c.text.trim().toLowerCase() === normalizedDisplay) &&
+                  now - c.timestamp < 4000
+              );
+              if (duplicateIdx >= 0) {
+                const existing = newCaptions[duplicateIdx];
+                // Never overwrite an already-translated caption with untranslated text
+                const bestText =
+                  preserveTranslatedInterim && existing.originalText && existing.text !== existing.originalText
+                    ? existing.text
+                    : captionText;
+                newCaptions[duplicateIdx] = {
+                  ...existing,
+                  text: bestText,
+                  originalText: text,
+                  isFinal: existing.isFinal || isFinal,
+                  timestamp: now
+                };
                 return newCaptions;
-              });
-              return prev;
+              }
+
+              // 2. Otherwise update active interim caption for this speaker or append new utterance
+              const lastIdx = newCaptions.findIndex(c => c.userId === userId && c.name === name && !c.isFinal);
+              if (lastIdx >= 0) {
+                if (now - newCaptions[lastIdx].timestamp > 6000) {
+                  newCaptions[lastIdx] = { ...newCaptions[lastIdx], isFinal: true };
+                  newCaptions.push({ userId, name, text: captionText, originalText: text, isFinal, timestamp: now });
+                } else {
+                  const existingInterim = newCaptions[lastIdx];
+                  const nextText =
+                    preserveTranslatedInterim &&
+                    !isFinal &&
+                    existingInterim.originalText &&
+                    existingInterim.text !== existingInterim.originalText
+                      ? existingInterim.text
+                      : captionText;
+                  const updated = { userId, name, text: nextText, originalText: text, isFinal, timestamp: now };
+                  // Move active speaker's updated caption to the bottom if newer captions were appended after it
+                  if (lastIdx === newCaptions.length - 1) {
+                    newCaptions[lastIdx] = updated;
+                  } else {
+                    newCaptions.splice(lastIdx, 1);
+                    newCaptions.push(updated);
+                  }
+                }
+              } else {
+                newCaptions.push({ userId, name, text: captionText, originalText: text, isFinal, timestamp: now });
+              }
+              if (newCaptions.length > 5) return newCaptions.slice(newCaptions.length - 5);
+              return newCaptions;
             });
           };
 
-          // Immediately update with original text
-          updateLocalCaption(text);
+          const needsClientFallback = isTranslating && !resolvedTranslation;
+          upsertCaption(displayText, needsClientFallback);
 
-          // If final, check if we need to translate
-          if (isFinal && tLang !== 'original' && lang !== tLang) {
-            fetch('/api/translate', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ text, targetLanguage: tLang })
-            })
-            .then(res => res.json())
-            .then(data => {
-              if (data.translation) {
-                // Update the caption again but with the translated text
-                updateLocalCaption(data.translation);
-              }
-            })
-            .catch(err => console.error('Translation failed', err));
+          // 2. Trigger Voice Interpretation TTS when final translated caption is ready
+          if (isFinal && isTranslating && resolvedTranslation && !isSelfSpeaker && isVoiceTranslationEnabledRef.current) {
+            enqueueVoiceTranslation(userId, name, resolvedTranslation, baseLang);
+          }
+
+          // 3. Fast client-side fallback if server payload did not include the target translation
+          if (needsClientFallback) {
+            const nowMs = Date.now();
+            const lastInterimTs = lastClientInterimTransAtRef.current.get(userId) || 0;
+            if (isFinal || nowMs - lastInterimTs >= 300) {
+              if (!isFinal) lastClientInterimTransAtRef.current.set(userId, nowMs);
+              translateCaptionClientSide(text, tLang, sourceLang).then(fallbackTranslated => {
+                if (fallbackTranslated && translationLanguageRef.current === tLang) {
+                  upsertCaption(fallbackTranslated, false);
+                  if (isFinal && !isSelfSpeaker && isVoiceTranslationEnabledRef.current) {
+                    enqueueVoiceTranslation(userId, name, fallbackTranslated, baseLang);
+                  }
+                }
+              });
+            }
           }
         };
 
@@ -1008,24 +1790,34 @@ export function MeetingProvider({
             content: m.content,
             timestamp: m.createdAt,
             isPrivate: m.isPrivate,
+            targetUserId: m.targetUserId,
             fileUrl: m.fileUrl
           })));
         };
 
         client.onPollHistory = (historyPolls) => {
-          const pollsWithDetails = historyPolls.map((poll: any) => {
+          if (!Array.isArray(historyPolls)) return;
+          const currentUid = webrtcClient.current?.userId || currentUser.userId || initialCurrentUser.userId || initialCurrentUser.id;
+          const currentPid = clientParticipantId || webrtcClient.current?.participantId || currentUser.id || initialCurrentUser.id;
+
+          const activePolls = historyPolls.filter((p: any) => p && p.isActive !== false);
+          const pollsWithDetails = activePolls.map((poll: any) => {
             let totalVotes = 0;
             let myVote = undefined;
             if (Array.isArray(poll.options)) {
               for (const opt of poll.options) {
                 totalVotes += opt.votes || 0;
-                if (Array.isArray(opt.votedBy) && opt.votedBy.some((v: any) => typeof v === 'string' ? v === webrtcClient.current?.userId : v.userId === webrtcClient.current?.userId)) {
+                if (Array.isArray(opt.votedBy) && opt.votedBy.some((v: any) => {
+                  const voteId = typeof v === 'string' ? v : (v.userId || v.participantId || v.id);
+                  return voteId === currentUid || voteId === currentPid;
+                })) {
                   myVote = opt.id;
                 }
               }
             }
             return {
               ...poll,
+              isActive: true,
               totalVotes,
               myVote
             };
@@ -1064,7 +1856,7 @@ export function MeetingProvider({
           const isSelf = msg.userId === webrtcClient.current?.userId || 
                          msg.participantId === (clientParticipantId || initialCurrentUser.id) ||
                          msg.userId === currentUser.userId;
-          if (!isSelf) {
+          if (!isSelf && webrtcStatusRef.current === 'connected') {
             const now = Date.now();
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showChatToasts) {
               if (activePanelRef.current !== "chat") {
@@ -1157,6 +1949,7 @@ export function MeetingProvider({
                 content: msg.message,
                 timestamp: msg.timestamp,
                 isPrivate: msg.isPrivate,
+                targetUserId: msg.targetUserId,
                 fileUrl: msg.fileUrl,
               },
             ];
@@ -1230,36 +2023,96 @@ export function MeetingProvider({
           );
         };
 
-        const resolveUserId = (id: string) => id === webrtcClient.current?.userId ? (clientParticipantId || initialCurrentUser.id) : id;
+        client.onSessionStatus = (msg) => {
+          if (msg.participantId) {
+            setClientParticipantId(msg.participantId);
+            setInitialCurrentUser(prev => ({
+              ...prev,
+              id: msg.participantId || prev.id,
+              userId: msg.userId || prev.userId,
+              name: msg.name || prev.name,
+              role: (msg.role as any) || prev.role
+            }));
+            setParticipants(prev => prev.map(p => {
+              if (
+                p.id === clientParticipantId ||
+                p.id === initialCurrentUser.id ||
+                p.id === 'pending' ||
+                p.id === 'ssr-placeholder' ||
+                (p.userId && (p.userId === msg.userId || p.userId === initialCurrentUser.userId))
+              ) {
+                return {
+                  ...p,
+                  id: msg.participantId,
+                  userId: msg.userId || p.userId,
+                  name: msg.name || p.name,
+                  role: (msg.role as any) || p.role
+                };
+              }
+              return p;
+            }));
+          }
+        };
+
+        const isLocalIdentifier = (id?: string) => {
+          if (!id) return false;
+          return (
+            id === webrtcClient.current?.userId ||
+            id === webrtcClient.current?.participantId ||
+            id === clientParticipantId ||
+            id === initialCurrentUser.id ||
+            id === initialCurrentUser.userId ||
+            id === currentUser.id ||
+            id === currentUser.userId
+          );
+        };
+
+        const resolveUserId = (id: string) => {
+          if (isLocalIdentifier(id)) {
+            return clientParticipantId || webrtcClient.current?.participantId || initialCurrentUser.id;
+          }
+          return id;
+        };
 
         client.onAudioStatusChanged = (status) => {
           setParticipants((prev) => prev.map(p =>
-            p.userId === initialCurrentUser.userId ? { ...p, audioConnectionStatus: status as any } : p
+            (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
+              ? { ...p, audioConnectionStatus: status as any }
+              : p
           ));
         };
 
         client.onRemoteAudioConnectionStatus = (msg) => {
+          const isLocal = isLocalIdentifier(msg.participantId) || isLocalIdentifier(msg.userId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
-          setParticipants((prev) => prev.map(p =>
-            p.id === targetId ? { ...p, audioConnectionStatus: msg.audioConnectionStatus } : p
-          ));
+          setParticipants((prev) => prev.map(p => {
+            if (isLocal) {
+              return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
+                ? { ...p, audioConnectionStatus: msg.audioConnectionStatus }
+                : p;
+            }
+            return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
+              ? { ...p, audioConnectionStatus: msg.audioConnectionStatus }
+              : p;
+          }));
         };
 
         client.onMuteState = (msg) => {
-          const targetId = resolveUserId(msg.userId);
+          const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
+          const targetId = resolveUserId(msg.participantId || msg.userId);
+          // World-class standard (Zoom / Google Meet / Teams): never fire a toast or audio beep
+          // when remote participants mute/unmute; update their tile & roster mic indicator silently.
           setParticipants((prev) => {
-            const user = prev.find(p => p.id === targetId || p.userId === msg.userId);
-            if (user && user.isMuted !== msg.isMuted && user.id !== webrtcClient.current?.userId && user.id !== currentUser.id) {
-              if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showMuteUnmuteToasts) {
-                toast.info(`${user.name} is now ${msg.isMuted ? 'muted' : 'unmuted'}`);
+            return prev.map(p => {
+              if (isLocal) {
+                return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
+                  ? { ...p, isMuted: msg.isMuted }
+                  : p;
               }
-              if (prefsRef.current.notifications.playMuteUnmuteSound) {
-                playNotificationSound(msg.isMuted ? 300 : 500, 0.1, 0.05);
-              }
-            }
-            return prev.map(p =>
-              (p.id === targetId || p.userId === msg.userId) ? { ...p, isMuted: msg.isMuted } : p
-            );
+              return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
+                ? { ...p, isMuted: msg.isMuted }
+                : p;
+            });
           });
         };
 
@@ -1268,30 +2121,54 @@ export function MeetingProvider({
         };
 
         client.onCameraState = (msg) => {
-          const targetId = resolveUserId(msg.userId);
-          setParticipants((prev) => prev.map(p =>
-            (p.id === targetId || p.userId === msg.userId) ? { ...p, isCameraOn: msg.isCameraOn, audioOnlyMode: msg.audioOnlyMode, videoSuspendedReason: msg.videoSuspendedReason } : p
-          ));
+          const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
+          const targetId = resolveUserId(msg.participantId || msg.userId);
+          setParticipants((prev) => prev.map(p => {
+            if (isLocal) {
+              return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
+                ? { ...p, isCameraOn: msg.isCameraOn, audioOnlyMode: msg.audioOnlyMode, videoSuspendedReason: msg.videoSuspendedReason }
+                : p;
+            }
+            return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
+              ? { ...p, isCameraOn: msg.isCameraOn, audioOnlyMode: msg.audioOnlyMode, videoSuspendedReason: msg.videoSuspendedReason }
+              : p;
+          }));
         };
 
         client.onHandRaise = (msg) => {
-          const targetId = resolveUserId(msg.userId);
+          const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
+          const targetId = resolveUserId(msg.participantId || msg.userId);
           
           setParticipants((prev) => {
-            const updated = prev.map(p =>
-              (p.id === targetId || p.userId === msg.userId) ? { ...p, isHandRaised: msg.isHandRaised } : p
-            );
+            const updated = prev.map(p => {
+              if (isLocal) {
+                return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
+                  ? { ...p, isHandRaised: msg.isHandRaised }
+                  : p;
+              }
+              return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
+                ? { ...p, isHandRaised: msg.isHandRaised }
+                : p;
+            });
             
-            if (msg.isHandRaised && msg.userId !== webrtcClient.current?.userId) {
-              // Always play sound (playNotificationSound respects enableAllSounds internally)
-              playNotificationSound(880, 0.3, 0.1);
+            if (msg.isHandRaised && !isLocal && webrtcStatusRef.current === 'connected') {
+              const now = Date.now();
+              const isLargeRoom = updated.length > 25;
+              const isLocalHostOrMod = currentUser.role === 'host' || currentUser.role === 'co-host' || webrtcClient.current?.userRole === 'host' || webrtcClient.current?.userRole === 'co-host';
+              // Throttle hand-raise sound (max once per 10s, and in large rooms only chime for hosts/co-hosts)
+              if ((!isLargeRoom || isLocalHostOrMod) && (now - lastHandRaiseSoundAtRef.current > 10000)) {
+                lastHandRaiseSoundAtRef.current = now;
+                playNotificationSound(880, 0.3, 0.1);
+              }
               
               if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-                // Must use latest state to find user to avoid stale closure
-                const user = updated.find(p => p.id === targetId || p.userId === msg.userId);
+                const user = updated.find(p => p.id === targetId || p.id === msg.participantId || p.userId === msg.userId);
                 if (user) {
-                  // Use a small timeout to avoid React state update warnings in StrictMode for toasts
-                  setTimeout(() => toast.info(`${user.name} raised their hand`), 0);
+                  const raisedCount = updated.filter(p => p.isHandRaised).length;
+                  const bannerText = raisedCount > 1
+                    ? `${user.name} and ${raisedCount - 1} other${raisedCount - 1 > 1 ? 's' : ''} raised their hand`
+                    : `${user.name} raised their hand`;
+                  setTimeout(() => toast.info(bannerText, { id: 'hand-raise-banner', duration: 4000 }), 0);
                 }
               }
             }
@@ -1310,41 +2187,44 @@ export function MeetingProvider({
           }
         };
 
-        client.onScreenShareStopped = (userId, producerId) => {
+        client.onScreenShareStopped = (userId, producerId, participantId) => {
           const targetId = resolveUserId(userId);
-          setParticipants((prev) => prev.map(p =>
-            (p.id === targetId || p.userId === userId) ? { ...p, isScreenSharing: false, screenTrack: null } : p
-          ));
-          if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-            toast.info(`Screen sharing ended`);
-          }
-        };
+          const isSelf = targetId === (clientParticipantId || initialCurrentUser.id) ||
+                         (participantId && participantId === (clientParticipantId || initialCurrentUser.id)) ||
+                         userId === currentUser.id ||
+                         userId === currentUser.userId ||
+                         targetId === currentUser.userId;
 
-        client.onConsumerClosed = (producerId, appData) => {
-          if (appData?.source === 'screen') {
-            setParticipants((prev) => prev.map(p => {
-              if (p.screenProducerId === producerId) {
-                return { ...p, isScreenSharing: false, screenTrack: undefined, screenProducerId: undefined, screenConsumerId: undefined, screenTrackId: undefined, screenStats: { ...p.screenStats, consumerClosed: true } };
-              }
-              return p;
-            }));
+          if (isSelf) {
+            setIsScreenSharing(false);
+            client?.disableScreenShare({ serverAlreadyClosed: true });
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.info("Your screen sharing has ended");
+            }
           } else {
-            setParticipants((prev) => prev.map(p => {
-              if (p.cameraProducerId === producerId) {
-                return { ...p, videoTrack: undefined, cameraProducerId: undefined, cameraConsumerId: undefined, cameraTrackId: undefined, cameraStats: { ...p.cameraStats, consumerClosed: true } };
-              }
-              return p;
-            }));
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.info(`Screen sharing ended`);
+            }
           }
+
+          setParticipants((prev) => prev.map(p =>
+            (p.id === targetId || p.userId === userId || (participantId && p.id === participantId) || (isSelf && (p.id === currentUser.id || p.id === clientParticipantId)))
+              ? { ...p, isScreenSharing: false, screenTrack: null }
+              : p
+          ));
         };
 
         client.onActiveSpeaker = (userIds, participantIds) => {
           setParticipants((prev) => prev.map(p => {
-            if (p.userId === initialCurrentUser.userId) {
+            if (p.id === (clientParticipantId || initialCurrentUser.id)) {
               return { ...p, isSpeaking: localIsSpeakingRef.current || userIds.includes(p.userId) || (participantIds && participantIds.includes(p.id)) || userIds.includes(webrtcClient.current?.userId || '') };
             }
             return { ...p, isSpeaking: (participantIds && participantIds.includes(p.id)) || userIds.includes(p.userId) };
           }));
+        };
+
+        client.onMeetingStartedAt = (timestamp: number) => {
+          setMeetingStartedAt(timestamp);
         };
 
         client.onWaitingRoomRequest = (msg) => {
@@ -1455,29 +2335,57 @@ export function MeetingProvider({
 
         client.onConnectionStateChange = (state) => {
           if (webrtcClient.current === client) {
-            setWebrtcStatus(state);
+            const effectiveState = ((state === 'reconnecting' || state === 'connecting') && client?.sessionStatus === 'waiting') ? 'waiting' : state;
+            setWebrtcStatus(effectiveState);
             if (['failed', 'kicked', 'denied'].includes(state)) {
               client?.disconnect();
             }
-            if (state === 'connected') {
-              // Update local user's name and role based on server truth
+            if (state === 'reconnecting') {
+              console.log("[MeetingContext] Signaling reconnecting... preserving active meeting UI and media.");
+            } else if (state === 'connected') {
+              // Update local user's name and role based on server truth, preserving existing name if server userName is not ready
               setParticipants(prev => prev.map(p => 
-                p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, name: webrtcClient.current?.userName || 'Guest', role: (webrtcClient.current?.userRole || 'attendee') as any } : p
+                p.id === (clientParticipantId || initialCurrentUser.id) 
+                  ? { 
+                      ...p, 
+                      name: webrtcClient.current?.userName?.trim() ? webrtcClient.current.userName.trim() : (p.name?.trim() ? p.name : (initialCurrentUser.name || 'Guest')), 
+                      role: (webrtcClient.current?.userRole || p.role || 'attendee') as any 
+                    } 
+                  : p
               ));
-              if (webrtcClient.current?.roomName || webrtcClient.current?.maxParticipants) {
+              if (webrtcClient.current?.meetingStartedAt) {
+                setMeetingStartedAt(webrtcClient.current.meetingStartedAt);
+              }
+              if (webrtcClient.current?.roomName || webrtcClient.current?.maxParticipants || webrtcClient.current?.isWaitingRoomEnabled !== undefined) {
                 setMeetingInfo(prev => ({ 
                   ...prev, 
                   ...(webrtcClient.current?.roomName && { roomName: webrtcClient.current.roomName }),
                   ...(webrtcClient.current?.maxParticipants && { maxParticipants: webrtcClient.current.maxParticipants }),
+                  ...(webrtcClient.current?.isWaitingRoomEnabled !== undefined && { isWaitingRoomEnabled: webrtcClient.current.isWaitingRoomEnabled }),
                 }));
+                if (webrtcClient.current?.isWaitingRoomEnabled !== undefined) {
+                  setRoomSettings(prev => ({
+                    ...prev,
+                    bypassWaitingRoom: !webrtcClient.current!.isWaitingRoomEnabled
+                  }));
+                }
               }
             } else if (state === 'waiting') {
-              if (webrtcClient.current?.roomName || webrtcClient.current?.maxParticipants) {
+              setIsMuted(true);
+              setIsCameraOn(false);
+              if (webrtcClient.current?.roomName || webrtcClient.current?.maxParticipants || webrtcClient.current?.isWaitingRoomEnabled !== undefined) {
                 setMeetingInfo(prev => ({ 
                   ...prev, 
                   ...(webrtcClient.current?.roomName && { roomName: webrtcClient.current.roomName }),
                   ...(webrtcClient.current?.maxParticipants && { maxParticipants: webrtcClient.current.maxParticipants }),
+                  ...(webrtcClient.current?.isWaitingRoomEnabled !== undefined && { isWaitingRoomEnabled: webrtcClient.current.isWaitingRoomEnabled }),
                 }));
+                if (webrtcClient.current?.isWaitingRoomEnabled !== undefined) {
+                  setRoomSettings(prev => ({
+                    ...prev,
+                    bypassWaitingRoom: !webrtcClient.current!.isWaitingRoomEnabled
+                  }));
+                }
               }
             } else if (state === 'kicked') {
               toast.error("You have been removed from the meeting by the host.");
@@ -1492,8 +2400,14 @@ export function MeetingProvider({
         client.onForceMute = (reason) => {
           if (currentUser.role === 'host' || currentUser.role === 'co-host') return;
           setIsMuted(true);
+          webrtcClient.current?.setDesiredMicMuted(true, 'HOST_MUTE');
           webrtcClient.current?.pauseMic();
           webrtcClient.current?.sendMuteState(true);
+          setParticipants((prev) =>
+            prev.map((p) =>
+              p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isMuted: true } : p
+            )
+          );
           if (reason === 'host_action') {
             toast.error("The host has muted your microphone.");
           } else {
@@ -1508,6 +2422,217 @@ export function MeetingProvider({
           webrtcClient.current?.sendCameraState(false);
           if (reason === 'host_action') {
             toast.error("The host has turned off your camera.");
+          }
+        };
+
+        client.onInitialPermissions = (perms) => {
+          setScreenSharePolicyMode(perms.screenSharePolicyMode);
+          const myParticipantId = clientParticipantId || initialCurrentUser.id || webrtcClient.current?.participantId;
+          const myUserId = currentUser.userId || initialCurrentUser.userId || webrtcClient.current?.userId;
+          setParticipantScreenSharePermissions(prev => {
+            const next = { ...prev };
+            if (perms.allParticipantPermissions) {
+              Object.assign(next, perms.allParticipantPermissions);
+            }
+            if (myParticipantId) {
+              next[myParticipantId] = perms.localScreenSharePermission;
+              next[getParticipantIdentityKey(myParticipantId)] = perms.localScreenSharePermission;
+            }
+            if (myUserId) {
+              next[myUserId] = perms.localScreenSharePermission;
+              next[getParticipantIdentityKey(myUserId)] = perms.localScreenSharePermission;
+            }
+            return next;
+          });
+        };
+
+        client.onScreenSharePolicyChanged = (mode, version) => {
+          setScreenSharePolicyMode(mode);
+        };
+
+        client.onParticipantScreenSharePermissionChanged = (userId, permission, version, targetParticipantId) => {
+          setParticipantScreenSharePermissions(prev => {
+            const next = { ...prev };
+            if (userId) {
+              next[userId] = permission;
+              next[getParticipantIdentityKey(userId)] = permission;
+            }
+            if (targetParticipantId) {
+              next[targetParticipantId] = permission;
+              next[getParticipantIdentityKey(targetParticipantId)] = permission;
+            }
+            const matchedParticipant = participantsRef.current?.find(p => 
+              p.id === targetParticipantId || p.userId === userId || p.id === userId || p.userId === targetParticipantId
+            );
+            if (matchedParticipant) {
+              if (matchedParticipant.id) {
+                next[matchedParticipant.id] = permission;
+                next[getParticipantIdentityKey(matchedParticipant.id)] = permission;
+              }
+              if (matchedParticipant.userId) {
+                next[matchedParticipant.userId] = permission;
+                next[getParticipantIdentityKey(matchedParticipant.userId)] = permission;
+              }
+            }
+            return next;
+          });
+        };
+
+        client.onScreenShareStoppedByHost = (userId, producerId) => {
+          if (userId === (clientParticipantId || initialCurrentUser.id) || userId === client?.userId) {
+            toast.error("Your screen sharing was stopped by the host.");
+            setIsScreenSharing(false);
+            client?.disableScreenShare({ serverAlreadyClosed: true });
+            setParticipants(prev => prev.map(p =>
+              p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isScreenSharing: false, screenTrack: null } : p
+            ));
+          }
+        };
+
+        client.onScreenShareStopped = (userId, producerId, participantId) => {
+          const isSelf = (participantId && (participantId === (clientParticipantId || initialCurrentUser.id) || participantId === client?.participantId)) ||
+                         (userId && (userId === client?.userId || userId === initialCurrentUser.userId || userId === currentUser.userId));
+          if (isSelf) {
+            setIsScreenSharing(false);
+            client?.disableScreenShare({ serverAlreadyClosed: true });
+          }
+          setParticipants(prev => prev.map(p => {
+            const matches = (participantId && (p.id === participantId || p.userId === participantId)) ||
+                            (userId && (p.id === userId || p.userId === userId)) ||
+                            (producerId && (p.screenProducerId === producerId || p.screenAudioProducerId === producerId));
+            if (matches) {
+              return {
+                ...p,
+                isScreenSharing: false,
+                screenTrack: undefined,
+                screenAudioTrack: undefined,
+                screenProducerId: undefined,
+                screenConsumerId: undefined,
+                screenTrackId: undefined,
+                screenAudioProducerId: undefined,
+                screenAudioConsumerId: undefined,
+                screenAudioTrackId: undefined,
+                screenStats: undefined
+              };
+            }
+            return p;
+          }));
+        };
+
+        client.onConsumerClosed = (producerId, appData) => {
+          const targetConsumerId = appData?.consumerId;
+          setParticipants(prev => prev.map(p => {
+            // Audio producer/consumer cleanup — require non-empty ID matches (A04/R4)
+            const matchesAudio = Boolean(
+              (producerId && p.audioProducerId === producerId) ||
+              (targetConsumerId && p.audioConsumerId === targetConsumerId)
+            );
+            if (matchesAudio) {
+              return {
+                ...p,
+                audioTrack: undefined,
+                audioProducerId: undefined,
+                audioConsumerId: undefined,
+                audioTrackId: undefined,
+                isSpeaking: false,
+              };
+            }
+            if (p.screenProducerId === producerId || p.screenAudioProducerId === producerId || (appData as any)?.source === 'screen') {
+              if (
+                (producerId && (p.screenProducerId === producerId || p.screenAudioProducerId === producerId)) ||
+                (appData?.participantId && p.id === appData.participantId) ||
+                (appData?.userId && p.userId === appData.userId)
+              ) {
+                return {
+                  ...p,
+                  isScreenSharing: false,
+                  screenTrack: undefined,
+                  screenAudioTrack: undefined,
+                  screenProducerId: undefined,
+                  screenConsumerId: undefined,
+                  screenTrackId: undefined,
+                  screenAudioProducerId: undefined,
+                  screenAudioConsumerId: undefined,
+                  screenAudioTrackId: undefined,
+                  screenStats: undefined
+                };
+              }
+            }
+            if (producerId && p.cameraProducerId === producerId) {
+              return {
+                ...p,
+                isCameraOn: false,
+                videoTrack: undefined,
+                cameraProducerId: undefined,
+                cameraConsumerId: undefined,
+                cameraTrackId: undefined,
+                cameraStats: undefined
+              };
+            }
+            return p;
+          }));
+        };
+
+        client.onParticipantPingReceived = (ping) => {
+          if (pingDedupeRef.current.has(ping.pingId)) return;
+          pingDedupeRef.current.add(ping.pingId);
+          setTimeout(() => pingDedupeRef.current.delete(ping.pingId), 15000);
+
+          const now = Date.now();
+          const shouldPlaySound = (now - lastPingSoundTimeRef.current) > 2000;
+          if (shouldPlaySound) lastPingSoundTimeRef.current = now;
+
+          const stats = {
+            visualShown: true,
+            audioAttempted: shouldPlaySound,
+            audioPlayed: false,
+            audioBlocked: false,
+            hapticAttempted: false
+          };
+
+          const senderName = ping.senderDisplayName || 'The host';
+          toast(
+            <div className="flex flex-col gap-1">
+              <span className="font-semibold">🔔 Attention requested</span>
+              <span className="text-sm opacity-90">{senderName} is trying to get your attention.</span>
+            </div>, 
+            { duration: 5000 }
+          );
+
+          if (shouldPlaySound) {
+            try {
+              const ctx = getSharedAudioContext();
+              if (ctx && ctx.state !== 'suspended') {
+                playNotificationSound(880, 0.2, 0.15); // Attention beep
+                setTimeout(() => playNotificationSound(1100, 0.2, 0.15), 250);
+                stats.audioPlayed = true;
+              } else {
+                stats.audioBlocked = true;
+              }
+            } catch (e) {
+              stats.audioBlocked = true;
+            }
+          }
+
+          if (typeof navigator !== 'undefined' && navigator.vibrate) {
+            stats.hapticAttempted = true;
+            try { navigator.vibrate([200, 100, 200]); } catch (e) {}
+          }
+
+          client?.pingDeliveryAck(ping.pingId, stats);
+        };
+
+        client.onPingStatus = (status) => {
+          if (status.status === 'SENT') {
+            toast.success("Ping sent");
+          } else if (status.status === 'DELIVERED') {
+            toast.success("Ping delivered");
+          } else if (status.status === 'NOT_REACHABLE') {
+            toast.error("Unable to reach participant");
+          } else if (status.status === 'RATE_LIMITED') {
+            toast.error("You are sending pings too quickly");
+          } else if (status.status === 'DENIED') {
+            toast.error("Permission denied");
           }
         };
 
@@ -1537,6 +2662,10 @@ export function MeetingProvider({
                  networkWindowSize: newSettings.networkWindowSize,
                  networkMonitorIntervalMs: newSettings.networkMonitorIntervalMs,
                });
+            }
+            
+            if (newSettings.bypassWaitingRoom !== undefined) {
+              setMeetingInfo(m => ({ ...m, isWaitingRoomEnabled: !newSettings.bypassWaitingRoom }));
             }
             
             return { ...prev, ...newSettings };
@@ -1582,45 +2711,127 @@ export function MeetingProvider({
           }
         };
 
-        client.onParticipantsList = (backendParticipants) => {
+        client.onRecordingStarted = () => {
+          setIsRecording(true);
+          setRecordingStatus('recording');
+          toast.info("Recording has started.", { id: 'recording_status' });
+        };
+
+        client.onRecordingStopping = () => {
+          setIsRecording(false);
+          setRecordingStatus('stopping');
+          toast.info("Recording is stopping and finalizing...", { id: 'recording_status' });
+        };
+
+        client.onRecordingStopped = () => {
+          setIsRecording(false);
+          setRecordingStatus('idle');
+          toast.info("Recording has stopped.", { id: 'recording_status' });
+        };
+
+        client.onParticipantsList = (backendParticipants, meta) => {
+          setTotalParticipantCount(meta?.totalParticipantCount ?? backendParticipants.length);
+          setIsLargeRoomRosterTruncated(!!meta?.isLargeRoomRosterTruncated);
+          if (meta?.totalParticipantCount) {
+            setMeetingInfo(prev => ({ ...prev, participantCount: meta.totalParticipantCount! }));
+          }
           setParticipants((prev) => {
-            const nextParticipants: Participant[] = [];
             let duplicatesDetected = false;
             let staleRemoved = false;
             
-            // Add local user
-            const localUser = prev.find(p => p.userId === initialCurrentUser.userId);
-            if (localUser) nextParticipants.push(localUser);
+            const localUserId = webrtcClient.current?.userId || currentUser.userId || initialCurrentUser.userId || initialCurrentUser.id;
+            const currentPartId = clientParticipantId || webrtcClient.current?.participantId || currentUser.id || initialCurrentUser.id;
 
-            const seenParticipantIds = new Set<string>();
-            if (localUser) seenParticipantIds.add(localUser.id);
+            const isLocalMatch = (pid?: string, uid?: string) => {
+              return Boolean(
+                (pid && (pid === currentPartId || pid === initialCurrentUser.id || isLocalIdentifier(pid) || (webrtcClient.current?.participantId && pid === webrtcClient.current.participantId))) ||
+                (uid && (uid === localUserId || uid === initialCurrentUser.userId || isLocalIdentifier(uid) || (webrtcClient.current?.userId && uid === webrtcClient.current.userId)))
+              );
+            };
+
+            // 1. Resolve local user from prev (never mutate in-place!)
+            const prevLocal = prev.find(p => isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)));
+            let currentLocalUser: Participant = prevLocal
+              ? { ...prevLocal }
+              : {
+                  id: currentPartId,
+                  userId: localUserId,
+                  name: initialCurrentUser.name || "Me",
+                  role: initialCurrentUser.role || "attendee",
+                  isMuted: isMuted,
+                  isCameraOn: isCameraOn,
+                  audioTrack: localAudioTrackRef.current || undefined,
+                  videoTrack: localCameraTrackRef.current || undefined,
+                  isScreenSharing: isScreenSharing,
+                  isHandRaised: false,
+                  isSpeaking: false,
+                  networkQuality: 'good',
+                  joinedAt: new Date().toISOString(),
+                  isConnecting: false,
+                  isMobile: isMobileClient,
+                };
+
+            // Reconcile local entry from backendParticipants if present
+            const backendLocal = backendParticipants.find(p => isLocalMatch(p.participantId, p.userId));
+            if (backendLocal) {
+              currentLocalUser = {
+                ...currentLocalUser,
+                role: (backendLocal.role as any) || currentLocalUser.role,
+                isMobile: backendLocal.isMobile ?? currentLocalUser.isMobile,
+                id: backendLocal.participantId || currentLocalUser.id,
+                userId: backendLocal.userId || currentLocalUser.userId,
+              };
+            }
+
+            // 2. Process remote participants with dedicated deduplication sets (A02, A15)
+            const seenRemoteParticipantIds = new Set<string>();
+            const seenRemoteUserIds = new Set<string>();
+            const remoteParticipants: Participant[] = [];
 
             for (const p of backendParticipants) {
-              if (seenParticipantIds.has(p.participantId)) {
+              if (isLocalMatch(p.participantId, p.userId)) {
+                continue; // Handled in local user reconciliation above
+              }
+
+              if (
+                (p.participantId && seenRemoteParticipantIds.has(p.participantId)) ||
+                (p.userId && seenRemoteUserIds.has(p.userId))
+              ) {
                 duplicatesDetected = true;
                 continue;
               }
-              seenParticipantIds.add(p.participantId);
+              if (p.participantId) seenRemoteParticipantIds.add(p.participantId);
+              if (p.userId) seenRemoteUserIds.add(p.userId);
 
-              const existing = prev.find(existing => existing.id === p.participantId);
+              // Match existing remote participant from prev (never matching local user)
+              const existing = prev.find(ep =>
+                !isLocalIdentifier(ep.id) &&
+                !isLocalIdentifier(ep.userId) &&
+                ((p.participantId && ep.id === p.participantId) || (p.userId && ep.userId === p.userId))
+              );
+
+              const validName = p.name?.trim() ? p.name.trim() : (existing?.name?.trim() ? existing.name : `Participant ${p.participantId ? p.participantId.substring(0, 8) : ''}`);
+
               if (existing) {
-                nextParticipants.push({ 
-                  ...existing, 
-                  userId: p.userId,
-                  name: p.name, 
-                  role: p.role as any, 
-                  isMobile: p.isMobile, 
-                  isCameraOn: p.isCameraOn ?? existing.isCameraOn, 
-                  audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode, 
-                  videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
-                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus 
-                });
-              } else {
-                nextParticipants.push({
+                remoteParticipants.push({
+                  ...existing,
                   id: p.participantId,
                   userId: p.userId,
-                  name: p.name,
-                  role: p.role as any,
+                  name: validName,
+                  role: (p.role as any) || existing.role,
+                  isMobile: p.isMobile ?? existing.isMobile,
+                  isCameraOn: p.isCameraOn ?? existing.isCameraOn,
+                  isMuted: (p as any).isMuted !== undefined ? (p as any).isMuted : existing.isMuted,
+                  audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode,
+                  videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
+                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus
+                });
+              } else {
+                remoteParticipants.push({
+                  id: p.participantId,
+                  userId: p.userId,
+                  name: validName,
+                  role: (p.role as any) || 'attendee',
                   isMuted: (p as any).isMuted ?? true,
                   isCameraOn: p.isCameraOn || false,
                   audioOnlyMode: p.audioOnlyMode,
@@ -1636,6 +2847,35 @@ export function MeetingProvider({
               }
             }
 
+            let nextParticipants: Participant[] = [currentLocalUser, ...remoteParticipants];
+
+            // Monotonic Roster Guard (Zoom / Teams defense-in-depth):
+            // If we already have a large roster (> 20) and an un-truncated snapshot suddenly drops headcount by > 75%
+            // in a single tick while connected, treat the first anomalous snapshot as a transient partial shard read
+            // and merge non-destructively rather than wiping the video grid.
+            const incomingTotal = meta?.totalParticipantCount ?? nextParticipants.length;
+            if (
+              webrtcStatusRef.current === 'connected' &&
+              !meta?.isLargeRoomRosterTruncated &&
+              prev.length > 20 &&
+              nextParticipants.length < prev.length * 0.25 &&
+              incomingTotal < prev.length * 0.25 &&
+              consecutiveShrinkSnapshotsRef.current < 1
+            ) {
+              consecutiveShrinkSnapshotsRef.current += 1;
+              const nextIds = new Set(nextParticipants.map(np => np.id));
+              const nextUserIds = new Set(nextParticipants.map(np => np.userId).filter(Boolean));
+              for (const existingPeer of prev) {
+                if (!nextIds.has(existingPeer.id) && (!existingPeer.userId || !nextUserIds.has(existingPeer.userId))) {
+                  nextParticipants.push(existingPeer);
+                }
+              }
+              setTotalParticipantCount(nextParticipants.length);
+              setMeetingInfo(mPrev => ({ ...mPrev, participantCount: nextParticipants.length }));
+            } else {
+              consecutiveShrinkSnapshotsRef.current = 0;
+            }
+
             if (prev.length > nextParticipants.length) {
               staleRemoved = true;
             }
@@ -1644,7 +2884,6 @@ export function MeetingProvider({
             if (staleRemoved) client?.emitTelemetry('stale_participant_removed');
             client?.emitTelemetry('participant_list_reconciled');
 
-
             return nextParticipants;
           });
         };
@@ -1652,18 +2891,31 @@ export function MeetingProvider({
         client.onUserJoined = (user) => {
           if (hasLeftMeetingRef.current) return;
           if (user.userId === webrtcClient.current?.userId) return;
-          const targetId = resolveUserId(user.userId);
           const uniqueId = user.participantId || user.userId;
           setWaitingUsers(prev => prev.filter(u => u.userId !== user.userId));
           setParticipants((prev) => {
-            if (prev.some(p => p.id === uniqueId)) {
-              return prev.map(p => p.id === uniqueId ? { ...p, name: user.name, role: user.role as any, isMobile: user.isMobile, isCameraOn: user.isCameraOn ?? p.isCameraOn, audioOnlyMode: user.audioOnlyMode ?? p.audioOnlyMode, videoSuspendedReason: user.videoSuspendedReason ?? p.videoSuspendedReason } : p);
+            const existingIndex = prev.findIndex(p => p.id === uniqueId || p.userId === user.userId || p.id === user.userId);
+            const validName = user.name?.trim() ? user.name.trim() : (existingIndex >= 0 ? prev[existingIndex].name : `Participant ${uniqueId.substring(5, 9)}`);
+
+            if (existingIndex >= 0) {
+              return prev.map((p, idx) => idx === existingIndex ? { 
+                ...p, 
+                id: uniqueId,
+                userId: user.userId,
+                name: validName, 
+                role: (user.role as any) || p.role, 
+                isMobile: user.isMobile ?? p.isMobile, 
+                isCameraOn: user.isCameraOn ?? p.isCameraOn, 
+                isMuted: (user as any).isMuted !== undefined ? (user as any).isMuted : p.isMuted,
+                audioOnlyMode: user.audioOnlyMode ?? p.audioOnlyMode, 
+                videoSuspendedReason: user.videoSuspendedReason ?? p.videoSuspendedReason 
+              } : p);
             }
             return [...prev, {
               id: uniqueId,
               userId: user.userId,
-              name: user.name,
-              role: user.role as any,
+              name: validName,
+              role: (user.role as any) || 'attendee',
               isMuted: (user as any).isMuted ?? true,
               isCameraOn: user.isCameraOn || false,
               audioOnlyMode: user.audioOnlyMode,
@@ -1683,49 +2935,61 @@ export function MeetingProvider({
             setParticipants(curr => curr.map(p => p.id === uniqueId ? { ...p, isConnecting: false } : p));
           }, 4000);
 
-          if (user.role !== 'bot') {
-            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showJoinLeaveToasts) {
-              joinLeaveBatchCount++;
-              if (joinLeaveBatchTimeout) clearTimeout(joinLeaveBatchTimeout);
-              joinLeaveBatchTimeout = setTimeout(() => {
-                if (joinLeaveBatchCount > 1) {
-                  toast.info(`${joinLeaveBatchCount} participants joined`);
-                } else {
-                  toast.info(`${user.name} joined the meeting`);
+          if (user.role !== 'bot' && webrtcStatusRef.current === 'connected') {
+            setParticipants((curr) => {
+              const isLargeRoom = curr.length > 25;
+              if (!isLargeRoom) {
+                if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showJoinLeaveToasts) {
+                  joinLeaveBatchCount++;
+                  if (joinLeaveBatchTimeout) clearTimeout(joinLeaveBatchTimeout);
+                  joinLeaveBatchTimeout = setTimeout(() => {
+                    if (joinLeaveBatchCount > 1) {
+                      toast.info(`${joinLeaveBatchCount} participants joined`, { id: 'join-leave-batch' });
+                    } else {
+                      toast.info(`${user.name} joined the meeting`, { id: 'join-leave-batch' });
+                    }
+                    joinLeaveBatchCount = 0;
+                  }, 1000);
                 }
-                joinLeaveBatchCount = 0;
-              }, 1000);
-            }
-            if (prefsRef.current.notifications.playJoinLeaveSound) {
-              playNotificationSound(600, 0.1, 0.05); // softer beep
-            }
+                if (prefsRef.current.notifications.playJoinLeaveSound) {
+                  playNotificationSound(600, 0.1, 0.05); // softer beep
+                }
+              }
+              return curr;
+            });
           }
         };
 
-        client.onRoleChanged = (userId, newRole) => {
+        client.onRoleChanged = (userId, newRole, participantId) => {
           const targetId = resolveUserId(userId);
           setParticipants((prev) => prev.map(p => 
-            (p.id === targetId || p.userId === userId) ? { ...p, role: newRole as any } : p
+            (p.id === targetId || p.userId === userId || (participantId && p.id === participantId)) ? { ...p, role: newRole as any } : p
           ));
-          if (targetId === (clientParticipantId || initialCurrentUser.id)) {
+          if (targetId === (clientParticipantId || initialCurrentUser.id) || (participantId && participantId === (clientParticipantId || initialCurrentUser.id)) || userId === client?.userId) {
             toast.info(`Your role has been updated to ${newRole}`);
           }
         };
 
         client.onUserLeft = (userId) => {
           if (hasLeftMeetingRef.current) return;
+          const isSelf = isLocalIdentifier(userId);
+          if (isSelf) {
+            console.warn(`[MeetingContext] Ignored user_left packet for local user identity: ${userId}`);
+            return;
+          }
+
           setParticipants((prev) => {
-            const user = prev.find(p => p.id === userId);
-            if (user && user.id !== webrtcClient.current?.userId && user.id !== currentUser.id) {
-               if (user.role !== 'bot') {
+            const user = prev.find(p => (p.id === userId || p.userId === userId) && !isLocalIdentifier(p.id) && !isLocalIdentifier(p.userId));
+            if (user && !isLocalIdentifier(user.id) && !isLocalIdentifier(user.userId)) {
+               if (user.role !== 'bot' && webrtcStatusRef.current === 'connected' && prev.length <= 25) {
                  if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showJoinLeaveToasts) {
                    leaveBatchCount++;
                    if (leaveBatchTimeout) clearTimeout(leaveBatchTimeout);
                    leaveBatchTimeout = setTimeout(() => {
                      if (leaveBatchCount > 1) {
-                       toast.info(`${leaveBatchCount} participants left`);
+                       toast.info(`${leaveBatchCount} participants left`, { id: 'join-leave-batch' });
                      } else {
-                       toast.info(`${user.name} left the meeting`);
+                       toast.info(`${user.name} left the meeting`, { id: 'join-leave-batch' });
                      }
                      leaveBatchCount = 0;
                    }, 1000);
@@ -1735,7 +2999,7 @@ export function MeetingProvider({
                  }
                }
             }
-            return prev.filter(p => p.id !== userId);
+            return prev.filter(p => isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)) || (p.id !== userId && p.userId !== userId));
           });
         };
 
@@ -1743,27 +3007,38 @@ export function MeetingProvider({
           const source = (consumer.appData as any)?.source || (consumer.kind === 'audio' ? 'audio' : 'camera');
           
           setParticipants((prev) => {
-            const exists = prev.find((p) => p.id === participantId);
+            const exists = prev.find((p) => p.id === participantId || p.userId === participantId);
             if (exists) {
               return prev.map((p) => {
-                if (p.id === participantId) {
+                if (p.id === exists.id) {
+                  const updatedName = (userName?.trim() && (!p.name || p.name.startsWith('Participant '))) ? userName.trim() : p.name;
                   if (consumer.kind === 'audio') {
                     if (source === 'screen-audio') {
                       return { 
                         ...p, 
+                        name: updatedName,
                         screenAudioTrack: consumer.track as MediaStreamTrack,
                         screenAudioProducerId: consumer.producerId,
                         screenAudioConsumerId: consumer.id,
                         screenAudioTrackId: consumer.track.id
                       };
                     } else {
-                      return { ...p, audioTrack: consumer.track as MediaStreamTrack };
+                      return { 
+                        ...p, 
+                        name: updatedName, 
+                        audioTrack: consumer.track as MediaStreamTrack,
+                        audioProducerId: consumer.producerId,
+                        audioConsumerId: consumer.id,
+                        audioTrackId: consumer.track.id,
+                        isMuted: consumer.paused ? true : false
+                      };
                     }
                   }
                   if (consumer.kind === 'video') {
                     if (source === 'screen') {
                       return { 
                         ...p, 
+                        name: updatedName,
                         screenTrack: consumer.track as MediaStreamTrack, 
                         screenProducerId: consumer.producerId,
                         screenConsumerId: consumer.id,
@@ -1783,6 +3058,7 @@ export function MeetingProvider({
                       const newCameraOn = canonicalCameraOff ? false : true;
                       return { 
                         ...p, 
+                        name: updatedName, 
                         videoTrack: consumer.track as MediaStreamTrack, 
                         cameraProducerId: consumer.producerId,
                         cameraConsumerId: consumer.id,
@@ -1803,15 +3079,24 @@ export function MeetingProvider({
               });
             } else {
               client?.emitTelemetry('participant_missing_but_media_active');
+              const resolvedName = userName?.trim() ? userName.trim() : `Participant ${participantId.substring(5, 9)}`;
+              const existingRef = prev.find(p => p.id === participantId || p.userId === participantId);
+              const isMutedIntent = consumer.kind === 'audio' && source !== 'screen-audio' 
+                ? (consumer.paused ? true : false) 
+                : (existingRef ? existingRef.isMuted : true);
+
               const newParticipant: Participant = {
                 id: participantId,
                 userId: participantId, // Fallback, though ideally we'd have the real userId
-                name: userName || `Participant ${participantId.substring(5, 9)}`,
+                name: resolvedName,
                 role: "attendee",
-                isMuted: consumer.kind !== "audio",
+                isMuted: isMutedIntent,
                 isCameraOn: consumer.kind === "video" && source !== 'screen', // Defaults to true if video consumer is created first
                 isScreenSharing: consumer.kind === "video" && source === 'screen',
                 audioTrack: consumer.kind === "audio" && source !== 'screen-audio' ? (consumer.track as MediaStreamTrack) : undefined,
+                audioProducerId: consumer.kind === "audio" && source !== 'screen-audio' ? consumer.producerId : undefined,
+                audioConsumerId: consumer.kind === "audio" && source !== 'screen-audio' ? consumer.id : undefined,
+                audioTrackId: consumer.kind === "audio" && source !== 'screen-audio' ? consumer.track.id : undefined,
                 screenAudioTrack: consumer.kind === "audio" && source === 'screen-audio' ? (consumer.track as MediaStreamTrack) : undefined,
                 videoTrack: consumer.kind === "video" && source !== 'screen' ? (consumer.track as MediaStreamTrack) : undefined,
                 screenTrack: consumer.kind === "video" && source === 'screen' ? (consumer.track as MediaStreamTrack) : undefined,
@@ -1861,7 +3146,7 @@ export function MeetingProvider({
     return () => {
       client?.disconnect();
     };
-  }, [roomSlug, initialCurrentUser.name, clientParticipantId]);
+  }, [roomSlug, initialCurrentUser.name, clientParticipantId, connectionRetryCount]);
 
   // ── Initialize Local Media upon WebRTC connect ────────
   useEffect(() => {
@@ -1882,19 +3167,22 @@ export function MeetingProvider({
 
           // Audio pipeline (synchronous within the init flow, decoupled from video)
           try {
+            client.setDesiredMicMuted(isMuted, 'INIT_MEDIA');
             audioTrack = await client.enableMic(false, isMuted);
             localAudioTrackRef.current = audioTrack;
-            if (isMuted) {
+            registerLocalTrack(audioTrack);
+            const currentDesiredMuted = client.getDesiredMicMuted();
+            if (currentDesiredMuted) {
               client.pauseMic();
             }
-            client.sendMuteState(isMuted);
+            client.sendMuteState(currentDesiredMuted);
           } catch (e) {
             console.error("Failed to enable mic:", e);
           }
 
           setParticipants((prev) =>
             prev.map((p) => {
-              if (p.userId === initialCurrentUser.userId) {
+              if (p.id === (clientParticipantId || initialCurrentUser.id)) {
                 return { ...p, audioTrack: audioTrack || undefined, isMuted };
               }
               return p;
@@ -1916,7 +3204,7 @@ export function MeetingProvider({
               
               setParticipants((prev) =>
                 prev.map((p) => {
-                  if (p.userId === initialCurrentUser.userId) {
+                  if (p.id === (clientParticipantId || initialCurrentUser.id)) {
                     return { ...p, videoTrack: videoTrack || undefined, isCameraOn };
                   }
                   return p;
@@ -1959,7 +3247,7 @@ export function MeetingProvider({
 
       // Initialize selectedDevices from sessionStorage or defaults
       setSelectedDevices(prev => {
-        const saved = typeof window !== 'undefined' ? sessionStorage.getItem("conn3ct_devices") : null;
+        const saved = typeof window !== 'undefined' ? localStorage.getItem("conn3ct_devices") : null;
         if (saved && !prev.audioInput && !prev.videoInput) {
           try {
             return JSON.parse(saved);
@@ -2005,7 +3293,11 @@ export function MeetingProvider({
       console.log('camera_switch_started');
     }
 
-    setSelectedDevices(prev => ({ ...prev, [kind]: deviceId }));
+    setSelectedDevices(prev => {
+      const next = { ...prev, [kind]: deviceId };
+      localStorage.setItem("conn3ct_devices", JSON.stringify(next));
+      return next;
+    });
 
     if (kind === 'audioOutput') {
       return;
@@ -2018,10 +3310,12 @@ export function MeetingProvider({
       if (newTrack) {
         if (type === 'audio') {
           localAudioTrackRef.current = newTrack;
+          registerLocalTrack(newTrack);
         } else {
           localCameraTrackRef.current = newTrack;
+          registerLocalTrack(newTrack);
           setParticipants(prev => prev.map(p => 
-            p.userId === initialCurrentUser.userId ? { ...p, videoTrack: newTrack } : p
+            p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, videoTrack: newTrack } : p
           ));
         }
       }
@@ -2035,14 +3329,39 @@ export function MeetingProvider({
     }
   }, [initialCurrentUser.id]);
 
-  // ── Timer ────────────────────────────────────────────
+  // ── Timers (Overall Meeting Duration & Personal Time in Meeting) ───────
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   useEffect(() => {
-    timerRef.current = setInterval(() => {
-      setMeetingDuration((d) => d + 1);
-    }, 1000);
+    const updateTimers = () => {
+      const now = Date.now();
+      const start = meetingStartedAt || userJoinedAtRef.current;
+      setMeetingDuration(Math.max(0, Math.floor((now - start) / 1000)));
+      setUserDuration(Math.max(0, Math.floor((now - userJoinedAtRef.current) / 1000)));
+    };
+
+    updateTimers();
+    timerRef.current = setInterval(updateTimers, 1000);
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, [meetingStartedAt]);
+
+  // Handle browser close or page hide to immediately notify server of departure
+  useEffect(() => {
+    const handlePageDeparture = () => {
+      try {
+        if (!hasLeftMeetingRef.current && webrtcClient.current) {
+          hasLeftMeetingRef.current = true;
+          webrtcClient.current.sendLeaveMeeting();
+          webrtcClient.current.disconnect();
+        }
+      } catch (e) {}
+    };
+    window.addEventListener('pagehide', handlePageDeparture);
+    window.addEventListener('beforeunload', handlePageDeparture);
+    return () => {
+      window.removeEventListener('pagehide', handlePageDeparture);
+      window.removeEventListener('beforeunload', handlePageDeparture);
     };
   }, []);
 
@@ -2086,7 +3405,11 @@ export function MeetingProvider({
       if (isMuted) {
         if (localIsSpeakingRef.current) {
           localIsSpeakingRef.current = false;
-          setParticipants((prev) => prev.map(p => p.id === currentUser.id ? { ...p, isSpeaking: false } : p));
+          setParticipants((prev) => prev.map(p =>
+            (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+              ? { ...p, isSpeaking: false }
+              : p
+          ));
         }
 
         if (average > 15 && Date.now() - lastAlertTime > 5000) {
@@ -2100,9 +3423,23 @@ export function MeetingProvider({
         }
       } else {
         const currentlySpeaking = average > 5;
+        if (
+          currentlySpeaking &&
+          webrtcClient.current?.localAudioProducer &&
+          !webrtcClient.current.localAudioProducer.closed &&
+          webrtcClient.current.localAudioProducer.paused &&
+          !webrtcClient.current.getDesiredMicMuted()
+        ) {
+          webrtcClient.current.resumeMic();
+          webrtcClient.current.sendMuteState(false);
+        }
         if (currentlySpeaking !== localIsSpeakingRef.current) {
           localIsSpeakingRef.current = currentlySpeaking;
-          setParticipants((prev) => prev.map(p => p.id === currentUser.id ? { ...p, isSpeaking: currentlySpeaking } : p));
+          setParticipants((prev) => prev.map(p =>
+            (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+              ? { ...p, isSpeaking: currentlySpeaking }
+              : p
+          ));
         }
 
         if (average === 0) {
@@ -2137,18 +3474,31 @@ export function MeetingProvider({
       audioContext.close().catch(() => { });
       trackToMonitor.removeEventListener("mute", handleHardwareMute);
     };
-  }, [isMuted, audioTrackVersion]);
+  }, [isMuted, audioTrackVersion, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
 
   // ── Actions ──────────────────────────────────────────
   const toggleMute = useCallback(() => {
     if (isRecorderMode) return;
     const newState = !isMuted;
-    if (newState) webrtcClient.current?.pauseMic();
-    else webrtcClient.current?.resumeMic();
-    webrtcClient.current?.sendMuteState(newState);
+    webrtcClient.current?.setDesiredMicMuted(newState, newState ? 'USER_MUTE' : 'USER_UNMUTE');
+    if (newState) {
+      webrtcClient.current?.pauseMic();
+      webrtcClient.current?.sendMuteState(true);
+    } else {
+      webrtcClient.current?.sendMuteState(false);
+      webrtcClient.current?.resumeMic().then(() => {
+        if (!webrtcClient.current?.getDesiredMicMuted()) {
+          webrtcClient.current?.sendMuteState(false);
+        }
+      }).catch(console.error);
+    }
     setIsMuted(newState);
-    setParticipants(prev => prev.map(p => p.userId === initialCurrentUser.userId ? { ...p, isMuted: newState } : p));
-  }, [isMuted, initialCurrentUser.id]);
+    setParticipants(prev => prev.map(p =>
+      (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+        ? { ...p, isMuted: newState }
+        : p
+    ));
+  }, [isMuted, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
 
   const cameraOperationInProgress = useRef(false);
 
@@ -2167,7 +3517,11 @@ export function MeetingProvider({
         localCameraTrackRef.current = null;
         webrtcClient.current?.sendCameraState(newState);
         setIsCameraOn(newState);
-        setParticipants(prev => prev.map(p => p.userId === initialCurrentUser.userId ? { ...p, isCameraOn: newState, videoTrack: undefined } : p));
+        setParticipants(prev => prev.map(p =>
+          (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+            ? { ...p, isCameraOn: newState, videoTrack: undefined }
+            : p
+        ));
         console.log('camera_switch_completed');
       } finally {
         cameraOperationInProgress.current = false;
@@ -2189,7 +3543,11 @@ export function MeetingProvider({
         localCameraTrackRef.current = finalTrack;
         webrtcClient.current?.sendCameraState(newState);
         setIsCameraOn(newState);
-        setParticipants(prev => prev.map(p => p.userId === initialCurrentUser.userId ? { ...p, isCameraOn: newState, videoTrack: finalTrack, audioOnlyMode: false, videoSuspendedReason: undefined } : p));
+        setParticipants(prev => prev.map(p =>
+          (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+            ? { ...p, isCameraOn: newState, videoTrack: finalTrack, audioOnlyMode: false, videoSuspendedReason: undefined }
+            : p
+        ));
       }).catch(err => {
         console.log('camera_switch_failed_preserved_old_track');
         console.error("Failed to enable camera:", err);
@@ -2204,7 +3562,7 @@ export function MeetingProvider({
         cameraOperationInProgress.current = false;
       });
     }
-  }, [isCameraOn, initialCurrentUser.id, vbMode, vbImageUrl]);
+  }, [isCameraOn, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId, vbMode, vbImageUrl]);
 
   const toggleScreenShare = useCallback(async () => {
     try {
@@ -2212,20 +3570,34 @@ export function MeetingProvider({
         await webrtcClient.current?.disableScreenShare();
         setIsScreenSharing(false);
         setParticipants(prev => prev.map(p =>
-          p.userId === initialCurrentUser.userId ? { ...p, isScreenSharing: false, screenTrack: null } : p
+          (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+            ? { ...p, isScreenSharing: false, screenTrack: null }
+            : p
         ));
       } else {
         const screenTrack = await webrtcClient.current?.enableScreenShare();
         if (screenTrack) {
+          localScreenTrackRef.current = screenTrack;
+          registerLocalTrack(screenTrack);
+          if (webrtcClient.current?.localScreenAudioTrack) {
+            localScreenAudioTrackRef.current = webrtcClient.current.localScreenAudioTrack;
+            registerLocalTrack(webrtcClient.current.localScreenAudioTrack);
+          }
           setIsScreenSharing(true);
           setParticipants(prev => prev.map(p =>
-            p.userId === initialCurrentUser.userId ? { ...p, isScreenSharing: true, screenTrack } : p
+            (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+              ? { ...p, isScreenSharing: true, screenTrack }
+              : p
           ));
           screenTrack.onended = async () => {
+            localScreenTrackRef.current = null;
+            localScreenAudioTrackRef.current = null;
             await webrtcClient.current?.disableScreenShare();
             setIsScreenSharing(false);
             setParticipants(prev => prev.map(p =>
-              p.userId === initialCurrentUser.userId ? { ...p, isScreenSharing: false, screenTrack: null } : p
+              (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+                ? { ...p, isScreenSharing: false, screenTrack: null }
+                : p
             ));
           };
         }
@@ -2233,12 +3605,14 @@ export function MeetingProvider({
     } catch (e) {
       console.error("Screen share error:", e);
     }
-  }, [isScreenSharing, initialCurrentUser.id]);
+  }, [isScreenSharing, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
   const toggleRecording = useCallback(async () => {
-    if (recordingStatus === 'recording' || recordingStatus === 'starting') {
+    if (recordingStatus === 'recording') {
       webrtcClient.current?.sendStopRecording();
       setRecordingStatus('processing');
-      toast.success("Recording stopped. It is being processed and will be saved to cloud.", { id: 'recording_status' });
+      toast.success("Recording stopping. It will be saved to cloud.", { id: 'recording_status' });
+    } else if (recordingStatus === 'starting' || recordingStatus === 'processing') {
+      return;
     } else {
       webrtcClient.current?.sendStartRecording();
       setRecordingStatus('starting');
@@ -2249,8 +3623,12 @@ export function MeetingProvider({
     const newState = !isHandRaised;
     setIsHandRaised(newState);
     webrtcClient.current?.sendHandRaise(newState);
-    setParticipants(prev => prev.map(p => p.userId === initialCurrentUser.userId ? { ...p, isHandRaised: newState } : p));
-  }, [isHandRaised, initialCurrentUser.id]);
+    setParticipants(prev => prev.map(p =>
+      (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
+        ? { ...p, isHandRaised: newState }
+        : p
+    ));
+  }, [isHandRaised, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
 
   const sendMessage = useCallback(
     (content: string, targetUserId?: string, fileUrl?: string) => {
@@ -2286,6 +3664,85 @@ export function MeetingProvider({
       return newState;
     });
   }, []);
+
+  const handleSetCaptionLanguage = useCallback((lang: string) => {
+    setCaptionLanguage(lang);
+    if (lang && lang !== 'original') {
+      webrtcClient.current?.setCaptionLanguage(lang);
+    }
+  }, []);
+
+  const handleSetTranslationLanguage = useCallback((lang: string) => {
+    translationLanguageRef.current = lang;
+    setTranslationLanguage(lang);
+    webrtcClient.current?.setCaptionLanguage(lang);
+
+    if (!lang || lang === 'original' || lang === 'off') {
+      setCaptions(prev =>
+        prev.map(c => (c.originalText ? { ...c, text: c.originalText } : c))
+      );
+      return;
+    }
+
+    // Immediately translate any currently visible captions on screen into the newly selected language
+    setCaptions(prev => {
+      prev.forEach(c => {
+        const sourceText = c.originalText || c.text;
+        translateCaptionClientSide(sourceText, lang).then(translated => {
+          if (translated && translationLanguageRef.current === lang) {
+            setCaptions(curr =>
+              curr.map(item =>
+                item.userId === c.userId && (item.originalText || item.text) === sourceText
+                  ? { ...item, text: translated, originalText: sourceText }
+                  : item
+              )
+            );
+          }
+        });
+      });
+      return prev;
+    });
+  }, [translateCaptionClientSide]);
+
+  const handleSetSpokenLanguage = useCallback((lang: string) => {
+    spokenLanguageRef.current = lang;
+    setSpokenLanguageState(lang);
+    webrtcClient.current?.setSpokenLanguage(lang);
+    toast.success(
+      lang === 'auto'
+        ? "Spoken language set to Auto-detect (Multilingual)"
+        : `Spoken language set to ${lang.toUpperCase()}`
+    );
+  }, []);
+
+  const handleSetIsVoiceTranslationEnabled = useCallback((enabled: boolean) => {
+    isVoiceTranslationEnabledRef.current = enabled;
+    setIsVoiceTranslationEnabledState(enabled);
+
+    if (enabled) {
+      // Automatically enable captions overlay and default target language to English if still on 'original'
+      setIsCaptionsEnabled(true);
+      if (translationLanguageRef.current === 'original' || !translationLanguageRef.current) {
+        const fallbackTarget =
+          spokenLanguageRef.current && spokenLanguageRef.current !== 'auto'
+            ? spokenLanguageRef.current
+            : 'en';
+        handleSetTranslationLanguage(fallbackTarget);
+      }
+      toast.success(`Live Voice Interpretation enabled (${translationLanguageRef.current.toUpperCase()})`);
+    } else {
+      ttsQueueRef.current = [];
+      if (ttsAudioElementRef.current) {
+        ttsAudioElementRef.current.pause();
+      }
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      setActiveInterpretingSpeaker(null);
+      setDuckedSpeakerIds(new Set());
+      toast.info("Live Voice Interpretation disabled");
+    }
+  }, [handleSetTranslationLanguage]);
 
   const toggleDonation = useCallback(() => {
     if (webrtcClient.current?.userRole === 'host' || webrtcClient.current?.userRole === 'co-host') {
@@ -2404,8 +3861,34 @@ export function MeetingProvider({
     webrtcClient.current?.sendKickUser(userId);
   }, []);
 
+  const setScreenSharePolicy = useCallback((mode: 'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED', stopExistingShares: boolean) => {
+    webrtcClient.current?.setScreenSharePolicy(mode, stopExistingShares);
+  }, []);
+
+  const setParticipantScreenSharePermission = useCallback((targetParticipantId: string, permission: 'DEFAULT' | 'ALLOW' | 'BLOCK') => {
+    const target = participants.find(p => p.id === targetParticipantId || p.userId === targetParticipantId);
+    setParticipantScreenSharePermissions(prev => {
+      const next = { ...prev, [targetParticipantId]: permission };
+      if (target?.userId) next[target.userId] = permission;
+      if (target?.id) next[target.id] = permission;
+      return next;
+    });
+    webrtcClient.current?.setParticipantScreenSharePermission(targetParticipantId, permission);
+  }, [participants]);
+
+  const stopParticipantScreenShare = useCallback((targetParticipantId: string) => {
+    webrtcClient.current?.stopParticipantScreenShare(targetParticipantId);
+  }, []);
+
+  const stopAllParticipantScreenShares = useCallback(() => {
+    webrtcClient.current?.stopAllParticipantScreenShares();
+  }, []);
+
   const changeUserRole = useCallback((userId: string, newRole: string) => {
     webrtcClient.current?.sendChangeRole(userId, newRole);
+    setParticipants(prev => prev.map(p => 
+      (p.id === userId || p.userId === userId) ? { ...p, role: newRole as any } : p
+    ));
   }, []);
 
   const forceMuteUser = useCallback((userId?: string, target?: 'all' | 'all_except_presenters' | 'all_except_hosts') => {
@@ -2425,9 +3908,12 @@ export function MeetingProvider({
   }, []);
 
   const updateRoomSettings = useCallback((settings: Partial<RoomSettings>) => {
-    webrtcClient.current?.sendUpdateRoomSettings(settings);
+    webrtcClient.current?.updateRoomSettings(settings);
     // Optimistic update
     setRoomSettings(prev => ({ ...prev, ...settings }));
+    if (settings.bypassWaitingRoom !== undefined) {
+      setMeetingInfo(prev => ({ ...prev, isWaitingRoomEnabled: !settings.bypassWaitingRoom }));
+    }
   }, []);
 
   const endMeetingForAll = useCallback(() => {
@@ -2438,13 +3924,23 @@ export function MeetingProvider({
 
   const leaveMeeting = useCallback(() => {
     hasLeftMeetingRef.current = true;
-    webrtcClient.current?.sendLeaveMeeting();
-    webrtcClient.current?.disconnect();
+    try {
+      webrtcClient.current?.sendLeaveMeeting();
+    } catch (e) {
+      console.warn("Failed to send leave_meeting", e);
+    }
+    setTimeout(() => {
+      webrtcClient.current?.disconnect();
+    }, 50);
   }, []);
 
   const broadcastECinema = useCallback((link: string | null) => {
     setECinemaLink(link); // Optimistic local update
     webrtcClient.current?.sendECinemaUpdate(link);
+  }, []);
+
+  const pingParticipant = useCallback((targetUserId: string) => {
+    webrtcClient.current?.pingParticipant(targetUserId);
   }, []);
 
   const sendECinemaAction = useCallback((action: 'play' | 'pause', time?: number) => {
@@ -2458,6 +3954,68 @@ export function MeetingProvider({
 
   const resumeRemoteVideo = (trackId: string) => {
     webrtcClient.current?.resumeRemoteVideoByTrack(trackId);
+  };
+
+  // Alone-in-Room & Idle User Timeout Detector (Zoom/Google Meet standard)
+  useEffect(() => {
+    if (effectiveIsRecorderMode || typeof window === 'undefined') return;
+
+    const recordActivity = () => {
+      lastUserInteractionRef.current = Date.now();
+    };
+    window.addEventListener('mousemove', recordActivity, { passive: true });
+    window.addEventListener('keydown', recordActivity, { passive: true });
+    window.addEventListener('click', recordActivity, { passive: true });
+    window.addEventListener('touchstart', recordActivity, { passive: true });
+
+    const ALONE_IDLE_THRESHOLD_MS = 15 * 60 * 1000;
+    const checkInterval = setInterval(() => {
+      if (webrtcStatus !== 'connected') {
+        aloneSinceRef.current = null;
+        return;
+      }
+      const isAlone = participantsRef.current.length <= 1 && totalParticipantCount <= 1;
+      if (isAlone) {
+        if (!aloneSinceRef.current) aloneSinceRef.current = Date.now();
+      } else {
+        aloneSinceRef.current = null;
+        setIdleWarningCountdown(null);
+        return;
+      }
+
+      const now = Date.now();
+      const aloneDuration = now - (aloneSinceRef.current || now);
+      const inactiveDuration = now - lastUserInteractionRef.current;
+
+      if (aloneDuration >= ALONE_IDLE_THRESHOLD_MS && inactiveDuration >= 5 * 60 * 1000) {
+        setIdleWarningCountdown(prev => (prev === null ? 60 : prev));
+      }
+    }, 10000);
+
+    return () => {
+      window.removeEventListener('mousemove', recordActivity);
+      window.removeEventListener('keydown', recordActivity);
+      window.removeEventListener('click', recordActivity);
+      window.removeEventListener('touchstart', recordActivity);
+      clearInterval(checkInterval);
+    };
+  }, [effectiveIsRecorderMode, webrtcStatus, totalParticipantCount]);
+
+  useEffect(() => {
+    if (idleWarningCountdown === null) return;
+    if (idleWarningCountdown <= 0) {
+      setIdleWarningCountdown(null);
+      leaveMeeting();
+      setWebrtcStatus('ended');
+      return;
+    }
+    const timer = setTimeout(() => {
+      setIdleWarningCountdown(prev => (prev !== null ? prev - 1 : null));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [idleWarningCountdown, leaveMeeting]);
+
+  const __noopResumeTrack = () => {
   };
 
   return (
@@ -2487,6 +4045,9 @@ export function MeetingProvider({
         aiMessages,
         setAiMessages,
         isScreenSharing,
+        screenSharePolicyMode,
+        participantScreenSharePermissions,
+        effectiveScreenSharePermission,
         isRecording,
         recordingStatus,
         isHandRaised,
@@ -2494,12 +4055,18 @@ export function MeetingProvider({
         showReactionPicker,
         showDonationModal,
         meetingDuration,
+        userDuration,
+        meetingStartedAt,
+        clientParticipantId,
         isMobilePanelOpen,
         webrtcStatus,
         isCaptionsEnabled,
         captions,
         captionLanguage,
         translationLanguage,
+        spokenLanguage,
+        isVoiceTranslationEnabled,
+        activeInterpretingSpeaker,
         isDonationActive,
         totalDonations,
         captionSize,
@@ -2511,8 +4078,10 @@ export function MeetingProvider({
         toggleCaptions,
         toggleDonation,
         sendDonationSuccess,
-        setCaptionLanguage,
-        setTranslationLanguage,
+        setCaptionLanguage: handleSetCaptionLanguage,
+        setTranslationLanguage: handleSetTranslationLanguage,
+        setSpokenLanguage: handleSetSpokenLanguage,
+        setIsVoiceTranslationEnabled: handleSetIsVoiceTranslationEnabled,
         setCaptionSize,
         setActivePanel: handleSetActivePanel,
         setHasUnreadChat,
@@ -2533,6 +4102,10 @@ export function MeetingProvider({
         admitAllUsers: () => webrtcClient.current?.admitAllUsers(),
         denyAllUsers: () => webrtcClient.current?.denyAllUsers(),
         kickUser,
+        setScreenSharePolicy,
+        setParticipantScreenSharePermission,
+        stopParticipantScreenShare,
+        stopAllParticipantScreenShares,
         changeUserRole,
         forceMuteUser,
         forceVideoOffUser,
@@ -2545,6 +4118,7 @@ export function MeetingProvider({
         deleteQuestion: (questionId: string) => webrtcClient.current?.deleteQuestion(questionId),
         endMeetingForAll,
         leaveMeeting,
+        retryConnection,
         broadcastECinema,
         eCinemaLink,
         ecinemaAction,
@@ -2651,9 +4225,90 @@ export function MeetingProvider({
         webrtcClientRef: webrtcClient,
         isRecorderMode,
         playNotificationSound,
+        pingParticipant,
+        degradationStage,
+        degradationReason,
+        enterTranscriptOnlyMode,
+        exitTranscriptOnlyMode,
+        catchUpSummary,
+        dismissCatchUpSummary,
+        totalParticipantCount,
+        isLargeRoomRosterTruncated,
+        queriedParticipants,
+        queriedParticipantsTotal,
+        queryParticipants,
+        idleWarningCountdown,
+        confirmStillHere,
+        sleepDisconnectReason,
       }}
     >
-      <GlobalAudioRenderer participants={participants} currentUserId={currentUser.id} outputVolume={outputVolume} setAudioPlaybackError={setAudioPlaybackError} />
+      <GlobalAudioRenderer 
+        participants={participants} 
+        currentUserId={currentUser.id} 
+        outputVolume={outputVolume} 
+        duckedSpeakerIds={duckedSpeakerIds}
+        setAudioPlaybackError={setAudioPlaybackError}
+        isLocalIdentifier={isLocalIdentifier}
+        isLocalCapture={isLocalCapture}
+      />
+      {idleWarningCountdown !== null && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+          <div className="bg-[var(--mt-bg-elevated,#18181b)] border border-[var(--mt-border,#27272a)] rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 text-[var(--mt-text,#fafafa)]">
+            <div className="flex items-center justify-between">
+              <h3 className="text-lg font-semibold">Are you still there?</h3>
+              <span className="px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-400 text-xs font-bold">
+                {idleWarningCountdown}s
+              </span>
+            </div>
+            <p className="text-sm text-[var(--mt-text-muted,#a1a1aa)]">
+              You have been alone and inactive in this meeting room. To save resources and protect your microphone privacy, you will automatically leave in {idleWarningCountdown} seconds.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                onClick={() => {
+                  setIdleWarningCountdown(null);
+                  leaveMeeting();
+                  setWebrtcStatus('ended');
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-medium border border-[var(--mt-border,#27272a)] hover:bg-white/5 transition-colors"
+              >
+                Leave Now
+              </button>
+              <button
+                onClick={confirmStillHere}
+                className="px-4 py-2 rounded-lg text-xs font-semibold bg-brand-green hover:bg-brand-green/90 text-white transition-colors"
+              >
+                I&apos;m Still Here
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {sleepDisconnectReason !== null && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+          <div className="bg-[var(--mt-bg-elevated,#18181b)] border border-[var(--mt-border,#27272a)] rounded-2xl p-6 max-w-md w-full shadow-2xl flex flex-col gap-4 text-[var(--mt-text,#fafafa)]">
+            <h3 className="text-lg font-semibold">
+              {sleepDisconnectReason === 'new_meeting_instance' ? 'A New Meeting Session Has Started' : 'Disconnected While Device Was Asleep'}
+            </h3>
+            <p className="text-sm text-[var(--mt-text-muted,#a1a1aa)]">
+              {sleepDisconnectReason === 'new_meeting_instance'
+                ? 'Your previous meeting session ended while you were away, and a new session is now active in this room. Rejoin to connect your microphone and audio cleanly.'
+                : 'Your device was asleep or offline for an extended period, so your session was paused to protect your privacy and prevent muted/broken audio.'}
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                onClick={() => {
+                  setSleepDisconnectReason(null);
+                  window.location.reload();
+                }}
+                className="px-5 py-2.5 rounded-lg text-xs font-semibold bg-brand-green hover:bg-brand-green/90 text-white transition-colors"
+              >
+                Rejoin Meeting Now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {children}
     </MeetingContext.Provider>
   );
@@ -2666,9 +4321,33 @@ interface AudioSlot {
 
 const MAX_AUDIO_SLOTS = process.env.NEXT_PUBLIC_MAX_AUDIO_SLOTS ? parseInt(process.env.NEXT_PUBLIC_MAX_AUDIO_SLOTS, 10) : 8;
 
-function GlobalAudioRenderer({ participants, currentUserId, outputVolume, setAudioPlaybackError }: { participants: Participant[]; currentUserId: string; outputVolume: number; setAudioPlaybackError: (val: boolean) => void }) {
+function GlobalAudioRenderer({ 
+  participants, 
+  currentUserId, 
+  outputVolume, 
+  duckedSpeakerIds,
+  setAudioPlaybackError,
+  isLocalIdentifier,
+  isLocalCapture
+}: { 
+  participants: Participant[]; 
+  currentUserId: string; 
+  outputVolume: number; 
+  duckedSpeakerIds?: Set<string>;
+  setAudioPlaybackError: (val: boolean) => void;
+  isLocalIdentifier?: (id?: string | null) => boolean;
+  isLocalCapture?: (track?: MediaStreamTrack | null) => boolean;
+}) {
   const { selectedDevices, meetingInfo } = useMeeting();
   
+  const isLocal = useCallback((p: Participant) => {
+    return (
+      p.id === currentUserId || 
+      p.userId === currentUserId || 
+      (isLocalIdentifier ? isLocalIdentifier(p.id) || (!!p.userId && isLocalIdentifier(p.userId)) : false)
+    );
+  }, [currentUserId, isLocalIdentifier]);
+
   const audioParticipants = useMemo(() => {
     if (meetingInfo?.roomType === 'webinar') {
       return participants.filter(p => p.role === 'host' || p.role === 'co-host' || p.role === 'presenter');
@@ -2680,13 +4359,31 @@ function GlobalAudioRenderer({ participants, currentUserId, outputVolume, setAud
     Array(MAX_AUDIO_SLOTS).fill(null).map(() => ({ participantId: null, lastActive: 0 }))
   );
 
+  const [blockedAudioSlots, setBlockedAudioSlots] = useState<Map<string, boolean>>(new Map());
+
+  const handlePlaybackErrorChange = useCallback((key: string, hasError: boolean) => {
+    setBlockedAudioSlots(prev => {
+      const next = new Map(prev);
+      if (hasError) {
+        next.set(key, true);
+      } else {
+        next.delete(key);
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    setAudioPlaybackError(blockedAudioSlots.size > 0);
+  }, [blockedAudioSlots, setAudioPlaybackError]);
+
   useEffect(() => {
     setSlots(prevSlots => {
       let newSlots = [...prevSlots];
       const now = Date.now();
       let changed = false;
 
-      const currentParticipantIds = new Set(audioParticipants.filter(p => p.audioTrack && p.id !== currentUserId).map(p => p.id));
+      const currentParticipantIds = new Set(audioParticipants.filter(p => p.audioTrack && !isLocal(p)).map(p => p.id));
       
       // 1. Remove participants that left the room or don't have an audioTrack anymore
       for (let i = 0; i < MAX_AUDIO_SLOTS; i++) {
@@ -2697,7 +4394,7 @@ function GlobalAudioRenderer({ participants, currentUserId, outputVolume, setAud
       }
 
       // 2. Update lastActive for anyone currently speaking
-      const speakingIds = new Set(audioParticipants.filter(p => p.audioTrack && p.id !== currentUserId && p.isSpeaking).map(p => p.id));
+      const speakingIds = new Set(audioParticipants.filter(p => p.audioTrack && !isLocal(p) && p.isSpeaking).map(p => p.id));
       for (let i = 0; i < MAX_AUDIO_SLOTS; i++) {
         if (newSlots[i].participantId && speakingIds.has(newSlots[i].participantId!)) {
           if (newSlots[i].lastActive !== now) {
@@ -2708,7 +4405,7 @@ function GlobalAudioRenderer({ participants, currentUserId, outputVolume, setAud
       }
 
       // 3. Assign tracks to empty slots or evict oldest silent participant
-      const allAudioParticipants = audioParticipants.filter(p => p.audioTrack && p.id !== currentUserId);
+      const allAudioParticipants = audioParticipants.filter(p => p.audioTrack && !isLocal(p));
       
       // Sort candidates: Speakers first, then Hosts/Presenters, then others
       const candidates = [...allAudioParticipants].sort((a, b) => {
@@ -2771,42 +4468,74 @@ function GlobalAudioRenderer({ participants, currentUserId, outputVolume, setAud
 
       return changed ? newSlots : prevSlots;
     });
-  }, [audioParticipants, currentUserId]);
+  }, [audioParticipants, isLocal]);
 
   return (
     <>
       {/* Render the 8 fixed warm pool slots */}
       {slots.map((slot, index) => {
         const participant = slot.participantId ? audioParticipants.find(p => p.id === slot.participantId) : null;
+        const participantIsLocal = !participant || isLocal(participant);
+        const isDucked = !!(
+          participant &&
+          duckedSpeakerIds &&
+          (duckedSpeakerIds.has(participant.userId) || duckedSpeakerIds.has(participant.id))
+        );
+        const effectiveSlotVolume = isDucked ? Math.max(5, Math.round(outputVolume * 0.15)) : outputVolume;
         return (
           <AudioRenderer 
-            key={`pool-slot-${index}`} 
+            key={`pool-slot-${index}`}
+            slotId={`pool-slot-${index}`}
             track={participant?.audioTrack} 
-            isLocal={false} 
+            isLocal={participantIsLocal} 
             audioOutput={selectedDevices.audioOutput} 
-            outputVolume={outputVolume} 
-            setAudioPlaybackError={setAudioPlaybackError} 
+            outputVolume={effectiveSlotVolume} 
+            setAudioPlaybackError={setAudioPlaybackError}
+            isLocalCapture={isLocalCapture}
+            onPlaybackErrorChange={handlePlaybackErrorChange}
           />
         );
       })}
       
       {/* Screen share audio is rendered separately as there's usually only 1 */}
-      {audioParticipants.filter(p => p.screenAudioTrack && p.id !== currentUserId).map(p => (
+      {audioParticipants.filter(p => p.screenAudioTrack && !isLocal(p)).map(p => (
         <AudioRenderer 
           key={`screen-audio-${p.id}`} 
+          slotId={`screen-audio-${p.id}`}
           track={p.screenAudioTrack} 
           isLocal={false} 
           audioOutput={selectedDevices.audioOutput} 
           outputVolume={outputVolume} 
-          setAudioPlaybackError={setAudioPlaybackError} 
+          setAudioPlaybackError={setAudioPlaybackError}
+          isLocalCapture={isLocalCapture}
+          onPlaybackErrorChange={handlePlaybackErrorChange}
         />
       ))}
     </>
   );
 }
 
-export function AudioRenderer({ track, isLocal, audioOutput, outputVolume, setAudioPlaybackError }: { track?: MediaStreamTrack | null; isLocal: boolean; audioOutput: string; outputVolume: number; setAudioPlaybackError: (val: boolean) => void }) {
+export function AudioRenderer({ 
+  track, 
+  isLocal, 
+  slotId,
+  audioOutput, 
+  outputVolume, 
+  setAudioPlaybackError,
+  isLocalCapture,
+  onPlaybackErrorChange
+}: { 
+  track?: MediaStreamTrack | null; 
+  isLocal: boolean; 
+  slotId?: string;
+  audioOutput: string; 
+  outputVolume: number; 
+  setAudioPlaybackError: (val: boolean) => void;
+  isLocalCapture?: (track?: MediaStreamTrack | null) => boolean;
+  onPlaybackErrorChange?: (key: string, hasError: boolean) => void;
+}) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const assignmentGenRef = useRef<number>(0);
 
   const applyAudioSink = async (el: HTMLAudioElement, sinkId: string) => {
     if (sinkId && typeof (el as any).setSinkId === "function") {
@@ -2814,7 +4543,6 @@ export function AudioRenderer({ track, isLocal, audioOutput, outputVolume, setAu
         await (el as any).setSinkId(sinkId);
       } catch (e) {
         console.warn("Failed to set audio output device, falling back to default:", e);
-        // Fallover to the default system audio device ("")
         try {
           await (el as any).setSinkId("");
         } catch (fallbackErr) {
@@ -2824,11 +4552,14 @@ export function AudioRenderer({ track, isLocal, audioOutput, outputVolume, setAu
     }
   };
 
+  const volumeRef = useRef(outputVolume);
   useEffect(() => {
+    volumeRef.current = outputVolume;
     if (audioRef.current) {
+      audioRef.current.muted = isLocal || outputVolume === 0;
       audioRef.current.volume = outputVolume / 100;
     }
-  }, [outputVolume]);
+  }, [outputVolume, isLocal]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -2836,40 +4567,60 @@ export function AudioRenderer({ track, isLocal, audioOutput, outputVolume, setAu
     }
   }, [audioOutput]);
 
+  const isLocalTrack = isLocal || (track ? (isLocalCapture ? isLocalCapture(track) : false) : false);
+
   useEffect(() => {
-    if (audioRef.current && track && !isLocal) {
+    assignmentGenRef.current += 1;
+    const currentGen = assignmentGenRef.current;
+    const errorKey = `${track?.id || 'none'}:${slotId || 'default'}:${currentGen}`;
+
+    if (isLocalTrack || !track) {
+      if (audioRef.current) {
+        audioRef.current.srcObject = null;
+        audioRef.current.muted = true;
+      }
+      onPlaybackErrorChange?.(errorKey, false);
+      return;
+    }
+
+    if (audioRef.current && track && !isLocalTrack) {
+      // Reconcile mute state: explicitly restore unmuted state for verified remote track (R3)
+      audioRef.current.muted = (volumeRef.current === 0);
+      audioRef.current.volume = volumeRef.current / 100;
+
       if (audioRef.current.srcObject) {
         const stream = audioRef.current.srcObject as MediaStream;
-        if (stream.getAudioTracks()[0] === track) {
-          return;
+        if (stream.getAudioTracks()[0] !== track) {
+          audioRef.current.srcObject = new MediaStream([track]);
+
+
         }
-        // Update the existing MediaStream instead of replacing srcObject 
-        // to bypass iOS Safari autoplay restrictions on reconnect
-        stream.getAudioTracks().forEach(t => stream.removeTrack(t));
-        stream.addTrack(track);
       } else {
         audioRef.current.srcObject = new MediaStream([track]);
       }
       
       const attemptPlay = () => {
-        if (!audioRef.current || !track || isLocal) return;
+        if (!audioRef.current || !track || isLocalTrack || assignmentGenRef.current !== currentGen) return;
         audioRef.current.play().then(() => {
-          // If playback succeeds, it means the browser allows autoplay!
-          // We safely clear the global error flag.
-          setAudioPlaybackError(false);
+          if (assignmentGenRef.current === currentGen) {
+            setAudioPlaybackError(false);
+            onPlaybackErrorChange?.(errorKey, false);
+          }
         }).catch((e) => {
+          if (assignmentGenRef.current !== currentGen) return;
           if (e.name === 'NotAllowedError') {
             console.warn("Autoplay blocked for global audio:", e);
-            // iOS Safari quirk: It might block some tags but allow others if they fire simultaneously.
-            // Wait a tiny bit and check if ANY audio tag in the pool successfully started playing.
             setTimeout(() => {
+              if (assignmentGenRef.current !== currentGen) return;
               const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
                 .some(a => !(a as HTMLAudioElement).paused);
               
               if (!anyPlaying) {
                 setAudioPlaybackError(true);
+                onPlaybackErrorChange?.(errorKey, true);
               } else {
                 setAudioPlaybackError(false);
+                onPlaybackErrorChange?.(errorKey, false);
               }
             }, 300);
           } else if (e.name !== 'AbortError') {
@@ -2880,16 +4631,15 @@ export function AudioRenderer({ track, isLocal, audioOutput, outputVolume, setAu
 
       attemptPlay();
 
-      // Ensure audio stays playing if the browser incorrectly pauses it
       const onPause = () => {
-        if (audioRef.current && track && !isLocal && audioRef.current.srcObject) {
+        if (audioRef.current && track && !isLocalTrack && audioRef.current.srcObject) {
           console.log("Audio paused unexpectedly, attempting to resume...");
           attemptPlay();
         }
       };
 
       const handleVisibility = () => {
-        if (document.visibilityState === 'visible' && audioRef.current && track && !isLocal) {
+        if (document.visibilityState === 'visible' && audioRef.current && track && !isLocalTrack) {
           console.log("App returned to foreground, resuming audio...");
           attemptPlay();
         }
@@ -2904,12 +4654,10 @@ export function AudioRenderer({ track, isLocal, audioOutput, outputVolume, setAu
         if (audioEl) audioEl.removeEventListener('pause', onPause);
         document.removeEventListener('visibilitychange', handleVisibility);
         window.removeEventListener('pageshow', handleVisibility);
+        onPlaybackErrorChange?.(errorKey, false);
       };
-
-    } else if (audioRef.current && (!track || isLocal)) {
-      audioRef.current.srcObject = null;
     }
-  }, [track, isLocal, setAudioPlaybackError]);
+  }, [track, isLocalTrack, audioOutput, isLocalCapture, onPlaybackErrorChange, setAudioPlaybackError, slotId]);
 
-  return <audio data-participant-audio="true" ref={audioRef} autoPlay playsInline muted={isLocal || outputVolume === 0} style={{ display: 'none' }} />;
+  return <audio data-participant-audio="true" ref={audioRef} autoPlay playsInline muted={isLocalTrack || outputVolume === 0} style={{ display: 'none' }} />;
 }

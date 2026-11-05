@@ -34,7 +34,12 @@ export function Konn3ctAIPanel() {
   const askKonn3ctAI = async (question: string) => {
     if (!question.trim() || isLoading) return;
 
-    const userMsg = question;
+    const userMsg = question.trim();
+    const promptForAI =
+      userMsg.toLowerCase() === "has my name been mentioned?"
+        ? `Has my name (${currentUser?.name || "Unknown"}) or my first/last name been mentioned by other participants in the meeting? Please do not count speaker labels where I was the one speaking. If my name was mentioned, list who mentioned me, when, and explain in detail what topic, question, or task my name was mentioned for.`
+        : userMsg;
+
     setAiMessages(prev => [...prev, { role: "user", content: userMsg }]);
     setInput("");
     setIsLoading(true);
@@ -47,7 +52,7 @@ export function Konn3ctAIPanel() {
           "Content-Type": "application/json",
           ...(sessionToken && { "Authorization": `Bearer ${sessionToken}` })
         },
-        body: JSON.stringify({ question: userMsg, userName: currentUser?.name || 'Unknown' })
+        body: JSON.stringify({ question: promptForAI, userName: currentUser?.name || 'Unknown' })
       });
 
       const data = await res.json();

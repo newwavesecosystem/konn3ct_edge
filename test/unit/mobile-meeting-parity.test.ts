@@ -1,0 +1,2146 @@
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { NetworkAdaptationController } from '../../konn3ct-mobile/src/webrtc/NetworkAdaptationController';
+import { useMeetingStore, getParticipantIdentityKey } from '../../konn3ct-mobile/src/store/useMeetingStore';
+
+const mockReactNative = {
+  Platform: { OS: 'android' },
+  NativeModules: {
+    KonnFirebase: {
+      setCrashlyticsCollectionEnabled: vi.fn(),
+      log: vi.fn(),
+      recordError: vi.fn(),
+      setUserId: vi.fn(),
+      logEvent: vi.fn(),
+      getFcmToken: vi.fn().mockResolvedValue('mock-fcm-token-123'),
+      subscribeToTopic: vi.fn().mockResolvedValue(true),
+      unsubscribeFromTopic: vi.fn().mockResolvedValue(true),
+    },
+    KonnPip: {
+      setMeetingActive: vi.fn(),
+      enterPipMode: vi.fn(),
+      updateMuteState: vi.fn(),
+      setSuppressPip: vi.fn(),
+      addListener: vi.fn(),
+      removeListeners: vi.fn(),
+    },
+    KonnMeetingService: {
+      start: vi.fn(),
+      updateMuteState: vi.fn(),
+      stop: vi.fn(),
+      isAvailable: vi.fn().mockReturnValue(true),
+    },
+  },
+  NativeEventEmitter: class {
+    addListener() {
+      return { remove: vi.fn() };
+    }
+  },
+};
+
+vi.mock('react-native', () => mockReactNative);
+vi.mock('../../konn3ct-mobile/node_modules/react-native', () => mockReactNative);
+vi.mock('../../konn3ct-mobile/node_modules/react-native/index.js', () => mockReactNative);
+
+const mockAsyncStorage = {
+  default: {
+    getItem: vi.fn().mockResolvedValue(null),
+    setItem: vi.fn().mockResolvedValue(undefined),
+    removeItem: vi.fn().mockResolvedValue(undefined),
+  },
+  getItem: vi.fn().mockResolvedValue(null),
+  setItem: vi.fn().mockResolvedValue(undefined),
+  removeItem: vi.fn().mockResolvedValue(undefined),
+};
+vi.mock('@react-native-async-storage/async-storage', () => mockAsyncStorage);
+vi.mock('../../konn3ct-mobile/node_modules/@react-native-async-storage/async-storage', () => mockAsyncStorage);
+vi.mock('../../konn3ct-mobile/node_modules/@react-native-async-storage/async-storage/lib/module/index.js', () => mockAsyncStorage);
+
+const createMockWebRTC = () => {
+  class MockMediaStream {
+    id = `stream-${Math.random().toString(36).slice(2, 8)}`;
+    private tracks: any[];
+    constructor(tracks: any[] = []) {
+      this.tracks = [...tracks];
+    }
+    getTracks() {
+      return this.tracks;
+    }
+    getVideoTracks() {
+      return this.tracks.filter((t) => t.kind === 'video');
+    }
+    getAudioTracks() {
+      return this.tracks.filter((t) => t.kind === 'audio');
+    }
+    addTrack(t: any) {
+      this.tracks.push(t);
+    }
+    removeTrack(t: any) {
+      this.tracks = this.tracks.filter((x) => x !== t);
+    }
+  }
+  return {
+    MediaStream: MockMediaStream,
+    mediaDevices: {
+      getUserMedia: vi.fn(),
+      getDisplayMedia: vi.fn(),
+    },
+  };
+};
+
+const mockWebRTC = createMockWebRTC();
+vi.mock('react-native-webrtc', () => mockWebRTC);
+vi.mock('../../konn3ct-mobile/node_modules/react-native-webrtc', () => mockWebRTC);
+
+const mockMediasoupClient = {
+  Device: class {
+    loaded = true;
+    rtpCapabilities = {
+      codecs: [
+        { kind: 'audio', mimeType: 'audio/opus', preferredPayloadType: 111 },
+        { kind: 'video', mimeType: 'video/VP8', preferredPayloadType: 96 },
+      ],
+    };
+    async load() {
+      this.loaded = true;
+    }
+    createSendTransport() {
+      return {};
+    }
+    createRecvTransport() {
+      return {};
+    }
+  },
+  types: {},
+};
+vi.mock('mediasoup-client', () => mockMediasoupClient);
+vi.mock('../../konn3ct-mobile/node_modules/mediasoup-client', () => mockMediasoupClient);
+
+vi.mock('../../konn3ct-mobile/src/store/useAuthStore', () => ({
+  useAuthStore: {
+    getState: () => ({
+      user: { id: 'u-local', name: 'Test User' },
+      token: 'mock-token',
+    }),
+  },
+}));
+
+vi.mock('../../konn3ct-mobile/src/native/KonnPip', () => ({
+  default: {
+    isAvailable: () => true,
+    setMeetingActive: (active: boolean) => mockReactNative.NativeModules.KonnPip.setMeetingActive(active),
+    enter: (w = 16, h = 9) => mockReactNative.NativeModules.KonnPip.enterPipMode(w, h),
+    updateMuteState: (muted: boolean) => mockReactNative.NativeModules.KonnPip.updateMuteState(muted),
+    setSuppressPip: (s: boolean) => mockReactNative.NativeModules.KonnPip.setSuppressPip(s),
+    onModeChanged: () => ({ remove: vi.fn() }),
+    onPipAction: () => ({ remove: vi.fn() }),
+  },
+}));
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 1. NetworkAdaptationController Tests
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
+  let controller: NetworkAdaptationController;
+
+  beforeEach(() => {
+    controller = new NetworkAdaptationController({
+      downgradeConfirmWindowMs: 1000,
+      upgradeHoldWindowMs: 2000,
+    });
+  });
+
+  it('starts in GOOD tier and transitions to POOR/CRITICAL under sustained packet loss', () => {
+    expect(controller.getUplinkStats().tier).toBe('GOOD');
+    expect(controller.getDownlinkStats().tier).toBe('GOOD');
+    expect(controller.getOverallQualityIndicator()).toBe('good');
+
+    const baseNow = 10000;
+    for (let i = 0; i < 5; i++) {
+      controller.ingestDownlinkSample({
+        rttMs: 550,
+        packetLossPercent: 20,
+        jitterMs: 95,
+        availableBitrateBps: 100000,
+        now: baseNow + i * 1000,
+      });
+    }
+
+    const dl = controller.getDownlinkStats();
+    expect(['POOR', 'CRITICAL']).toContain(dl.tier);
+    expect(controller.getOverallQualityIndicator()).toBe('poor_network');
+  });
+
+  it('recovers from CRITICAL back to GOOD/FAIR after sustained healthy samples beyond upgradeHoldWindowMs', () => {
+    const baseNow = 10000;
+    for (let i = 0; i < 5; i++) {
+      controller.ingestDownlinkSample({
+        rttMs: 650,
+        packetLossPercent: 25,
+        jitterMs: 110,
+        availableBitrateBps: 50000,
+        now: baseNow + i * 1000,
+      });
+    }
+    expect(controller.getDownlinkStats().tier).toBe('CRITICAL');
+
+    // Feed healthy samples for 12 seconds so EWMA settles and upgrade hold window elapses
+    for (let i = 1; i <= 12; i++) {
+      controller.ingestDownlinkSample({
+        rttMs: 25,
+        packetLossPercent: 0,
+        jitterMs: 3,
+        availableBitrateBps: 2500000,
+        now: baseNow + 5000 + i * 1000,
+      });
+    }
+    expect(['GOOD', 'FAIR']).toContain(controller.getDownlinkStats().tier);
+  });
+
+  it('protects audio and screen share consumers while pausing non-speaker cameras in CRITICAL downlink', () => {
+    controller.registerConsumer({
+      consumerId: 'c-audio-1',
+      producerId: 'p-audio-1',
+      participantId: 'user-1',
+      kind: 'audio',
+      source: 'audio',
+      isViewportVisible: true,
+      isActiveSpeaker: false,
+      isPinned: false,
+      isRecentSpeaker: false,
+      userPaused: false,
+    });
+    controller.registerConsumer({
+      consumerId: 'c-screen-1',
+      producerId: 'p-screen-1',
+      participantId: 'user-1',
+      kind: 'video',
+      source: 'screen',
+      isViewportVisible: true,
+      isActiveSpeaker: false,
+      isPinned: true,
+      isRecentSpeaker: false,
+      userPaused: false,
+    });
+    controller.registerConsumer({
+      consumerId: 'c-cam-speaker',
+      producerId: 'p-cam-speaker',
+      participantId: 'user-2',
+      kind: 'video',
+      source: 'camera',
+      isViewportVisible: true,
+      isActiveSpeaker: true,
+      isPinned: false,
+      isRecentSpeaker: true,
+      userPaused: false,
+    });
+    controller.registerConsumer({
+      consumerId: 'c-cam-idle',
+      producerId: 'p-cam-idle',
+      participantId: 'user-3',
+      kind: 'video',
+      source: 'camera',
+      isViewportVisible: true,
+      isActiveSpeaker: false,
+      isPinned: false,
+      isRecentSpeaker: false,
+      userPaused: false,
+    });
+
+    controller.markActiveSpeakers(['user-2'], 10000);
+
+    const baseNow = 10000;
+    const emittedActions: any[] = [];
+    for (let i = 0; i < 5; i++) {
+      const stepActions = controller.ingestDownlinkSample({
+        rttMs: 600,
+        packetLossPercent: 25,
+        jitterMs: 120,
+        availableBitrateBps: 45000,
+        now: baseNow + i * 1000,
+      });
+      emittedActions.push(...stepActions);
+    }
+
+    // Audio consumer is never paused
+    const audioAction = emittedActions.find((a) => a.consumerId === 'c-audio-1');
+    expect(audioAction?.paused).not.toBe(true);
+    // Idle camera consumer is paused under POOR/CRITICAL network
+    const idleCamAction = emittedActions.find((a) => a.consumerId === 'c-cam-idle' && a.paused === true);
+    expect(idleCamAction?.paused).toBe(true);
+  });
+
+  it('computes uplink camera suppression in CRITICAL tier and resets cleanly', () => {
+    const baseNow = 10000;
+    let lastAction = null;
+    for (let i = 0; i < 5; i++) {
+      const action = controller.ingestUplinkSample({
+        rttMs: 650,
+        packetLossPercent: 22,
+        jitterMs: 110,
+        availableBitrateBps: 40000,
+        now: baseNow + i * 1000,
+      });
+      if (action) lastAction = action;
+    }
+    expect(lastAction?.suppressCamera).toBe(true);
+    expect(controller.getCurrentStats().cameraSuppressedByNetwork).toBe(true);
+
+    controller.reset();
+    expect(controller.getUplinkStats().tier).toBe('GOOD');
+    expect(controller.getDownlinkStats().tier).toBe('GOOD');
+    expect(controller.getCurrentStats().cameraSuppressedByNetwork).toBe(false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 2. useMeetingStore Comprehensive State & Action Tests
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Mobile Meeting Parity — useMeetingStore', () => {
+  beforeEach(() => {
+    useMeetingStore.getState().reset();
+  });
+
+  it('normalizes participant identity keys across guests and authenticated users', () => {
+    expect(getParticipantIdentityKey(undefined)).toBe('guest:unknown');
+    expect(getParticipantIdentityKey('guest-abc')).toBe('guest:abc');
+    expect(getParticipantIdentityKey('anon_xyz')).toBe('guest:xyz');
+    expect(getParticipantIdentityKey('42')).toBe('user:42');
+  });
+
+  it('enforces Monotonic Roster Guard against sudden >75% shrink on first snapshot and allows confirmed shrink on second', () => {
+    const fullRoster = Array.from({ length: 25 }, (_, idx) => ({
+      userId: `u-${idx}`,
+      participantId: `p-${idx}`,
+      name: `User ${idx}`,
+      role: 'attendee',
+      isMuted: true,
+      isCameraOn: false,
+    }));
+
+    useMeetingStore.getState().setParticipantsWithGuard(fullRoster, {
+      totalParticipantCount: 25,
+      isLargeRoomRosterTruncated: false,
+    });
+    expect(useMeetingStore.getState().participants.length).toBe(25);
+    expect(useMeetingStore.getState().totalParticipantCount).toBe(25);
+
+    // 1st anomalous snapshot of only 2 users (>75% shrink) -> blocked, merges updates into existing 25
+    const anomalousSubset = [
+      { userId: 'u-0', participantId: 'p-0', name: 'User 0 Updated', role: 'host', isMuted: false, isCameraOn: true },
+      { userId: 'u-1', participantId: 'p-1', name: 'User 1', role: 'attendee', isMuted: true, isCameraOn: false },
+    ];
+
+    useMeetingStore.getState().setParticipantsWithGuard(anomalousSubset);
+    const guarded = useMeetingStore.getState().participants;
+    expect(guarded.length).toBe(25);
+    expect(guarded.find((p) => p.userId === 'u-0')?.isCameraOn).toBe(true);
+    expect(guarded.find((p) => p.userId === 'u-0')?.role).toBe('host');
+
+    // 2nd consecutive small snapshot -> treated as confirmed mass leave
+    useMeetingStore.getState().setParticipantsWithGuard(anomalousSubset);
+    expect(useMeetingStore.getState().participants.length).toBe(2);
+  });
+
+  it('updates remote participant camera state, audioOnlyMode, videoSuspendedReason, and networkQuality', () => {
+    useMeetingStore.getState().setParticipants([
+      { userId: 'u-1', participantId: 'p-1', name: 'Alice', role: 'attendee', isMuted: false, isCameraOn: false },
+    ]);
+
+    useMeetingStore.getState().updateParticipantCameraState('u-1', true, 'p-1', false, null);
+    expect(useMeetingStore.getState().participants[0].isCameraOn).toBe(true);
+
+    useMeetingStore.getState().updateParticipantCameraState('u-1', false, 'p-1', true, 'network_auto');
+    const updated = useMeetingStore.getState().participants[0];
+    expect(updated.isCameraOn).toBe(false);
+    expect(updated.audioOnlyMode).toBe(true);
+    expect(updated.videoSuspendedReason).toBe('network_auto');
+
+    useMeetingStore.getState().updateParticipantNetworkQuality('u-1', 'poor_network', 'p-1', 'audio_only');
+    const afterNet = useMeetingStore.getState().participants[0];
+    expect(afterNet.networkQuality).toBe('poor_network');
+    expect(afterNet.degradationMode).toBe('audio_only');
+  });
+
+  it('updates participant role and recalculates local isHost when local user is promoted or demoted', () => {
+    useMeetingStore.getState().setCurrentUser('u-local', 'attendee');
+    expect(useMeetingStore.getState().isHost).toBe(false);
+
+    useMeetingStore.getState().setParticipants([
+      { userId: 'u-local', participantId: 'p-local', name: 'Me', role: 'attendee' },
+    ]);
+
+    useMeetingStore.getState().updateParticipantRole('u-local', 'co-host');
+    expect(useMeetingStore.getState().currentUserRole).toBe('co-host');
+    expect(useMeetingStore.getState().isHost).toBe(true);
+    expect(useMeetingStore.getState().participants[0].role).toBe('co-host');
+
+    useMeetingStore.getState().updateParticipantRole('u-local', 'attendee');
+    expect(useMeetingStore.getState().isHost).toBe(false);
+  });
+
+  it('manages waiting room bulk operations and room moderation settings', () => {
+    const w1 = { userId: 'w-1', name: 'Waiter 1', role: 'attendee' };
+    const w2 = { userId: 'w-2', name: 'Waiter 2', role: 'attendee' };
+
+    useMeetingStore.getState().addWaitingRoomUser(w1);
+    useMeetingStore.getState().addWaitingRoomUser(w1); // duplicate should be ignored
+    useMeetingStore.getState().addWaitingRoomUser(w2);
+    expect(useMeetingStore.getState().waitingRoom.length).toBe(2);
+
+    useMeetingStore.getState().removeWaitingRoomUser('w-1');
+    expect(useMeetingStore.getState().waitingRoom.length).toBe(1);
+
+    useMeetingStore.getState().clearWaitingRoom();
+    expect(useMeetingStore.getState().waitingRoom.length).toBe(0);
+
+    useMeetingStore.getState().setRoomSettings({
+      micLocked: true,
+      videoLocked: true,
+      chatLocked: true,
+      bypassWaitingRoom: true,
+    });
+    const st = useMeetingStore.getState();
+    expect(st.micLocked).toBe(true);
+    expect(st.videoLocked).toBe(true);
+    expect(st.chatLocked).toBe(true);
+    expect(st.bypassWaitingRoom).toBe(true);
+
+    useMeetingStore.getState().setMicExempted(true);
+    useMeetingStore.getState().setAskToUnmuteHostName('Host Samuel');
+    expect(useMeetingStore.getState().micExempted).toBe(true);
+    expect(useMeetingStore.getState().askToUnmuteHostName).toBe('Host Samuel');
+  });
+
+  it('handles Q&A lifecycle (ask, upvote, answer, delete)', () => {
+    const q1 = {
+      id: 'q-101',
+      userId: 'u-2',
+      name: 'Bob',
+      question: 'When will the roadmap be shared?',
+      upvotes: 0,
+      upvotedBy: [] as string[],
+    };
+
+    useMeetingStore.getState().handleQaUpdated({ action: 'ask', message: q1 });
+    expect(useMeetingStore.getState().qaMessages.length).toBe(1);
+
+    useMeetingStore.getState().handleQaUpdated({
+      action: 'upvote',
+      message: { ...q1, upvotes: 2, upvotedBy: ['u-1', 'u-3'] },
+    });
+    expect(useMeetingStore.getState().qaMessages[0].upvotes).toBe(2);
+
+    useMeetingStore.getState().handleQaUpdated({
+      action: 'answer',
+      message: { ...q1, upvotes: 2, answer: 'Right after this slide!', answeredBy: 'Host' },
+    });
+    expect(useMeetingStore.getState().qaMessages[0].answer).toBe('Right after this slide!');
+
+    useMeetingStore.getState().handleQaUpdated({ action: 'delete', questionId: 'q-101' });
+    expect(useMeetingStore.getState().qaMessages.length).toBe(0);
+  });
+
+  it('handles chat messages, unread badge counting, clearChatMessages, and poll voting', () => {
+    useMeetingStore.getState().setActivePane('none');
+    useMeetingStore.getState().addChatMessage({
+      id: 'm-1',
+      userId: 'u-2',
+      name: 'Bob',
+      message: 'Hello everyone',
+      timestamp: new Date().toISOString(),
+    });
+    // Duplicate message id is ignored
+    useMeetingStore.getState().addChatMessage({
+      id: 'm-1',
+      userId: 'u-2',
+      name: 'Bob',
+      message: 'Hello everyone',
+      timestamp: new Date().toISOString(),
+    });
+    expect(useMeetingStore.getState().chatMessages.length).toBe(1);
+    expect(useMeetingStore.getState().unreadChatCount).toBe(1);
+
+    useMeetingStore.getState().clearChatMessages();
+    expect(useMeetingStore.getState().chatMessages.length).toBe(0);
+    expect(useMeetingStore.getState().unreadChatCount).toBe(0);
+
+    // Polls
+    useMeetingStore.getState().addPoll({
+      id: 'poll-1',
+      question: 'Approve Q4 budget?',
+      isActive: true,
+      options: [
+        { id: 'opt-yes', text: 'Yes', votes: 0, votedBy: [] },
+        { id: 'opt-no', text: 'No', votes: 0, votedBy: [] },
+      ],
+    });
+    useMeetingStore.getState().updatePollVote('poll-1', 'opt-yes', { userId: 'u-2', name: 'Bob' });
+    expect(useMeetingStore.getState().polls[0].options[0].votes).toBe(1);
+
+    useMeetingStore.getState().endPoll('poll-1');
+    expect(useMeetingStore.getState().polls[0].isActive).toBe(false);
+  });
+
+  it('handles collaborative notes, multi-language captions, eCinema, and donations', () => {
+    useMeetingStore.getState().setSharedNoteContent('# Meeting Minutes\n- Action item 1');
+    expect(useMeetingStore.getState().sharedNoteContent).toContain('Action item 1');
+
+    useMeetingStore.getState().setCaptionLanguage('yo-NG');
+    useMeetingStore.getState().setTranslationLanguage('fr');
+    useMeetingStore.getState().setSpokenLanguage('en-NG');
+    expect(useMeetingStore.getState().captionLanguage).toBe('yo-NG');
+    expect(useMeetingStore.getState().translationLanguage).toBe('fr');
+    expect(useMeetingStore.getState().spokenLanguage).toBe('en-NG');
+
+    useMeetingStore.getState().setECinemaLink('https://cdn.konn3ct.net/demo.mp4');
+    useMeetingStore.getState().setEcinemaAction({ action: 'play', time: 42 });
+    expect(useMeetingStore.getState().eCinemaLink).toBe('https://cdn.konn3ct.net/demo.mp4');
+    expect(useMeetingStore.getState().ecinemaAction).toEqual({ action: 'play', time: 42 });
+
+    useMeetingStore.getState().setIsDonationActive(true);
+    useMeetingStore.getState().addDonationAmount(5000);
+    useMeetingStore.getState().addDonationAmount(2500);
+    expect(useMeetingStore.getState().isDonationActive).toBe(true);
+    expect(useMeetingStore.getState().totalDonations).toBe(7500);
+  });
+
+  it('manages screen share policy, survival degradation stage, and AI catch-up summary', () => {
+    useMeetingStore.getState().setScreenSharePolicyMode('HOSTS_ONLY');
+    useMeetingStore.getState().setParticipantScreenSharePermissionState('u-5', 'ALLOW');
+    expect(useMeetingStore.getState().screenSharePolicyMode).toBe('HOSTS_ONLY');
+    expect(useMeetingStore.getState().participantScreenSharePermissions['u-5']).toBe('ALLOW');
+
+    useMeetingStore.getState().setDegradationStage('transcript_only', 'Severe packet loss');
+    expect(useMeetingStore.getState().degradationStage).toBe('transcript_only');
+    expect(useMeetingStore.getState().degradationReason).toBe('Severe packet loss');
+
+    useMeetingStore.getState().setCatchUpSummary({
+      bullets: ['Discussed Q3 budget targets', '@Alice asked for your input on timeline'],
+      utteranceCount: 14,
+      awayDurationSec: 45,
+      mentionedYou: true,
+      mentionSnippets: ['@Alice asked for your input on timeline'],
+      sinceTimestamp: Date.now() - 45000,
+    });
+    expect(useMeetingStore.getState().catchUpSummary?.mentionedYou).toBe(true);
+    expect(useMeetingStore.getState().catchUpSummary?.bullets.length).toBe(2);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 3. MediasoupService Behavioral Tests (Signaling, Media, ScreenShare, Survival)
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Mobile Meeting Parity — MediasoupService Behavioral Tests', () => {
+  let service: any;
+  let sentMessages: any[];
+
+  beforeEach(async () => {
+    useMeetingStore.getState().reset();
+    sentMessages = [];
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    service = new MediasoupService('room-test-101');
+    service.currentUserId = 'u-local';
+    // Attach an open mock WebSocket
+    (globalThis as any).WebSocket = { OPEN: 1 };
+    service.ws = {
+      readyState: 1,
+      send: vi.fn((raw: string) => {
+        sentMessages.push(JSON.parse(raw));
+      }),
+      close: vi.fn(),
+    };
+  });
+
+  it('correlates concurrent request() calls by requestId even when responses arrive out of order', async () => {
+    const p1 = (service as any).request('createWebRtcTransport', 'transportCreated', { direction: 'send' });
+    const p2 = (service as any).request('createWebRtcTransport', 'transportCreated', { direction: 'recv' });
+
+    expect(sentMessages.length).toBe(2);
+    const reqId1 = sentMessages[0].requestId;
+    const reqId2 = sentMessages[1].requestId;
+    expect(reqId1).toMatch(/^req-/);
+    expect(reqId2).toMatch(/^req-/);
+    expect(reqId1).not.toBe(reqId2);
+
+    // Simulate response 2 arriving BEFORE response 1
+    const queue = (service as any).pendingRequests.get('transportCreated');
+    const match2Idx = queue.findIndex((q: any) => q.requestId === reqId2);
+    const item2 = queue.splice(match2Idx, 1)[0];
+    clearTimeout(item2.timeoutId);
+    item2.resolve({ id: 'transport-recv', requestId: reqId2 });
+
+    const match1Idx = queue.findIndex((q: any) => q.requestId === reqId1);
+    const item1 = queue.splice(match1Idx, 1)[0];
+    clearTimeout(item1.timeoutId);
+    item1.resolve({ id: 'transport-send', requestId: reqId1 });
+
+    const [res1, res2] = await Promise.all([p1, p2]);
+    expect(res1.id).toBe('transport-send');
+    expect(res2.id).toBe('transport-recv');
+  });
+
+  it('sorts remote producers by priority: Audio -> Screen Audio -> Screen Video -> Camera', () => {
+    const unsorted = [
+      { producerId: 'p-cam', kind: 'video', appData: { source: 'camera' } },
+      { producerId: 'p-screen', kind: 'video', appData: { source: 'screen' } },
+      { producerId: 'p-mic', kind: 'audio', appData: { source: 'mic' } },
+      { producerId: 'p-screen-audio', kind: 'audio', appData: { source: 'screen-audio' } },
+    ];
+
+    const sorted = service.sortProducersByPriority(unsorted);
+    expect(sorted.map((p: any) => p.producerId)).toEqual([
+      'p-mic',
+      'p-screen-audio',
+      'p-screen',
+      'p-cam',
+    ]);
+  });
+
+  it('produces Opus audio with FEC/DTX and executes fast-path pauseMic() / resumeMic() with micIntentVersion fencing', async () => {
+    const mockTrack: any = { id: 'audio-track-1', kind: 'audio', readyState: 'live', enabled: true, stop: vi.fn() };
+    const mockProducer: any = {
+      id: 'prod-audio-1',
+      closed: false,
+      paused: false,
+      track: mockTrack,
+      pause: vi.fn(function (this: any) {
+        this.paused = true;
+      }),
+      resume: vi.fn(function (this: any) {
+        this.paused = false;
+      }),
+      replaceTrack: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn(),
+    };
+
+    let capturedProduceOpts: any = null;
+    service.device = {
+      rtpCapabilities: {
+        codecs: [{ kind: 'audio', mimeType: 'audio/opus', preferredPayloadType: 111 }],
+      },
+    };
+    service.sendTransport = {
+      id: 'send-t-1',
+      produce: vi.fn(async (opts: any) => {
+        capturedProduceOpts = opts;
+        return mockProducer;
+      }),
+    };
+
+    await service.enableMic(mockTrack, false);
+    expect(capturedProduceOpts.codecOptions).toEqual({
+      opusFec: true,
+      opusDtx: true,
+      opusMaxAverageBitrate: 32000,
+    });
+    expect(capturedProduceOpts.disableTrackOnPause).toBe(true);
+    expect(capturedProduceOpts.zeroRtpOnPause).toBe(true);
+
+    // Fast-path pauseMic keeps producer open and sends mute_state: true
+    sentMessages = [];
+    service.pauseMic();
+    expect(service.getDesiredMicMuted()).toBe(true);
+    expect(mockProducer.pause).toHaveBeenCalled();
+    expect(mockTrack.enabled).toBe(false);
+    expect(sentMessages).toContainEqual({ type: 'mute_state', isMuted: true });
+
+    // Fast-path resumeMic resumes producer without recreating it and sends mute_state: false
+    sentMessages = [];
+    await service.resumeMic(mockTrack);
+    expect(service.getDesiredMicMuted()).toBe(false);
+    expect(mockProducer.resume).toHaveBeenCalled();
+    expect(mockTrack.enabled).toBe(true);
+    expect(sentMessages).toContainEqual({ type: 'mute_state', isMuted: false });
+  });
+
+  it('transitions through Audio-Only and Transcript-Only Survival Modes and requests AI Catch-Up Summary on exit', () => {
+    const mockCamConsumer: any = { id: 'c-cam-1', kind: 'video', paused: false, pause: vi.fn(), resume: vi.fn() };
+    const mockAudioConsumer: any = { id: 'c-aud-1', kind: 'audio', paused: false, pause: vi.fn(), resume: vi.fn() };
+    service.consumers.set('c-cam-1', mockCamConsumer);
+    service.consumers.set('c-aud-1', mockAudioConsumer);
+
+    // Enter Audio-Only Mode: pauses camera consumer, keeps audio consumer active
+    service.enterAudioOnlyMode('Low bandwidth test');
+    expect(service.degradationStage).toBe('audio_only');
+    expect(useMeetingStore.getState().degradationStage).toBe('audio_only');
+    expect(mockCamConsumer.pause).toHaveBeenCalled();
+    expect(mockAudioConsumer.pause).not.toHaveBeenCalled();
+
+    // Enter Transcript-Only Survival Mode: pauses both camera and audio consumers
+    service.enterTranscriptOnlyMode(true, 'Extreme packet loss');
+    expect(service.degradationStage).toBe('transcript_only');
+    expect(useMeetingStore.getState().degradationStage).toBe('transcript_only');
+    expect(mockAudioConsumer.pause).toHaveBeenCalled();
+
+    // Exit Transcript-Only Mode: resumes consumers and sends request_catchup_summary
+    sentMessages = [];
+    service.exitTranscriptOnlyMode();
+    expect(service.degradationStage).toBe('normal');
+    expect(mockAudioConsumer.resume).toHaveBeenCalled();
+    expect(sentMessages.some((m) => m.type === 'request_catchup_summary')).toBe(true);
+  });
+
+  it('executes enableScreenShare with resolutionScale: 0.5 and disableScreenShare with stop_producer', async () => {
+    const mockScreenTrack: any = {
+      id: 'screen-track-1',
+      kind: 'video',
+      readyState: 'live',
+      enabled: true,
+      stop: vi.fn(),
+      getSettings: () => ({ width: 540, height: 1200, frameRate: 15 }),
+    };
+    (mockWebRTC.mediaDevices.getDisplayMedia as any).mockResolvedValue({
+      id: 'display-stream-1',
+      getVideoTracks: () => [mockScreenTrack],
+      getAudioTracks: () => [],
+    });
+
+    service.device = {
+      rtpCapabilities: {
+        codecs: [{ kind: 'video', mimeType: 'video/VP8', preferredPayloadType: 96 }],
+      },
+    };
+    let screenProduceOpts: any = null;
+    service.sendTransport = {
+      id: 'send-t-1',
+      connectionState: 'connected',
+      produce: vi.fn(async (opts: any) => {
+        screenProduceOpts = opts;
+        return {
+          id: 'prod-screen-99',
+          closed: false,
+          paused: false,
+          rtpParameters: { codecs: [{ mimeType: 'video/VP8' }], encodings: [{ ssrc: 999111 }] },
+          close: vi.fn(),
+        };
+      }),
+    };
+
+    const returnedTrack = await service.enableScreenShare();
+    expect(returnedTrack).toBe(mockScreenTrack);
+    expect(mockWebRTC.mediaDevices.getDisplayMedia).toHaveBeenCalledWith({
+      android: { resolutionScale: 0.5 },
+      video: { frameRate: { ideal: 15, max: 30 } },
+      audio: true,
+    });
+    expect(screenProduceOpts.appData).toEqual({ source: 'screen' });
+    expect(service.isScreenSharing).toBe(true);
+
+    // Disable screen share
+    sentMessages = [];
+    service.disableScreenShare();
+    expect(service.isScreenSharing).toBe(false);
+    expect(mockScreenTrack.stop).toHaveBeenCalled();
+    expect(sentMessages).toContainEqual({
+      type: 'stop_producer',
+      producerId: 'prod-screen-99',
+      appData: { source: 'screen' },
+    });
+  });
+
+  it('sends all host governance, waiting room, Q&A, notes, captions, eCinema, and donation signaling payloads', () => {
+    service.admitAllUsers();
+    service.denyAllUsers();
+    service.clearChat();
+    service.setScreenSharePolicy('HOSTS_ONLY', true);
+    service.setParticipantScreenSharePermission('u-9', 'ALLOW');
+    service.stopParticipantScreenShare('u-9');
+    service.pingParticipant('u-9');
+    service.pingDeliveryAck('ping-123', { rtt: 30 });
+    service.queryParticipants('alice', 0, 25, 'attendee');
+    service.setCaptionLanguage('yo-NG');
+    service.setSpokenLanguage('ig-NG');
+    service.sendNoteUpdate('Shared doc body');
+    service.askQuestion('What is the timeline?', true);
+    service.upvoteQuestion('q-1');
+    service.answerQuestion('q-1', 'Next week');
+    service.deleteQuestion('q-1');
+    service.sendECinemaUpdate('https://video.example/stream.mp4');
+    service.sendECinemaAction('play', 12.5);
+    service.sendDonationStatus(true);
+    service.sendDonationSuccess(10000, 'NGN');
+
+    const typesSent = sentMessages.map((m) => m.type);
+    expect(typesSent).toEqual([
+      'admit_all',
+      'deny_all',
+      'clear_chat',
+      'set_screen_share_policy',
+      'set_participant_screen_share_permission',
+      'stop_participant_screen_share',
+      'ping_participant',
+      'ping_delivery_ack',
+      'query_participants',
+      'set_caption_language',
+      'set_spoken_language',
+      'note_update',
+      'qa_ask',
+      'qa_upvote',
+      'qa_answer',
+      'qa_delete',
+      'ecinema_update',
+      'ecinema_action',
+      'donation_status',
+      'donation_success',
+    ]);
+  });
+
+  it('normalizes mobile ICE server URLs and tracks TURN credential expiration windows', () => {
+    const normalized = service.normalizeIceServersForMobile([
+      { url: 'STUN:STUN.KONN3CT.NET:3478' },
+      { urls: ['TURN:TURN.KONN3CT.NET:3478?transport=udp', '  '], username: '1800000000:user', credential: 'sec' },
+    ]);
+    expect(normalized).toEqual([
+      { urls: ['stun:stun.konn3ct.net:3478'] },
+      { urls: ['turn:turn.konn3ct.net:3478?transport=udp'], username: '1800000000:user', credential: 'sec' },
+    ]);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    service.extractAndScheduleTurnRefresh({
+      turnCredentials: {
+        issuedAt: nowSec - 100,
+        expiresAt: nowSec + 200,
+        ttlSeconds: 300,
+        refreshAfterSeconds: 150,
+        refreshAt: nowSec + 50,
+      },
+    });
+    expect(service.isTurnCredentialExpired(nowSec * 1000)).toBe(false);
+    expect(service.isTurnCredentialExpiringSoon((nowSec + 60) * 1000)).toBe(true);
+    expect(service.isTurnCredentialExpired((nowSec + 250) * 1000)).toBe(true);
+    service.disconnect();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// 4. Native Bridges, Firebase, Plugins, Branding & Security Tests
+// ─────────────────────────────────────────────────────────────────────────────
+describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security', () => {
+  it('initializes FirebaseService, forwards unhandled ErrorUtils exceptions to Crashlytics, and logs events', async () => {
+    let registeredGlobalHandler: ((err: any, isFatal?: boolean) => void) | null = null;
+    const originalHandler = vi.fn();
+    (globalThis as any).ErrorUtils = {
+      getGlobalHandler: () => originalHandler,
+      setGlobalHandler: (fn: (err: any, isFatal?: boolean) => void) => {
+        registeredGlobalHandler = fn;
+      },
+    };
+
+    const { default: FirebaseService } = await import('../../konn3ct-mobile/src/services/FirebaseService');
+    FirebaseService.initialize();
+
+    expect(registeredGlobalHandler).toBeTypeOf('function');
+    const boom = new Error('Simulated fatal crash');
+    registeredGlobalHandler!(boom, true);
+    expect(originalHandler).toHaveBeenCalledWith(boom, true);
+
+    const token = await FirebaseService.getFcmToken();
+    expect(token).toBe('mock-fcm-token-123');
+
+    await FirebaseService.subscribeToTopic('all_users');
+    await FirebaseService.unsubscribeFromTopic('all_users');
+    FirebaseService.setUser({ id: 'user-77', email: 'samuel@konn3ct.net', name: 'Samuel' });
+    FirebaseService.logScreenView('MeetingScreen');
+    FirebaseService.logEvent('join_meeting', { roomId: 'meetsamuel', count: 2, active: true });
+    FirebaseService.log('Breadcrumb log entry');
+  });
+
+  it('delegates PipService and MeetingService calls to their native Android modules', async () => {
+    const { default: PipService } = await import('../../konn3ct-mobile/src/native/KonnPip');
+    const {
+      default: MeetingService,
+      FG_TYPE_MEDIA_PLAYBACK,
+      FG_TYPE_MICROPHONE,
+      FG_TYPE_CAMERA,
+    } = await import('../../konn3ct-mobile/src/native/MeetingService');
+
+    expect(PipService.isAvailable()).toBe(true);
+    PipService.setMeetingActive(true);
+    PipService.enter(16, 9);
+    PipService.updateMuteState(true);
+    PipService.setSuppressPip(true);
+
+    expect(mockReactNative.NativeModules.KonnPip.setMeetingActive).toHaveBeenCalledWith(true);
+    expect(mockReactNative.NativeModules.KonnPip.enterPipMode).toHaveBeenCalledWith(16, 9);
+    expect(mockReactNative.NativeModules.KonnPip.updateMuteState).toHaveBeenCalledWith(true);
+    expect(mockReactNative.NativeModules.KonnPip.setSuppressPip).toHaveBeenCalledWith(true);
+
+    expect(MeetingService.isAvailable()).toBe(true);
+    const flags = FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE | FG_TYPE_CAMERA;
+    MeetingService.start('Konn3ct • meetsamuel', flags);
+    MeetingService.updateMuteState(false);
+    MeetingService.stop();
+
+    expect(mockReactNative.NativeModules.KonnMeetingService.start).toHaveBeenCalledWith('Konn3ct • meetsamuel', flags);
+    expect(mockReactNative.NativeModules.KonnMeetingService.updateMuteState).toHaveBeenCalledWith(false);
+    expect(mockReactNative.NativeModules.KonnMeetingService.stop).toHaveBeenCalled();
+  });
+
+  it('configures konn3ct-icon.png (valid 1024x1024 PNG) and konn3ct-splash.jpeg in app.config.js', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+
+    expect(appConfig.expo.icon).toBe('./assets/konn3ct-icon.png');
+    expect(appConfig.expo.ios.icon).toBe('./assets/konn3ct-icon.png');
+    expect(appConfig.expo.android.adaptiveIcon.foregroundImage).toBe('./assets/konn3ct-icon.png');
+    expect(appConfig.expo.splash.image).toBe('./assets/konn3ct-splash.jpeg');
+    expect(appConfig.expo.splash.backgroundColor).toBe('#ffffff');
+
+    // Verify konn3ct-icon.png has genuine PNG magic bytes and 1024x1024 IHDR dimensions
+    const iconBuf = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/assets/konn3ct-icon.png'));
+    expect(iconBuf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe(true);
+    const width = iconBuf.readUInt32BE(16);
+    const height = iconBuf.readUInt32BE(20);
+    expect(width).toBe(1024);
+    expect(height).toBe(1024);
+  });
+
+  it('pins security overrides in package.json for transitive CLI dependencies and verifies lockfile & runtime compatibility for Deepmerge, Zod, Glob, Minimatch, and Metro', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const pkg = require('../../konn3ct-mobile/package.json');
+    expect(pkg.overrides.deepmerge).toBe('4.0.0');
+    expect(pkg.overrides.glob).toBe('^14.0.2');
+    expect(pkg.overrides['image-size']).toBe('^2.0.3');
+    expect(pkg.overrides.metro).toBe('0.84.5');
+    expect(pkg.overrides['metro-config']).toBe('0.84.5');
+    expect(pkg.overrides['metro-transform-worker']).toBe('0.84.5');
+    expect(pkg.overrides.minimatch).toBe('^11.0.1');
+    expect(pkg.overrides.zod).toBe('^4.6.6');
+
+    // Verify konn3ct-mobile/package-lock.json resolved versions
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const lock = require('../../konn3ct-mobile/package-lock.json');
+    const packages = lock.packages || {};
+    expect(packages['node_modules/@expo/config/node_modules/deepmerge']?.version).toBe('4.0.0');
+    expect(packages['node_modules/@react-native-community/cli/node_modules/deepmerge']?.version).toBe('4.0.0');
+    expect(packages['node_modules/glob']?.version).toBe('14.0.3');
+    expect(packages['node_modules/minimatch']?.version).toBe('11.0.4');
+    expect(packages['node_modules/zod']?.version).toBe('4.6.7');
+    expect(packages['node_modules/metro']?.version).toBe('0.84.5');
+    expect(packages['node_modules/metro-config']?.version).toBe('0.84.5');
+    expect(packages['node_modules/metro-transform-worker']?.version).toBe('0.84.5');
+    expect(packages['node_modules/image-size']).toBeUndefined();
+  });
+
+  it('defines opaque bgSurface, borderStrong, and primarySoft tokens in meetingTheme so DonationPanel never renders transparent over participant tiles', async () => {
+    const { meetingThemeTokens } = await import('../../konn3ct-mobile/src/theme/meetingTheme');
+    expect(meetingThemeTokens.sage.bgSurface).toBe('#EFF4F0');
+    expect(meetingThemeTokens.sage.borderStrong).toBeTruthy();
+    expect(meetingThemeTokens.sage.primarySoft).toBeTruthy();
+    expect(meetingThemeTokens.midnight.bgSurface).toBe('#18181C');
+    expect(meetingThemeTokens.midnight.borderStrong).toBeTruthy();
+    expect(meetingThemeTokens.midnight.primarySoft).toBeTruthy();
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    const donationSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/DonationPanel.tsx'),
+      'utf8'
+    );
+    expect(donationSrc).toContain('backgroundColor: tokens.bgSurface || tokens.bgElevated');
+    expect(donationSrc).toContain('style={[styles.scrollArea, { backgroundColor: tokens.bgSurface || tokens.bgElevated }]}');
+  });
+
+  it('prevents top-level require cycle between client.ts and useAuthStore.ts and guards hydration', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    const authStoreSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/store/useAuthStore.ts'),
+      'utf8'
+    );
+    expect(authStoreSrc).not.toMatch(/^import\s+.*from\s+['"]\.\.\/api\/client['"]/m);
+    expect(authStoreSrc).toContain('withTimeout');
+  });
+
+  it('enables Android MediaProjectionService in withScreenShare/MainApplication and configures screen share diagnostics', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const withScreenShareSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/withScreenShare.js'),
+      'utf8'
+    );
+    expect(withScreenShareSrc).toContain('enableMediaProjectionService = true');
+
+    const mainAppSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainApplication.kt'
+      ),
+      'utf8'
+    );
+    expect(mainAppSrc).toContain('WebRTCModuleOptions.getInstance().enableMediaProjectionService = true');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain('resolutionScale: 0.5');
+    expect(mediasoupSrc).toContain('[ScreenShare-Diag]');
+    expect(mediasoupSrc).toContain('_startScreenShareStatsWatchdog');
+  });
+
+  it('configures google-services.json, Firebase Push Notifications, Crashlytics, and Analytics', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+
+    expect(appConfig.expo.android.googleServicesFile).toBe('./google-services.json');
+    expect(appConfig.expo.android.permissions).toContain('POST_NOTIFICATIONS');
+    expect(appConfig.expo.plugins).toContain('./plugins/withFirebase');
+
+    const googleServices = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/google-services.json'), 'utf8')
+    );
+    expect(googleServices.project_info.project_id).toBe('konn3ct-chat');
+    expect(googleServices.project_info.project_number).toBe('54051227914');
+
+    const appGradle = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/android/app/build.gradle'),
+      'utf8'
+    );
+    expect(appGradle).toContain('com.google.gms.google-services');
+    expect(appGradle).toContain('com.google.firebase.crashlytics');
+    expect(appGradle).toContain('com.google.firebase:firebase-analytics');
+    expect(appGradle).toContain('com.google.firebase:firebase-crashlytics');
+    expect(appGradle).toContain('com.google.firebase:firebase-messaging');
+  });
+
+  it('implements native PiP updateMuteState and auto-PiP on app switch (onUserLeaveHint + onPause)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const pipModuleSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
+      ),
+      'utf8'
+    );
+    expect(pipModuleSrc).toContain('fun updateMuteState(muted: Boolean)');
+    expect(pipModuleSrc).toContain('fun setSuppressPip(suppress: Boolean)');
+
+    const mainActivitySrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
+      ),
+      'utf8'
+    );
+    expect(mainActivitySrc).toContain('enterPipIfEligible()');
+    expect(mainActivitySrc).toContain('override fun onPause()');
+    expect(mainActivitySrc).toContain('updatePipActions(PipModule.isMuted)');
+    expect(mainActivitySrc).not.toContain('updatePipActions(false)');
+  });
+
+  it('includes a Share button beside OK in MeetingScreen copyMeetingLink dialog', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain("You're invited to join a live Konn3ct Meeting!");
+    expect(meetingScreenSrc).toContain('{ text: "OK", style: "cancel" }');
+    expect(meetingScreenSrc).toContain('{ text: "Share", onPress:');
+    expect(meetingScreenSrc).toContain('Share.share(');
+  });
+
+  it('plays hand-raise notification tone when another participant raises their hand and generates valid WAV assets', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('NotificationSoundService.playHandRaiseSound()');
+
+    const soundServiceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/services/NotificationSoundService.ts'),
+      'utf8'
+    );
+    expect(soundServiceSrc).toContain('async playHandRaiseSound()');
+
+    const withSoundPluginSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/withNotificationSound.js'),
+      'utf8'
+    );
+    expect(withSoundPluginSrc).toContain('fun playHandRaiseSound()');
+    expect(withSoundPluginSrc).toContain('ToneGenerator.TONE_PROP_ACK');
+  });
+
+  it('implements Google Meet-style ongoing call notification with tap-to-open, red Leave button, and immediate auto-dismiss on leave/end', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const fgServiceSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
+      ),
+      'utf8'
+    );
+    // Tap notification opens MainActivity
+    expect(fgServiceSrc).toContain('setContentIntent(openAppPendingIntent)');
+    expect(fgServiceSrc).toContain('MainActivity::class.java');
+    // Google Meet-style CallStyle.forOngoingCall with red Leave button + chronometer
+    expect(fgServiceSrc).toContain('Notification.CallStyle.forOngoingCall(caller, leavePendingIntent)');
+    expect(fgServiceSrc).toContain('ACTION_STOP_MEETING');
+    expect(fgServiceSrc).toContain('setUsesChronometer(true)');
+    // Immediate dismissal on meeting end / leave
+    expect(fgServiceSrc).toContain('fun stopNow(context: Context)');
+    expect(fgServiceSrc).toContain('STOP_FOREGROUND_REMOVE');
+    expect(fgServiceSrc).toContain('manager?.cancel(NOTIFICATION_ID)');
+    expect(fgServiceSrc).toContain('START_NOT_STICKY');
+
+    const manifestSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/AndroidManifest.xml'
+      ),
+      'utf8'
+    );
+    expect(manifestSrc).toContain('android:name=".meeting.KonnMeetingForegroundService"');
+    expect(manifestSrc).toContain('android:stopWithTask="true"');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain("data.action === 'leave_immediate'");
+    expect(meetingScreenSrc).toContain('MeetingService.updateMuteState(isMicMuted)');
+    expect(meetingScreenSrc).toContain('MeetingService.stop()');
+  });
+
+  it('prevents white screen on Android JS reload by providing initialMetrics to SafeAreaProvider and disabling expo-notifications auto-registration', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('SAFE_INITIAL_METRICS');
+    expect(appSrc).toContain('<SafeAreaProvider initialMetrics={SAFE_INITIAL_METRICS}>');
+    expect(appSrc).toContain('setAutoServerRegistrationEnabledAsync');
+    expect(appSrc).not.toContain("import * as Notifications from 'expo-notifications'");
+
+    const authStoreSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/store/useAuthStore.ts'),
+      'utf8'
+    );
+    expect(authStoreSrc).toContain('setAutoServerRegistrationEnabledAsync');
+    expect(authStoreSrc).not.toContain("import * as Notifications from 'expo-notifications'");
+
+    const tabNavSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/navigation/MainTabNavigator.tsx'),
+      'utf8'
+    );
+    expect(tabNavSrc).toContain("import { Home, Calendar } from 'lucide-react-native'");
+  });
+
+  it('tracks and displays participant reconnecting and audio connection issue states on mobile tiles and roster', async () => {
+    // 1. Store: seed local and remote participants
+    useMeetingStore.getState().setCurrentUser('u-local', 'host');
+    useMeetingStore.getState().setParticipants([
+      { userId: 'u-local', participantId: 'p-local', name: 'Me', role: 'host', isMuted: false, isCameraOn: true },
+      { userId: 'u-remote', participantId: 'p-remote', name: 'Peer User', role: 'attendee', isMuted: false, isCameraOn: false },
+    ]);
+
+    // 2. Store: update remote participant audioConnectionStatus ('failed' -> 'reconnecting' -> 'connected')
+    useMeetingStore.getState().updateParticipantAudioConnectionStatus('u-remote', 'failed', 'p-remote');
+    let peer = useMeetingStore.getState().participants.find((p) => p.userId === 'u-remote');
+    expect(peer?.audioConnectionStatus).toBe('failed');
+
+    // 3. Store: update remote participant networkQuality to 'reconnecting'
+    useMeetingStore.getState().updateParticipantNetworkQuality('u-remote', 'reconnecting', 'p-remote', 'reconnecting');
+    peer = useMeetingStore.getState().participants.find((p) => p.userId === 'u-remote');
+    expect(peer?.networkQuality).toBe('reconnecting');
+    expect(peer?.degradationMode).toBe('reconnecting');
+
+    // 4. Store: setParticipantsWithGuard preserves networkQuality, degradationMode, and audioConnectionStatus when server snapshot omits them
+    useMeetingStore.getState().setParticipantsWithGuard(
+      [
+        { userId: 'u-local', participantId: 'p-local', name: 'Me', role: 'host', isMuted: false, isCameraOn: true },
+        { userId: 'u-remote', participantId: 'p-remote', name: 'Peer User', role: 'attendee', isMuted: false, isCameraOn: false },
+      ],
+      { listVersion: 10 }
+    );
+    peer = useMeetingStore.getState().participants.find((p) => p.userId === 'u-remote');
+    expect(peer?.networkQuality).toBe('reconnecting');
+    expect(peer?.degradationMode).toBe('reconnecting');
+    expect(peer?.audioConnectionStatus).toBe('failed');
+
+    // 5. MediasoupService: setAudioConnectionStatus updates local store & broadcasts audio_connection_status over WS
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-audio-test');
+    svc.currentUserId = 'u-local';
+    const sent: any[] = [];
+    (globalThis as any).WebSocket = { OPEN: 1 };
+    svc.ws = {
+      readyState: 1,
+      send: vi.fn((raw: string) => sent.push(JSON.parse(raw))),
+      close: vi.fn(),
+    };
+    const statusCallback = vi.fn();
+    svc.onAudioStatusChanged = statusCallback;
+    svc.setAudioConnectionStatus('failed');
+    expect(svc.audioConnectionStatus).toBe('failed');
+    expect(statusCallback).toHaveBeenCalledWith('failed');
+    expect(sent).toContainEqual({
+      type: 'audio_connection_status',
+      audioConnectionStatus: 'failed',
+    });
+    const localInStore = useMeetingStore.getState().participants.find((p) => p.userId === 'u-local');
+    expect(localInStore?.audioConnectionStatus).toBe('failed');
+
+    // 6. Verify MeetingScreen.tsx and ParticipantsPanel.tsx wire up the tile & roster indicators
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain("case 'network_quality':");
+    expect(mediasoupSrc).toContain("case 'audio_connection_status':");
+    expect(mediasoupSrc).toContain('updateParticipantAudioConnectionStatus');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('tile-reconnecting-overlay-');
+    expect(meetingScreenSrc).toContain('tile-reconnecting-pill-');
+    expect(meetingScreenSrc).toContain('tile-audio-issue-');
+    expect(meetingScreenSrc).toContain('tile-audio-reconnecting-');
+    expect(meetingScreenSrc).toContain('Audio Issue');
+    expect(meetingScreenSrc).toContain('Reconnecting Audio...');
+
+    const participantsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsPanelSrc).toContain('participant-row-reconnecting-');
+    expect(participantsPanelSrc).toContain('participant-row-audio-issue-');
+    expect(participantsPanelSrc).toContain('participant-row-audio-reconnecting-');
+  });
+
+  it('supports entering and exiting full-screen mode, toggling Fit/Fill, and switching between multiple concurrent screen shares', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('isScreenShareFullScreen');
+    expect(meetingScreenSrc).toContain('screenShareFitMode');
+    expect(meetingScreenSrc).toContain('showFullScreenChrome');
+    expect(meetingScreenSrc).toContain('testID="toggle-screenshare-fullscreen"');
+    expect(meetingScreenSrc).toContain('testID="toggle-screenshare-fit"');
+    expect(meetingScreenSrc).toContain('screenShareContainerFullScreen');
+    expect(meetingScreenSrc).toContain('Exit Full Screen');
+
+    // Multi-screen-share tab switcher docked above presentation viewport (non-blocking UX)
+    expect(meetingScreenSrc).toContain('activeScreenShares');
+    expect(meetingScreenSrc).toContain('selectedScreenShareUserId');
+    expect(meetingScreenSrc).toContain('testID="screenshare-tabs-bar"');
+    expect(meetingScreenSrc).toContain('screenshare-tab-');
+    expect(meetingScreenSrc).toContain('testID="cycle-screenshare-btn"');
+    expect(meetingScreenSrc).toContain('styles.screenShareTopBar');
+    expect(meetingScreenSrc).toContain('styles.screenShareViewport');
+    expect(
+      meetingScreenSrc.indexOf('testID="screenshare-tabs-bar"')
+    ).toBeLessThan(meetingScreenSrc.indexOf('styles.screenShareViewport'));
+
+    // Presentation Zoom In / Zoom Out / Reset & Pinch-Pan gesture support
+    expect(meetingScreenSrc).toContain('testID="screenshare-zoom-in"');
+    expect(meetingScreenSrc).toContain('testID="screenshare-zoom-out"');
+    expect(meetingScreenSrc).toContain('testID="screenshare-zoom-reset"');
+    expect(meetingScreenSrc).toContain('screenSharePanResponder');
+
+    // Landscape orientation lock on entering Full Screen
+    expect(meetingScreenSrc).toContain('PipService.setOrientation(isScreenShareFullScreen)');
+    const pipNativeSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
+      ),
+      'utf8'
+    );
+    expect(pipNativeSrc).toContain('fun setOrientation(landscape: Boolean)');
+    expect(pipNativeSrc).toContain('SCREEN_ORIENTATION_SENSOR_LANDSCAPE');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain("case 'screen_share_stopped':");
+    expect(mediasoupSrc).toContain('this.remoteScreenStreams.delete(peerId)');
+  });
+
+  it('allows switching Audio Output route and HD Video quality in SettingsPanel and MediasoupService', async () => {
+    const { useSettingsStore } = await import('../../konn3ct-mobile/src/store/useSettingsStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    // 1. Settings store state transitions
+    useSettingsStore.getState().setAudioOutputMode('earpiece');
+    expect(useSettingsStore.getState().audioOutputMode).toBe('earpiece');
+    useSettingsStore.getState().setAudioOutputMode('bluetooth');
+    expect(useSettingsStore.getState().audioOutputMode).toBe('bluetooth');
+    useSettingsStore.getState().setAudioOutputMode('speaker');
+    expect(useSettingsStore.getState().audioOutputMode).toBe('speaker');
+
+    useSettingsStore.getState().setVideoQualityMode('hd');
+    expect(useSettingsStore.getState().videoQualityMode).toBe('hd');
+    useSettingsStore.getState().setVideoQualityMode('sd');
+    expect(useSettingsStore.getState().videoQualityMode).toBe('sd');
+    useSettingsStore.getState().setVideoQualityMode('auto');
+    expect(useSettingsStore.getState().videoQualityMode).toBe('auto');
+
+    // 2. MediasoupService audio output and video quality encoding calculations + live RTP sender update
+    const svc = new MediasoupService('room-settings-test');
+    expect(svc.getVideoEncodingForQuality('hd')).toEqual({
+      maxBitrate: 1200000,
+      maxFramerate: 30,
+      scaleResolutionDownBy: 1,
+    });
+    expect(svc.getVideoEncodingForQuality('sd')).toEqual({
+      maxBitrate: 300000,
+      maxFramerate: 20,
+      scaleResolutionDownBy: 2,
+    });
+    expect(svc.getVideoEncodingForQuality('auto')).toEqual({
+      maxBitrate: 600000,
+      maxFramerate: 24,
+      scaleResolutionDownBy: 1,
+    });
+
+    svc.setAudioOutput('earpiece');
+    expect(svc.audioOutputMode).toBe('earpiece');
+
+    const mockSetParameters = vi.fn().mockResolvedValue(undefined);
+    const mockApplyConstraints = vi.fn().mockResolvedValue(undefined);
+    (svc as any)._lastVideoTrack = { applyConstraints: mockApplyConstraints };
+    (svc as any).localVideoProducer = {
+      rtpSender: {
+        getParameters: () => ({ encodings: [{}] }),
+        setParameters: mockSetParameters,
+      },
+    };
+
+    await svc.setVideoQuality('hd');
+    expect(svc.videoQualityMode).toBe('hd');
+    expect(mockApplyConstraints).toHaveBeenCalled();
+    expect(mockSetParameters).toHaveBeenCalledWith({
+      encodings: [{ maxBitrate: 1200000, maxFramerate: 30, scaleResolutionDownBy: 1 }],
+    });
+
+    // 3. SettingsPanel interactive controls verification
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    const settingsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsPanelSrc).toContain('testID="audio-output-cycle-btn"');
+    expect(settingsPanelSrc).toContain('testID={`audio-output-${opt.value}`}');
+    expect(settingsPanelSrc).toContain('testID="hd-video-cycle-btn"');
+    expect(settingsPanelSrc).toContain('testID={`video-quality-${opt.value}`}');
+  });
+
+  it('recovers outgoing mic audio and clears remote PC reconnecting state after an incoming phone call interruption', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-call-recovery');
+    svc.currentUserId = 'u-mobile';
+    svc.participantId = 'p-mobile';
+
+    useMeetingStore.getState().setCurrentUser('u-mobile', 'host');
+    useMeetingStore.getState().setParticipants([
+      {
+        userId: 'u-mobile',
+        participantId: 'p-mobile',
+        name: 'Mobile Host',
+        role: 'host',
+        isMuted: true,
+        isCameraOn: false,
+        networkQuality: 'reconnecting',
+        degradationMode: 'reconnecting',
+      },
+    ]);
+
+    const sent: any[] = [];
+    (globalThis as any).WebSocket = { OPEN: 1 };
+    svc.ws = {
+      readyState: 1,
+      send: vi.fn((raw: string) => sent.push(JSON.parse(raw))),
+      close: vi.fn(),
+    };
+
+    // 1. syncPostRecoveryState broadcasts network_quality: 'good' + mute_state + camera_state + audio_connection_status
+    svc.syncPostRecoveryState();
+    expect(sent).toContainEqual({
+      type: 'network_quality',
+      quality: 'good',
+      degradationMode: 'normal',
+    });
+    expect(sent).toContainEqual({
+      type: 'network_quality_report',
+      quality: 'good',
+      degradationMode: null,
+    });
+    const localP = useMeetingStore.getState().participants.find((p) => p.userId === 'u-mobile');
+    expect(localP?.networkQuality).toBe('good');
+
+    // 2. getSendTransportStats reads React Native mediasoup-client _handler._pc
+    const mockStatsReport = [{ type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: 0.04 }];
+    svc.sendTransport = {
+      id: 't-send-1',
+      closed: false,
+      connectionState: 'connected',
+      _handler: {
+        _pc: {
+          getStats: vi.fn().mockResolvedValue(mockStatsReport),
+        },
+      },
+    };
+    const stats = await svc.getSendTransportStats();
+    expect(stats).toEqual(mockStatsReport);
+
+    // 3. enableMic(freshTrack, false) when _desiredMicMuted was previously true unmutes instead of calling pauseMic
+    const pauseSpy = vi.fn();
+    const resumeSpy = vi.fn();
+    const replaceTrackSpy = vi.fn().mockResolvedValue(undefined);
+    svc._desiredMicMuted = true;
+    svc._desiredMicEnabled = true;
+    svc.localAudioProducer = {
+      id: 'prod-audio-1',
+      closed: false,
+      paused: true,
+      track: { id: 'old-track', kind: 'audio', readyState: 'live', enabled: false },
+      pause: pauseSpy,
+      resume: resumeSpy,
+      replaceTrack: replaceTrackSpy,
+    };
+
+    const freshTrack: any = {
+      id: 'fresh-track-after-call',
+      kind: 'audio',
+      readyState: 'live',
+      enabled: true,
+      stop: vi.fn(),
+    };
+    await svc.enableMic(freshTrack, false);
+    expect(svc.getDesiredMicMuted()).toBe(false);
+    expect(replaceTrackSpy).toHaveBeenCalledWith({ track: freshTrack });
+    expect(resumeSpy).toHaveBeenCalled();
+    expect(pauseSpy).not.toHaveBeenCalled();
+    expect(svc.audioConnectionStatus).toBe('connected');
+
+    // 4. _refreshActiveMicAfterInterruption stops stale pre-call track and replaces with fresh getUserMedia track
+    const stalePreCallTrack: any = {
+      id: 'stale-pre-call-track',
+      kind: 'audio',
+      readyState: 'live',
+      enabled: true,
+      stop: vi.fn(),
+    };
+    const postCallFreshTrack: any = {
+      id: 'post-call-fresh-track',
+      kind: 'audio',
+      readyState: 'live',
+      enabled: true,
+      stop: vi.fn(),
+    };
+    svc._lastAudioTrack = stalePreCallTrack;
+    svc._desiredMicEnabled = true;
+    svc._desiredMicMuted = false;
+    svc._micNeedsFreshTrackAfterInterruption = true;
+    mockWebRTC.mediaDevices.getUserMedia.mockResolvedValueOnce(
+      new mockWebRTC.MediaStream([postCallFreshTrack])
+    );
+    const restoredCallback = vi.fn();
+    svc.onMediaRestored = restoredCallback;
+
+    await svc._refreshActiveMicAfterInterruption();
+    expect(stalePreCallTrack.stop).toHaveBeenCalled();
+    expect(svc._lastAudioTrack).toBe(postCallFreshTrack);
+    expect(svc.needsFreshMicTrack()).toBe(false);
+    expect(restoredCallback).toHaveBeenCalled();
+  });
+
+  it('disables Q&A, Whiteboard, Docs, and Streaming from the Meeting Options sheet', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    const optionsStart = meetingScreenSrc.indexOf('<Text style={styles.sheetTitle}>Meeting Options</Text>');
+    const optionsEnd = meetingScreenSrc.indexOf('</Modal>', optionsStart);
+    const optionsBlock = meetingScreenSrc.slice(optionsStart, optionsEnd);
+
+    expect(optionsBlock).toContain('>Chat</Text>');
+    expect(optionsBlock).toContain('>Participants</Text>');
+    expect(optionsBlock).toContain('>Polls</Text>');
+    expect(optionsBlock).not.toContain('>Q&A</Text>');
+    expect(optionsBlock).not.toContain('>Whiteboard</Text>');
+    expect(optionsBlock).not.toContain('>Docs</Text>');
+    expect(optionsBlock).not.toContain('>Streaming</Text>');
+  });
+
+  it('sends targetLanguage/spokenLanguage for caption translation and supports Live Voice Translation (Translate to Speech)', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-translation-test');
+    const sent: any[] = [];
+    (globalThis as any).WebSocket = { OPEN: 1 };
+    svc.ws = {
+      readyState: 1,
+      send: vi.fn((raw: string) => sent.push(JSON.parse(raw))),
+      close: vi.fn(),
+    };
+
+    // 1. setCaptionLanguage sends targetLanguage (required by backend server.ts) and updates store
+    svc.setCaptionLanguage('yo');
+    expect(useMeetingStore.getState().captionLanguage).toBe('yo');
+    expect(useMeetingStore.getState().translationLanguage).toBe('yo');
+    expect(sent).toContainEqual({
+      type: 'set_caption_language',
+      targetLanguage: 'yo',
+      language: 'yo',
+    });
+
+    // 2. setSpokenLanguage sends spokenLanguage (required by backend server.ts) and updates store
+    svc.setSpokenLanguage('fr');
+    expect(useMeetingStore.getState().spokenLanguage).toBe('fr');
+    expect(sent).toContainEqual({
+      type: 'set_spoken_language',
+      spokenLanguage: 'fr',
+      language: 'fr',
+    });
+
+    // 3. Voice translation store state
+    expect(useMeetingStore.getState().isVoiceTranslationEnabled).toBe(false);
+    useMeetingStore.getState().setIsVoiceTranslationEnabled(true);
+    expect(useMeetingStore.getState().isVoiceTranslationEnabled).toBe(true);
+    useMeetingStore.getState().setActiveInterpretingSpeaker('Pierre');
+    expect(useMeetingStore.getState().activeInterpretingSpeaker).toBe('Pierre');
+
+    // 4. Verify UI & client-side fallback + TTS wiring in SettingsPanel, CaptionsOverlay, and MeetingScreen
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const settingsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsPanelSrc).toContain('Translate to Speech (Voice Interpreter)');
+    expect(settingsPanelSrc).toContain('testID="voice-translation-switch"');
+
+    const captionsOverlaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/CaptionsOverlay.tsx'),
+      'utf8'
+    );
+    expect(captionsOverlaySrc).toContain('testID="caption-voice-toggle"');
+    expect(captionsOverlaySrc).toContain('testID="interpreting-speaker-badge"');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('translateCaptionClientSide');
+    expect(meetingScreenSrc).toContain('enqueueVoiceTranslation');
+    expect(meetingScreenSrc).toContain('`https://${SIGNAL_SERVER_DOMAIN}/api/ai/tts`');
+    expect(meetingScreenSrc).toContain('Authorization: `Bearer ${sessionToken}`');
+    expect(meetingScreenSrc).toContain('serviceRef.current?.getSessionToken?.()');
+    expect(meetingScreenSrc).toContain('interruptionMode: "mixWithOthers"');
+    expect(meetingScreenSrc).toContain('FileSystem.writeAsStringAsync');
+
+    const lobbyScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LobbyScreen.tsx'),
+      'utf8'
+    );
+    expect(lobbyScreenSrc).toContain('meetingToken: service.getSessionToken() || meetingToken');
+
+    // 5. Verify MediasoupService.getSessionToken() returns the session token passed to connect()
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      send() {}
+      close() {
+        if (this.onclose) this.onclose({ code: 1000, reason: 'closed' });
+      }
+    };
+    void svc.connect('jwt-meeting-session-token-xyz').catch(() => {});
+    expect(svc.getSessionToken()).toBe('jwt-meeting-session-token-xyz');
+    svc.disconnect();
+  });
+
+  it('synchronizes Donation status (msg.active & msg.isActive), updates totalDonations on sendDonationSuccess, and matches Web DonationModal flow', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    useMeetingStore.getState().reset();
+    const svc: any = new MediasoupService('room-donation-test');
+    const sent: any[] = [];
+    let wsMessageHandler: ((ev: { data: string }) => void) | null = null;
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      constructor() {
+        setTimeout(() => {
+          wsMessageHandler = this.onmessage;
+        }, 0);
+      }
+      send(raw: string) {
+        sent.push(JSON.parse(raw));
+      }
+      close() {
+        if (this.onclose) this.onclose({ code: 1000, reason: 'closed' });
+      }
+    };
+
+    void svc.connect('TestHost').catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    expect(wsMessageHandler).toBeTypeOf('function');
+
+    const statusEvents: boolean[] = [];
+    const successEvents: Array<{ userId: string; name: string; amount: number; currency: string }> = [];
+    svc.onDonationStatusReceived = (active: boolean) => statusEvents.push(active);
+    svc.onDonationSuccessReceived = (userId: string, name: string, amount: number, currency: string) =>
+      successEvents.push({ userId, name, amount, currency });
+
+    // 1. Server broadcasts `{ type: 'donation_status', active: true }` (web/server format)
+    wsMessageHandler!({
+      data: JSON.stringify({ type: 'donation_status', active: true }),
+    });
+    expect(useMeetingStore.getState().isDonationActive).toBe(true);
+    expect(statusEvents).toEqual([true]);
+
+    // 2. Server broadcasts `{ type: 'donation_status', active: false }`
+    wsMessageHandler!({
+      data: JSON.stringify({ type: 'donation_status', active: false }),
+    });
+    expect(useMeetingStore.getState().isDonationActive).toBe(false);
+    expect(statusEvents).toEqual([true, false]);
+
+    // 3. Host calls sendDonationStatus(true) and donor calls sendDonationSuccess(5000, 'NGN')
+    svc.sendDonationStatus(true);
+    expect(useMeetingStore.getState().isDonationActive).toBe(true);
+    expect(sent).toContainEqual({ type: 'donation_status', active: true });
+
+    svc.sendDonationSuccess(5000, 'NGN');
+    expect(useMeetingStore.getState().totalDonations).toBe(5000);
+    expect(sent).toContainEqual({ type: 'donation_success', amount: 5000, currency: 'NGN' });
+
+    // 4. Remote participant donation_success broadcast increments totalDonations and fires callback
+    wsMessageHandler!({
+      data: JSON.stringify({
+        type: 'donation_success',
+        userId: 'u-donor-2',
+        name: 'Adaobi',
+        amount: 10000,
+        currency: 'NGN',
+      }),
+    });
+    expect(useMeetingStore.getState().totalDonations).toBe(15000);
+    expect(successEvents).toEqual([
+      { userId: 'u-donor-2', name: 'Adaobi', amount: 10000, currency: 'NGN' },
+    ]);
+
+    // 5. Verify DonationPanel & MeetingScreen parity with Web DonationModal
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const donationPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/DonationPanel.tsx'),
+      'utf8'
+    );
+    expect(donationPanelSrc).toContain('testID="host-toggle-donation-btn"');
+    expect(donationPanelSrc).toContain('testID="currency-ngn-btn"');
+    expect(donationPanelSrc).toContain('testID="currency-usd-btn"');
+    expect(donationPanelSrc).toContain('testID="donation-amount-input"');
+    expect(donationPanelSrc).toContain('testID="donate-submit-btn"');
+    expect(donationPanelSrc).toContain('/api/payments/donate/verify');
+    expect(donationPanelSrc).toContain('https://js.paystack.co/v1/inline.js');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('<DonationPanel service={serviceRef.current} roomId={roomId} />');
+    expect(meetingScreenSrc).toContain('testID="header-donate-btn"');
+    expect(meetingScreenSrc).toContain('testID="toggle-donation-option"');
+    expect(meetingScreenSrc).toContain('service.onDonationStatusReceived');
+    expect(meetingScreenSrc).toContain('service.onDonationSuccessReceived');
+
+    svc.disconnect();
+  });
+
+  it('exempts recorder/system bots from video tiles and participants list and stops REC timer on stop_recording / recording_stopping / bot departure', async () => {
+    const { isSystemParticipant, getVisibleHumanParticipants } = await import(
+      '../../konn3ct-mobile/src/store/useMeetingStore'
+    );
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    // 1. Recorder / system bots (including "Guest" with role "bot") are identified and filtered out
+    const mixedRoster = [
+      { userId: 'u-host', name: 'Odejinmi Samuel', role: 'host' },
+      { userId: 'u-bot-1', name: 'Guest', role: 'bot' },
+      { userId: 'u-rec-1', name: 'Recorder Bot', role: 'recorder' },
+      { userId: 'u-attendee', name: 'SamjiPC', role: 'attendee' },
+    ];
+    expect(isSystemParticipant(mixedRoster[0])).toBe(false);
+    expect(isSystemParticipant(mixedRoster[1])).toBe(true);
+    expect(isSystemParticipant(mixedRoster[2])).toBe(true);
+    expect(isSystemParticipant(mixedRoster[3])).toBe(false);
+
+    const visibleHumans = getVisibleHumanParticipants(mixedRoster);
+    expect(visibleHumans).toHaveLength(2);
+    expect(visibleHumans.map((p) => p.name)).toEqual(['Odejinmi Samuel', 'SamjiPC']);
+
+    // 2. MediasoupService dispatches onRecordingStarted, onRecordingStopping, and onRecordingStopped
+    const svc: any = new MediasoupService('room-recording-test');
+    let wsMessageHandler: ((ev: { data: string }) => void) | null = null;
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      constructor() {
+        setTimeout(() => {
+          wsMessageHandler = this.onmessage;
+        }, 0);
+      }
+      send() {}
+      close() {
+        if (this.onclose) this.onclose({ code: 1000, reason: 'closed' });
+      }
+    };
+
+    void svc.connect('TestHost').catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+
+    const recEvents: string[] = [];
+    svc.onRecordingStarted = () => recEvents.push('started');
+    svc.onRecordingStopping = () => recEvents.push('stopping');
+    svc.onRecordingStopped = () => recEvents.push('stopped');
+
+    wsMessageHandler!({ data: JSON.stringify({ type: 'recording_started' }) });
+    wsMessageHandler!({ data: JSON.stringify({ type: 'recording_stopping', recordingId: 'rec-1' }) });
+    wsMessageHandler!({ data: JSON.stringify({ type: 'recording_stopped', recordingId: 'rec-1' }) });
+    expect(recEvents).toEqual(['started', 'stopping', 'stopped']);
+
+    // 3. Verify MeetingScreen, ParticipantsPanel, and ChatPanel filter out bots and stop REC timer immediately
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('p.userId !== currentUserId && !isSystemParticipant(p)');
+    expect(meetingScreenSrc).toContain('service.onRecordingStopping');
+    expect(meetingScreenSrc).toContain('hadBotRef.current');
+    expect(meetingScreenSrc).toContain('recordingStoppingRef.current = true');
+
+    const participantsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsPanelSrc).toContain('const effectiveSource = getVisibleHumanParticipants(rawSource)');
+    expect(participantsPanelSrc).toContain('totalParticipantCount - botCount');
+
+    const chatPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ChatPanel.tsx'),
+      'utf8'
+    );
+    expect(chatPanelSrc).toContain('p.userId !== currentUserId && !isSystemParticipant(p)');
+
+    svc.disconnect();
+  });
+
+  it('immediately reconnects WebSocket and recovers ICE transport failures while in Picture-in-Picture (PiP) mode', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-pip-reconnect-test');
+
+    let wsOnCloseHandler: ((ev: { code: number; reason: string }) => void) | null = null;
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      constructor() {
+        setTimeout(() => {
+          wsOnCloseHandler = this.onclose;
+        }, 0);
+      }
+      send() {}
+      close() {
+        if (this.onclose) this.onclose({ code: 1000, reason: 'closed' });
+      }
+    };
+
+    void svc.connect('jwt-pip-session-token').catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    expect(wsOnCloseHandler).toBeTypeOf('function');
+
+    // Simulate active loaded session entering PiP
+    svc.device = { loaded: true };
+    svc.notifyPipEntered();
+    expect(svc._isInPiP).toBe(true);
+
+    // Mid-session WebSocket drop (1006 Connection reset) while in PiP must immediately start reconnecting
+    const attemptReconnectSpy = vi.spyOn(svc, 'attemptReconnect');
+    wsOnCloseHandler!({ code: 1006, reason: 'Connection reset' });
+
+    expect(attemptReconnectSpy).toHaveBeenCalledTimes(1);
+    expect(svc.getConnectionState()).toBe('reconnecting');
+
+    svc.disconnect();
+  });
+
+  it('safely normalizes non-array pricing plan / payment responses, nested plan objects, and numeric cost values across PaymentsScreen, DonationsScreen, and RefereesScreen', async () => {
+    const {
+      normalizeListResponse,
+      normalizePaymentItem,
+      getPlanLabel,
+      toSafeText,
+    } = await import('../../konn3ct-mobile/src/api/payments');
+    const { normalizeDonationItem, normalizeDonationStats } = await import('../../konn3ct-mobile/src/api/donations');
+    const { normalizeRefereeItem } = await import('../../konn3ct-mobile/src/api/referees');
+
+    // 1. Single plan object in res.data.data.plan is normalized to a 1-element array instead of raw object
+    const singlePlanRes = {
+      data: {
+        plan: { id: 1, name: 'Basic', monthly_cost: 0, yearly_cost: 0 },
+      },
+    };
+    const normalizedSingle = normalizeListResponse<any>(singlePlanRes, ['plans', 'plan']);
+    expect(Array.isArray(normalizedSingle)).toBe(true);
+    expect(normalizedSingle).toHaveLength(1);
+    expect(normalizedSingle[0].name).toBe('Basic');
+
+    // 2. Keyed object map of plans is normalized to an array
+    const keyedPlansRes = {
+      data: {
+        plan: {
+          0: { id: 1, name: 'Basic', monthly_cost: 0 },
+          1: { id: 2, name: 'Lite', monthly_cost: 5000 },
+        },
+      },
+    };
+    const normalizedKeyed = normalizeListResponse<any>(keyedPlansRes, ['plans', 'plan']);
+    expect(Array.isArray(normalizedKeyed)).toBe(true);
+    expect(normalizedKeyed).toHaveLength(2);
+
+    // 3. Paginated payments response with eager-loaded Plan object does NOT leak raw Plan object as React child
+    const fullPlanObject = {
+      id: 2,
+      name: 'lite',
+      monthly_cost: '5000/5',
+      yearly_cost: '50000/50',
+      recording: 1,
+      duration: 60,
+      participant: 100,
+      rooms: 5,
+      customize_link: 1,
+      breakout_rooms: 1,
+      access_code: 1,
+      dialin: 0,
+      cloud_storage: 1,
+      audio_video_preview: 1,
+      screen_sharing: 1,
+      whiteboard: 1,
+      user_status: 1,
+      admin_controls: 1,
+      share_webcam: 1,
+      shared_notes: 1,
+      youtube_sharing: 1,
+      attendance: 1,
+      status: 'active',
+      created_at: '2026-01-01',
+      updated_at: '2026-01-01',
+    };
+    const paginatedPaymentsRes = {
+      data: {
+        payments: {
+          current_page: 1,
+          data: [{ id: 'inv-1', amount: 5000, plan: fullPlanObject }],
+        },
+        plan: fullPlanObject,
+      },
+    };
+    const normalizedPayments = normalizeListResponse<any>(paginatedPaymentsRes, ['payments', 'history', 'invoices', 'data']);
+    expect(Array.isArray(normalizedPayments)).toBe(true);
+    expect(normalizedPayments).toHaveLength(1);
+
+    const normalizedInvoice = normalizePaymentItem(normalizedPayments[0]);
+    expect(typeof normalizedInvoice.plan).toBe('string');
+    expect(normalizedInvoice.plan).toBe('lite');
+    expect(getPlanLabel(fullPlanObject)).toBe('lite');
+    expect(toSafeText(fullPlanObject)).toBe('lite');
+
+    // 4. Empty payments envelope with sibling plan object does not return the plan object as a payment item
+    const emptyPaymentsEnvelope = {
+      data: {
+        payments: null,
+        plan: fullPlanObject,
+      },
+    };
+    expect(normalizeListResponse<any>(emptyPaymentsEnvelope, ['payments', 'history', 'invoices', 'data'])).toEqual([]);
+
+    // 5. Referee and Donation normalizers convert nested objects to safe strings
+    const refereeWithPlanObj = normalizeRefereeItem({
+      id: 9,
+      firstname: 'Sam',
+      lastname: 'Odejinmi',
+      plan: fullPlanObject,
+    });
+    expect(refereeWithPlanObj.plan).toBe('lite');
+
+    const donationStats = normalizeDonationStats({
+      donation_sum: 25000,
+      donation_count: 3,
+      settlement_sum: 20000,
+      settlement_count: 2,
+      pending_sum: 5000,
+      pending_count: 1,
+    });
+    expect(donationStats?.donation_sum).toBe('25000');
+
+    const donationItem = normalizeDonationItem({
+      id: 1,
+      donor: { name: 'John Doe' },
+      amount: 5000,
+      status: 'successful',
+    });
+    expect(donationItem.donor).toBe('John Doe');
+    expect(donationItem.amount).toBe('5000');
+
+    // 6. Verify PaymentsScreen, DonationsScreen, and RefereesScreen use safe text/plan helpers
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+    const paymentsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/PaymentsScreen.tsx'),
+      'utf8'
+    );
+    expect(paymentsScreenSrc).toContain('const raw = toSafeText(costStr, \'\').trim();');
+    expect(paymentsScreenSrc).toContain('const planLabel = getPlanLabel(inv?.plan ?? inv?.plan_name, \'Payment\');');
+    expect(paymentsScreenSrc).toContain('const safePlans = Array.isArray(plans) ? plans : [];');
+    expect(paymentsScreenSrc).toContain('const safePayments = Array.isArray(payments) ? payments : [];');
+
+    // 7. Verify RecordingsScreen and normalizeRecordingItem guarantee unique keys and normalized IDs/formats
+    const { normalizeRecordingItem } = await import('../../konn3ct-mobile/src/api/recordings');
+    const recMissingId1 = normalizeRecordingItem({ title: 'Team Sync', url: 'https://example.com/rec1.mp4' }, 0);
+    const recMissingId2 = normalizeRecordingItem({ id: 42, name: 'Product Review', playback: { format: [{ url: 'https://example.com/rec2.mp4' }] } }, 1);
+    expect(recMissingId1.recordID).toBe('rec-0');
+    expect(recMissingId1.name).toBe('Team Sync');
+    expect(recMissingId1.playback?.format?.url).toBe('https://example.com/rec1.mp4');
+    expect(recMissingId2.recordID).toBe('42');
+    expect(recMissingId2.playback?.format?.url).toBe('https://example.com/rec2.mp4');
+
+    const recordingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/RecordingsScreen.tsx'),
+      'utf8'
+    );
+    expect(recordingsScreenSrc).toContain("const uniqueKey = `${toSafeText(rec?.recordID ?? rec?.id, 'rec')}-${index}`;");
+    expect(recordingsScreenSrc).toContain('<View key={uniqueKey} style={styles.recCard}>');
+  });
+
+  it('synchronizes and persists app language (en, fr, sw) across navigation tabs and mobile screens', async () => {
+    const { translations, t } = await import('../../konn3ct-mobile/src/config/translations');
+    const { useLanguageStore } = await import('../../konn3ct-mobile/src/store/useLanguageStore');
+
+    // Verify translation keys exist in English, French, and Swahili
+    expect(t('en', 'explore_hub')).toBe('Explore Hub');
+    expect(t('fr', 'explore_hub')).toBe('Hub Exploration');
+    expect(t('sw', 'explore_hub')).toBe('Kituo cha Ugunduzi');
+
+    expect(t('en', 'tools_features')).toBe('Tools & Features');
+    expect(t('fr', 'tools_features')).toBe('Outils & Fonctionnalités');
+    expect(t('sw', 'tools_features')).toBe('Zana & Vipengele');
+
+    expect(t('en', 'account_preferences')).toBe('Account & Preferences');
+    expect(t('fr', 'account_preferences')).toBe('Compte & Préférences');
+    expect(t('sw', 'account_preferences')).toBe('Akaunti & Mapendeleo');
+
+    // Also verify camelCase alias resolution in t()
+    expect(t('fr', 'totalRooms')).toBe('Salles totales');
+    expect(t('sw', 'totalRooms')).toBe('Jumla ya Vyumba');
+    expect(t('fr', 'instantMeeting')).toBe('Réunion instantanée');
+    expect(t('sw', 'instantMeeting')).toBe('Mkutano wa Haraka');
+
+    expect(t('fr', 'rooms')).toBe('Salles');
+    expect(t('sw', 'rooms')).toBe('Vyumba');
+    expect(t('fr', 'events')).toBe('Événements');
+    expect(t('sw', 'events')).toBe('Matukio');
+    expect(t('fr', 'more')).toBe('Plus');
+    expect(t('sw', 'more')).toBe('Zaidi');
+
+    // Verify useLanguageStore state updates
+    useLanguageStore.getState().setLang('fr');
+    expect(useLanguageStore.getState().lang).toBe('fr');
+    useLanguageStore.getState().setLang('sw');
+    expect(useLanguageStore.getState().lang).toBe('sw');
+    useLanguageStore.getState().setLang('en');
+    expect(useLanguageStore.getState().lang).toBe('en');
+
+    // Verify all key mobile components and screens subscribe to useLanguageStore and use t(lang, ...)
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const localizedFiles = [
+      'src/components/CustomTabBar.tsx',
+      'src/screens/SettingsScreen.tsx',
+      'src/screens/MoreScreen.tsx',
+      'src/screens/DashboardScreen.tsx',
+      'src/screens/RoomsScreen.tsx',
+      'src/screens/EventsScreen.tsx',
+      'src/screens/ProfileScreen.tsx',
+      'src/screens/RecordingsScreen.tsx',
+      'src/screens/AttendanceScreen.tsx',
+      'src/screens/PaymentsScreen.tsx',
+      'src/screens/DonationsScreen.tsx',
+      'src/screens/RefereesScreen.tsx',
+      'src/screens/HistoryScreen.tsx',
+      'src/screens/ScheduleScreen.tsx',
+    ];
+
+    for (const relPath of localizedFiles) {
+      const src = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile', relPath), 'utf8');
+      expect(src).toContain('useLanguageStore');
+      expect(src).toContain('t(lang,');
+    }
+
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'), 'utf8');
+    expect(appSrc).toContain('useLanguageStore.getState().hydrate()');
+  });
+
+  it('sends periodic WebSocket ping every 10s, records pingRtt on pong, and enforces 45s dead-socket watchdog like Web', async () => {
+    vi.useFakeTimers();
+    try {
+      const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+      const svc = new MediasoupService('room-ping-test') as any;
+
+      const sentPayloads: any[] = [];
+      let closeCalled = false;
+      const OriginalWS = (globalThis as any).WebSocket;
+
+      class MockPingWS {
+        static OPEN = 1;
+        static CLOSED = 3;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((ev: { data: string }) => void) | null = null;
+        onerror: ((err: any) => void) | null = null;
+        onclose: ((ev: { code: number; reason: string }) => void) | null = null;
+        constructor(public url: string) {
+          setTimeout(() => {
+            this.onopen?.();
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'session_status',
+                status: 'admitted',
+                role: 'host',
+                userId: 'u-ping-1',
+              }),
+            });
+          }, 0);
+        }
+        send(data: string) {
+          sentPayloads.push(JSON.parse(data));
+        }
+        close() {
+          closeCalled = true;
+          this.readyState = 3;
+          this.onclose?.({ code: 1006, reason: 'Watchdog timeout' });
+        }
+      }
+
+      (globalThis as any).WebSocket = MockPingWS;
+
+      void svc.connect('jwt-token', 'wss://edge-test.konn3ct.net').catch(() => {});
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Advance 10s -> 1st periodic ping sent
+      await vi.advanceTimersByTimeAsync(10000);
+      const pingsAfter10s = sentPayloads.filter((p) => p.type === 'ping');
+      expect(pingsAfter10s.length).toBe(1);
+      expect(typeof pingsAfter10s[0].timestamp).toBe('number');
+      expect(svc.lastPingAt).toBe(pingsAfter10s[0].timestamp);
+
+      // Simulate server pong 45ms later -> updates lastPongAt and pingRtt
+      await vi.advanceTimersByTimeAsync(45);
+      svc.ws.onmessage({
+        data: JSON.stringify({ type: 'pong', timestamp: pingsAfter10s[0].timestamp }),
+      });
+      expect(svc.pingRtt).toBeGreaterThanOrEqual(45);
+
+      // Advance > 45s without any pong -> watchdog closes dead socket
+      await vi.advanceTimersByTimeAsync(50000);
+      expect(closeCalled).toBe(true);
+
+      svc._intentionalDisconnect = true;
+      if (svc.pingInterval) clearInterval(svc.pingInterval);
+      (globalThis as any).WebSocket = OriginalWS;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

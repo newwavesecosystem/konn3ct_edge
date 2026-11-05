@@ -1,4 +1,4 @@
-const { launch, getStream } = require('puppeteer-stream');
+const puppeteer = require('puppeteer');
 const fs = require('fs');
 const path = require('path');
 const Redis = require('ioredis');
@@ -19,6 +19,27 @@ const MAX_CONCURRENT_TRANSCODES = process.env.MAX_CONCURRENT_TRANSCODES ? parseI
 
 let activeBrowsers = 0;
 let activeTranscodes = 0;
+const transcodeQueue = [];
+
+function queueTranscode(job) {
+  transcodeQueue.push(job);
+  processTranscodeQueue();
+}
+
+function processTranscodeQueue() {
+  while (activeTranscodes < MAX_CONCURRENT_TRANSCODES && transcodeQueue.length > 0) {
+    const job = transcodeQueue.shift();
+    activeTranscodes++;
+    const child = spawn('node', job.args, { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    const onExit = () => {
+      activeTranscodes = Math.max(0, activeTranscodes - 1);
+      processTranscodeQueue();
+    };
+    child.on('close', onExit);
+    child.on('error', onExit);
+    child.unref();
+  }
+}
 
 const recordingManifests = new Map();
 
@@ -53,12 +74,12 @@ pubsub.on("error", () => {});
 
 // Configure DO Spaces (S3 compatible)
 const rawEndpoint = process.env.DO_SPACES_ENDPOINT || 'sfo3.digitaloceanspaces.com';
-const endpoint = rawEndpoint.startsWith('http') ? rawEndpoint : `https://${rawEndpoint}`;
+const endpoint = rawEndpoint.startsWith('http') ? rawEndpoint : (rawEndpoint.includes(':') || rawEndpoint.includes('minio') ? `http://${rawEndpoint}` : `https://${rawEndpoint}`);
 
 const s3Client = new S3Client({
   endpoint,
   region: process.env.DO_SPACES_REGION || 'sfo3',
-  forcePathStyle: process.env.S3_FORCE_PATH_STYLE === 'true', // Respect MinIO env var
+  forcePathStyle: String(process.env.S3_FORCE_PATH_STYLE).trim().toLowerCase() === 'true', // Respect MinIO env var
   credentials: {
     accessKeyId: process.env.DO_SPACES_KEY || '',
     secretAccessKey: process.env.DO_SPACES_SECRET || '',
@@ -149,14 +170,12 @@ async function startWorker() {
   
   while (true) {
     try {
-      const browserKeys = await redis.keys('recorder:browser:lease:*');
-      const transcodeKeys = await redis.keys('recorder:transcode:lease:*');
-      if (browserKeys.length >= MAX_CONCURRENT_BROWSERS || transcodeKeys.length >= MAX_CONCURRENT_TRANSCODES) {
+      if (activeBrowsers >= MAX_CONCURRENT_BROWSERS) {
         await new Promise(r => setTimeout(r, 2000));
         continue;
       }
       
-      const result = await redis.brpop('recorder:queue', 0);
+      const result = await redis.brpop('recorder:queue', 2);
       if (!result) continue;
       
       const [queueName, jobStr] = result;
@@ -172,6 +191,8 @@ async function startWorker() {
         continue;
       }
 
+      const workerId = require('os').hostname() + '-' + process.pid;
+
       console.log(JSON.stringify({
         timestamp: new Date().toISOString(),
         event: "recording_job_received",
@@ -180,7 +201,12 @@ async function startWorker() {
         stage: "received_job"
       }));
 
-      await processRecordingJob(job);
+      // Fire and forget with bounded concurrency
+      processRecordingJob(job, workerId).catch(err => {
+         console.error(`Unhandled error in processRecordingJob for ${job.recordingId}:`, err);
+         redis.del(`recording:${job.recordingId}:lease`);
+      });
+
     } catch (err) {
       console.error('Error processing job:', err);
       // Wait a bit before retrying to avoid tight loop on failure
@@ -189,51 +215,150 @@ async function startWorker() {
   }
 }
 
-let displayCounter = 99;
+let displayCounter = 100;
 
-async function processRecordingJob(job) {
+async function processRecordingJob(job, workerId) {
   activeBrowsers++;
   const displayId = `:${displayCounter++}`;
   
-  const { roomId, url, recordingId, botToken } = job;
+  const { roomId, roomSlug, url, recordingId, botToken, workerGeneration = 1, nextSegmentIndex = 0 } = job;
+  const workerOwnerStr = `${workerId}:${workerGeneration}`;
+  
   let browser = null;
   let xvfbProc = null;
-  let pulseProc = null;
   let ffmpegProc = null;
   
   const backendUrl = process.env.BACKEND_URL || 'http://localhost:3000';
-  const recordingsDir = process.env.RECORDINGS_DIR || path.join(__dirname, 'recordings');
-  require('fs').mkdirSync(recordingsDir, { recursive: true });
+  const recordingsDir = process.env.RECORDINGS_DIR || require('path').join(__dirname, 'recordings');
   
-  // We output directly to MP4 (raw), and transcoder.js will fast-copy it to the final mp4
-  const outputPathRaw = path.join(recordingsDir, `${roomId}_raw.mp4`);
+  const generationId = `${recordingId}_gen${workerGeneration}`;
+  const isolatedDir = require('path').join(recordingsDir, recordingId, `gen-${workerGeneration}`);
+  fs.mkdirSync(isolatedDir, { recursive: true });
   
-  if (!url.includes('/recording/')) {
-    console.error(JSON.stringify({ timestamp: new Date().toISOString(), event: "recorder_invalid_route_detected", roomId, recordingId, url }));
+  const outputPathRawTpl = require('path').join(isolatedDir, `${roomId}_%03d.mp4`);
+  
+  if (!url || !url.includes('/recording/')) {
+    console.error(JSON.stringify({ timestamp: new Date().toISOString(), event: "recorder_invalid_route_detected", roomId, recordingId }));
+    activeBrowsers--;
     return;
   }
 
-  recordingManifests.set(recordingId, {
-    recordingId, roomId, startedAt: new Date().toISOString(), validationStatus: 'pending'
-  });
+  recordingManifests.set(recordingId, { recordingId, roomId, startedAt: new Date().toISOString(), validationStatus: 'pending' });
   
+  // ATOMIC INITIAL LEASE ACQUISITION
+  const leaseAcquired = await redis.set(`recording:${recordingId}:lease`, workerOwnerStr, 'EX', 30, 'NX');
+  if (!leaseAcquired) {
+    console.error(`Failed to acquire lease for ${recordingId}`);
+    activeBrowsers--;
+    return;
+  }
+  
+  let isFenced = false;
+  const heartbeatInterval = setInterval(async () => {
+    if (isFenced) return;
+    try {
+      const lua = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1], 30) else return 0 end`;
+      const res = await redis.eval(lua, 1, `recording:${recordingId}:lease`, workerOwnerStr);
+      if (res === 0) {
+        console.warn(`[${workerOwnerStr}] FENCED! Lost lease ownership. Shutting down.`);
+        isFenced = true;
+        await cleanup();
+      }
+    } catch(e) {}
+  }, 10000);
+
+  let cleanupStarted = false;
+  let emptyRoomWatchdog = null;
+
+  const cleanup = async () => {
+    if (cleanupStarted) return;
+    cleanupStarted = true;
+    
+    if (emptyRoomWatchdog) clearInterval(emptyRoomWatchdog);
+    clearInterval(heartbeatInterval);
+    activeBrowsers--;
+    
+    if (ffmpegProc && !ffmpegProc.killed) {
+      try {
+        if (ffmpegProc.stdin && ffmpegProc.stdin.writable) {
+           ffmpegProc.stdin.on('error', () => {}); // Catch async EPIPE on closed stream
+           ffmpegProc.stdin.write('q\n', () => {});
+           await new Promise(r => setTimeout(r, 4000));
+        }
+        ffmpegProc.kill('SIGTERM');
+        await new Promise(r => setTimeout(r, 1500));
+        ffmpegProc.kill('SIGKILL');
+      } catch(e){}
+    }
+    if (browser) { try { await browser.close(); } catch(e){} }
+    try { execSync(`pactl unload-module module-null-sink`); } catch(e){}
+    if (xvfbProc) { try { xvfbProc.kill('SIGKILL'); } catch(e){} }
+    
+    // Check local disk for any segments that haven't been successfully unlinked by the transcoder yet
+    try {
+      const files = fs.readdirSync(isolatedDir).filter(f => f.endsWith('.mp4'));
+      for (const file of files) {
+         const filePath = require('path').join(isolatedDir, file);
+         const stat = fs.statSync(filePath);
+         if (stat.size > 1000) { // Don't transcode empty shells
+             const transcoderPath = require('path').join(__dirname, 'transcoder.js');
+             const stdoutPath = require('path').join(isolatedDir, `${file}_stdout.log`);
+             const stderrPath = require('path').join(isolatedDir, `${file}_stderr.log`);
+             
+             const match = file.match(/_(\d+)\.mp4$/);
+             const sIndex = match ? parseInt(match[1], 10) : 0;
+             
+             // All files processed during cleanup are treated as crash candidates if stop was not cleanly requested
+             const isCrashStr = (await isStopRequested()) ? 'false' : 'true';
+             const lockKey = `recording:${recordingId}:segment:${sIndex}:upload-lock`;
+             const lockAcquired = await redis.set(lockKey, 'locked', 'EX', 600, 'NX');
+             if (lockAcquired) {
+                 console.log(JSON.stringify({ event: "recorder_cleanup_upload_queued", recordingId, segmentIndex: sIndex, file }));
+                 queueTranscode({
+                   args: [transcoderPath, roomId, recordingId, botToken, filePath, stdoutPath, stderrPath, sIndex, workerGeneration, isCrashStr]
+                 });
+             } else {
+                 console.log(`[Cleanup] Segment ${sIndex} upload already in progress.`);
+             }
+         }
+      }
+    } catch(e) {}
+    
+    const luaDel = `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end`;
+    redis.eval(luaDel, 1, `recording:${recordingId}:lease`, workerOwnerStr).catch(()=>{});
+  };
+  
+  async function isStopRequested() {
+    try {
+      const val = await redis.get(`recording:${recordingId}:control`);
+      return val === 'STOP_REQUESTED' || val === 'STOPPING' || val === 'STOPPED';
+    } catch (e) { return false; }
+  }
+
   try {
-    console.log(JSON.stringify({ event: "recorder_job_display_allocated", recordingId, displayId }));
+    console.log(JSON.stringify({ event: "recorder_job_display_allocated", recordingId, workerGeneration, displayId }));
 
-    // 1. Start Xvfb
-    xvfbProc = spawn('Xvfb', [displayId, '-screen', '0', '1920x1080x24', '-ac']);
-    await new Promise(r => setTimeout(r, 1000)); // wait for Xvfb to start
-    console.log(JSON.stringify({ event: "recorder_xvfb_started", recordingId, displayId }));
+    if (await isStopRequested()) return cleanup();
 
-    // 2. Start PulseAudio
-    // Usually it runs as a daemon, but we can start it per container if needed.
-    // In Docker, pulseaudio --start might fail if it's already running, but we can just use pactl if running system-wide.
-    // We'll spawn it or just use pactl directly if it's already running.
-    try { execSync('pulseaudio --start --exit-idle-time=-1'); } catch(e) {}
-    console.log(JSON.stringify({ event: "recorder_pulseaudio_started", recordingId }));
+    // Strict CAS
+    const casRes = await redis.eval(`
+      local current = redis.call('GET', KEYS[1])
+      if current == 'STARTING' or current == 'RECOVERING' or current == 'RECORDING' then
+        redis.call('SET', KEYS[1], 'RECORDING', 'EX', 86400)
+        return {1, 'RECORDING'}
+      end
+      return {0, current}
+    `, 1, `recording:${recordingId}:control`);
+    
+    if (casRes && casRes[0] === 0) return cleanup();
 
-    // 3. Load null sink for this job
-    const sinkName = `recorder_sink_${recordingId}`;
+    xvfbProc = spawn('Xvfb', [displayId, '-screen', '0', '1920x1080x24', '-ac', '-nolisten', 'tcp']);
+    xvfbProc.stderr.on('data', d => console.error(`[XVFB_STDERR] [${displayId}]:`, d.toString()));
+    xvfbProc.on('error', err => console.error(`[XVFB_ERROR] [${displayId}]:`, err));
+    await new Promise(r => setTimeout(r, 1000));
+    
+    // Load null sink for this job using the system PulseAudio daemon
+    const sinkName = `RecorderSink_${generationId}`;
     try {
       execSync(`pactl load-module module-null-sink sink_name=${sinkName} sink_properties=device.description=RecorderSink_${recordingId}`);
       execSync(`pactl set-default-sink ${sinkName}`);
@@ -241,196 +366,225 @@ async function processRecordingJob(job) {
       console.warn("Failed to set pulseaudio sink", e.toString());
     }
     console.log(JSON.stringify({ event: "recorder_audio_sink_created", recordingId, sinkName }));
-    console.log(JSON.stringify({ event: "recorder_audio_default_sink_set", recordingId, sinkName }));
-    
-    // Verify monitor exists
-    const sources = execSync('pactl list short sources').toString();
-    if (!sources.includes(`${sinkName}.monitor`)) {
-      throw new Error(`PulseAudio monitor ${sinkName}.monitor not found`);
-    }
-    console.log(JSON.stringify({ event: "recorder_audio_monitor_detected", recordingId, monitor: `${sinkName}.monitor` }));
 
-    // 4. Launch Chrome with Puppeteer
-    const puppeteer = require('puppeteer');
-    browser = await puppeteer.launch({
-      executablePath: "/usr/bin/google-chrome",
-      headless: false,
-      defaultViewport: { width: 1920, height: 1080 },
-      ignoreDefaultArgs: ["--enable-automation"],
-      args: [
-        "--disable-infobars",
-        "--no-sandbox",
-        "--kiosk",
-        "--window-size=1920,1080",
-        "--window-position=0,0",
-        "--start-fullscreen",
-        "--autoplay-policy=no-user-gesture-required",
-        "--disable-dev-shm-usage",
-        "--disable-background-timer-throttling",
-        "--disable-backgrounding-occluded-windows",
-        "--disable-renderer-backgrounding",
-        "--disable-gpu",
-        "--disable-gpu-compositing",
-        "--use-gl=angle",
-        "--use-angle=swiftshader",
-        "--disable-accelerated-video-decode"
-      ],
-      env: {
-        ...process.env,
-        DISPLAY: displayId,
-        PULSE_SINK: sinkName,
-      },
-    });
-    console.log(JSON.stringify({ event: "recorder_chrome_launched_app_mode", recordingId }));
-    const pages = await browser.pages();
-    const page = pages[0];
-    
-    // Wire up console logs
-    page.on('console', msg => console.log(msg.text()));
-    page.on('pageerror', error => console.log('PAGE ERROR:', error.message));
 
-    // Grant permissions
-    const context = browser.defaultBrowserContext();
-    await context.overridePermissions(new URL(url).origin, ['camera', 'microphone']);
-
-    // Navigate to the meeting URL
-    await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 }).catch(e => console.log('Goto error:', e));
-
-    // Wait for route to load
-    await page.bringToFront();
-    await page.waitForNetworkIdle({ timeout: 60000 }).catch(() => {});
-    console.log(JSON.stringify({ event: "recorder_route_loaded", recordingId }));
-    console.log(JSON.stringify({ event: "recorder_joined_room", recordingId }));
-
-    // Wait for the React app to signal that media is ready and rendering
-    console.log(JSON.stringify({ event: "recorder_waiting_for_media", recordingId }));
-    try {
-      await page.waitForFunction(
-        () => {
-          const state = window.__KONN3CT_RECORDER_READY__;
-          return state && state.mediaReady === true;
-        },
-        { timeout: 45000, polling: 500 }
-      );
-      console.log(JSON.stringify({ event: "recorder_media_ready", recordingId }));
-    } catch (err) {
-      console.warn("Timeout waiting for mediaReady, forcing capture start anyway");
-    }
-    
-    // Extra 1s buffer for Framer Motion animations to finish
-    await new Promise(r => setTimeout(r, 1000));
-    
-// 5. Spawn FFmpeg
-    const ffmpegArgs = [
-      '-y',
-      '-thread_queue_size', '1024',
-      '-f', 'x11grab',
-      '-draw_mouse', '0',
-      '-video_size', '1920x1080',
-      '-framerate', '30',
-      '-i', `${displayId}.0`,
-      '-thread_queue_size', '1024',
-      '-f', 'pulse',
-      '-i', `${sinkName}.monitor`,
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac',
-      '-b:a', '128k',
-      '-movflags', '+faststart',
-      outputPathRaw
+    const browserArgs = [
+      '--window-size=1920,1080',
+      '--window-position=0,0',
+      '--start-maximized',
+      '--kiosk',
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--autoplay-policy=no-user-gesture-required',
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
+      '--use-gl=swiftshader',
+      '--enable-webgl',
+      '--disable-web-security',
+      '--hide-scrollbars',
+      `--user-data-dir=/tmp/chrome_profile_${generationId}`
     ];
     
-    console.log(JSON.stringify({ event: "recorder_ffmpeg_capture_started", recordingId, args: ffmpegArgs.join(' ') }));
-    ffmpegProc = spawn('ffmpeg', ffmpegArgs);
+    const silentWavPath = require('path').join(__dirname, 'silent.wav');
+    if (fs.existsSync(silentWavPath)) browserArgs.push(`--use-file-for-fake-audio-capture=${silentWavPath}`);
+
+    browser = await puppeteer.launch({
+      executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
+      headless: false, defaultViewport: null, ignoreDefaultArgs: ['--mute-audio', '--enable-automation'],
+      env: { ...process.env, DISPLAY: displayId, PULSE_SINK: sinkName }, args: browserArgs
+    });
+
+    const pages = await browser.pages();
+    const page = pages[0];
+    page.on('console', msg => console.log(`[PAGE_LOG] [${recordingId}] ${msg.text()}`));
+    page.on('pageerror', err => console.error(`[PAGE_ERROR] [${recordingId}] ${err.toString()}`));
+    await page.setViewport({ width: 1920, height: 1080 });
+    await browser.defaultBrowserContext().overridePermissions(new URL(url).origin, ['camera', 'microphone']);
     
-    // Notify Backend that recording has started
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.bringToFront();
+    await page.waitForSelector('body', { timeout: 10000 }).catch(() => {});
+    await new Promise(r => setTimeout(r, 1500));
+    
+    // START CHOKIDAR FIRST
+    const chokidar = require('chokidar');
+    const watcher = chokidar.watch(isolatedDir, { ignored: /(^|[/\\])\../, persistent: true, ignoreInitial: true });
+    
+    let lastSegment = null;
+    let watcherReady = false;
+    watcher.on('ready', () => { watcherReady = true; });
+    
+    watcher.on('add', (filePath) => {
+        if (filePath.endsWith('.mp4')) {
+           const fileName = require('path').basename(filePath);
+           
+           const match = fileName.match(/_(\d+)\.mp4$/);
+           if (match) {
+               const sIndex = parseInt(match[1], 10);
+               if (isFenced) return;
+               const reserveLua = `
+                 if redis.call('GET', KEYS[1]) == ARGV[1] then
+                   return redis.call('SET', KEYS[2], ARGV[1], 'NX')
+                 else return 0 end
+               `;
+               redis.eval(reserveLua, 2, `recording:${recordingId}:lease`, `recording:${recordingId}:segment:${sIndex}:owner`, workerOwnerStr).then(res => {
+                 if (res === 0) {
+                   console.log(`[Watcher] Failed to reserve segment ${sIndex} because lease is lost or already reserved.`);
+                 }
+               }).catch(()=>{});
+               
+           }
+           
+           if (lastSegment) {
+               const segmentToUpload = lastSegment; // capture immediately for closure
+               console.log(`[Segment Finalized] ${segmentToUpload}. Queuing for upload.`);
+               const transcoderPath = require('path').join(__dirname, 'transcoder.js');
+               const stdoutPath = require('path').join(isolatedDir, `${segmentToUpload}_stdout.log`);
+               const stderrPath = require('path').join(isolatedDir, `${segmentToUpload}_stderr.log`);
+               
+               const lsMatch = segmentToUpload.match(/_(\d+)\.mp4$/);
+               const lsIndex = lsMatch ? parseInt(lsMatch[1], 10) : 0;
+               
+               const lockKey = `recording:${recordingId}:segment:${lsIndex}:upload-lock`;
+               redis.set(lockKey, 'locked', 'EX', 600, 'NX').then(lockAcquired => {
+                   if (lockAcquired) {
+                       queueTranscode({
+                         args: [transcoderPath, roomId, recordingId, botToken, require('path').join(isolatedDir, segmentToUpload), stdoutPath, stderrPath, lsIndex, workerGeneration, 'false']
+                       });
+                   }
+               }).catch(()=>{});
+           }
+           lastSegment = fileName;
+        }
+    });
+
+    // Wait until chokidar is ready
+    while(!watcherReady) {
+       await new Promise(r => setTimeout(r, 100));
+    }
+    
+    const ffmpegArgs = [
+      '-y', '-thread_queue_size', '1024', '-f', 'x11grab', '-draw_mouse', '0', '-video_size', '1920x1080', '-framerate', '30',
+      '-i', `${displayId}.0`, '-thread_queue_size', '1024', '-f', 'pulse', '-i', `${sinkName}.monitor`,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+      '-f', 'segment', '-segment_time', '60', '-segment_start_number', nextSegmentIndex.toString(), '-reset_timestamps', '1',
+      '-segment_format', 'mp4', outputPathRawTpl
+    ];
+    
+    console.log(JSON.stringify({ event: "recorder_ffmpeg_capture_started", recordingId, workerGeneration, nextSegmentIndex }));
+    ffmpegProc = spawn('ffmpeg', ffmpegArgs, { env: { ...process.env, DISPLAY: displayId }});
+    ffmpegProc.stderr.on('data', d => console.error('FFMPEG_STDERR:', d.toString()));
+    
     await notifyBackendWithRetry(backendUrl, `/api/recordings/${recordingId}/callback/started`, recordingId, job.jobId, botToken, "callback_started");
 
-    // Subscribe to stop event
-    await new Promise((resolve, reject) => {
-      let isStopping = false;
-      const stopHandler = async (channel, message) => {
-        if (channel === `recorder:stop:${roomId}` && !isStopping) {
-          isStopping = true;
-          pubsub.removeListener('message', stopHandler);
-          
-          console.log(JSON.stringify({ event: "recorder_ffmpeg_sigint_sent", recordingId }));
-          if (ffmpegProc.stdin && ffmpegProc.stdin.writable) {
-            ffmpegProc.stdin.write('q\n');
-          } else {
-            ffmpegProc.kill('SIGINT');
-          }
-          
-          // Timeout for SIGINT
-          const killTimeout = setTimeout(() => {
-            console.log(JSON.stringify({ event: "recorder_ffmpeg_sigkill_sent", recordingId }));
-            ffmpegProc.kill('SIGKILL');
-          }, 15000);
-
-          ffmpegProc.on('exit', async (code) => {
-            clearTimeout(killTimeout);
-            console.log(JSON.stringify({ event: "recorder_ffmpeg_capture_stopped", recordingId }));
-            console.log(JSON.stringify({ event: "recorder_ffmpeg_exit_code", recordingId, code }));
-
-            try {
-              const fileStats = fs.statSync(outputPathRaw);
-              if (fileStats.size < 10000) throw new Error("File too small");
-
-              // Spawn background transcoder ONLY for validation & upload
-              const transcoderPath = path.join(__dirname, 'transcoder.js');
-              const stdoutPath = path.join(recordingsDir, `${recordingId}_transcode_stdout.log`);
-              const stderrPath = path.join(recordingsDir, `${recordingId}_transcode_stderr.log`);
-              const child = spawn('node', [transcoderPath, roomId, recordingId, botToken, outputPathRaw, stdoutPath, stderrPath], {
-                detached: true,
-                stdio: ['ignore', 1, 2]
-              });
-              
-              await redis.set(`recorder:transcode:lease:${recordingId}`, Date.now(), 'EX', 1 * 60 * 60);
-              await redis.set(`recorder:transcode:lease:${recordingId}:pid`, child.pid, 'EX', 1 * 60 * 60);
-              child.unref();
-              resolve();
-            } catch (err) {
-              reject(err);
-            }
-          });
+    // Safety Watchdog: Auto-detect if all human participants left or meeting ended (20s tolerance, dual page + Redis check)
+    let emptyRoomTicks = 0;
+    emptyRoomWatchdog = setInterval(async () => {
+      try {
+        if (!page || page.isClosed()) {
+          if (emptyRoomWatchdog) clearInterval(emptyRoomWatchdog);
+          return cleanup();
         }
-      };
 
-      pubsub.subscribe(`recorder:stop:${roomId}`);
-      pubsub.on('message', stopHandler);
-      
-      setTimeout(() => {
-        if (!isStopping) stopHandler(`recorder:stop:${roomId}`, '');
-      }, 4 * 60 * 60 * 1000);
+        // 1. Check if page navigated away from /recording/
+        const currentUrl = page.url();
+        if (!currentUrl.includes('/recording/')) {
+          console.log(JSON.stringify({ event: "recorder_page_navigated_away", recordingId, currentUrl }));
+          if (emptyRoomWatchdog) clearInterval(emptyRoomWatchdog);
+          return cleanup();
+        }
+
+        // 2. Check live participant count directly in the browser page
+        let pageHumansCount = null;
+        try {
+          pageHumansCount = await page.evaluate(() => {
+            if (typeof window !== 'undefined' && typeof (window).__KONN3CT_REMOTE_HUMANS_COUNT__ === 'number') {
+              return (window).__KONN3CT_REMOTE_HUMANS_COUNT__;
+            }
+            return null;
+          });
+        } catch(e) {}
+
+        // 3. Check Redis participant hash / string
+        let redisHumansCount = 0;
+        try {
+          const pHash = await redis.hgetall(`room:${roomId}:participants`);
+          if (pHash && Object.keys(pHash).length > 0) {
+            for (const [pId, pJson] of Object.entries(pHash)) {
+              try {
+                const p = typeof pJson === 'string' ? JSON.parse(pJson) : pJson;
+                if (p.role !== 'recorder' && !p.isRecorder && !p.isBot && p.userRole !== 'recorder' && p.userRole !== 'bot' && !p.name?.toLowerCase().includes('recorder')) {
+                  redisHumansCount++;
+                }
+              } catch(e) {}
+            }
+          } else if (roomSlug) {
+            const pStr = await redis.get(`room:${roomSlug}:participants`);
+            if (pStr) {
+              const pArr = JSON.parse(pStr);
+              if (Array.isArray(pArr)) {
+                for (const p of pArr) {
+                  if (p.role !== 'recorder' && !p.isRecorder && !p.isBot && p.userRole !== 'recorder' && p.userRole !== 'bot' && !p.name?.toLowerCase().includes('recorder')) {
+                    redisHumansCount++;
+                  }
+                }
+              }
+            }
+          }
+        } catch(e) {}
+
+        // Room is empty if either the page has 0 remote humans or Redis has 0 active humans
+        const isPageEmpty = pageHumansCount !== null && pageHumansCount === 0;
+        const isRedisEmpty = redisHumansCount === 0;
+
+        if (isPageEmpty || isRedisEmpty) {
+          emptyRoomTicks++;
+          if (emptyRoomTicks >= 2) { // 20s of continuous empty room
+            console.log(JSON.stringify({ 
+              event: "recorder_empty_room_detected", 
+              recordingId, 
+              roomId, 
+              pageHumansCount, 
+              redisHumansCount 
+            }));
+            if (emptyRoomWatchdog) clearInterval(emptyRoomWatchdog);
+            return cleanup();
+          }
+        } else {
+          emptyRoomTicks = 0;
+        }
+      } catch (e) {}
+    }, 10000);
+
+    const stopHandler = async (channel, message) => {
+      if (channel === `recorder:stop:${recordingId}`) {
+         console.log(JSON.stringify({ event: "recorder_stop_signal_received", recordingId }));
+         pubsub.removeListener('message', stopHandler);
+         watcher.close();
+         await cleanup();
+      }
+    };
+    pubsub.on('message', stopHandler);
+    pubsub.subscribe(`recorder:stop:${recordingId}`);
+
+    ffmpegProc.on('exit', async (code) => {
+       console.log(JSON.stringify({ event: "recorder_ffmpeg_exit_code", recordingId, workerGeneration, code }));
+       pubsub.removeListener('message', stopHandler);
+       watcher.close();
+       await cleanup();
+    });
+
+    browser.on('disconnected', async () => {
+       pubsub.removeListener('message', stopHandler);
+       watcher.close();
+       await cleanup();
     });
 
   } catch (err) {
-    console.error('Error in processRecordingJob:', err);
-    if (job.recordingId && job.botToken) {
-      try {
-        await notifyBackendWithRetry(backendUrl, `/api/recordings/${job.recordingId}/callback/status`, job.recordingId, job.jobId, job.botToken, "callback_failed", { status: 'failed', failureReason: err.toString() });
-      } catch (e) {}
-    }
-  } finally {
-    // CLEANUP
-    if (ffmpegProc && !ffmpegProc.killed) {
-      try { ffmpegProc.kill('SIGKILL'); } catch(e){}
-    }
-    if (browser) {
-      try { await browser.close(); } catch(e){}
-    }
-    if (xvfbProc) {
-      try { xvfbProc.kill('SIGKILL'); } catch(e){}
-    }
-    try {
-      execSync(`pactl unload-module module-null-sink`); // Unload the specific sink might be tricky if we don't have module ID, so we unload all null sinks or just let it be destroyed with container
-    } catch(e){}
-    
-    await redis.del(`recorder:browser:lease:${recordingId}`);
-    console.log(JSON.stringify({ event: "recorder_process_cleanup_completed", recordingId }));
+    console.error('Error during recording execution:', err);
+    await cleanup();
   }
 }
-
 
 startWorker();

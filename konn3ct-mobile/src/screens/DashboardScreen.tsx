@@ -52,6 +52,8 @@ import {
 } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -142,6 +144,7 @@ export default function DashboardScreen({ navigation }: Props) {
 
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
+  const { lang } = useLanguageStore();
 
   // Animations
   const headerFade = useRef(new Animated.Value(0)).current;
@@ -418,7 +421,7 @@ export default function DashboardScreen({ navigation }: Props) {
               <Text style={styles.avatarBadgeText}>2</Text>
             </View>
           </TouchableOpacity>
-          <Text style={styles.stickyHeaderName}>Hi, {firstName.toUpperCase()}</Text>
+          <Text style={styles.stickyHeaderName}>{t(lang, 'hi')}, {firstName.toUpperCase()}</Text>
         </View>
 
         <View style={styles.stickyHeaderRight}>
@@ -446,7 +449,7 @@ export default function DashboardScreen({ navigation }: Props) {
           ]}
         >
           <Text style={styles.headerSubtitle}>
-            Here's what's happening with your meetings today.
+            {t(lang, 'happeningToday')}
           </Text>
         </Animated.View>
 
@@ -471,7 +474,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Video color={COLORS.brandGreen} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.rooms || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Total Rooms</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'totalRooms')}</Text>
             </View>
 
             {/* Upcoming */}
@@ -480,7 +483,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Calendar color={COLORS.amber} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.upcoming_meetings || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Upcoming/Today</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'upcomingToday')}</Text>
             </View>
 
             {/* Streaming */}
@@ -489,7 +492,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Radio color={COLORS.brandBlue} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.streaming || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Streaming</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'streaming')}</Text>
             </View>
 
             {/* Recordings */}
@@ -498,7 +501,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Film color={COLORS.danger} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.recordings || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Recordings</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'recordings')}</Text>
             </View>
           </ScrollView>
         </Animated.View>
@@ -523,10 +526,10 @@ export default function DashboardScreen({ navigation }: Props) {
             <View style={styles.instantMeetingContent}>
               <View style={styles.instantMeetingHeader}>
                 <Video color={COLORS.white} size={22} />
-                <Text style={styles.instantMeetingTitle}>Instant Meeting</Text>
+                <Text style={styles.instantMeetingTitle}>{t(lang, 'instantMeeting')}</Text>
               </View>
               <Text style={styles.instantMeetingSubtitle}>
-                Connect and manage your meetings instantly.
+                {t(lang, 'instantMeetingDesc')}
               </Text>
 
               <View style={styles.meetingButtonRow}>
@@ -538,7 +541,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 >
                   <View style={styles.joinIconBox} />
                   <Text style={styles.joinButtonText}>
-                    Join
+                    {t(lang, 'join')}
                   </Text>
                 </TouchableOpacity>
 
@@ -554,7 +557,7 @@ export default function DashboardScreen({ navigation }: Props) {
                   ) : (
                     <>
                       <Video color={COLORS.white} size={18} />
-                      <Text style={styles.hostButtonText}>Host</Text>
+                      <Text style={styles.hostButtonText}>{t(lang, 'host')}</Text>
                     </>
                   )}
                 </TouchableOpacity>
@@ -567,11 +570,11 @@ export default function DashboardScreen({ navigation }: Props) {
                 testID="schedule-meeting-btn"
               >
                 <Calendar color={COLORS.white} size={18} />
-                <Text style={styles.scheduleButtonText}>Schedule for later</Text>
+                <Text style={styles.scheduleButtonText}>{t(lang, 'scheduleForLater')}</Text>
               </TouchableOpacity>
 
               <View style={styles.pmiSection}>
-                <Text style={styles.pmiLabel}>PERSONAL MEETING ID</Text>
+                <Text style={styles.pmiLabel}>{t(lang, 'personalMeetingId')}</Text>
                 <View style={styles.pmiBox}>
                   <Text
                     style={styles.pmiText}
@@ -779,7 +782,7 @@ export default function DashboardScreen({ navigation }: Props) {
           <View style={styles.sectionHeader}>
             <View style={styles.sectionTitleRow}>
               <Clock color={COLORS.amber} size={20} />
-              <Text style={styles.sectionTitle}>Today's Meetings</Text>
+              <Text style={styles.sectionTitle}>{t(lang, 'todaysMeetings')}</Text>
             </View>
           </View>
 
@@ -791,9 +794,9 @@ export default function DashboardScreen({ navigation }: Props) {
           ) : todayMeetings.length === 0 ? (
             <View style={styles.emptyStateCard}>
               <Clock color={COLORS.textMuted} size={32} />
-              <Text style={styles.emptyStateTitle}>No meetings today</Text>
+              <Text style={styles.emptyStateTitle}>{t(lang, 'noMeetingsToday')}</Text>
               <Text style={styles.emptyStateText}>
-                Your schedule is clear for the rest of the day.
+                {t(lang, 'scheduleClear')}
               </Text>
             </View>
           ) : (
@@ -870,7 +873,7 @@ export default function DashboardScreen({ navigation }: Props) {
           <View style={styles.sectionHeader}>
             <View style={styles.sectionTitleRow}>
               <Calendar color={COLORS.brandGreen} size={20} />
-              <Text style={styles.sectionTitle}>Upcoming Meetings</Text>
+              <Text style={styles.sectionTitle}>{t(lang, 'upcomingMeetings')}</Text>
             </View>
           </View>
 
@@ -883,9 +886,9 @@ export default function DashboardScreen({ navigation }: Props) {
           ) : upcoming.length === 0 ? (
             <View style={styles.emptyStateCard}>
               <Calendar color={COLORS.textMuted} size={32} />
-              <Text style={styles.emptyStateTitle}>No upcoming meetings</Text>
+              <Text style={styles.emptyStateTitle}>{t(lang, 'noUpcomingMeetings')}</Text>
               <Text style={styles.emptyStateText}>
-                Schedule a meeting or join one to get started.
+                {t(lang, 'scheduleOrJoin')}
               </Text>
             </View>
           ) : (

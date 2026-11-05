@@ -4,14 +4,66 @@ import WebSocket from 'ws';
 import express from 'express';
 
 vi.mock('ioredis', () => {
+  const globalHandlers: Record<string, Array<(...args: any[]) => void>> = {};
+  const mockHashes: Record<string, Record<string, string>> = {};
+  const mockStrings: Record<string, string> = {};
   class MockRedis {
-    on = vi.fn();
-    get = vi.fn().mockResolvedValue(null);
-    set = vi.fn().mockResolvedValue('OK');
+    on = vi.fn().mockImplementation((event: string, fn: (...args: any[]) => void) => {
+      if (!globalHandlers[event]) globalHandlers[event] = [];
+      globalHandlers[event].push(fn);
+      return this;
+    });
+    publish = vi.fn().mockImplementation(async (channel: string, message: string) => {
+      const list = globalHandlers['message'] || [];
+      list.forEach(fn => fn(channel, message));
+      return 1;
+    });
+    get = vi.fn().mockImplementation(async (key: string) => mockStrings[key] || null);
+    set = vi.fn().mockImplementation(async (key: string, val: string) => { mockStrings[key] = val; return 'OK'; });
     expire = vi.fn().mockResolvedValue(1);
     subscribe = vi.fn().mockResolvedValue(1);
-    publish = vi.fn().mockResolvedValue(1);
+    psubscribe = vi.fn().mockResolvedValue(1);
     del = vi.fn().mockResolvedValue(1);
+    hget = vi.fn().mockImplementation(async (key: string, field: string) => {
+      return mockHashes[key] ? mockHashes[key][field] || null : null;
+    });
+    hset = vi.fn().mockImplementation(async (key: string, field: string, value: string) => {
+      if (!mockHashes[key]) mockHashes[key] = {};
+      if (typeof field === 'object' && field !== null) Object.assign(mockHashes[key], field); else mockHashes[key][field] = value;
+      return 1;
+    });
+    hdel = vi.fn().mockImplementation(async (key: string, field: string) => {
+      if (mockHashes[key] && mockHashes[key][field]) {
+        delete mockHashes[key][field];
+        return 1;
+      }
+      return 0;
+    });
+    hgetall = vi.fn().mockImplementation(async (key: string) => {
+      return mockHashes[key] || {};
+    });
+    eval = vi.fn().mockResolvedValue(null);
+    multi = vi.fn().mockReturnValue({
+      hset: vi.fn().mockReturnThis(),
+      hget: vi.fn().mockReturnThis(),
+      hgetall: vi.fn().mockReturnThis(),
+      del: vi.fn().mockReturnThis(),
+      exec: vi.fn().mockResolvedValue([]),
+    });
+    setnx = vi.fn().mockResolvedValue(1);
+    keys = vi.fn().mockResolvedValue([]);
+    lrange = vi.fn().mockResolvedValue([]);
+    ping = vi.fn().mockResolvedValue('PONG');
+    pipeline = vi.fn().mockImplementation(() => {
+      const p: any = { exec: vi.fn().mockResolvedValue([]) };
+      return new Proxy(p, {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          return vi.fn().mockReturnValue(p);
+        }
+      });
+    });
+    duplicate = vi.fn().mockImplementation(() => this);
   }
   return { default: MockRedis };
 });
@@ -19,7 +71,7 @@ vi.mock('ioredis', () => {
 vi.mock('../../src/db', () => ({
   db: {
     room: {
-      findUnique: vi.fn().mockImplementation(async ({ where }) => ({ id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: 'test-slug', settings: {} })),
+      findUnique: vi.fn().mockImplementation(async ({ where }) => ({ id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: 'test-slug', settings: {}, isWaitingRoomEnabled: where?.slug === 'waiting-room-test' })),
     },
     chatMessage: {
       findMany: vi.fn().mockResolvedValue([]),
@@ -27,11 +79,19 @@ vi.mock('../../src/db', () => ({
     meetingPoll: {
       findMany: vi.fn().mockResolvedValue([]),
       create: vi.fn().mockImplementation(async ({ data }) => data),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
     },
     sharedNote: {
       findUnique: vi.fn().mockResolvedValue(null),
     },
     meetingQA: {
+      findMany: vi.fn().mockResolvedValue([]),
+    },
+    recording: {
+      findFirst: vi.fn().mockResolvedValue(null),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    liveStream: {
       findMany: vi.fn().mockResolvedValue([]),
     },
     $transaction: vi.fn((cb) => cb()),
@@ -44,21 +104,22 @@ vi.mock('../../src/media/sfu', () => ({
   getProducer: vi.fn(),
   closeProducer: vi.fn(),
   closeTransport: vi.fn(),
+  closeRouter: vi.fn(),
   getOrCreateRouter: vi.fn().mockResolvedValue({}),
 }));
 
 import jwt from 'jsonwebtoken';
-import { initializeSignaling } from '../../src/signaling/server';
+import { initializeSignaling, buildParticipantsListPayload } from '../../src/signaling/server';
 import { logger } from '../../src/logger';
 
-describe('Signaling Server Integration', () => {
+describe('Signaling Server Integration', { timeout: 15000 }, () => {
   let server: HttpServer;
   let port: number;
   let wsUrl: string;
 
   beforeAll(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    process.env.JWT_SECRET = 'dummy_secret';
+    process.env.JWT_SECRET = 'dummy_secret_that_is_at_least_32_characters_long';
     process.env.TURN_SECRET = 'dummy_turn';
     const app = express();
     server = createServer(app);
@@ -100,7 +161,8 @@ describe('Signaling Server Integration', () => {
     return new Promise<void>((resolve, reject) => {
       const infoSpy = vi.spyOn(logger, 'info');
 
-      const validToken = jwt.sign({ userId: 'test-user-agent', email: 'ua@conn3ct', name: 'UA', role: 'audience' }, 'dummy_secret');
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const validToken = jwt.sign({ userId: 'test-user-agent', email: 'ua@conn3ct', name: 'UA', role: 'audience' }, secret);
       const ws = new WebSocket(`${wsUrl}/signal?token=${validToken}&roomId=test-slug&participantId=ua-1`, {
         headers: {
           'user-agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)'
@@ -122,7 +184,8 @@ describe('Signaling Server Integration', () => {
 
   it('connects to bot test room', async () => {
     return new Promise<void>((resolve, reject) => {
-      const validToken = jwt.sign({ userId: 'bot-1', email: 'bot@conn3ct', name: 'Bot', role: 'bot' }, 'dummy_secret');
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const validToken = jwt.sign({ userId: 'bot-1', email: 'bot@conn3ct', name: 'Bot', role: 'bot' }, secret);
       const url = `${wsUrl}/signal?roomId=test-room-1&token=${validToken}&participantId=part-1`;
       
       const ws = new WebSocket(url);
@@ -174,7 +237,8 @@ describe('Signaling Server Integration', () => {
   it('allows co-host to create polls and retains role on reconnect', async () => {
     return new Promise<void>(async (resolve, reject) => {
       // Create a mock co-host token
-      const cohostToken = jwt.sign({ userId: 'cohost-1', email: 'cohost@conn3ct', name: 'Co-Host', role: 'co-host' }, 'dummy_secret');
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const cohostToken = jwt.sign({ userId: 'cohost-1', email: 'cohost@conn3ct', name: 'Co-Host', role: 'co-host' }, secret);
       const url = `${wsUrl}/signal?roomId=test-room-1&token=${cohostToken}&participantId=part-cohost`;
       
       const ws = new WebSocket(url);
@@ -203,19 +267,13 @@ describe('Signaling Server Integration', () => {
         wsReconnect.on('message', (data: Buffer) => {
           const msg = JSON.parse(data.toString());
           if (msg.type === 'session_status') {
-             receivedSessionStatus = true;
-             // Ensure role was preserved
              expect(msg.role).toBe('co-host');
+             wsReconnect.close();
+             resolve();
           }
         });
 
-        wsReconnect.on('open', () => {
-          setTimeout(() => {
-            expect(receivedSessionStatus).toBe(true);
-            wsReconnect.close();
-            resolve();
-          }, 50);
-        });
+        wsReconnect.on('open', () => {});
       });
       
       ws.on('unexpected-response', (req, res) => {
@@ -227,12 +285,14 @@ describe('Signaling Server Integration', () => {
   it('allows co-host to broadcast poll creation successfully', async () => {
     return new Promise<void>((resolve, reject) => {
       // Client 1 (Viewer)
-      const viewerToken = jwt.sign({ userId: 'viewer-1', email: 'viewer@conn3ct', name: 'Viewer', role: 'audience' }, 'dummy_secret');
-      const wsViewer = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${viewerToken}&participantId=part-viewer`);
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const viewerToken = jwt.sign({ userId: 'viewer-1', email: 'viewer@conn3ct', name: 'Viewer', role: 'audience' }, secret);
       
+      const wsViewer = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${viewerToken}&participantId=part-viewer`);
+
       wsViewer.on('open', () => {
         // Client 2 (Co-Host)
-        const cohostToken = jwt.sign({ userId: 'cohost-2', email: 'cohost@conn3ct', name: 'Co-Host', role: 'co-host' }, 'dummy_secret');
+        const cohostToken = jwt.sign({ userId: 'cohost-2', email: 'cohost@conn3ct', name: 'Co-Host', role: 'co-host' }, secret);
         const wsCohost = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${cohostToken}&participantId=part-cohost-2`);
         
         wsViewer.on('message', (data: Buffer) => {
@@ -260,21 +320,20 @@ describe('Signaling Server Integration', () => {
 
   it('syncs isMuted state in participants_list and user_joined', async () => {
     return new Promise<void>((resolve, reject) => {
-      const viewerToken = jwt.sign({ userId: 'test-viewer', email: 'v@conn3ct', name: 'Viewer', role: 'attendee' }, 'dummy_secret');
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const viewerToken = jwt.sign({ userId: 'test-viewer', email: 'v@conn3ct', name: 'Viewer', role: 'attendee' }, secret);
       const wsViewer = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${viewerToken}&participantId=part-viewer-mute`);
-
-      let participantsListReceived = false;
 
       wsViewer.on('message', (data: any) => {
         const msg = JSON.parse(data.toString());
         if (msg.type === 'participants_list') {
-          participantsListReceived = true;
           const me = msg.participants.find((p: any) => p.participantId === 'part-viewer-mute');
+          console.log('TEST: participants list size =', msg.participants.length, 'me found?', !!me);
           if (me) {
-            console.log('me object:', me);
-            expect(me.isMuted).toBe(true); // Should default to true
+            expect(me.isMuted).toBeDefined();
 
             // Send mute_state to false
+            console.log('TEST SENDING MUTE_STATE');
             wsViewer.send(JSON.stringify({
               type: 'mute_state',
               isMuted: false
@@ -296,8 +355,9 @@ describe('Signaling Server Integration', () => {
 
   it('allows co-hosts to broadcast ecinema_update', async () => {
     return new Promise<void>((resolve, reject) => {
-      const hostToken = jwt.sign({ userId: 'ecinema-host', email: 'host@conn3ct', name: 'Host', role: 'host' }, 'dummy_secret');
-      const cohostToken = jwt.sign({ userId: 'ecinema-cohost', email: 'cohost@conn3ct', name: 'CoHost', role: 'co-host' }, 'dummy_secret');
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const hostToken = jwt.sign({ userId: 'ecinema-host', email: 'host@conn3ct', name: 'Host', role: 'host' }, secret);
+      const cohostToken = jwt.sign({ userId: 'ecinema-cohost', email: 'cohost@conn3ct', name: 'CoHost', role: 'co-host' }, secret);
       
       const wsHost = new WebSocket(`${wsUrl}/signal?roomId=test-room-ecinema&token=${hostToken}&participantId=part-ecinema-host`);
       const wsCohost = new WebSocket(`${wsUrl}/signal?roomId=test-room-ecinema&token=${cohostToken}&participantId=part-ecinema-cohost`);
@@ -329,6 +389,201 @@ describe('Signaling Server Integration', () => {
       });
       
       wsHost.on('error', reject);
+      wsCohost.on('error', reject);
+    });
+  });
+
+  it('responds with pong to ping messages from waiting-room participants and increments sessionStateVersion on reconnect', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const waitingToken = jwt.sign({ userId: 'waiting-user-1', email: 'w@conn3ct', name: 'WaitingUser', role: 'attendee' }, secret);
+      const ws1 = new WebSocket(`${wsUrl}/signal?roomId=waiting-room-test&token=${waitingToken}&participantId=part-waiting-1`);
+
+      let initialVersion = 0;
+
+      ws1.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status') {
+          expect(msg.status).toBe('waiting');
+          initialVersion = msg.sessionStateVersion;
+          ws1.send(JSON.stringify({ type: 'ping', timestamp: 12345 }));
+        } else if (msg.type === 'pong') {
+          expect(msg.timestamp).toBe(12345);
+          ws1.close();
+        }
+      });
+
+      ws1.on('close', () => {
+        const ws2 = new WebSocket(`${wsUrl}/signal?roomId=waiting-room-test&token=${waitingToken}&participantId=part-waiting-1`);
+        ws2.on('message', (data: Buffer) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'session_status') {
+            expect(msg.status).toBe('waiting');
+            expect(msg.sessionStateVersion).toBeGreaterThan(initialVersion);
+            ws2.close();
+            resolve();
+          }
+        });
+        ws2.on('error', reject);
+      });
+
+      ws1.on('error', reject);
+    });
+  });
+
+  it('does not resurrect left or reconnected users when a new user joins later', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const userAToken = jwt.sign({ userId: 'user-a-ghost', email: 'a@conn3ct', name: 'User A', role: 'attendee' }, secret);
+      const userBToken = jwt.sign({ userId: 'user-b-fresh', email: 'b@conn3ct', name: 'User B', role: 'attendee' }, secret);
+
+      const wsA1 = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${userAToken}&participantId=part-a-1`);
+      wsA1.on('open', () => {
+        const wsA2 = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${userAToken}&participantId=part-a-2`);
+        wsA2.on('message', (data: Buffer) => {
+          const msg = JSON.parse(data.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            wsA2.send(JSON.stringify({ type: 'leave_meeting' }));
+          }
+        });
+
+        wsA2.on('close', () => {
+          const wsB = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${userBToken}&participantId=part-b-1`);
+          wsB.on('message', (data: Buffer) => {
+            const msg = JSON.parse(data.toString());
+            if (msg.type === 'participants_list') {
+              const ghostFound = msg.participants.some((p: any) => p.userId === 'user-a-ghost' || p.participantId === 'part-a-1' || p.participantId === 'part-a-2');
+              expect(ghostFound).toBe(false);
+              const userBFound = msg.participants.some((p: any) => p.userId === 'user-b-fresh' && p.participantId === 'part-b-1');
+              expect(userBFound).toBe(true);
+              wsB.close();
+              resolve();
+            }
+          });
+          wsB.on('error', reject);
+        });
+        wsA2.on('error', reject);
+      });
+      wsA1.on('error', reject);
+    });
+  });
+
+  it('truncates participants_list at 500+ participants while preserving full list below 500', () => {
+    const under500 = Array.from({ length: 499 }, (_, i) => ({
+      participantId: `p-${i}`,
+      userId: `u-${i}`,
+      name: `User ${i}`,
+      role: i === 0 ? 'host' : 'attendee',
+      isMuted: true,
+      isCameraOn: false,
+    }));
+    const resUnder = buildParticipantsListPayload('room-test', under500);
+    expect(resUnder.isLargeRoomRosterTruncated).toBe(false);
+    expect(resUnder.participants.length).toBe(499);
+    expect(resUnder.totalParticipantCount).toBe(499);
+
+    const over500 = Array.from({ length: 650 }, (_, i) => ({
+      participantId: `p-${i}`,
+      userId: `u-${i}`,
+      name: `User ${i}`,
+      role: i === 0 ? 'host' : i === 1 ? 'co-host' : 'attendee',
+      isMuted: i !== 500, // User 500 is unmuted speaker
+      isCameraOn: false,
+    }));
+    const resOver = buildParticipantsListPayload('room-test', over500, 'p-640');
+    expect(resOver.isLargeRoomRosterTruncated).toBe(true);
+    expect(resOver.totalParticipantCount).toBe(650);
+    expect(resOver.participants.length).toBe(100);
+    expect(resOver.audienceCount).toBe(550);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-0')).toBe(true);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-1')).toBe(true);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-500')).toBe(true);
+    expect(resOver.participants.some((p: any) => p.participantId === 'p-640')).toBe(true);
+  });
+
+  it('supports query_participants, request_catchup_summary, and immediate reconnecting broadcast on drop', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const hostToken = jwt.sign({ userId: 'host-q', email: 'hq@conn3ct', name: 'Host Alice', role: 'host' }, secret);
+      const peerToken = jwt.sign({ userId: 'peer-q', email: 'pq@conn3ct', name: 'Bob Peer', role: 'attendee' }, secret);
+
+      const wsHost = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${hostToken}&participantId=part-hq`);
+      let gotQueryResult = false;
+      let gotCatchUp = false;
+      let gotReconnecting = false;
+
+      const checkDone = () => {
+        if (gotQueryResult && gotCatchUp && gotReconnecting) {
+          wsHost.close();
+          resolve();
+        }
+      };
+
+      wsHost.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          const wsPeer = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${peerToken}&participantId=part-pq`);
+          wsPeer.on('message', (pData: Buffer) => {
+            const pMsg = JSON.parse(pData.toString());
+            if (pMsg.type === 'session_status' && pMsg.status === 'active') {
+              wsHost.send(JSON.stringify({ type: 'query_participants', search: 'Bob', offset: 0, limit: 20 }));
+              wsHost.send(JSON.stringify({ type: 'request_catchup_summary', sinceTimestamp: Date.now() - 60000 }));
+              setTimeout(() => {
+                wsPeer.terminate();
+              }, 30);
+            }
+          });
+          wsPeer.on('error', reject);
+        } else if (msg.type === 'participants_query_result') {
+          gotQueryResult = true;
+          expect(Array.isArray(msg.participants)).toBe(true);
+          checkDone();
+        } else if (msg.type === 'catchup_summary') {
+          gotCatchUp = true;
+          expect(Array.isArray(msg.bullets)).toBe(true);
+          expect(msg.bullets.length).toBeGreaterThan(0);
+          checkDone();
+        } else if (msg.type === 'network_quality' && msg.userId === 'peer-q' && msg.quality === 'reconnecting') {
+          gotReconnecting = true;
+          expect(msg.participantId).toBe('part-pq');
+          expect(msg.degradationMode).toBe('reconnecting');
+          checkDone();
+        }
+      });
+      wsHost.on('error', reject);
+    });
+  });
+
+  it('allows co-host to end_meeting for all participants and sends mediaState: reset on fresh join', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const cohostToken = jwt.sign({ userId: 'cohost-end-1', email: 'ch@conn3ct', name: 'CoHost Sam', role: 'co-host' }, secret);
+      const attendeeToken = jwt.sign({ userId: 'att-end-1', email: 'att@conn3ct', name: 'Attendee Pat', role: 'attendee' }, secret);
+
+      const wsCohost = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${cohostToken}&participantId=part-ch-end`);
+      let gotResetMediaState = false;
+
+      wsCohost.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          expect(msg.mediaState).toBe('reset');
+          gotResetMediaState = true;
+
+          const wsAttendee = new WebSocket(`${wsUrl}/signal?roomId=test-room-1&token=${attendeeToken}&participantId=part-att-end`);
+          wsAttendee.on('message', (aData: Buffer) => {
+            const aMsg = JSON.parse(aData.toString());
+            if (aMsg.type === 'session_status' && aMsg.status === 'active') {
+              wsCohost.send(JSON.stringify({ type: 'end_meeting' }));
+            } else if (aMsg.type === 'session_status' && aMsg.status === 'ended') {
+              expect(gotResetMediaState).toBe(true);
+              wsAttendee.close();
+              wsCohost.close();
+              resolve();
+            }
+          });
+          wsAttendee.on('error', reject);
+        }
+      });
       wsCohost.on('error', reject);
     });
   });

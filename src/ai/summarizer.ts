@@ -95,3 +95,136 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
   // If both fail or are unconfigured, return the default failure state.
   return { summary, actionItems };
 }
+
+export interface CatchUpTranscriptEntry {
+  userId?: string;
+  name: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface CatchUpSummaryResult {
+  bullets: string[];
+  mentionedYou: boolean;
+  mentionSnippets: string[];
+  utteranceCount: number;
+  awayDurationSec: number;
+}
+
+export async function generateCatchUpSummary(
+  entries: CatchUpTranscriptEntry[],
+  userName: string,
+  awayDurationSec: number
+): Promise<CatchUpSummaryResult> {
+  const validEntries = entries.filter(e => e && typeof e.text === 'string' && e.text.trim().length > 0);
+  const cleanUserName = (userName || '').trim();
+  const nameTokens = cleanUserName
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(t => t.length >= 3 && t !== 'guest' && t !== 'user');
+
+  const mentionSnippets: string[] = [];
+  for (const entry of validEntries) {
+    const lowerText = entry.text.toLowerCase();
+    if (nameTokens.length > 0 && nameTokens.some(token => lowerText.includes(token))) {
+      mentionSnippets.push(`${entry.name}: "${entry.text.trim()}"`);
+    }
+  }
+  const mentionedYou = mentionSnippets.length > 0;
+
+  if (validEntries.length === 0) {
+    return {
+      bullets: ['No spoken discussion occurred while your connection was degraded.'],
+      mentionedYou: false,
+      mentionSnippets: [],
+      utteranceCount: 0,
+      awayDurationSec,
+    };
+  }
+
+  const formattedTranscript = validEntries
+    .slice(-80)
+    .map(t => `[${new Date(t.timestamp).toLocaleTimeString()}] ${t.name}: ${t.text}`)
+    .join('\n');
+
+  if (process.env.OPENAI_API_KEY) {
+    try {
+      const response = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: [
+          {
+            role: 'system',
+            content: `You are a concise AI Meeting Catch-Up Assistant. A participant named "${cleanUserName || 'Participant'}" had a poor connection for ${awayDurationSec} seconds. Summarize what was discussed during this brief window into 2 to 4 short, high-signal bullet points. Return STRICTLY a JSON object: { "bullets": ["point 1", "point 2"] }.`,
+          },
+          {
+            role: 'user',
+            content: formattedTranscript,
+          },
+        ],
+        temperature: 0.2,
+      });
+
+      const aiResponse = response.choices[0]?.message?.content?.trim();
+      if (aiResponse) {
+        const cleaned = aiResponse.replace(/```json/g, '').replace(/```/g, '').trim();
+        const parsed = JSON.parse(cleaned);
+        if (Array.isArray(parsed.bullets) && parsed.bullets.length > 0) {
+          return {
+            bullets: parsed.bullets.slice(0, 4).map((b: any) => String(b)),
+            mentionedYou,
+            mentionSnippets: mentionSnippets.slice(0, 3),
+            utteranceCount: validEntries.length,
+            awayDurationSec,
+          };
+        }
+      }
+    } catch (e) {
+      logger.warn('OpenAI catch-up summary fallback to Gemini/extractive', e);
+    }
+  }
+
+  if (process.env.GEMINI_API_KEY) {
+    try {
+      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+      const prompt = `A participant named "${cleanUserName || 'Participant'}" had a poor connection for ${awayDurationSec} seconds. Summarize what was discussed in 2 to 4 short bullet points. Return STRICTLY a JSON object: { "bullets": ["point 1", "point 2"] }.\n\nTranscript:\n${formattedTranscript}`;
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: prompt,
+      });
+      if (response.text) {
+        const cleaned = response.text.replace(/```json/g, '').replace(/```/g, '').trim();
+        const parsed = JSON.parse(cleaned);
+        if (Array.isArray(parsed.bullets) && parsed.bullets.length > 0) {
+          return {
+            bullets: parsed.bullets.slice(0, 4).map((b: any) => String(b)),
+            mentionedYou,
+            mentionSnippets: mentionSnippets.slice(0, 3),
+            utteranceCount: validEntries.length,
+            awayDurationSec,
+          };
+        }
+      }
+    } catch (e) {
+      logger.warn('Gemini catch-up summary fallback to extractive', e);
+    }
+  }
+
+  // Deterministic extractive fallback so catch-up works even without external LLM keys
+  const speakers = Array.from(new Set(validEntries.map(e => e.name)));
+  const recentHighlights = validEntries
+    .slice(-3)
+    .map(e => `${e.name}: "${e.text.length > 110 ? e.text.slice(0, 107) + '...' : e.text}"`);
+
+  const bullets = [
+    `${speakers.join(', ')} spoke (${validEntries.length} statement${validEntries.length === 1 ? '' : 's'} while your link was weak).`,
+    ...recentHighlights,
+  ].slice(0, 4);
+
+  return {
+    bullets,
+    mentionedYou,
+    mentionSnippets: mentionSnippets.slice(0, 3),
+    utteranceCount: validEntries.length,
+    awayDurationSec,
+  };
+}

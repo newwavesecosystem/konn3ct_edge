@@ -19,6 +19,9 @@ import {
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import { fetchReferees, RefereeItem } from '../api/referees';
+import { getPlanLabel, toSafeText } from '../api/payments';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const COLORS = {
   pageBg: '#f4f6f9',
@@ -42,6 +45,7 @@ const AVATAR_COLORS = [
 export default function RefereesScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { lang } = useLanguageStore();
   const [searchTerm, setSearchTerm] = useState('');
   const [referees, setReferees] = useState<RefereeItem[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -50,7 +54,7 @@ export default function RefereesScreen() {
     setIsLoading(true);
     try {
       const data = await fetchReferees();
-      setReferees(data);
+      setReferees(Array.isArray(data) ? data : []);
     } catch (e) {
       console.error('Error fetching referees', e);
     } finally {
@@ -63,9 +67,12 @@ export default function RefereesScreen() {
   }, []);
 
   const filteredReferees = useMemo(() => {
-    return referees.filter(ref => {
-      const fullName = `${ref.firstname || ''} ${ref.lastname || ''}`.toLowerCase();
-      const email = (ref.email || '').toLowerCase();
+    const safeList = Array.isArray(referees) ? referees : [];
+    return safeList.filter((ref) => {
+      const first = toSafeText(ref?.firstname, '');
+      const last = toSafeText(ref?.lastname, '');
+      const fullName = `${first} ${last}`.toLowerCase();
+      const email = toSafeText(ref?.email, '').toLowerCase();
       const term = searchTerm.toLowerCase();
       return fullName.includes(term) || email.includes(term);
     });
@@ -84,8 +91,8 @@ export default function RefereesScreen() {
       {/* ===== HEADER ===== */}
       <View style={[styles.modalHeaderTop, { paddingTop: Platform.OS === 'android' ? Math.max(insets.top, 24) : 24 }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
-          <Text style={styles.modalTitle}>Referees</Text>
-          <Text style={styles.modalSubtitle}>Manage users who registered using your referral link.</Text>
+          <Text style={styles.modalTitle}>{t(lang, 'referees')}</Text>
+          <Text style={styles.modalSubtitle}>{t(lang, 'refereesPageSubtitle')}</Text>
         </View>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeBtn}>
           <X size={24} color="#64748b" />
@@ -96,13 +103,13 @@ export default function RefereesScreen() {
       <View style={styles.controlsContainer}>
         <View style={styles.metricsRow}>
           <Text style={styles.metricsCount}>{filteredReferees.length}</Text>
-          <Text style={styles.metricsLabel}>Total Entries</Text>
+          <Text style={styles.metricsLabel}>{t(lang, 'totalEntries')}</Text>
         </View>
         <View style={styles.searchContainer}>
           <Search size={18} color={COLORS.textMuted} style={styles.searchIcon} />
           <TextInput
             style={styles.searchInput}
-            placeholder="Search referees..."
+            placeholder={t(lang, 'searchReferees')}
             placeholderTextColor={COLORS.textMuted}
             value={searchTerm}
             onChangeText={setSearchTerm}
@@ -123,37 +130,41 @@ export default function RefereesScreen() {
       >
         <View style={styles.listContainer}>
           {filteredReferees.map((ref, index) => {
-            const first = ref.firstname || '';
-            const last = ref.lastname || '';
+            const first = toSafeText(ref?.firstname, '');
+            const last = toSafeText(ref?.lastname, '');
             const fullName = `${last} ${first}`.trim() || 'Unknown User';
             const avatarColor = getAvatarColor(index);
+            const planLabel = ref?.plan ? getPlanLabel(ref.plan, '') : '';
 
             // Basic fallback date parsing
-            let displayDate = ref.created_at || 'Recently';
+            let displayDate = toSafeText(ref?.created_at, 'Recently') || 'Recently';
             if (displayDate.includes('T')) {
-              displayDate = new Date(displayDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+              const parsed = new Date(displayDate);
+              if (!isNaN(parsed.getTime())) {
+                displayDate = parsed.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+              }
             }
 
             return (
-              <View key={ref.id || index} style={styles.card}>
+              <View key={toSafeText(ref?.id, String(index))} style={styles.card}>
                 <View style={styles.cardHeader}>
                   <View style={[styles.avatarBox, { backgroundColor: avatarColor.bg }]}>
                     <Text style={[styles.avatarText, { color: avatarColor.text }]}>
                       {getInitials(first, last)}
                     </Text>
                   </View>
-                  {ref.plan && (
+                  {planLabel ? (
                     <View style={styles.planBadge}>
-                      <Text style={styles.planBadgeText}>{ref.plan}</Text>
+                      <Text style={styles.planBadgeText}>{planLabel}</Text>
                     </View>
-                  )}
+                  ) : null}
                 </View>
 
                 <View style={styles.userInfo}>
                   <Text style={styles.userName} numberOfLines={1}>{fullName}</Text>
                   <View style={styles.emailRow}>
                     <Mail size={14} color={COLORS.textMuted} />
-                    <Text style={styles.userEmail} numberOfLines={1}>{ref.email || 'No email'}</Text>
+                    <Text style={styles.userEmail} numberOfLines={1}>{toSafeText(ref?.email, 'No email') || 'No email'}</Text>
                   </View>
                 </View>
 
@@ -185,7 +196,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.pageBg,
   },
-  
+
   // Header
   modalHeaderTop: {
     flexDirection: 'row',

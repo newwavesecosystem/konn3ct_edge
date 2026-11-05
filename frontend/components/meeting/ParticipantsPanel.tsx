@@ -2,9 +2,11 @@
 
 import React from "react";
 import { useMeeting } from "@/lib/meeting-context";
+import { isSystemParticipant, getVisibleHumanParticipants } from "@/lib/participants";
 import { toast } from "sonner";
 import { Avatar } from "@/components/ui/Avatar";
 import { cn } from "@/lib/utils";
+
 import {
   Mic,
   MicOff,
@@ -41,13 +43,61 @@ const roleColor: Record<string, string> = {
   presenter: "text-purple-400 bg-purple-400/10",
 };
 
-export function ParticipantsPanel() {
-  const { participants: allParticipants, currentUser, waitingUsers, admitUser, denyUser, admitAllUsers, denyAllUsers } = useMeeting();
-  const [searchQuery, setSearchQuery] = React.useState("");
+export type ParticipantFilter = 'all' | 'muted' | 'unmuted' | 'raised-hands' | 'screen-sharing';
 
-  const participants = allParticipants.filter(p => 
-    p.role !== "bot" && p.name.toLowerCase().includes(searchQuery.toLowerCase())
+export function ParticipantsPanel() {
+  const {
+    participants: allParticipants,
+    currentUser,
+    waitingUsers,
+    admitUser,
+    denyUser,
+    admitAllUsers,
+    denyAllUsers,
+    totalParticipantCount,
+    isLargeRoomRosterTruncated,
+    queriedParticipants,
+    queryParticipants,
+  } = useMeeting();
+  const [searchQuery, setSearchQuery] = React.useState("");
+  const [activeFilter, setActiveFilter] = React.useState<ParticipantFilter>("all");
+
+  React.useEffect(() => {
+    if (!isLargeRoomRosterTruncated && !searchQuery.trim()) return;
+    const timer = setTimeout(() => {
+      queryParticipants(searchQuery, 0, 100);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery, isLargeRoomRosterTruncated, queryParticipants]);
+
+  const effectiveSourceParticipants = (isLargeRoomRosterTruncated && searchQuery.trim() && queriedParticipants)
+    ? queriedParticipants
+    : allParticipants;
+  const baseParticipants = effectiveSourceParticipants.filter(p => !isSystemParticipant(p));
+  if (false) {
+
+  const baseParticipantsUnused = allParticipants.filter(p => !isSystemParticipant(p));
+  }
+
+  const searchFiltered = baseParticipants.filter(p => 
+    (p.name || '').toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const filterCounts = {
+    all: searchFiltered.length,
+    muted: searchFiltered.filter(p => p.isMuted).length,
+    unmuted: searchFiltered.filter(p => !p.isMuted).length,
+    'raised-hands': searchFiltered.filter(p => p.isHandRaised).length,
+    'screen-sharing': searchFiltered.filter(p => p.isScreenSharing).length,
+  };
+
+  const participants = searchFiltered.filter(p => {
+    if (activeFilter === 'muted') return p.isMuted;
+    if (activeFilter === 'unmuted') return !p.isMuted;
+    if (activeFilter === 'raised-hands') return p.isHandRaised;
+    if (activeFilter === 'screen-sharing') return p.isScreenSharing;
+    return true;
+  });
 
   const hosts = participants.filter(
     (p) => p.role === "host" || p.role === "co-host"
@@ -59,17 +109,25 @@ export function ParticipantsPanel() {
   
   const totalVisibleParticipants = hosts.length + presenters.length + attendees.length;
 
+  const filterOptions: { id: ParticipantFilter; label: string; icon?: React.ReactNode }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'muted', label: 'Muted', icon: <MicOff className="w-3.5 h-3.5" /> },
+    { id: 'unmuted', label: 'Unmuted', icon: <Mic className="w-3.5 h-3.5" /> },
+    { id: 'raised-hands', label: 'Raised hands', icon: <Hand className="w-3.5 h-3.5 text-yellow-400" /> },
+    { id: 'screen-sharing', label: 'Screen-sharing', icon: <MonitorUp className="w-3.5 h-3.5 text-blue-400" /> },
+  ];
+
   return (
     <div className="flex flex-col h-full">
       <div
-        className="px-4 py-3 flex flex-col gap-3"
+        className="px-4 py-3 flex flex-col gap-2.5"
         style={{ borderBottom: "1px solid var(--mt-border)" }}
       >
         <div className="flex items-center justify-between">
           <h3 className="text-sm font-semibold" style={{ color: "var(--mt-text)" }}>
             Participants{" "}
             <span style={{ color: "var(--mt-text-faint)" }} className="font-normal">
-              ({totalVisibleParticipants})
+              ({isLargeRoomRosterTruncated ? Math.max(totalParticipantCount, totalVisibleParticipants) : totalVisibleParticipants})
             </span>
           </h3>
         </div>
@@ -89,9 +147,53 @@ export function ParticipantsPanel() {
             }}
           />
         </div>
+
+        {/* Filter categories */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+          {filterOptions.map((tab) => {
+            const isActive = activeFilter === tab.id;
+            const count = filterCounts[tab.id];
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveFilter(tab.id)}
+                className={cn(
+                  "flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium shrink-0 transition-all border",
+                  isActive
+                    ? "bg-brand-green/15 text-brand-green border-brand-green/30 shadow-sm"
+                    : "border-transparent hover:bg-white/5"
+                )}
+                style={
+                  !isActive
+                    ? { color: "var(--mt-text-muted)", backgroundColor: "var(--mt-bg-input)" }
+                    : undefined
+                }
+              >
+                {tab.icon}
+                <span>{tab.label}</span>
+                <span
+                  className={cn(
+                    "text-[10px] px-1.5 py-0.5 rounded-full leading-none",
+                    isActive
+                      ? "bg-brand-green/25 text-brand-green font-semibold"
+                      : "opacity-70 bg-black/10 dark:bg-white/10"
+                  )}
+                >
+                  {count}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto meeting-scrollbar">
+        {isLargeRoomRosterTruncated && (
+          <div className="mx-3 mt-2 px-3 py-2 rounded-lg bg-brand-green/10 border border-brand-green/20 text-[11px] text-[var(--mt-text-secondary)]">
+            Showing key speakers &amp; active participants ({totalVisibleParticipants} of {Math.max(totalParticipantCount, totalVisibleParticipants)}). Use the search bar above to find any audience member instantly.
+          </div>
+        )}
         {currentUser.role === 'host' && waitingUsers.length > 0 && (
           <div className="px-3 py-2">
             <div className="flex items-center justify-between px-1 mb-1">
@@ -149,26 +251,50 @@ export function ParticipantsPanel() {
           </div>
         )}
 
-        {hosts.length > 0 && (
-          <ParticipantGroup
-            label="Hosts"
-            participants={hosts}
-            currentUserId={currentUser.id}
-          />
-        )}
-        {presenters.length > 0 && (
-          <ParticipantGroup
-            label="Presenters"
-            participants={presenters}
-            currentUserId={currentUser.id}
-          />
-        )}
-        {attendees.length > 0 && (
-          <ParticipantGroup
-            label="Attendees"
-            participants={attendees}
-            currentUserId={currentUser.id}
-          />
+        {totalVisibleParticipants === 0 ? (
+          <div className="flex flex-col items-center justify-center p-8 text-center space-y-2 opacity-80">
+            <p className="text-sm font-medium" style={{ color: "var(--mt-text)" }}>
+              No participants found
+            </p>
+            <p className="text-xs" style={{ color: "var(--mt-text-faint)" }}>
+              {activeFilter !== 'all'
+                ? `No participants match the "${filterOptions.find(f => f.id === activeFilter)?.label}" filter.`
+                : 'No participants match your search.'}
+            </p>
+            {activeFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => setActiveFilter('all')}
+                className="mt-2 text-xs px-3 py-1 rounded-lg bg-brand-green/10 hover:bg-brand-green/20 text-brand-green font-medium transition-colors"
+              >
+                Show all participants
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            {hosts.length > 0 && (
+              <ParticipantGroup
+                label="Hosts"
+                participants={hosts}
+                currentUserId={currentUser.id}
+              />
+            )}
+            {presenters.length > 0 && (
+              <ParticipantGroup
+                label="Presenters"
+                participants={presenters}
+                currentUserId={currentUser.id}
+              />
+            )}
+            {attendees.length > 0 && (
+              <ParticipantGroup
+                label="Attendees"
+                participants={attendees}
+                currentUserId={currentUser.id}
+              />
+            )}
+          </>
         )}
       </div>
     </div>
@@ -217,11 +343,15 @@ function ParticipantRow({
     .slice(0, 2)
     .toUpperCase();
 
-  const { currentUser, forceMuteUser, forceVideoOffUser, kickUser, changeUserRole, roomSettings, askToUnmute } = useMeeting();
+  const { 
+    currentUser, forceMuteUser, forceVideoOffUser, kickUser, changeUserRole, roomSettings, askToUnmute,
+    participantScreenSharePermissions, setParticipantScreenSharePermission, stopParticipantScreenShare, pingParticipant
+  } = useMeeting();
   const isSpeaking = participant.isSpeaking;
   const isHost = currentUser.role === 'host' || currentUser.role === 'co-host';
   const canManage = isHost && !isMe && participant.role !== 'host';
   const canMakeCoHost = currentUser.role === 'host' && !isMe && participant.role !== 'host';
+  const [showMenu, setShowMenu] = React.useState(false);
 
   return (
     <div className="flex items-center gap-3 px-2 py-2 rounded-xl transition-colors group"
@@ -274,6 +404,23 @@ function ParticipantRow({
       </div>
 
       {/* Status icons */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
+          <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
+            Reconnecting
+          </span>
+        )}
+        {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
+          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
+            Transcript Only
+          </span>
+        )}
+        {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
+          <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
+            Weak Link
+          </span>
+        )}
+      </div>
       <div className="flex items-center gap-1.5 shrink-0">
         {participant.isHandRaised && (
           <Hand className="w-3.5 h-3.5 text-yellow-400" />
@@ -351,6 +498,85 @@ function ParticipantRow({
           </div>
         )}
         
+        {isHost && !isMe && participant.role !== 'host' && (
+          <div className="relative">
+            <button 
+              onClick={() => setShowMenu(!showMenu)} 
+              className="p-1 rounded-lg hover:bg-white/10 opacity-0 group-hover:opacity-100 transition-all focus:opacity-100" 
+              style={{ color: "var(--mt-text-faint)" }}
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+            {showMenu && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setShowMenu(false)} />
+                <div className="absolute right-0 top-full mt-1 w-48 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
+                  <button
+                    className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
+                    onClick={() => { pingParticipant(participant.userId); setShowMenu(false); }}
+                  >
+                    Ping participant
+                  </button>
+                  <div className="px-3 py-1.5 text-xs font-semibold text-[var(--mt-text-muted)]">Screen sharing</div>
+                  {(() => {
+                    const isAllowed = (participant.userId && participantScreenSharePermissions[participant.userId] === 'ALLOW') ||
+                                      (participant.id && participantScreenSharePermissions[participant.id] === 'ALLOW');
+                    const isBlocked = (participant.userId && participantScreenSharePermissions[participant.userId] === 'BLOCK') ||
+                                      (participant.id && participantScreenSharePermissions[participant.id] === 'BLOCK');
+                    const targetId = participant.id || participant.userId;
+
+                    return (
+                      <>
+                        <button
+                          className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center justify-between"
+                          onClick={() => {
+                            const newPerm = isAllowed ? 'DEFAULT' : 'ALLOW';
+                            setParticipantScreenSharePermission(targetId, newPerm);
+                            setShowMenu(false);
+                            if (newPerm === 'ALLOW') {
+                              toast.success(`Screen sharing allowed for ${participant.name}`);
+                            } else {
+                              toast.info(`Screen sharing permission reset for ${participant.name}`);
+                            }
+                          }}
+                        >
+                          Allow {isAllowed && <Check className="w-4 h-4 text-brand-green" />}
+                        </button>
+                        <button
+                          className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] text-red-400 hover:text-red-500 flex items-center justify-between"
+                          onClick={() => {
+                            const newPerm = isBlocked ? 'DEFAULT' : 'BLOCK';
+                            setParticipantScreenSharePermission(targetId, newPerm);
+                            setShowMenu(false);
+                            if (newPerm === 'BLOCK') {
+                              toast.error(`Screen sharing blocked for ${participant.name}`);
+                            } else {
+                              toast.info(`Screen sharing block removed for ${participant.name}`);
+                            }
+                          }}
+                        >
+                          Block {isBlocked && <Check className="w-4 h-4 text-red-500" />}
+                        </button>
+                      </>
+                    );
+                  })()}
+                  {participant.isScreenSharing && (
+                    <>
+                      <div className="h-px bg-[var(--mt-border)] my-1" />
+                      <button
+                        className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 hover:text-red-500"
+                        onClick={() => { stopParticipantScreenShare(participant.id || participant.userId); setShowMenu(false); }}
+                      >
+                        Stop current screen share
+                      </button>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
       </div>
     </div>
   );

@@ -100,7 +100,7 @@ describe('MediasoupService Reconnect State Machine', () => {
 
   afterEach(() => {
     vi.useRealTimers();
-    vi.restoreAllMocks();
+    vi.restoreAllMocks(); if ((globalThis as any).WebSocket) (globalThis as any).WebSocket.OPEN = 1;
   });
 
   describe('connect() settlement', () => {

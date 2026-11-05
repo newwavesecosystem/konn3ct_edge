@@ -2,6 +2,7 @@
 
 import React from "react";
 import { useMeeting } from "@/lib/meeting-context";
+import { getVisibleHumanParticipants } from "@/lib/participants";
 import { useSearchParams, useRouter } from "next/navigation";
 import { StageView } from "./StageView";
 import { MeetingControls } from "./MeetingControls";
@@ -15,6 +16,7 @@ import { Konn3ctAIPanel } from "./panels/Konn3ctAIPanel";
 import StreamingPanel from "./StreamingPanel";
 import { ReactionsLayer } from "./ReactionsLayer";
 import { LeaveDialog } from "./LeaveDialog";
+import { RecordingConsentModal } from "./RecordingConsentModal";
 import { MicIssueDialog } from "./MicIssueDialog";
 import { CamIssueDialog } from "./CamIssueDialog";
 import { CaptionsOverlay } from "./CaptionsOverlay";
@@ -26,7 +28,7 @@ import dynamic from "next/dynamic";
 
 const DonationModal = dynamic(() => import("./DonationModal").then(mod => mod.DonationModal), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Circle } from "lucide-react";
+import { X, Circle, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useWakeLock } from "@/hooks/useWakeLock";
 
@@ -45,6 +47,7 @@ export function MeetingShell() {
     recordingStatus,
     meetingInfo,
     participants,
+    totalParticipantCount,
     meetingDuration,
     webrtcStatus,
     showDonationModal,
@@ -53,7 +56,8 @@ export function MeetingShell() {
     logoutUrl,
     micError,
     audioPlaybackError,
-    resumeAudioPlayback
+    resumeAudioPlayback,
+    retryConnection
   } = useMeeting();
 
   const formatDuration = (s: number) => {
@@ -67,6 +71,14 @@ export function MeetingShell() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const isBot = !!searchParams?.get('botToken');
+  const [isRetrying, setIsRetrying] = React.useState(false);
+  const [hasBeenAdmitted, setHasBeenAdmitted] = React.useState(webrtcStatus === 'connected');
+
+  React.useEffect(() => {
+    if (webrtcStatus === 'connected') {
+      setHasBeenAdmitted(true);
+    }
+  }, [webrtcStatus]);
 
   React.useEffect(() => {
     if (webrtcStatus === 'ended') {
@@ -113,16 +125,23 @@ export function MeetingShell() {
   const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
   const appInitial = appName.charAt(0).toUpperCase();
 
-  if (webrtcStatus === 'waiting') {
+  const isPreAdmissionConnecting = !hasBeenAdmitted && !isBot && searchParams?.get('bot') !== 'true' && ['disconnected', 'fetching-token', 'connecting', 'reconnecting'].includes(webrtcStatus);
+
+  if (webrtcStatus === 'waiting' || isPreAdmissionConnecting) {
+    const isWaitingForHost = webrtcStatus === 'waiting';
     return (
       <div className="flex flex-col items-center justify-center h-[100dvh]" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
         <div className="p-8 rounded-2xl max-w-md w-full text-center" style={{ backgroundColor: "var(--mt-bg-elevated)", border: "1px solid var(--mt-border)" }}>
           <div className="w-16 h-16 rounded-full bg-brand-green/20 text-brand-green flex items-center justify-center mx-auto mb-6">
             <span className="text-2xl font-bold">{appInitial}</span>
           </div>
-          <h2 className="text-xl font-semibold mb-2">Waiting for the host to let you in</h2>
+          <h2 className="text-xl font-semibold mb-2">
+            {isWaitingForHost ? "Waiting for the host to let you in" : "Connecting to meeting..."}
+          </h2>
           <p style={{ color: "var(--mt-text-faint)" }} className="mb-6">
-            You will join the meeting automatically once the host admits you.
+            {isWaitingForHost
+              ? "You will join the meeting automatically once the host admits you."
+              : "Please wait while we connect you to the room."}
           </p>
           <div className="flex justify-center">
             <div className="flex gap-1">
@@ -155,23 +174,49 @@ export function MeetingShell() {
           <p className="text-sm mb-8" style={{ color: "var(--mt-text-muted)" }}>
             {errorDetails.desc}
           </p>
-          <button
-            onClick={() => {
-              const slug = window.location.pathname.split('/').pop();
-              if (webrtcStatus === 'invalid-session' || webrtcStatus === 'failed') {
-                router.push(`/join/${slug}`);
-              } else {
+          {webrtcStatus === 'failed' || webrtcStatus === 'invalid-session' ? (
+            <div className="w-full space-y-3">
+              <button
+                disabled={isRetrying}
+                onClick={async () => {
+                  try {
+                    setIsRetrying(true);
+                    await retryConnection();
+                  } catch (err) {
+                    console.error("Retry connection error:", err);
+                  } finally {
+                    setTimeout(() => setIsRetrying(false), 2000);
+                  }
+                }}
+                className="w-full flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-brand-green hover:bg-brand-green/90 text-white font-medium transition-all duration-200 active:scale-95 shadow-lg shadow-brand-green/20 disabled:opacity-50"
+              >
+                <RefreshCw className={cn("w-4 h-4", isRetrying && "animate-spin")} />
+                {isRetrying ? "Reconnecting..." : "Retry Connection"}
+              </button>
+              <button
+                onClick={() => {
+                  const slug = window.location.pathname.split('/').pop();
+                  router.push(`/join/${slug}`);
+                }}
+                className="w-full text-xs text-white/50 hover:text-white transition-colors py-1"
+              >
+                Go to join lobby instead
+              </button>
+            </div>
+          ) : (
+            <button
+              onClick={() => {
                 if (logoutUrl) {
                   window.location.href = logoutUrl;
                 } else {
                   router.push('/dashboard');
                 }
-              }
-            }}
-            className="w-full px-5 py-3 rounded-xl bg-brand-green hover:bg-brand-green/90 text-white font-medium transition-all duration-200 active:scale-95 shadow-lg shadow-brand-green/20"
-          >
-            {webrtcStatus === 'invalid-session' || webrtcStatus === 'failed' ? 'Rejoin Meeting' : 'Return to Dashboard'}
-          </button>
+              }}
+              className="w-full px-5 py-3 rounded-xl bg-brand-green hover:bg-brand-green/90 text-white font-medium transition-all duration-200 active:scale-95 shadow-lg shadow-brand-green/20"
+            >
+              Return to Dashboard
+            </button>
+          )}
         </div>
       </div>
     );
@@ -232,16 +277,28 @@ export function MeetingShell() {
             {formatDuration(meetingDuration)}
           </span>
           {recordingStatus !== 'idle' && recordingStatus !== 'failed' && (
-            <span className="flex items-center gap-1 text-[10px] font-semibold text-red-400 bg-red-400/10 px-2 py-0.5 rounded-full shrink-0">
-              <Circle className={cn("w-2 h-2 fill-red-400", recordingStatus === 'recording' && "animate-pulse")} />
+            <span className={cn(
+              "flex items-center gap-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 transition-all duration-300",
+              recordingStatus === 'starting' ? "text-amber-400 bg-amber-400/10 border border-amber-400/20" :
+              recordingStatus === 'recording' ? "text-red-400 bg-red-400/10 border border-red-400/20" :
+              recordingStatus === 'processing' ? "text-blue-400 bg-blue-400/10 border border-blue-400/20" :
+              "text-emerald-400 bg-emerald-400/10 border border-emerald-400/20"
+            )}>
+              <Circle className={cn(
+                "w-2 h-2",
+                recordingStatus === 'starting' && "fill-amber-400 animate-pulse",
+                recordingStatus === 'recording' && "fill-red-400 animate-pulse",
+                recordingStatus === 'processing' && "fill-blue-400 animate-spin",
+                recordingStatus === 'ready' && "fill-emerald-400"
+              )} />
               <span className="hidden sm:inline">
-                {recordingStatus === 'starting' ? 'Starting...' :
+                {recordingStatus === 'starting' ? 'Initializing...' :
                  recordingStatus === 'recording' ? 'Recording' :
                  recordingStatus === 'processing' ? 'Processing...' :
                  recordingStatus === 'ready' ? 'Ready' : ''}
               </span>
               <span className="sm:hidden">
-                {recordingStatus === 'starting' ? '...' :
+                {recordingStatus === 'starting' ? 'Init...' :
                  recordingStatus === 'recording' ? 'Rec' :
                  recordingStatus === 'processing' ? '...' :
                  recordingStatus === 'ready' ? 'Done' : ''}
@@ -253,16 +310,17 @@ export function MeetingShell() {
           <div className={cn(
             "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border",
             webrtcStatus === 'connected' ? "bg-brand-green/10 text-brand-green border-brand-green/20" :
-              webrtcStatus === 'connecting' ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20" :
+              (webrtcStatus === 'connecting' || webrtcStatus === 'reconnecting') ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20" :
                 "bg-red-400/10 text-red-400 border-red-400/20"
           )}>
             <div className={cn(
               "w-1.5 h-1.5 rounded-full",
               webrtcStatus === 'connected' ? "bg-brand-green" :
-                webrtcStatus === 'connecting' ? "bg-yellow-400 animate-pulse" :
+                (webrtcStatus === 'connecting' || webrtcStatus === 'reconnecting') ? "bg-yellow-400 animate-pulse" :
                   "bg-red-400"
             )} />
             {webrtcStatus === 'connected' ? 'Connected' :
+              webrtcStatus === 'reconnecting' ? 'Reconnecting...' :
               webrtcStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
           </div>
 
@@ -274,10 +332,18 @@ export function MeetingShell() {
             style={{ color: "var(--mt-text-faint)" }}
           >
             {meetingInfo.roomType === "webinar" ? "Webinar" : "Meeting"} ·{" "}
-            {participants.filter(p => p.role !== 'bot').length} participants
+            {Math.max(totalParticipantCount || 0, getVisibleHumanParticipants(participants).length)} participants
           </span>
         </div>
       </div>
+      )}
+
+      {/* Reconnecting Signaling Banner */}
+      {webrtcStatus === 'reconnecting' && (
+        <div className="bg-amber-500/20 border-b border-amber-500/30 text-amber-300 px-4 py-1.5 text-xs flex items-center justify-center gap-2 font-medium z-30">
+          <div className="w-2 h-2 rounded-full bg-amber-400 animate-ping" />
+          <span>Reconnecting signaling... Audio & meeting session remain active.</span>
+        </div>
       )}
 
       {/* Main content */}
@@ -391,6 +457,7 @@ export function MeetingShell() {
       <NetworkDebugOverlay />
       <ReactionsLayer />
       <LeaveDialog />
+      <RecordingConsentModal />
       <MicIssueDialog />
       <CamIssueDialog />
       {showDonationModal && <DonationModal onClose={() => setShowDonationModal(false)} />}

@@ -10,9 +10,10 @@ export const FG_TYPE_CAMERA = 1 << 6;            // 64
 /**
  * JS bridge for the Android MeetingForegroundService.
  *
- * When a meeting is active, starting this service shows a persistent
- * "Meeting in progress" notification and prevents Android from killing
- * the app's WebSocket / audio connections when minimized.
+ * When a meeting is active, starting this service shows a Google Meet–style
+ * ongoing call notification (with a live chronometer, Mute/Unmute button,
+ * and Red "Leave" button) and keeps the app's WebSocket / audio connections
+ * alive when minimized.
  */
 const MeetingService = {
   /**
@@ -24,24 +25,33 @@ const MeetingService = {
   },
 
   /**
-   * Start the foreground service with an ongoing notification.
+   * Start the foreground service with an ongoing call notification.
    * Call this when entering a meeting.
    *
-   * @param meetingTitle  - Notification title (defaults to 'Meeting in progress')
+   * @param meetingTitle  - Notification title (defaults to 'Konn3ct Meeting')
    * @param serviceTypeFlags - Bitmask of FOREGROUND_SERVICE_TYPE flags (defaults to MEDIA_PLAYBACK)
    */
   start(meetingTitle?: string, serviceTypeFlags?: number): void {
     if (Platform.OS === 'android' && KonnMeetingService) {
       const flags = serviceTypeFlags ?? FG_TYPE_MEDIA_PLAYBACK;
-      KonnMeetingService.start(meetingTitle ?? 'Meeting in progress', flags);
+      KonnMeetingService.start(meetingTitle ?? 'Konn3ct Meeting', flags);
     } else if (Platform.OS === 'android') {
       console.warn('[MeetingService] KonnMeetingService native module not available');
     }
   },
 
   /**
-   * Stop the foreground service and dismiss the notification.
-   * Call this when leaving a meeting.
+   * Update the Mute / Unmute state displayed on the ongoing meeting notification.
+   */
+  updateMuteState(isMuted: boolean): void {
+    if (Platform.OS === 'android' && KonnMeetingService?.updateMuteState) {
+      KonnMeetingService.updateMuteState(isMuted);
+    }
+  },
+
+  /**
+   * Stop the foreground service and immediately dismiss the notification.
+   * Call this when leaving a meeting or when the meeting ends.
    */
   stop(): void {
     if (Platform.OS === 'android' && KonnMeetingService) {

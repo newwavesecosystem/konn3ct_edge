@@ -1,0 +1,45 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: konn3ct-gateway
+  namespace: default
+  labels:
+    app.kubernetes.io/name: konn3ct-gateway
+    app.kubernetes.io/component: edge-gateway
+    app.kubernetes.io/part-of: conn3ct-meeting
+spec:
+  gatewayClassName: cilium
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.konn3ct.net"
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https-backend
+      protocol: HTTPS
+      port: 443
+      hostname: "konn3ctedge.konn3ct.net"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: konn3ct-edge-tls
+            namespace: default
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https-frontend
+      protocol: HTTPS
+      port: 443
+      hostname: "edge.konn3ct.net"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: konn3ct-edge-tls
+            namespace: default
+      allowedRoutes:
+        namespaces:
+          from: Same

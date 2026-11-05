@@ -27,11 +27,36 @@ const iceFailureGauge = new promClient.Gauge({ name: 'konn3ct_ice_failure_total'
 const workers: Worker[] = [];
 let nextWorkerIdx = 0;
 
-const routers = new Map<string, Router>();
-const transports = new Map<string, Transport>();
-const producers = new Map<string, Producer>();
+export const routers = new Map<string, Router>();
+export const transports = new Map<string, Transport>();
+export const producers = new Map<string, Producer>();
 const consumers = new Map<string, Consumer>();
 const audioObservers = new Map<string, AudioLevelObserver>();
+
+// Multi-Worker Router and Pipe Routing Maps
+export const roomRelayRouters = new Map<string, Router[]>();
+const transportToRouterMap = new Map<string, Router>();
+export const routerTransportsCount = new Map<string, number>();
+const roomProducers = new Map<string, Set<Producer>>();
+const relayCreationLocks = new Map<string, Promise<Router>>();
+const pipedProducersPerRelay = new Map<string, Set<string>>();
+
+async function pipeProducerToRelayOnce(primaryRouter: Router, relayRouter: Router, producerId: string): Promise<void> {
+  if (primaryRouter.closed || relayRouter.closed || primaryRouter.id === relayRouter.id) return;
+  let pipedSet = pipedProducersPerRelay.get(relayRouter.id);
+  if (!pipedSet) {
+    pipedSet = new Set<string>();
+    pipedProducersPerRelay.set(relayRouter.id, pipedSet);
+  }
+  if (pipedSet.has(producerId)) return;
+  pipedSet.add(producerId);
+  try {
+    await primaryRouter.pipeToRouter({ producerId, router: relayRouter });
+  } catch (err) {
+    pipedSet.delete(producerId);
+    throw err;
+  }
+}
 
 // --- Telemetry Data Structures ---
 const consumerLatencies: { canConsume: number, consume: number, total: number }[] = [];
@@ -233,25 +258,137 @@ export async function getOrCreateRouter(roomId: string): Promise<Router> {
   }
 }
 
+export function getRouter(routerIdOrRoomId: string): Router | undefined {
+  if (routers.has(routerIdOrRoomId)) {
+    return routers.get(routerIdOrRoomId);
+  }
+  for (const router of routers.values()) {
+    if (router.id === routerIdOrRoomId) {
+      return router;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Close a Router and remove it from memory
+ * Close a Router and remove it from memory (including all relay routers for this room)
  */
 export function closeRouter(roomId: string) {
   const router = routers.get(roomId);
   if (router) {
     router.close();
     routers.delete(roomId);
-    logger.info(`Router closed for room ${roomId}`);
+    routerTransportsCount.delete(router.id);
+    for (const [tid, r] of transportToRouterMap.entries()) {
+      if (r.id === router.id) transportToRouterMap.delete(tid);
+    }
+    logger.info(`Primary Router closed for room ${roomId}`);
   }
+
+  const relays = roomRelayRouters.get(roomId);
+  if (relays && relays.length > 0) {
+    for (const relay of relays) {
+      try {
+        relay.close();
+        routers.delete(relay.id);
+        routerTransportsCount.delete(relay.id);
+        pipedProducersPerRelay.delete(relay.id);
+        for (const [tid, r] of transportToRouterMap.entries()) {
+          if (r.id === relay.id) transportToRouterMap.delete(tid);
+        }
+      } catch (e) {}
+    }
+    roomRelayRouters.delete(roomId);
+    logger.info(`Closed ${relays.length} relay routers for room ${roomId}`);
+  }
+
+  roomProducers.delete(roomId);
 }
 
 /**
- * Create a WebRTC Transport for a client to send/receive media
+ * Returns the router associated with a specific transport
  */
-export async function createWebRtcTransport(roomId: string) {
-  const router = await getOrCreateRouter(roomId);
-  
-  const transport = await router.createWebRtcTransport({
+export function getRouterForTransport(transportId: string): Router | undefined {
+  return transportToRouterMap.get(transportId);
+}
+
+const MAX_RECV_TRANSPORTS_PER_ROUTER = 50;
+
+/**
+ * Create a WebRTC Transport for a client to send/receive media.
+ * Automatically distributes recv transports across worker routers when exceeding threshold.
+ */
+export async function createWebRtcTransport(roomId: string, direction: 'send' | 'recv' = 'send') {
+  const primaryRouter = await getOrCreateRouter(roomId);
+  let targetRouter: Router = primaryRouter;
+
+  if (direction === 'recv' && workers.length > 1) {
+    const currentPrimaryCount = routerTransportsCount.get(primaryRouter.id) || 0;
+    if (currentPrimaryCount >= MAX_RECV_TRANSPORTS_PER_ROUTER) {
+      if (!roomRelayRouters.has(roomId)) {
+        roomRelayRouters.set(roomId, []);
+      }
+      const existingRelays = roomRelayRouters.get(roomId)!;
+      const maxRelaysPerRoom = Math.max(workers.length - 1, 7);
+      let selectedRelay = existingRelays.find(r => !r.closed && (routerTransportsCount.get(r.id) || 0) < MAX_RECV_TRANSPORTS_PER_ROUTER);
+
+      if (!selectedRelay && existingRelays.length >= maxRelaysPerRoom) {
+        // All worker relay routers are created; balance evenly across the least-loaded active router
+        const candidateRouters = [primaryRouter, ...existingRelays].filter(r => !r.closed);
+        selectedRelay = candidateRouters.reduce((leastLoaded, candidate) => {
+          const leastCount = routerTransportsCount.get(leastLoaded.id) || 0;
+          const candidateCount = routerTransportsCount.get(candidate.id) || 0;
+          return candidateCount < leastCount ? candidate : leastLoaded;
+        }, candidateRouters[0]);
+      }
+
+      if (!selectedRelay) {
+        if (relayCreationLocks.has(roomId)) {
+          selectedRelay = await relayCreationLocks.get(roomId)!;
+        } else {
+          const createRelayPromise = (async () => {
+            // Pick a worker distinct from primaryRouter's worker whenever possible
+            let worker = getWorker();
+            if (workers.length > 1 && worker.pid === primaryRouter.appData?.workerPid) {
+              worker = getWorker();
+            }
+            const newRelay = await worker.createRouter({ mediaCodecs: config.mediasoup.router.mediaCodecs });
+            newRelay.appData.workerPid = worker.pid;
+            newRelay.appData.isRelay = true;
+            existingRelays.push(newRelay);
+            routers.set(newRelay.id, newRelay);
+            pipedProducersPerRelay.set(newRelay.id, new Set<string>());
+            logger.info(`[MultiWorker] Spawned relay router ${newRelay.id} on worker ${worker.pid} for room ${roomId} (total relays: ${existingRelays.length})`);
+
+            // Pipe all existing producers on primary router to this new relay router
+            const existingProds = roomProducers.get(roomId);
+            if (existingProds && existingProds.size > 0) {
+              for (const prod of existingProds) {
+                if (!prod.closed) {
+                  try {
+                    await pipeProducerToRelayOnce(primaryRouter, newRelay, prod.id);
+                    logger.info(`[MultiWorker] Piped producer ${prod.id} to new relay router ${newRelay.id}`);
+                  } catch (pipeErr) {
+                    logger.warn(`[MultiWorker] Failed to pipe producer ${prod.id} to relay:`, pipeErr);
+                  }
+                }
+              }
+            }
+            return newRelay;
+          })();
+          relayCreationLocks.set(roomId, createRelayPromise);
+          try {
+            selectedRelay = await createRelayPromise;
+          } finally {
+            relayCreationLocks.delete(roomId);
+          }
+        }
+      }
+      targetRouter = selectedRelay;
+    }
+  }
+
+  const transport = await targetRouter.createWebRtcTransport({
     listenIps: config.mediasoup.webRtcTransport.listenIps,
     enableUdp: true,
     enableTcp: true,
@@ -260,6 +397,11 @@ export async function createWebRtcTransport(roomId: string) {
   });
 
   transports.set(transport.id, transport);
+  transportToRouterMap.set(transport.id, targetRouter);
+  transport.appData.direction = direction;
+  if (direction === 'recv') {
+    routerTransportsCount.set(targetRouter.id, (routerTransportsCount.get(targetRouter.id) || 0) + 1);
+  }
 
   if (config.mediasoup.webRtcTransport.maxIncomingBitrate) {
     try {
@@ -278,8 +420,7 @@ export async function createWebRtcTransport(roomId: string) {
 
   transport.on('dtlsstatechange', (dtlsState) => {
     if (dtlsState === 'closed' || dtlsState === 'failed') {
-      transport.close();
-      transports.delete(transport.id);
+      closeTransport(transport.id);
     }
   });
 
@@ -289,6 +430,28 @@ export async function createWebRtcTransport(roomId: string) {
     iceCandidates: transport.iceCandidates,
     dtlsParameters: transport.dtlsParameters
   };
+}
+
+/**
+ * Checks if a transport or room router can consume a given producer
+ */
+export async function canConsume(roomId: string, producerId: string, rtpCapabilities: any, transportId?: string): Promise<boolean> {
+  const router = (transportId ? transportToRouterMap.get(transportId) : null) || await getOrCreateRouter(roomId);
+  if (router.canConsume({ producerId, rtpCapabilities })) {
+    return true;
+  }
+  // If target router is a relay router and producer exists on primaryRouter, pipe on-demand
+  const primaryRouter = routers.get(roomId);
+  const prod = producers.get(producerId);
+  if (primaryRouter && prod && !prod.closed && router.id !== primaryRouter.id && !router.closed) {
+    try {
+      await pipeProducerToRelayOnce(primaryRouter, router, producerId);
+      return router.canConsume({ producerId, rtpCapabilities });
+    } catch (err) {
+      logger.warn(`[MultiWorker] On-demand pipeToRouter failed in canConsume for producer ${producerId} -> relay ${router.id}:`, err);
+    }
+  }
+  return false;
 }
 
 /**
@@ -353,7 +516,7 @@ export function cleanupAudioObserver(roomId: string) {
   }
 }
 
-import { startTranscription, stopTranscription } from './transcriber';
+import { startTranscription, pauseTranscription, stopTranscription, updateUserSpokenLanguage } from './transcriber';
 
 /**
  * Get a specific Producer by ID
@@ -365,12 +528,51 @@ export function getProducer(producerId: string): Producer | undefined {
 /**
  * Create a Producer (client sending media)
  */
-export async function createProducer(transportId: string, kind: 'audio' | 'video', rtpParameters: any, roomId?: string, userId?: string, userName?: string, clientData?: { isBot?: boolean, role?: string }) {
+export async function createProducer(
+  transportId: string, 
+  kind: 'audio' | 'video', 
+  rtpParameters: any, 
+  roomId?: string, 
+  userId?: string, 
+  userName?: string, 
+  clientData?: { isBot?: boolean, role?: string },
+  appData?: any,
+  paused?: boolean
+) {
   const transport = transports.get(transportId);
   if (!transport) throw new Error(`Transport ${transportId} not found`);
 
-  const producer = await transport.produce({ kind, rtpParameters });
+  const producer = await transport.produce({ 
+    kind, 
+    rtpParameters, 
+    appData: appData || {}, 
+    paused: !!paused 
+  });
   producers.set(producer.id, producer);
+
+  if (roomId) {
+    if (!roomProducers.has(roomId)) {
+      roomProducers.set(roomId, new Set());
+    }
+    roomProducers.get(roomId)!.add(producer);
+
+    // Auto-pipe new producer to all existing relay routers for this room
+    const relays = roomRelayRouters.get(roomId);
+    if (relays && relays.length > 0) {
+      const primaryRouter = routers.get(roomId);
+      if (primaryRouter) {
+        for (const relay of relays) {
+          if (!relay.closed) {
+            await pipeProducerToRelayOnce(primaryRouter, relay, producer.id).then(() => {
+              logger.info(`[MultiWorker] Auto-piped new producer ${producer.id} (${kind}) to relay router ${relay.id}`);
+            }).catch(pipeErr => {
+              logger.warn(`[MultiWorker] Failed to auto-pipe new producer ${producer.id} to relay ${relay.id}:`, pipeErr);
+            });
+          }
+        }
+      }
+    }
+  }
 
   // If this is an audio producer and we know the room, add it to the room's AudioLevelObserver
   if (kind === 'audio' && roomId) {
@@ -386,9 +588,9 @@ export async function createProducer(transportId: string, kind: 'audio' | 'video
       });
     }
 
-    // Start server-side transcription
-    if (userId && userName) {
-      const router = routers.get(roomId);
+    // Start server-side transcription only if unpaused/active microphone audio
+    if (userId && userName && !paused && appData?.source !== 'screen-audio') {
+      const router = transportToRouterMap.get(transportId) || routers.get(roomId);
       if (router) {
         startTranscription(producer, router, roomId, userId, userName, clientData).catch(e => {
           logger.error(`Failed to start transcription for ${userId}:`, e);
@@ -408,7 +610,13 @@ export async function createProducer(transportId: string, kind: 'audio' | 'video
 /**
  * Create a Consumer (client receiving media)
  */
-export async function createConsumer(transportId: string, producerId: string, rtpCapabilities: any, router: Router) {
+export async function createConsumer(
+  transportId: string,
+  producerId: string,
+  rtpCapabilities: any,
+  router: Router,
+  onProducerClose?: (consumerId: string) => void
+) {
   const transport = transports.get(transportId);
   if (!transport) throw new Error(`Transport ${transportId} not found`);
 
@@ -432,6 +640,9 @@ export async function createConsumer(transportId: string, producerId: string, rt
   consumer.on('producerclose', () => {
     consumer.close();
     consumers.delete(consumer.id);
+    if (onProducerClose) {
+      onProducerClose(consumer.id);
+    }
   });
 
   return {
@@ -445,43 +656,76 @@ export async function createConsumer(transportId: string, producerId: string, rt
 /**
  * Resume a paused consumer
  */
-export async function resumeConsumer(consumerId: string, clientCleanupStarted?: boolean) {
+export async function resumeConsumer(consumerId: string, clientCleanupStarted?: boolean): Promise<{ success: boolean; reason?: string }> {
   const consumer = consumers.get(consumerId);
   try {
     if (!consumer || consumer.closed) {
       logger.info(`[SFU] sfu_consumer_resume_skipped: consumer not found or closed for ${consumerId}`);
-      return;
+      return { success: false, reason: 'CONSUMER_NOT_FOUND_OR_CLOSED' };
     }
     const producer = producers.get(consumer.producerId);
     if (!producer || producer.closed) {
       logger.info(`[SFU] sfu_consumer_resume_skipped: producer closed for ${consumerId}`);
-      return;
+      return { success: false, reason: 'PRODUCER_CLOSED' };
     }
     if (clientCleanupStarted) {
       logger.info(`[SFU] sfu_consumer_resume_skipped: client cleanup started for ${consumerId}`);
-      return;
+      return { success: false, reason: 'CLIENT_CLEANUP_STARTED' };
     }
 
     await consumer.resume();
+    return { success: true };
   } catch (err: any) {
     if (err.message && err.message.includes('Channel request handler with ID')) {
       logger.warn(`[SFU] sfu_consumer_resume_failed_closed: Expected Mediasoup closure for ${consumerId}`);
-      return;
+      return { success: false, reason: 'CHANNEL_CLOSED' };
     }
     logger.error(`[SFU] Error resuming consumer ${consumerId}:`, err);
+    return { success: false, reason: err.message || 'SFU_RESUME_ERROR' };
   }
 }
 
 /**
  * Close a specific producer by ID (used when a client stops screen sharing)
  */
-export function closeProducer(producerId: string) {
+export async function pauseProducer(producerId: string): Promise<void> {
+  const producer = producers.get(producerId);
+  if (producer && !producer.closed) {
+    await producer.pause();
+  }
+}
+
+export async function resumeProducer(producerId: string): Promise<void> {
+  const producer = producers.get(producerId);
+  if (producer && !producer.closed) {
+    await producer.resume();
+  }
+}
+
+export function closeConsumer(consumerId: string): void {
+  const consumer = consumers.get(consumerId);
+  if (consumer && !consumer.closed) {
+    consumer.close();
+    consumers.delete(consumerId);
+  }
+}
+
+export function closeProducer(producerId: string, roomId?: string) {
   const producer = producers.get(producerId);
   if (producer && !producer.closed) {
     producer.close();
     producers.delete(producerId);
   }
+  if (roomId && roomProducers.has(roomId)) {
+    const set = roomProducers.get(roomId)!;
+    for (const p of set) {
+      if (p.id === producerId) {
+        set.delete(p);
+      }
+    }
+  }
 }
+
 
 /**
  * Create a Consumer with an optional producerclose callback so the signaling
@@ -555,8 +799,19 @@ export async function createConsumerWithCallback(
  */
 export function closeTransport(transportId: string) {
   const transport = transports.get(transportId);
-  if (transport && !transport.closed) {
-    transport.close();
+  if (transport) {
+    const router = transportToRouterMap.get(transportId);
+    if (router) {
+      const current = routerTransportsCount.get(router.id) || 1;
+      if (transport.appData?.direction === 'recv') {
+        const current = routerTransportsCount.get(router.id) || 1;
+        routerTransportsCount.set(router.id, Math.max(0, current - 1));
+      }
+      transportToRouterMap.delete(transportId);
+    }
+    if (!transport.closed) {
+      transport.close();
+    }
     transports.delete(transportId);
   }
 }
@@ -588,16 +843,46 @@ export async function requestConsumerKeyFrame(consumerId: string) {
   await consumer.requestKeyFrame();
 }
 
+export async function setConsumerPreferredLayersAndPriority(
+  consumerId: string,
+  spatialLayer?: number,
+  temporalLayer?: number,
+  priority?: number
+) {
+  const consumer = consumers.get(consumerId);
+  if (consumer && !consumer.closed && consumer.kind === 'video') {
+    try {
+      if (typeof spatialLayer === 'number') {
+        await consumer.setPreferredLayers({ spatialLayer, temporalLayer });
+      }
+      if (typeof priority === 'number') {
+        await consumer.setPriority(priority);
+      }
+    } catch (err) {
+      logger.warn(`Failed to set layers/priority on consumer ${consumerId}:`, err);
+    }
+  }
+}
+
 export function handleTranscriptionMute(producerId: string, roomId: string, userId: string, userName: string, isMuted: boolean, clientData?: { isBot?: boolean, role?: string }) {
   if (isMuted) {
-    stopTranscription(producerId);
+    pauseTranscription(producerId);
   } else {
     const producer = producers.get(producerId);
     const router = routers.get(roomId);
     if (producer && router && !producer.closed) {
+      if (producer.paused) {
+        producer.resume().catch(() => {});
+      }
       startTranscription(producer, router, roomId, userId, userName, clientData).catch(e => {
-        logger.error(`Failed to restart transcription for ${userId} on unmute:`, e);
+        logger.error(`Failed to restart/resume transcription for ${userId} on unmute:`, e);
       });
+    } else {
+      logger.warn(`[SFU] handleTranscriptionMute could not find active producer ${producerId} or router for user ${userId} in room ${roomId}`);
     }
   }
+}
+
+export async function handleSpokenLanguageChange(roomId: string, userId: string, spokenLanguage: string) {
+  await updateUserSpokenLanguage(roomId, userId, spokenLanguage);
 }
