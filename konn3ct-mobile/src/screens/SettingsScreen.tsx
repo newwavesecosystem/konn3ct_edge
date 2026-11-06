@@ -35,9 +35,9 @@ const COLORS = {
 };
 
 const THEMES = [
-  { id: 'light', title: 'Light', desc: 'A bright, clean interface.', icon: SunMedium },
-  { id: 'dark', title: 'Dark', desc: 'Easy on the eyes, great for night.', icon: Moon },
-  { id: 'system', title: 'System', desc: 'Adapts to your device settings.', icon: MonitorSmartphone },
+  { id: 'light', titleKey: 'light', descKey: 'light_desc', icon: SunMedium },
+  { id: 'dark', titleKey: 'dark', descKey: 'dark_desc', icon: Moon },
+  { id: 'system', titleKey: 'system', descKey: 'system_desc', icon: MonitorSmartphone },
 ];
 
 const LANGUAGES = [
@@ -130,9 +130,9 @@ export default function SettingsScreen() {
                         </View>
                       </View>
                       <Text style={[styles.themeTitle, isSelected && styles.themeTitleActive]}>
-                        {theme.title}
+                        {t(lang, theme.titleKey)}
                       </Text>
-                      <Text style={styles.themeDesc}>{theme.desc}</Text>
+                      <Text style={styles.themeDesc}>{t(lang, theme.descKey)}</Text>
                     </TouchableOpacity>
                   );
                 })}

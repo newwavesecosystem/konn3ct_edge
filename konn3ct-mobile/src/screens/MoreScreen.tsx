@@ -6,10 +6,8 @@ import {
   ScrollView,
   TouchableOpacity,
   Dimensions,
-  Platform,
 } from 'react-native';
 import {
-  Cast,
   Film,
   CreditCard,
   Users,
@@ -28,10 +26,12 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import { useNavigation } from '@react-navigation/native';
 import { useAuthStore } from '../store/useAuthStore';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 import { APP_CONFIG } from '../config/appConfig';
 
 const { width } = Dimensions.get('window');
-const COLUMN_WIDTH = (width - 40 - 16) / 2; // 2 columns, 20px padding each side, 16px gap
+const COLUMN_WIDTH = (width - 40 - 16) / 2;
 
 const COLORS = {
   pageBg: '#f4f6f9',
@@ -46,18 +46,15 @@ const COLORS = {
 };
 
 const GRID_ITEMS = [
-  // { id: 'streaming', title: 'Streaming', subtitle: 'Go live now', icon: Cast, colors: ['#3b82f6', '#2563eb'] },
-  { id: 'recordings', title: 'Recordings', subtitle: 'Past sessions', icon: Film, colors: ['#8b5cf6', '#7c3aed'] },
-  { id: 'events', title: 'Events', subtitle: 'Schedule', icon: Calendar, colors: ['#ec4899', '#db2777'] },
-  { id: 'attendance', title: 'Attendance', subtitle: 'Track metrics', icon: ClipboardCheck, colors: ['#14b8a6', '#0d9488'] },
-  { id: 'payments', title: 'Payments', subtitle: 'Billing & plans', icon: CreditCard, colors: ['#eab308', '#ca8a04'] },
-  { id: 'donations', title: 'Donations', subtitle: 'Support & gifts', icon: Heart, colors: ['#f43f5e', '#e11d48'] },
-  { id: 'referees', title: 'Referees', subtitle: 'Manage officials', icon: Users, colors: ['#84cc16', '#65a30d'] },
-  // { id: 'past_meetings', title: 'Past Meetings', subtitle: 'Previous sessions', icon: History, colors: ['#64748b', '#475569'] },
+  { id: 'recordings', titleKey: 'recordings', subKey: 'recordings_sub', icon: Film, colors: ['#8b5cf6', '#7c3aed'] },
+  { id: 'events', titleKey: 'events', subKey: 'events_sub', icon: Calendar, colors: ['#ec4899', '#db2777'] },
+  { id: 'attendance', titleKey: 'attendance', subKey: 'attendance_sub', icon: ClipboardCheck, colors: ['#14b8a6', '#0d9488'] },
+  { id: 'payments', titleKey: 'payments', subKey: 'payments_sub', icon: CreditCard, colors: ['#eab308', '#ca8a04'] },
+  { id: 'donations', titleKey: 'donations', subKey: 'donations_sub', icon: Heart, colors: ['#f43f5e', '#e11d48'] },
+  { id: 'referees', titleKey: 'referees', subKey: 'referees_sub', icon: Users, colors: ['#84cc16', '#65a30d'] },
 ];
 
-// Filter grid items based on feature flags
-const FILTERED_GRID_ITEMS = GRID_ITEMS.filter(item => {
+const FILTERED_GRID_ITEMS = GRID_ITEMS.filter((item) => {
   if (item.id === 'payments' && !APP_CONFIG.SHOW_PAYMENTS) return false;
   if (item.id === 'events' && !APP_CONFIG.SHOW_ADDONS_TAB) return false;
   if (item.id === 'donations' && APP_CONFIG.GOV_LOGIN) return false;
@@ -66,10 +63,10 @@ const FILTERED_GRID_ITEMS = GRID_ITEMS.filter(item => {
 });
 
 const LIST_ITEMS = [
-  { id: 'history', title: 'History', icon: History, color: '#64748b', bg: '#f8fafc' },
-  { id: 'settings', title: 'Settings', icon: Settings, color: '#475569', bg: '#f1f5f9' },
-  { id: 'logout', title: 'Log Out', icon: LogOut, color: COLORS.danger, bg: '#fef2f2', action: 'logout' },
-].filter(item => {
+  { id: 'history', titleKey: 'history', icon: History, color: '#64748b', bg: '#f8fafc' },
+  { id: 'settings', titleKey: 'settings', icon: Settings, color: '#475569', bg: '#f1f5f9' },
+  { id: 'logout', titleKey: 'log_out', icon: LogOut, color: COLORS.danger, bg: '#fef2f2', action: 'logout' },
+].filter((item) => {
   if (item.id === 'history' && APP_CONFIG.GOV_LOGIN) return false;
   return true;
 });
@@ -78,9 +75,10 @@ export default function MoreScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
   const { user, logout } = useAuthStore();
-  
+  const { lang } = useLanguageStore();
+
   const firstName = user?.name?.split(' ')[0] || 'User';
-  
+
   const handleAvatarPress = () => {
     console.log('Avatar pressed');
   };
@@ -108,8 +106,6 @@ export default function MoreScreen() {
       navigation.navigate('History');
     } else if (item.id === 'settings') {
       navigation.navigate('Settings');
-    } else {
-      console.log('Navigate to:', item.title);
     }
   };
 
@@ -122,9 +118,8 @@ export default function MoreScreen() {
         activeOpacity={0.8}
         onPress={() => handlePress(item)}
       >
-        {/* Decorative Watermark */}
         <Icon color={item.colors[0]} size={80} strokeWidth={1} style={styles.watermarkIcon} />
-        
+
         <LinearGradient
           colors={item.colors}
           start={{ x: 0, y: 0 }}
@@ -133,10 +128,10 @@ export default function MoreScreen() {
         >
           <Icon color="#ffffff" size={20} strokeWidth={2.5} />
         </LinearGradient>
-        
+
         <View style={styles.cardTextContent}>
-          <Text style={styles.gridTitle}>{item.title}</Text>
-          <Text style={styles.gridSubtitle}>{item.subtitle}</Text>
+          <Text style={styles.gridTitle}>{t(lang, item.titleKey)}</Text>
+          <Text style={styles.gridSubtitle}>{t(lang, item.subKey)}</Text>
         </View>
       </TouchableOpacity>
     );
@@ -157,7 +152,7 @@ export default function MoreScreen() {
             <Icon color={item.color} size={20} strokeWidth={2.5} />
           </View>
           <Text style={[styles.listRowTitle, isDanger && { color: COLORS.danger }]}>
-            {item.title}
+            {t(lang, item.titleKey)}
           </Text>
           {!isDanger && <ChevronRight color="#cbd5e1" size={20} />}
         </TouchableOpacity>
@@ -179,7 +174,7 @@ export default function MoreScreen() {
               <Text style={styles.avatarBadgeText}>2</Text>
             </View>
           </TouchableOpacity>
-          <Text style={styles.stickyHeaderName}>Hi, {firstName.toUpperCase()}</Text>
+          <Text style={styles.stickyHeaderName}>{t(lang, 'hi')}, {firstName.toUpperCase()}</Text>
         </View>
 
         <View style={styles.stickyHeaderRight}>
@@ -217,15 +212,17 @@ export default function MoreScreen() {
               <Sparkles color="#fff" size={24} />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={styles.headerTitle}>Explore Hub</Text>
-              <Text style={styles.headerSubtitle}>{`Discover all ${APP_CONFIG.APP_NAME} features`}</Text>
+              <Text style={styles.headerTitle}>{t(lang, 'explore_hub')}</Text>
+              <Text style={styles.headerSubtitle}>
+                {t(lang, 'discover_features').replace('{app}', APP_CONFIG.APP_NAME)}
+              </Text>
             </View>
           </View>
         </LinearGradient>
 
         {/* Bento Box Grid */}
         <View style={styles.sectionContainer}>
-          <Text style={styles.sectionHeader}>Tools & Features</Text>
+          <Text style={styles.sectionHeader}>{t(lang, 'tools_features')}</Text>
           <View style={styles.gridContainer}>
             {FILTERED_GRID_ITEMS.map((item) => renderGridItem(item))}
           </View>
@@ -233,7 +230,7 @@ export default function MoreScreen() {
 
         {/* Account & App List */}
         <View style={styles.sectionContainer}>
-          <Text style={styles.sectionHeader}>Account & Preferences</Text>
+          <Text style={styles.sectionHeader}>{t(lang, 'account_preferences')}</Text>
           <View style={styles.listCard}>
             {LIST_ITEMS.map((item, idx) => renderListItem(item, idx === LIST_ITEMS.length - 1))}
           </View>
@@ -251,7 +248,7 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingHorizontal: 20,
   },
-  
+
   // Sticky Header
   stickyHeader: {
     flexDirection: 'row',
@@ -281,8 +278,8 @@ const styles = StyleSheet.create({
     height: 38,
     borderRadius: 19,
     borderWidth: 2,
-    borderColor: '#10B981', // green ring
-    backgroundColor: 'rgba(16, 185, 129, 0.15)', // light green bg
+    borderColor: '#10B981',
+    backgroundColor: 'rgba(16, 185, 129, 0.15)',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -328,7 +325,7 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: -4,
     right: -4,
-    backgroundColor: '#F43F5E', // rose/red
+    backgroundColor: '#F43F5E',
     paddingHorizontal: 5,
     paddingVertical: 2,
     borderRadius: 10,
@@ -411,7 +408,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     flexWrap: 'wrap',
     justifyContent: 'space-between',
-    gap: 16, 
+    gap: 16,
   },
   gridCard: {
     width: COLUMN_WIDTH,
@@ -502,6 +499,6 @@ const styles = StyleSheet.create({
   divider: {
     height: 1,
     backgroundColor: '#f1f5f9',
-    marginLeft: 74, // align with text
+    marginLeft: 74,
   },
 });

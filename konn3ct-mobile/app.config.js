@@ -1,23 +1,24 @@
 // Gov Conference — dedicated branch (gov1_mobile)
-const APP_NAME = 'Gov Conference';
+const APP_NAME = 'Konn3ct';
 
 module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
-    version: '1.0.0',
+    version: '1.2.2',
     orientation: 'portrait',
-    icon: './assets/icon.png',
+    icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
     splash: {
-      image: './assets/splash.png',
-      resizeMode: 'cover',
-      backgroundColor: '#023c69',
+      image: './assets/konn3ct-splash.jpeg',
+      resizeMode: 'contain',
+      backgroundColor: '#ffffff',
     },
     ios: {
+      icon: './assets/konn3ct-icon.png',
       supportsTablet: true,
-      bundleIdentifier: 'com.onegov.govmeeting',
-      buildNumber: '3',
+      bundleIdentifier: 'com.konn3ct',
+      buildNumber: '1',
       infoPlist: {
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
@@ -25,11 +26,12 @@ module.exports = {
       },
     },
     android: {
-      package: 'com.onegov.govmeeting',
-      versionCode: 3,
+      package: 'com.konn3ct',
+      versionCode: 1,
+      googleServicesFile: './google-services.json',
       adaptiveIcon: {
-        backgroundColor: '#0a5c36',
-        foregroundImage: './assets/adaptive-icon.png',
+        backgroundColor: '#ffffff',
+        foregroundImage: './assets/konn3ct-icon.png',
       },
       permissions: [
         'CAMERA',
@@ -37,6 +39,7 @@ module.exports = {
         'MODIFY_AUDIO_SETTINGS',
         'VIBRATE',
         'RECEIVE_BOOT_COMPLETED',
+        'POST_NOTIFICATIONS',
         'READ_EXTERNAL_STORAGE',
         'WRITE_EXTERNAL_STORAGE',
         'FOREGROUND_SERVICE',
@@ -46,7 +49,7 @@ module.exports = {
       predictiveBackGestureEnabled: false,
     },
     web: {
-      favicon: './assets/favicon.png',
+      favicon: './assets/konn3ct-icon.png',
     },
     plugins: [
       [
@@ -74,7 +77,16 @@ module.exports = {
       './plugins/withScreenShare',
       './plugins/withMeetingService',
       './plugins/withNotificationSound',
+      './plugins/withFirebase',
       'expo-audio',
+      [
+        'expo-splash-screen',
+        {
+          image: './assets/konn3ct-splash.png',
+          backgroundColor: '#ffffff',
+          imageWidth: 260,
+        },
+      ],
     ],
     extra: {
           "eas": {

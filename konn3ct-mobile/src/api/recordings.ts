@@ -1,4 +1,5 @@
 import { apiClient } from './client';
+import { toSafeText } from './payments';
 
 export interface RecordingPlaybackFormat {
   type?: string;
@@ -44,6 +45,49 @@ export interface RecordingsResponse {
   downloadLinks?: DownloadLinks;
 }
 
+export function normalizeRecordingItem(raw: any, index = 0): RecordingItem {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      recordID: `rec-${index}`,
+      name: 'Recording',
+    };
+  }
+
+  const resolvedId = toSafeText(
+    raw.recordID ?? raw.record_id ?? raw.recordId ?? raw.id ?? raw.internalMeetingID ?? raw.meetingID,
+    `rec-${index}`
+  );
+
+  const rawFormat = raw.playback?.format;
+  let normalizedFormat: RecordingPlaybackFormat | undefined;
+  if (Array.isArray(rawFormat)) {
+    normalizedFormat = rawFormat.find((f: any) => f?.url) || rawFormat[0];
+  } else if (rawFormat && typeof rawFormat === 'object') {
+    normalizedFormat = rawFormat;
+  } else {
+    const directUrl = toSafeText(raw.url ?? raw.playback_url ?? raw.video_url, '');
+    if (directUrl) {
+      normalizedFormat = { url: directUrl };
+    }
+  }
+
+  return {
+    ...raw,
+    recordID: resolvedId || `rec-${index}`,
+    name: toSafeText(
+      raw.name ?? raw.title ?? raw.room_name ?? raw.roomname ?? raw.meetingName ?? raw.metadata?.meetingName,
+      'Recording'
+    ),
+    startTime: toSafeText(raw.startTime ?? raw.start_time ?? raw.created_at, ''),
+    endTime: toSafeText(raw.endTime ?? raw.end_time ?? raw.updated_at, ''),
+    participants: raw.participants ?? raw.participant_count ?? 0,
+    size: toSafeText(raw.size ?? raw.rawSize ?? raw.file_size, '0'),
+    playback: normalizedFormat
+      ? { ...raw.playback, format: normalizedFormat }
+      : raw.playback,
+  };
+}
+
 /**
  * GET /recording
  * Fetch list of all recordings and global download link templates
@@ -51,19 +95,34 @@ export interface RecordingsResponse {
 export async function fetchRecordings(): Promise<RecordingsResponse> {
   const res = await apiClient.get('/recording');
   const data = res.data;
-  
-  let recordings: RecordingItem[] = [];
-  if (Array.isArray(data.data)) {
-    recordings = data.data;
-  } else if (data.data?.data && Array.isArray(data.data.data)) {
-    recordings = data.data.data;
+
+  let rawList: any[] = [];
+  if (Array.isArray(data?.data)) {
+    rawList = data.data;
+  } else if (Array.isArray(data?.data?.data)) {
+    rawList = data.data.data;
+  } else if (Array.isArray(data?.data?.recordings)) {
+    rawList = data.data.recordings;
+  } else if (Array.isArray(data?.recordings)) {
+    rawList = data.recordings;
   } else if (Array.isArray(data)) {
-    recordings = data;
+    rawList = data;
+  } else if (data?.data && typeof data.data === 'object') {
+    const firstArr = Object.values(data.data).find((v) => Array.isArray(v));
+    if (Array.isArray(firstArr)) {
+      rawList = firstArr;
+    } else if ('recordID' in data.data || 'record_id' in data.data || 'id' in data.data) {
+      rawList = [data.data];
+    }
   }
+
+  const recordings = rawList
+    .filter((item) => item && typeof item === 'object')
+    .map((item, idx) => normalizeRecordingItem(item, idx));
 
   return {
     recordings,
-    downloadLinks: data.download_links
+    downloadLinks: data?.download_links ?? data?.data?.download_links,
   };
 }
 

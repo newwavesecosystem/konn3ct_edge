@@ -15,9 +15,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
-  ArrowLeft,
-  Headset,
-  Bell,
   Film,
   Clock,
   Users,
@@ -31,6 +28,9 @@ import {
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import { fetchRecordings, deleteRecording, RecordingItem, DownloadLinks } from '../api/recordings';
+import { toSafeText } from '../api/payments';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const { width } = Dimensions.get('window');
 
@@ -47,10 +47,18 @@ const COLORS = {
   purple: '#8b5cf6',
 };
 
+const parseTimestampMs = (val?: string | number): number => {
+  if (val === undefined || val === null || val === '') return NaN;
+  const num = Number(val);
+  if (!isNaN(num) && num > 0) return num;
+  const parsed = new Date(String(val)).getTime();
+  return isNaN(parsed) ? NaN : parsed;
+};
+
 const formatBytes = (bytesStr?: string | number) => {
   if (!bytesStr) return '0 MB';
   const bytes = Number(bytesStr);
-  if (isNaN(bytes)) return '0 MB';
+  if (isNaN(bytes) || bytes <= 0) return '0 MB';
   const mb = bytes / (1024 * 1024);
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   return `${(mb / 1024).toFixed(2)} GB`;
@@ -58,8 +66,8 @@ const formatBytes = (bytesStr?: string | number) => {
 
 const formatDuration = (start?: string, end?: string) => {
   if (!start || !end) return '---';
-  const s = Number(start);
-  const e = Number(end);
+  const s = parseTimestampMs(start);
+  const e = parseTimestampMs(end);
   if (isNaN(s) || isNaN(e)) return '---';
   const ms = e - s;
   if (ms <= 0) return '0m';
@@ -72,7 +80,9 @@ const formatDuration = (start?: string, end?: string) => {
 
 const formatDate = (timestamp?: string) => {
   if (!timestamp) return '---';
-  const d = new Date(Number(timestamp));
+  const ms = parseTimestampMs(timestamp);
+  if (isNaN(ms)) return toSafeText(timestamp, '---');
+  const d = new Date(ms);
   if (isNaN(d.getTime())) return '---';
   return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
 };
@@ -89,8 +99,9 @@ const REC_PALETTES: [string, string][] = [
 export default function RecordingsScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { lang } = useLanguageStore();
   const [searchQuery, setSearchQuery] = useState('');
-  
+
   const [recordings, setRecordings] = useState<RecordingItem[]>([]);
   const [downloadLinks, setDownloadLinks] = useState<DownloadLinks | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -99,8 +110,8 @@ export default function RecordingsScreen() {
     setIsLoading(true);
     try {
       const res = await fetchRecordings();
-      setRecordings(res.recordings);
-      if (res.downloadLinks) {
+      setRecordings(Array.isArray(res?.recordings) ? res.recordings : []);
+      if (res?.downloadLinks) {
         setDownloadLinks(res.downloadLinks);
       }
     } catch (e) {
@@ -117,8 +128,8 @@ export default function RecordingsScreen() {
   const handleDelete = (id: string) => {
     Alert.alert('Delete Recording', 'Are you sure you want to delete this recording?', [
       { text: 'Cancel', style: 'cancel' },
-      { 
-        text: 'Delete', 
+      {
+        text: 'Delete',
         style: 'destructive',
         onPress: async () => {
           try {
@@ -128,8 +139,8 @@ export default function RecordingsScreen() {
           } catch (e) {
             Alert.alert('Error', 'Failed to delete recording');
           }
-        }
-      }
+        },
+      },
     ]);
   };
 
@@ -147,29 +158,30 @@ export default function RecordingsScreen() {
       Alert.alert('Error', 'Download links not available.');
       return;
     }
-    const url = downloadLinks.video.url.replace('replaceRecordID', rec.recordID);
+    const recordId = toSafeText(rec.recordID ?? rec.id, '');
+    const url = downloadLinks.video.url.replace('replaceRecordID', recordId);
     Linking.openURL(url).catch(() => Alert.alert('Error', 'Cannot open download URL'));
   };
 
   const handleShare = (rec: RecordingItem) => {
     const url = rec.playback?.format?.url;
     if (url) {
-      Share.share({ message: `Watch this recording: ${rec.name}\n${url}` });
+      Share.share({ message: `Watch this recording: ${toSafeText(rec.name, 'Recording')}\n${url}` });
     } else {
       Alert.alert('Notice', 'No URL to share.');
     }
   };
 
-  const renderStatCard = (stat: any) => {
+  const renderStatCard = (stat: any, index: number) => {
     const Icon = stat.icon;
     return (
-      <View key={stat.id} style={styles.statCard}>
+      <View key={stat.id ? String(stat.id) : `stat-${index}`} style={styles.statCard}>
         <View style={[styles.statIconBox, { backgroundColor: `${stat.color}15` }]}>
           <Icon color={stat.color} size={20} />
         </View>
         <View style={styles.statTextContainer}>
-          <Text style={styles.statValue}>{stat.value}</Text>
-          <Text style={styles.statLabel}>{stat.label}</Text>
+          <Text style={styles.statValue}>{toSafeText(stat.value, '0')}</Text>
+          <Text style={styles.statLabel}>{toSafeText(stat.label, '')}</Text>
         </View>
       </View>
     );
@@ -177,11 +189,14 @@ export default function RecordingsScreen() {
 
   const renderRecordingCard = (rec: RecordingItem, index: number) => {
     const colors = REC_PALETTES[index % REC_PALETTES.length];
-    
+    const uniqueKey = `${toSafeText(rec?.recordID ?? rec?.id, 'rec')}-${index}`;
+    const recName = toSafeText(rec?.name, 'Recording');
+    const recId = toSafeText(rec?.recordID ?? rec?.id, '');
+
     return (
-      <View key={rec.recordID} style={styles.recCard}>
+      <View key={uniqueKey} style={styles.recCard}>
         {/* Thumbnail Area */}
-        <TouchableOpacity 
+        <TouchableOpacity
           activeOpacity={0.85}
           onPress={() => handlePlay(rec)}
         >
@@ -195,16 +210,16 @@ export default function RecordingsScreen() {
               <Play color={colors[1]} size={24} fill={colors[1]} style={{ marginLeft: 3 }} />
             </View>
             <View style={styles.durationBadge}>
-              <Text style={styles.durationText}>{formatDuration(rec.startTime, rec.endTime)}</Text>
+              <Text style={styles.durationText}>{formatDuration(rec?.startTime, rec?.endTime)}</Text>
             </View>
           </LinearGradient>
         </TouchableOpacity>
-        
+
         <View style={styles.cardContent}>
           {/* Header Info */}
           <View style={styles.cardHeader}>
-            <Text style={styles.recName} numberOfLines={1}>{rec.name}</Text>
-            <Text style={styles.recDate}>{formatDate(rec.startTime)}</Text>
+            <Text style={styles.recName} numberOfLines={1}>{recName}</Text>
+            <Text style={styles.recDate}>{formatDate(rec?.startTime)}</Text>
           </View>
 
           {/* Footer Actions & Meta */}
@@ -212,10 +227,10 @@ export default function RecordingsScreen() {
             <View style={styles.metaGroup}>
               <View style={styles.metaItem}>
                 <Users color={COLORS.textMuted} size={12} />
-                <Text style={styles.metaText}>{rec.participants || 0}</Text>
+                <Text style={styles.metaText}>{toSafeText(rec?.participants, '0')}</Text>
               </View>
               <View style={styles.dotSeparator} />
-              <Text style={styles.metaText}>{formatBytes(rec.size)}</Text>
+              <Text style={styles.metaText}>{formatBytes(rec?.size)}</Text>
             </View>
 
             <View style={styles.actionsGroup}>
@@ -225,7 +240,7 @@ export default function RecordingsScreen() {
               <TouchableOpacity style={styles.actionBtn} onPress={() => handleDownload(rec)}>
                 <Download color={COLORS.textMuted} size={16} />
               </TouchableOpacity>
-              <TouchableOpacity style={styles.actionBtnDanger} onPress={() => handleDelete(rec.recordID)}>
+              <TouchableOpacity style={styles.actionBtnDanger} onPress={() => handleDelete(recId)}>
                 <Trash2 color={COLORS.danger} size={16} />
               </TouchableOpacity>
             </View>
@@ -235,39 +250,46 @@ export default function RecordingsScreen() {
     );
   };
 
-  const totalRecs = recordings.length;
-  const totalDurationMs = recordings.reduce((acc, r) => {
-    const s = Number(r.startTime);
-    const e = Number(r.endTime);
+  const safeRecordings = Array.isArray(recordings) ? recordings : [];
+  const totalRecs = safeRecordings.length;
+  const totalDurationMs = safeRecordings.reduce((acc, r) => {
+    const s = parseTimestampMs(r?.startTime);
+    const e = parseTimestampMs(r?.endTime);
     if (!isNaN(s) && !isNaN(e) && e > s) {
       return acc + (e - s);
     }
     return acc;
   }, 0);
   const totalDurationStr = formatDuration('0', String(totalDurationMs));
-  const totalParticipants = recordings.reduce((acc, r) => acc + Number(r.participants || 0), 0);
-  
-  const thisMonthCount = recordings.filter(r => {
-    if (!r.startTime) return false;
-    const d = new Date(Number(r.startTime));
+  const totalParticipants = safeRecordings.reduce((acc, r) => acc + (Number(r?.participants || 0) || 0), 0);
+
+  const thisMonthCount = safeRecordings.filter((r) => {
+    if (!r?.startTime) return false;
+    const ms = parseTimestampMs(r.startTime);
+    if (isNaN(ms)) return false;
+    const d = new Date(ms);
     const now = new Date();
     return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
   }).length;
 
   const dynamicStats = [
-    { id: 'total', label: 'Total Recordings', value: String(totalRecs), icon: Film, color: COLORS.brandBlue },
-    { id: 'duration', label: 'Total Duration', value: totalDurationStr, icon: Clock, color: COLORS.brandGreen },
-    { id: 'participants', label: 'Participants', value: String(totalParticipants), icon: Users, color: COLORS.purple },
-    { id: 'thisMonth', label: 'This Month', value: String(thisMonthCount), icon: Calendar, color: COLORS.amber },
+    { id: 'total', label: t(lang, 'totalRecordings'), value: String(totalRecs), icon: Film, color: COLORS.brandBlue },
+    { id: 'duration', label: t(lang, 'totalDuration'), value: totalDurationStr, icon: Clock, color: COLORS.brandGreen },
+    { id: 'participants', label: t(lang, 'participants'), value: String(totalParticipants), icon: Users, color: COLORS.purple },
+    { id: 'thisMonth', label: t(lang, 'thisMonth'), value: String(thisMonthCount), icon: Calendar, color: COLORS.amber },
   ];
+
+  const filteredRecordings = safeRecordings.filter((r) =>
+    toSafeText(r?.name, '').toLowerCase().includes(searchQuery.toLowerCase())
+  );
 
   return (
     <View style={styles.container}>
       {/* ===== HEADER ===== */}
       <View style={[styles.modalHeaderTop, { paddingTop: Math.max(insets.top, 24) }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
-          <Text style={styles.modalTitle}>Recordings</Text>
-          <Text style={styles.modalSubtitle}>View, share, and manage your recorded sessions.</Text>
+          <Text style={styles.modalTitle}>{t(lang, 'recordings')}</Text>
+          <Text style={styles.modalSubtitle}>{t(lang, 'recordingsPageSubtitle')}</Text>
         </View>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeBtn}>
           <X size={24} color="#64748b" />
@@ -279,14 +301,13 @@ export default function RecordingsScreen() {
         showsVerticalScrollIndicator={false}
         refreshControl={<RefreshControl refreshing={isLoading} onRefresh={loadData} />}
       >
-
         {/* Quick Stats */}
-        <ScrollView 
-          horizontal 
+        <ScrollView
+          horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.statsContainer}
         >
-          {dynamicStats.map(renderStatCard)}
+          {dynamicStats.map((stat, idx) => renderStatCard(stat, idx))}
         </ScrollView>
 
         {/* Search Bar */}
@@ -295,7 +316,7 @@ export default function RecordingsScreen() {
             <Search color={COLORS.textMuted} size={18} style={styles.searchIcon} />
             <TextInput
               style={styles.searchInput}
-              placeholder="Search recordings..."
+              placeholder={t(lang, 'searchRecordings')}
               placeholderTextColor={COLORS.textMuted}
               value={searchQuery}
               onChangeText={setSearchQuery}
@@ -305,22 +326,15 @@ export default function RecordingsScreen() {
 
         {/* Recordings List */}
         <View style={styles.recordingsList}>
-          {(() => {
-            const filteredRecordings = recordings.filter(r => 
-              (r.name || '').toLowerCase().includes(searchQuery.toLowerCase())
-            );
-            
-            if (filteredRecordings.length === 0 && !isLoading) {
-              return (
-                <View style={{ padding: 40, alignItems: 'center' }}>
-                  <Text style={{ color: COLORS.textMuted }}>
-                    {searchQuery ? 'No recordings match your search.' : 'No recordings found.'}
-                  </Text>
-                </View>
-              );
-            }
-            return filteredRecordings.map((r, idx) => renderRecordingCard(r, idx));
-          })()}
+          {filteredRecordings.length === 0 && !isLoading ? (
+            <View style={{ padding: 40, alignItems: 'center' }}>
+              <Text style={{ color: COLORS.textMuted }}>
+                {searchQuery ? 'No recordings match your search.' : 'No recordings found.'}
+              </Text>
+            </View>
+          ) : (
+            filteredRecordings.map((r, idx) => renderRecordingCard(r, idx))
+          )}
         </View>
       </ScrollView>
     </View>
@@ -332,7 +346,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.pageBg,
   },
-  
+
   // Header
   modalHeaderTop: {
     flexDirection: 'row',

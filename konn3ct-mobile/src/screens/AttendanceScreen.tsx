@@ -24,6 +24,8 @@ import {
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import { fetchMeetingAttendanceList, fetchAttendanceDetails, MeetingAttendanceSession, MeetingParticipant } from '../api/attendance';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const COLORS = {
   pageBg: '#f4f6f9',
@@ -62,6 +64,7 @@ const formatTime = (dateStr?: string) => {
 export default function AttendanceScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { lang } = useLanguageStore();
 
   const [modalVisible, setModalVisible] = useState(false);
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
@@ -158,8 +161,8 @@ export default function AttendanceScreen() {
       {/* ===== HEADER ===== */}
       <View style={[styles.modalHeaderTop, { paddingTop: Math.max(insets.top, 24) }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
-          <Text style={styles.modalTitle}>Meeting Attendance</Text>
-          <Text style={styles.modalSubtitle}>View detailed participant logs for past meetings.</Text>
+          <Text style={styles.modalTitle}>{t(lang, 'meetingAttendance')}</Text>
+          <Text style={styles.modalSubtitle}>{t(lang, 'attendancePageSubtitle')}</Text>
         </View>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeBtn}>
           <X size={24} color="#64748b" />
@@ -176,7 +179,7 @@ export default function AttendanceScreen() {
           <View style={{ flex: 1 }} />
           {/* Stats Box */}
           <View style={styles.statsBox}>
-            <Text style={styles.statLabel}>Total Meetings</Text>
+            <Text style={styles.statLabel}>{t(lang, 'totalMeetings')}</Text>
             <Text style={styles.statValue}>{attendanceList.length}</Text>
           </View>
         </View>

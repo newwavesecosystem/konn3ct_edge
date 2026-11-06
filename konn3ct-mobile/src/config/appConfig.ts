@@ -43,7 +43,7 @@ export const APP_CONFIG = {
 
 /** Logo image sources — React Native requires static require() calls */
 const LOGOS: Record<string, any> = {
-  konn3ct: require('../../assets/konn3ct_logo.png'),
+  konn3ct: require('../../assets/konn3ct-logo.png'),
   gov1: require('../../assets/conference_logo.webp'),
 };
 
