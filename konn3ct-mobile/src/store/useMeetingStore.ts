@@ -213,6 +213,7 @@ interface MeetingState {
   queriedParticipantsTotal: number;
 
   /** Captions & collaboration panels */
+  isCaptionsEnabled: boolean;
   captionLanguage: string;
   translationLanguage: string;
   spokenLanguage: string;
@@ -303,6 +304,8 @@ interface MeetingState {
   setMicExempted: (exempted: boolean) => void;
   setAskToUnmuteHostName: (hostName: string | null) => void;
   setQueriedParticipants: (participants: Participant[] | null, total?: number) => void;
+  setIsCaptionsEnabled: (enabled: boolean) => void;
+  toggleCaptions: () => void;
   setCaptionLanguage: (lang: string) => void;
   setTranslationLanguage: (lang: string) => void;
   setSpokenLanguage: (lang: string) => void;
@@ -353,6 +356,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   isLargeRoomRosterTruncated: false,
   queriedParticipants: null,
   queriedParticipantsTotal: 0,
+  isCaptionsEnabled: true,
   captionLanguage: 'en-US',
   translationLanguage: 'original',
   spokenLanguage: 'auto',
@@ -691,6 +695,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
     queriedParticipants,
     queriedParticipantsTotal,
   }),
+  setIsCaptionsEnabled: (isCaptionsEnabled) => set({ isCaptionsEnabled }),
+  toggleCaptions: () => set((state) => ({ isCaptionsEnabled: !state.isCaptionsEnabled })),
   setCaptionLanguage: (captionLanguage) => set({ captionLanguage }),
   setTranslationLanguage: (translationLanguage) => set({ translationLanguage }),
   setSpokenLanguage: (spokenLanguage) => set({ spokenLanguage }),
@@ -759,6 +765,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isLargeRoomRosterTruncated: false,
       queriedParticipants: null,
       queriedParticipantsTotal: 0,
+      isCaptionsEnabled: true,
       captionLanguage: 'en-US',
       translationLanguage: 'original',
       spokenLanguage: 'auto',

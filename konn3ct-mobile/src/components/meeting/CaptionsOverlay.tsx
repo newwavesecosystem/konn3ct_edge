@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, Animated, TouchableOpacity } from 'react-native';
-import { Globe, Volume2, VolumeX, Headphones } from 'lucide-react-native';
+import { Globe, Volume2, VolumeX, Headphones, X } from 'lucide-react-native';
 import { useMeetingStore } from '../../store/useMeetingStore';
 
 export const CaptionsOverlay: React.FC = () => {
   const captions = useMeetingStore(state => state.captions);
+  const isCaptionsEnabled = useMeetingStore(state => state.isCaptionsEnabled);
+  const setIsCaptionsEnabled = useMeetingStore(state => state.setIsCaptionsEnabled);
   const translationLanguage = useMeetingStore(state => state.translationLanguage);
   const setTranslationLanguage = useMeetingStore(state => state.setTranslationLanguage);
   const setCaptionLanguage = useMeetingStore(state => state.setCaptionLanguage);
@@ -29,10 +31,10 @@ export const CaptionsOverlay: React.FC = () => {
     return () => clearTimeout(timeout);
   }, [captions, activeInterpretingSpeaker, fadeAnim]);
 
+  if (!isCaptionsEnabled) return null;
   if (captions.length === 0 && !activeInterpretingSpeaker) return null;
 
   const isTranslated = Boolean(translationLanguage && translationLanguage !== 'original');
-  const showHeader = isTranslated || isVoiceTranslationEnabled || Boolean(activeInterpretingSpeaker);
 
   const handleToggleVoice = () => {
     const next = !isVoiceTranslationEnabled;
@@ -46,51 +48,59 @@ export const CaptionsOverlay: React.FC = () => {
   return (
     <Animated.View style={[styles.container, { opacity: fadeAnim }]} pointerEvents="box-none">
       <View style={styles.captionsContainer}>
-        {showHeader && (
-          <View style={styles.headerRow}>
-            <View style={styles.headerLeft}>
-              <Globe size={13} color="#10b981" />
-              <Text style={styles.headerTitle}>
-                {isTranslated
-                  ? `LIVE TRANSLATION (${translationLanguage.toUpperCase()})`
-                  : 'LIVE CAPTIONS'}
-              </Text>
-            </View>
-            <View style={styles.headerRight}>
-              {activeInterpretingSpeaker && (
-                <View style={styles.interpretingPill} testID="interpreting-speaker-badge">
-                  <Headphones size={11} color="#10b981" />
-                  <Text style={styles.interpretingText} numberOfLines={1}>
-                    Interpreting {activeInterpretingSpeaker}...
-                  </Text>
-                </View>
-              )}
-              <TouchableOpacity
-                style={[
-                  styles.voiceTogglePill,
-                  isVoiceTranslationEnabled && styles.voiceTogglePillActive,
-                ]}
-                onPress={handleToggleVoice}
-                activeOpacity={0.8}
-                testID="caption-voice-toggle"
-              >
-                {isVoiceTranslationEnabled ? (
-                  <Volume2 size={12} color="#062e22" />
-                ) : (
-                  <VolumeX size={12} color="rgba(255,255,255,0.8)" />
-                )}
-                <Text
-                  style={[
-                    styles.voiceToggleText,
-                    isVoiceTranslationEnabled && styles.voiceToggleTextActive,
-                  ]}
-                >
-                  {isVoiceTranslationEnabled ? 'Voice ON' : 'Voice OFF'}
-                </Text>
-              </TouchableOpacity>
-            </View>
+        <View style={styles.headerRow}>
+          <View style={styles.headerLeft}>
+            <Globe size={13} color="#10b981" />
+            <Text style={styles.headerTitle}>
+              {isTranslated
+                ? `LIVE TRANSLATION (${translationLanguage.toUpperCase()})`
+                : 'LIVE CAPTIONS'}
+            </Text>
           </View>
-        )}
+          <View style={styles.headerRight}>
+            {activeInterpretingSpeaker && (
+              <View style={styles.interpretingPill} testID="interpreting-speaker-badge">
+                <Headphones size={11} color="#10b981" />
+                <Text style={styles.interpretingText} numberOfLines={1}>
+                  Interpreting {activeInterpretingSpeaker}...
+                </Text>
+              </View>
+            )}
+            <TouchableOpacity
+              style={[
+                styles.voiceTogglePill,
+                isVoiceTranslationEnabled && styles.voiceTogglePillActive,
+              ]}
+              onPress={handleToggleVoice}
+              activeOpacity={0.8}
+              testID="caption-voice-toggle"
+            >
+              {isVoiceTranslationEnabled ? (
+                <Volume2 size={12} color="#062e22" />
+              ) : (
+                <VolumeX size={12} color="rgba(255,255,255,0.8)" />
+              )}
+              <Text
+                style={[
+                  styles.voiceToggleText,
+                  isVoiceTranslationEnabled && styles.voiceToggleTextActive,
+                ]}
+              >
+                {isVoiceTranslationEnabled ? 'Voice ON' : 'Voice OFF'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.closeCaptionBtn}
+              onPress={() => setIsCaptionsEnabled(false)}
+              activeOpacity={0.8}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              testID="disable-captions-overlay-btn"
+              accessibilityLabel="Disable captions"
+            >
+              <X size={13} color="rgba(255,255,255,0.85)" />
+            </TouchableOpacity>
+          </View>
+        </View>
         {captions.map((caption, idx) => (
           <View key={`${caption.userId}-${caption.timestamp}-${idx}`} style={styles.captionRow}>
             <Text style={styles.captionName} numberOfLines={1}>{caption.name}: </Text>
@@ -189,6 +199,16 @@ const styles = StyleSheet.create({
   },
   voiceToggleTextActive: {
     color: '#062e22',
+  },
+  closeCaptionBtn: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255,255,255,0.12)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.18)',
   },
   captionRow: {
     flexDirection: 'row',

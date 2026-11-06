@@ -54,6 +54,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setActivePane = useMeetingStore(state => state.setActivePane);
   const theme = useMeetingStore(state => state.theme);
   const degradationStage = useMeetingStore(state => state.degradationStage);
+  const isCaptionsEnabled = useMeetingStore(state => state.isCaptionsEnabled);
+  const setIsCaptionsEnabled = useMeetingStore(state => state.setIsCaptionsEnabled);
   const translationLanguage = useMeetingStore(state => state.translationLanguage);
   const setTranslationLanguage = useMeetingStore(state => state.setTranslationLanguage);
   const setCaptionLanguage = useMeetingStore(state => state.setCaptionLanguage);
@@ -134,6 +136,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
     VIDEO_QUALITY_OPTIONS.find(o => o.value === videoQualityMode) || VIDEO_QUALITY_OPTIONS[0];
 
   const handleSelectTranslationLang = (code: string) => {
+    if (!isCaptionsEnabled) {
+      setIsCaptionsEnabled(true);
+    }
     setTranslationLanguage(code);
     setCaptionLanguage(code);
     service?.setCaptionLanguage(code);
@@ -238,6 +243,30 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>CAPTIONS & TRANSLATION</Text>
           <View style={styles.cardGroup}>
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <MessageSquare size={20} color={isCaptionsEnabled ? tokens.primary : tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Live Captions</Text>
+                  <Text style={styles.settingDesc}>
+                    Show real-time speech captions on screen
+                  </Text>
+                </View>
+              </View>
+              <Switch
+                value={isCaptionsEnabled}
+                onValueChange={setIsCaptionsEnabled}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                accessibilityLabel="Toggle live captions"
+                testID="live-captions-switch"
+              />
+            </View>
+
+            <View style={styles.dividerFull} />
+
             <View style={styles.langBlock}>
               <View style={styles.langHeaderRow}>
                 <Globe size={16} color={tokens.primary} />

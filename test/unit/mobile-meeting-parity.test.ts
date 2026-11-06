@@ -26,6 +26,7 @@ const mockReactNative = {
     KonnMeetingService: {
       start: vi.fn(),
       updateMuteState: vi.fn(),
+      enforceAudioRoute: vi.fn(),
       stop: vi.fn(),
       isAvailable: vi.fn().mockReturnValue(true),
     },
@@ -2139,6 +2140,120 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       svc._intentionalDisconnect = true;
       if (svc.pingInterval) clearInterval(svc.pingInterval);
       (globalThis as any).WebSocket = OriginalWS;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('allows enabling and disabling live captions via useMeetingStore, Meeting Options, SettingsPanel, and CaptionsOverlay', async () => {
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+
+    // Default state: captions enabled
+    useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Toggle off and back on
+    useMeetingStore.getState().toggleCaptions();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+    useMeetingStore.getState().toggleCaptions();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Explicit setter
+    useMeetingStore.getState().setIsCaptionsEnabled(false);
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+    // Reset restores default true
+    useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Verify UI wiring in CaptionsOverlay, SettingsPanel, and MeetingScreen
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const captionsOverlaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/CaptionsOverlay.tsx'),
+      'utf8'
+    );
+    expect(captionsOverlaySrc).toContain('if (!isCaptionsEnabled) return null;');
+    expect(captionsOverlaySrc).toContain('testID="disable-captions-overlay-btn"');
+
+    const settingsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsPanelSrc).toContain('testID="live-captions-switch"');
+    expect(settingsPanelSrc).toContain('setIsCaptionsEnabled');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('testID="toggle-captions-option"');
+    expect(meetingScreenSrc).toContain('{isCaptionsEnabled ? "Hide Captions" : "Captions"}');
+  });
+
+  it('restores loudspeaker route and mic after WhatsApp / VoIP / cellular call interruptions via AudioFocus and OnModeChangedListener', async () => {
+    vi.useFakeTimers();
+    try {
+      const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+      const { default: MeetingService } = await import('../../konn3ct-mobile/src/native/MeetingService');
+      const svc = new MediasoupService('room-whatsapp-audio-test') as any;
+
+      mockReactNative.NativeModules.KonnMeetingService.enforceAudioRoute.mockClear();
+      MeetingService.enforceAudioRoute('speaker');
+      expect(mockReactNative.NativeModules.KonnMeetingService.enforceAudioRoute).toHaveBeenCalledWith('speaker');
+
+      const setAudioSpy = vi.spyOn(svc, 'setAudioOutput');
+      const refreshMicSpy = vi.spyOn(svc, '_refreshActiveMicAfterInterruption').mockResolvedValue(undefined);
+
+      svc.audioOutputMode = 'speaker';
+      svc.notifyExternalAudioInterruption('AUDIOFOCUS_LOSS_TRANSIENT');
+      expect(svc._wasInterruptedByExternalCall).toBe(true);
+      expect(svc._micNeedsFreshTrackAfterInterruption).toBe(true);
+
+      await svc.handleExternalAudioInterruptionEnded('AUDIOFOCUS_GAIN');
+      expect(svc._wasInterruptedByExternalCall).toBe(false);
+      // Immediate pass
+      expect(setAudioSpy).toHaveBeenCalledWith('speaker');
+      expect(refreshMicSpy).toHaveBeenCalledTimes(1);
+
+      // Delayed passes at 350ms and 1200ms to override late WhatsApp ConnectionService teardown
+      await vi.advanceTimersByTimeAsync(400);
+      expect(setAudioSpy).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(setAudioSpy).toHaveBeenCalledTimes(3);
+
+      svc.disconnect();
+
+      // Verify native module and MeetingScreen listeners
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+
+      const kotlinModuleSrc = fs.readFileSync(
+        path.resolve(
+          __dirname,
+          '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
+        ),
+        'utf8'
+      );
+      expect(kotlinModuleSrc).toContain('fun enforceAudioRoute(mode: String)');
+      expect(kotlinModuleSrc).toContain('AudioManager.OnModeChangedListener');
+      expect(kotlinModuleSrc).toContain('AudioManager.MODE_IN_CALL');
+      expect(kotlinModuleSrc).toContain('setCommunicationDevice');
+      expect(kotlinModuleSrc).toContain('KonnAudioModeChanged');
+
+      const meetingScreenSrc = fs.readFileSync(
+        path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+        'utf8'
+      );
+      expect(meetingScreenSrc).toContain("'onAudioFocusChange'");
+      expect(meetingScreenSrc).toContain("'KonnAudioModeChanged'");
+      expect(meetingScreenSrc).toContain('handleExternalAudioInterruptionEnded');
     } finally {
       vi.useRealTimers();
     }

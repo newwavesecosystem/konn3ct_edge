@@ -117,6 +117,7 @@ import {
   ArrowLeftRight,
   ZoomIn,
   ZoomOut,
+  Subtitles,
 } from "lucide-react-native";
 import { useAuthStore } from "../store/useAuthStore";
 import PipService from "../native/KonnPip";
@@ -452,6 +453,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   };
 
   // ── Live Caption Translation & Voice Interpreter (TTS) ────────────────────
+  const isCaptionsEnabled = useMeetingStore((s) => s.isCaptionsEnabled);
+  const toggleCaptions = useMeetingStore((s) => s.toggleCaptions);
   const translationLanguage = useMeetingStore((s) => s.translationLanguage);
   const isVoiceTranslationEnabled = useMeetingStore((s) => s.isVoiceTranslationEnabled);
   const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
@@ -1150,7 +1153,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
             });
           };
 
-          const needsClientFallback = isTranslating && !resolvedTranslation;
+          const needsClientFallback =
+            isTranslating &&
+            !resolvedTranslation &&
+            (storeState.isCaptionsEnabled || storeState.isVoiceTranslationEnabled);
           upsertCaption(displayText, needsClientFallback);
 
           // Speak translated final caption if Voice Translation is enabled
@@ -1577,7 +1583,47 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
       appStateRef.current = nextAppState;
     });
-    return () => subscription.remove();
+
+    // Listen to Android AudioFocus & AudioManager mode changes (WhatsApp / VoIP / cellular calls)
+    // so loudspeaker and microphone recover automatically even if the app stayed in PiP or foreground
+    const audioFocusSub = DeviceEventEmitter.addListener(
+      'onAudioFocusChange',
+      (data: { eventText?: string; eventCode?: number }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        const eventText = data?.eventText || '';
+        if (
+          eventText === 'AUDIOFOCUS_LOSS' ||
+          eventText === 'AUDIOFOCUS_LOSS_TRANSIENT' ||
+          eventText === 'AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK'
+        ) {
+          serviceRef.current.notifyExternalAudioInterruption(eventText);
+        } else if (
+          eventText === 'AUDIOFOCUS_GAIN' ||
+          eventText === 'AUDIOFOCUS_GAIN_TRANSIENT' ||
+          eventText === 'AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK'
+        ) {
+          void serviceRef.current.handleExternalAudioInterruptionEnded(eventText);
+        }
+      },
+    );
+
+    const audioModeSub = DeviceEventEmitter.addListener(
+      'KonnAudioModeChanged',
+      (data: { mode?: number; state?: string }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        if (data?.state === 'call_active') {
+          serviceRef.current.notifyExternalAudioInterruption(`audio_mode_${data.mode}`);
+        } else if (data?.state === 'call_ended') {
+          void serviceRef.current.handleExternalAudioInterruptionEnded(`audio_mode_${data.mode}`);
+        }
+      },
+    );
+
+    return () => {
+      subscription.remove();
+      audioFocusSub?.remove?.();
+      audioModeSub?.remove?.();
+    };
   }, []);
 
   const leavingRef = useRef(false);
@@ -2669,7 +2715,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Sparkles size={15} color={tokens.primary} />
               <Text style={styles.catchUpTitle}>
-                AI Catch-Up ({catchUpSummary.awayDurationSec}s missed)
+                Konn3ctAI Catch-Up ({catchUpSummary.awayDurationSec}s missed)
               </Text>
               {catchUpSummary.mentionedYou && (
                 <View style={styles.mentionPill}>
@@ -3620,6 +3666,37 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     </View>
                     <Text style={styles.optionLabel}>
                       {theme === "sage" ? "Dark Mode" : "Light Mode"}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={[
+                      styles.gridOption,
+                      isCaptionsEnabled && styles.gridOptionActive,
+                    ]}
+                    onPress={() => {
+                      toggleCaptions();
+                      setIsMoreMenuVisible(false);
+                    }}
+                    testID="toggle-captions-option"
+                  >
+                    <View
+                      style={[
+                        styles.optionIconContainer,
+                        isCaptionsEnabled && styles.optionIconContainerActive,
+                      ]}
+                    >
+                      <Subtitles
+                        size={22}
+                        color={
+                          isCaptionsEnabled
+                            ? tokens.textInverse
+                            : tokens.textSecondary
+                        }
+                      />
+                    </View>
+                    <Text style={styles.optionLabel}>
+                      {isCaptionsEnabled ? "Hide Captions" : "Captions"}
                     </Text>
                   </TouchableOpacity>
 
