@@ -5,7 +5,7 @@ module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
-    version: '1.2.2',
+    version: '1.2.3',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
