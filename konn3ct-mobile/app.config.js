@@ -5,7 +5,7 @@ module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
-    version: '1.2.3',
+    version: '1.2.2',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
@@ -18,8 +18,9 @@ module.exports = {
       icon: './assets/konn3ct-icon.png',
       supportsTablet: true,
       bundleIdentifier: 'com.konn3ct',
-      buildNumber: '1',
+      buildNumber: '2',
       infoPlist: {
+        ITSAppUsesNonExemptEncryption: false,
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
         NSPhotoLibraryUsageDescription: `Allow ${APP_NAME} to access your photo library to upload event images.`,
