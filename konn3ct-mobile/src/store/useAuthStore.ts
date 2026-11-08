@@ -5,10 +5,17 @@ import { Platform } from 'react-native';
 import * as SecureStore from './secureStore';
 import FirebaseService from '../services/FirebaseService';
 
-interface User {
+export interface User {
   id: string;
   email: string;
   name: string;
+  plan?: number | string;
+  subscription?: string | null;
+  user_plan?: {
+    id?: number;
+    name?: string;
+    [key: string]: any;
+  } | null;
 }
 
 interface AuthState {
@@ -18,6 +25,7 @@ interface AuthState {
   /** True once the startup SecureStore check has completed. */
   isHydrated: boolean;
   login: (user: User, token: string) => void;
+  updateUser: (partial: Partial<User>) => void;
   logout: () => void;
   /** Read persisted credentials from SecureStore and restore session. */
   hydrate: () => Promise<void>;
@@ -47,6 +55,14 @@ export const useAuthStore = create<AuthState>((set) => ({
     FirebaseService.logEvent('login', { method: 'credentials' });
     set({ user, token });
   },
+  updateUser: (partial) => {
+    set((state) => {
+      if (!state.user) return state;
+      const updatedUser: User = { ...state.user, ...partial };
+      SecureStore.setItemAsync('konn3ct_user', JSON.stringify(updatedUser)).catch(() => {});
+      return { user: updatedUser };
+    });
+  },
   logout: () => {
     // Clear persisted credentials on explicit logout
     SecureStore.deleteItemAsync('konn3ct_token').catch(() => {});
@@ -65,6 +81,9 @@ export const useAuthStore = create<AuthState>((set) => ({
           id: String(parsed?.id || 'unknown-id'),
           email: parsed?.email || '',
           name: parsed?.name || parsed?.email || 'User',
+          plan: parsed?.plan,
+          subscription: parsed?.subscription ?? null,
+          user_plan: parsed?.user_plan ?? null,
         };
         FirebaseService.setUser(safeUser);
         set({ user: safeUser, token: savedToken });
