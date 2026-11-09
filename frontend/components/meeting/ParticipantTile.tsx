@@ -382,6 +382,7 @@ export function ParticipantTile({
         >
           <video
             key={`main-video-${remountKey}`}
+            data-participant-id={participant.id}
             ref={setVideoRef}
             autoPlay
             playsInline

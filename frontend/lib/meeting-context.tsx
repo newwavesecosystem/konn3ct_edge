@@ -240,6 +240,36 @@ interface MeetingContextValue {
   idleWarningCountdown: number | null;
   confirmStillHere: () => void;
   sleepDisconnectReason: 'sleep_timeout' | 'new_meeting_instance' | null;
+  showGroupPhotoModal: boolean;
+  setShowGroupPhotoModal: (show: boolean) => void;
+  groupPhotoSession: {
+    sessionId: string;
+    countdownSec: number;
+    secondsLeft: number | null;
+    templateId: string;
+    initiatedBy?: string;
+    initiatedByName?: string;
+    shutterFlash?: boolean;
+  } | null;
+  groupPhotoFrames: Record<string, {
+    participantId: string;
+    userId?: string;
+    name: string;
+    role?: string;
+    frameDataUrl: string | null;
+    hasCamera: boolean;
+  }>;
+  sharedGroupPhoto: {
+    sessionId: string;
+    photoDataUrl: string;
+    templateId: string;
+    title?: string;
+    sharedBy?: string;
+    timestamp: number;
+  } | null;
+  dismissSharedGroupPhoto: () => void;
+  startGroupPhoto: (templateId?: string, countdownSec?: number) => void;
+  shareGroupPhoto: (sessionId: string, photoDataUrl: string, templateId: string, title?: string) => void;
 }
 
 const MeetingContext = createContext<MeetingContextValue | null>(null);
@@ -1044,6 +1074,35 @@ export function MeetingProvider({
   const [isAudioOnlyModeEnabled, setIsAudioOnlyModeEnabled] = useState(false);
   const [isAlwaysMuteOnJoin, setIsAlwaysMuteOnJoin] = useState(false);
 
+  // Virtual Group Photograph State
+  const [showGroupPhotoModal, setShowGroupPhotoModal] = useState(false);
+  const [groupPhotoSession, setGroupPhotoSession] = useState<{
+    sessionId: string;
+    countdownSec: number;
+    secondsLeft: number | null;
+    templateId: string;
+    initiatedBy?: string;
+    initiatedByName?: string;
+    shutterFlash?: boolean;
+  } | null>(null);
+  const [groupPhotoFrames, setGroupPhotoFrames] = useState<Record<string, {
+    participantId: string;
+    userId?: string;
+    name: string;
+    role?: string;
+    frameDataUrl: string | null;
+    hasCamera: boolean;
+  }>>({});
+  const [sharedGroupPhoto, setSharedGroupPhoto] = useState<{
+    sessionId: string;
+    photoDataUrl: string;
+    templateId: string;
+    title?: string;
+    sharedBy?: string;
+    timestamp: number;
+  } | null>(null);
+  const groupPhotoCountdownTimerRef = useRef<NodeJS.Timeout | null>(null);
+
   const DEFAULT_NETWORK_DETECTION_CONFIG = {
     networkDetectionEnabled: true,
     poorNetworkRttMs: 300,
@@ -1633,6 +1692,53 @@ export function MeetingProvider({
           }
         };
 
+        client.onRecordingStopped = () => {
+          setIsRecording(false);
+          setRecordingStatus('idle');
+          toast.info("Recording has stopped.", { id: 'recording_status' });
+        };
+
+        client.onGroupPhotoCountdown = (msg) => {
+          if (groupPhotoCountdownTimerRef.current) {
+            clearInterval(groupPhotoCountdownTimerRef.current);
+          }
+          setGroupPhotoFrames({});
+          setGroupPhotoSession({
+            sessionId: msg.sessionId,
+            countdownSec: msg.countdownSec,
+            secondsLeft: msg.countdownSec,
+            templateId: msg.templateId || 'auditorium',
+            initiatedBy: msg.initiatedBy,
+            initiatedByName: msg.initiatedByName,
+            shutterFlash: false,
+          });
+        };
+
+        client.onGroupPhotoFrame = (msg) => {
+          setGroupPhotoFrames((prev) => ({
+            ...prev,
+            [msg.participantId]: {
+              participantId: msg.participantId,
+              userId: msg.userId,
+              name: msg.name,
+              role: msg.role,
+              frameDataUrl: msg.frameDataUrl,
+              hasCamera: msg.hasCamera,
+            },
+          }));
+        };
+
+        client.onGroupPhotoResult = (msg) => {
+          setSharedGroupPhoto({
+            sessionId: msg.sessionId,
+            photoDataUrl: msg.photoDataUrl,
+            templateId: msg.templateId,
+            title: msg.title,
+            sharedBy: msg.sharedBy,
+            timestamp: msg.timestamp,
+          });
+          toast.success(`${msg.sharedBy || 'Host'} shared the room group photo! 📸`);
+        };
         client.onRecordingStopped = () => {
           setIsRecording(false);
           setRecordingStatus('idle');
@@ -2723,6 +2829,53 @@ export function MeetingProvider({
           toast.info("Recording is stopping and finalizing...", { id: 'recording_status' });
         };
 
+        client.onRecordingStopped = () => {
+          setIsRecording(false);
+          setRecordingStatus('idle');
+          toast.info("Recording has stopped.", { id: 'recording_status' });
+        };
+
+        client.onGroupPhotoCountdown = (msg) => {
+          if (groupPhotoCountdownTimerRef.current) {
+            clearInterval(groupPhotoCountdownTimerRef.current);
+          }
+          setGroupPhotoFrames({});
+          setGroupPhotoSession({
+            sessionId: msg.sessionId,
+            countdownSec: msg.countdownSec,
+            secondsLeft: msg.countdownSec,
+            templateId: msg.templateId || 'auditorium',
+            initiatedBy: msg.initiatedBy,
+            initiatedByName: msg.initiatedByName,
+            shutterFlash: false,
+          });
+        };
+
+        client.onGroupPhotoFrame = (msg) => {
+          setGroupPhotoFrames((prev) => ({
+            ...prev,
+            [msg.participantId]: {
+              participantId: msg.participantId,
+              userId: msg.userId,
+              name: msg.name,
+              role: msg.role,
+              frameDataUrl: msg.frameDataUrl,
+              hasCamera: msg.hasCamera,
+            },
+          }));
+        };
+
+        client.onGroupPhotoResult = (msg) => {
+          setSharedGroupPhoto({
+            sessionId: msg.sessionId,
+            photoDataUrl: msg.photoDataUrl,
+            templateId: msg.templateId,
+            title: msg.title,
+            sharedBy: msg.sharedBy,
+            timestamp: msg.timestamp,
+          });
+          toast.success(`${msg.sharedBy || 'Host'} shared the room group photo! 📸`);
+        };
         client.onRecordingStopped = () => {
           setIsRecording(false);
           setRecordingStatus('idle');
@@ -4015,6 +4168,84 @@ export function MeetingProvider({
     return () => clearTimeout(timer);
   }, [idleWarningCountdown, leaveMeeting]);
 
+  const captureLocalGroupPhotoFrame = useCallback(async (sessionId: string) => {
+    try {
+      let frameDataUrl: string | null = null;
+      const track = localCameraTrackRef.current;
+      if (isCameraOn && track && track.readyState === 'live') {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = new MediaStream([track]);
+        await video.play().catch(() => {});
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 480;
+        const scale = Math.min(1, 640 / vw, 480 / vh);
+        const w = Math.max(1, Math.round(vw * scale));
+        const h = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, w, h);
+          frameDataUrl = canvas.toDataURL('image/jpeg', 0.84);
+        }
+        video.pause();
+        video.srcObject = null;
+      }
+      const myPid = clientParticipantId || webrtcClient.current?.participantId || currentUser.id;
+      setGroupPhotoFrames((prev) => ({
+        ...prev,
+        [myPid]: {
+          participantId: myPid,
+          userId: currentUser.userId || currentUser.id,
+          name: currentUser.name,
+          role: currentUser.role,
+          frameDataUrl,
+          hasCamera: Boolean(frameDataUrl),
+        },
+      }));
+      webrtcClient.current?.sendGroupPhotoFrame(sessionId, frameDataUrl, Boolean(frameDataUrl));
+    } catch (err) {
+      console.warn('[GroupPhoto] Failed to capture local frame:', err);
+      webrtcClient.current?.sendGroupPhotoFrame(sessionId, null, false);
+    }
+  }, [isCameraOn, clientParticipantId, currentUser]);
+
+  useEffect(() => {
+    if (!groupPhotoSession || groupPhotoSession.secondsLeft === null) return;
+    if (groupPhotoSession.secondsLeft <= 0) {
+      setGroupPhotoSession((prev) => prev ? { ...prev, secondsLeft: null, shutterFlash: true } : null);
+      void captureLocalGroupPhotoFrame(groupPhotoSession.sessionId);
+      const flashTimer = setTimeout(() => {
+        setGroupPhotoSession((prev) => prev ? { ...prev, shutterFlash: false } : null);
+      }, 650);
+      return () => clearTimeout(flashTimer);
+    }
+    const timer = setTimeout(() => {
+      setGroupPhotoSession((prev) =>
+        prev && prev.secondsLeft !== null ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : prev
+      );
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft, captureLocalGroupPhotoFrame]);
+
+  const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3) => {
+    const sessionId = `gp-${Date.now()}`;
+    setGroupPhotoFrames({});
+    webrtcClient.current?.sendGroupPhotoStart(sessionId, countdownSec, templateId);
+  }, []);
+
+  const shareGroupPhoto = useCallback((sessionId: string, photoDataUrl: string, templateId: string, title?: string) => {
+    webrtcClient.current?.sendGroupPhotoShare(sessionId, photoDataUrl, templateId, title);
+    toast.success('Group photo shared with everyone in the room!');
+  }, []);
+
+  const dismissSharedGroupPhoto = useCallback(() => {
+    setSharedGroupPhoto(null);
+  }, []);
+
   const __noopResumeTrack = () => {
   };
 
@@ -4240,6 +4471,14 @@ export function MeetingProvider({
         idleWarningCountdown,
         confirmStillHere,
         sleepDisconnectReason,
+        showGroupPhotoModal,
+        setShowGroupPhotoModal,
+        groupPhotoSession,
+        groupPhotoFrames,
+        sharedGroupPhoto,
+        dismissSharedGroupPhoto,
+        startGroupPhoto,
+        shareGroupPhoto,
       }}
     >
       <GlobalAudioRenderer 

@@ -226,6 +226,23 @@ interface MeetingState {
   isDonationActive: boolean;
   totalDonations: number;
 
+  /** Virtual Group Photograph state */
+  groupPhotoCountdown: {
+    sessionId: string;
+    countdownSec: number;
+    secondsLeft: number | null;
+    templateId: string;
+    initiatedByName?: string;
+  } | null;
+  sharedGroupPhoto: {
+    sessionId: string;
+    photoDataUrl: string;
+    templateId: string;
+    title?: string;
+    sharedBy?: string;
+    timestamp: number;
+  } | null;
+
   // Active UI Panes
   activePane: ActivePane;
   theme: 'sage' | 'midnight';
@@ -318,6 +335,25 @@ interface MeetingState {
   setEcinemaAction: (action: { action: 'play' | 'pause'; time?: number } | null) => void;
   setIsDonationActive: (active: boolean) => void;
   addDonationAmount: (amount: number) => void;
+  setGroupPhotoCountdown: (
+    countdown: {
+      sessionId: string;
+      countdownSec: number;
+      secondsLeft: number | null;
+      templateId: string;
+      initiatedByName?: string;
+    } | null
+  ) => void;
+  setSharedGroupPhoto: (
+    photo: {
+      sessionId: string;
+      photoDataUrl: string;
+      templateId: string;
+      title?: string;
+      sharedBy?: string;
+      timestamp: number;
+    } | null
+  ) => void;
   reset: () => void;
 }
 
@@ -368,6 +404,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   ecinemaAction: null,
   isDonationActive: false,
   totalDonations: 0,
+  groupPhotoCountdown: null,
+  sharedGroupPhoto: null,
 
   setCurrentUser: (userId, role) => set({ 
     currentUserId: userId, 
@@ -727,6 +765,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   setEcinemaAction: (ecinemaAction) => set({ ecinemaAction }),
   setIsDonationActive: (isDonationActive) => set({ isDonationActive }),
   addDonationAmount: (amount) => set((state) => ({ totalDonations: state.totalDonations + amount })),
+  setGroupPhotoCountdown: (groupPhotoCountdown) => set({ groupPhotoCountdown }),
+  setSharedGroupPhoto: (sharedGroupPhoto) => set({ sharedGroupPhoto }),
 
   reset: () => {
     consecutiveShrinkSnapshots = 0;

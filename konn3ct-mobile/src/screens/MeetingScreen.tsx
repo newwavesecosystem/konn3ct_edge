@@ -24,6 +24,7 @@ import {
   Share,
   StatusBar,
   PanResponder,
+  Image,
 } from "react-native";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../App";
@@ -225,6 +226,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
     setAskToUnmuteHostName,
     totalParticipantCount,
     isDonationActive,
+    groupPhotoCountdown,
+    setGroupPhotoCountdown,
+    sharedGroupPhoto,
+    setSharedGroupPhoto,
   } = useMeetingStore();
   const currentUserId = useMeetingStore((state) => state.currentUserId);
   const isLocalUserSpeaking = useMeetingStore(
@@ -235,6 +240,27 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const localUserName = localParticipant?.name || user?.name || "Me";
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
+
+  // Synchronized Room Group Photo countdown timer for mobile participants
+  useEffect(() => {
+    if (!groupPhotoCountdown || groupPhotoCountdown.secondsLeft === null) return;
+    if (groupPhotoCountdown.secondsLeft <= 0) {
+      serviceRef.current?.sendGroupPhotoFrame(
+        groupPhotoCountdown.sessionId,
+        null,
+        !isCameraOff
+      );
+      setGroupPhotoCountdown(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const curr = useMeetingStore.getState().groupPhotoCountdown;
+      if (curr && curr.secondsLeft !== null) {
+        setGroupPhotoCountdown({ ...curr, secondsLeft: curr.secondsLeft - 1 });
+      }
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [groupPhotoCountdown?.sessionId, groupPhotoCountdown?.secondsLeft, isCameraOff, setGroupPhotoCountdown]);
 
   const effectiveScreenSharePermission = useMemo(() => {
     if (
@@ -3719,6 +3745,161 @@ export default function MeetingScreen({ route, navigation }: Props) {
             </TouchableWithoutFeedback>
           </View>
         </TouchableWithoutFeedback>
+      </Modal>
+
+      {/* Virtual Group Photograph Countdown Overlay */}
+      {groupPhotoCountdown && groupPhotoCountdown.secondsLeft !== null && groupPhotoCountdown.secondsLeft > 0 && (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.45)",
+            justifyContent: "center",
+            alignItems: "center",
+            zIndex: 999,
+            padding: 24,
+          }}
+          pointerEvents="box-none"
+        >
+          <View
+            style={{
+              backgroundColor: tokens.bgSurface || tokens.bgElevated,
+              borderColor: tokens.primary,
+              borderWidth: 2,
+              borderRadius: 24,
+              paddingVertical: 24,
+              paddingHorizontal: 28,
+              alignItems: "center",
+              maxWidth: 320,
+            }}
+          >
+            <Text
+              style={{
+                color: tokens.primary,
+                fontSize: 13,
+                fontWeight: "700",
+                marginBottom: 8,
+                textAlign: "center",
+              }}
+            >
+              📸 {groupPhotoCountdown.initiatedByName || "Host"} started a Group Photo!
+            </Text>
+            <View
+              style={{
+                width: 88,
+                height: 88,
+                borderRadius: 44,
+                backgroundColor: tokens.primary,
+                justifyContent: "center",
+                alignItems: "center",
+                marginVertical: 10,
+              }}
+            >
+              <Text style={{ color: "#ffffff", fontSize: 44, fontWeight: "900" }}>
+                {groupPhotoCountdown.secondsLeft}
+              </Text>
+            </View>
+            <Text
+              style={{
+                color: tokens.textPrimary,
+                fontSize: 15,
+                fontWeight: "700",
+                textAlign: "center",
+              }}
+            >
+              Look at your camera & smile!
+            </Text>
+          </View>
+        </View>
+      )}
+
+      {/* Shared Virtual Group Photograph Modal */}
+      <Modal
+        visible={Boolean(sharedGroupPhoto)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSharedGroupPhoto(null)}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(0,0,0,0.82)",
+            justifyContent: "center",
+            alignItems: "center",
+            padding: 16,
+          }}
+        >
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 420,
+              backgroundColor: tokens.bgSurface || tokens.bgElevated,
+              borderRadius: 20,
+              borderWidth: 1,
+              borderColor: tokens.borderStrong || tokens.border,
+              overflow: "hidden",
+              padding: 16,
+            }}
+          >
+            <Text
+              style={{
+                color: tokens.textPrimary,
+                fontSize: 16,
+                fontWeight: "700",
+                marginBottom: 4,
+              }}
+            >
+              📸 {sharedGroupPhoto?.title || "Meeting Group Photograph"}
+            </Text>
+            <Text
+              style={{
+                color: tokens.textSecondary,
+                fontSize: 12,
+                marginBottom: 12,
+              }}
+            >
+              Shared by {sharedGroupPhoto?.sharedBy || "Host"}
+            </Text>
+            {sharedGroupPhoto?.photoDataUrl ? (
+              <Image
+                source={{ uri: sharedGroupPhoto.photoDataUrl }}
+                style={{
+                  width: "100%",
+                  height: 220,
+                  borderRadius: 12,
+                  backgroundColor: "#090d16",
+                }}
+                resizeMode="contain"
+              />
+            ) : null}
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "flex-end",
+                gap: 10,
+                marginTop: 16,
+              }}
+            >
+              <TouchableOpacity
+                onPress={() => setSharedGroupPhoto(null)}
+                style={{
+                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: tokens.border,
+                }}
+              >
+                <Text style={{ color: tokens.textPrimary, fontWeight: "600", fontSize: 13 }}>
+                  Close
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );

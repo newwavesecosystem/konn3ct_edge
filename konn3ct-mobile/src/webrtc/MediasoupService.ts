@@ -388,6 +388,24 @@ export class MediasoupService {
     this.forceMute(userId);
   }
 
+  public sendGroupPhotoStart(sessionId: string, countdownSec: number = 3, templateId: string = 'auditorium') {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_start', sessionId, countdownSec, templateId }));
+    }
+  }
+
+  public sendGroupPhotoFrame(sessionId: string, frameDataUrl: string | null, hasCamera: boolean = true) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_frame', sessionId, frameDataUrl, hasCamera }));
+    }
+  }
+
+  public sendGroupPhotoShare(sessionId: string, photoDataUrl: string, templateId: string, title?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_share', sessionId, photoDataUrl, templateId, title }));
+    }
+  }
+
   /**
    * Mute all participants. Uses the backend's existing force_mute handler
    * with a target group instead of a specific userId.
@@ -1597,6 +1615,30 @@ export class MediasoupService {
           case 'sync_panel':
             if (this.onSyncPanel) this.onSyncPanel(msg.panel);
             break;
+
+          case 'group_photo_countdown': {
+            const countdownSec = typeof msg.countdownSec === 'number' ? msg.countdownSec : 3;
+            useMeetingStore.getState().setGroupPhotoCountdown({
+              sessionId: msg.sessionId,
+              countdownSec,
+              secondsLeft: countdownSec,
+              templateId: msg.templateId || 'auditorium',
+              initiatedByName: msg.initiatedByName || 'Host',
+            });
+            break;
+          }
+
+          case 'group_photo_result': {
+            useMeetingStore.getState().setSharedGroupPhoto({
+              sessionId: msg.sessionId,
+              photoDataUrl: msg.photoDataUrl,
+              templateId: msg.templateId || 'auditorium',
+              title: msg.title,
+              sharedBy: msg.sharedBy,
+              timestamp: msg.timestamp || Date.now(),
+            });
+            break;
+          }
 
           case 'recording_started':
             if (this.onRecordingStarted) this.onRecordingStarted();
