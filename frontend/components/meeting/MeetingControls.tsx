@@ -338,15 +338,15 @@ export function MeetingControls() {
                       onClick={() => { setShowDonationModal(true); setShowMoreMenu(false); }}
                     />
                   )}
+                  <MoreMenuItem
+                    icon={<Camera className="w-4 h-4 text-emerald-500" />}
+                    label="Virtual Group Photo"
+                    badge="New"
+                    onClick={() => { setShowGroupPhotoModal(true); setShowMoreMenu(false); }}
+                  />
                   <div className="my-1" style={{ borderTop: "1px solid var(--mt-border)" }} />
                 </div>
 
-                <MoreMenuItem
-                  icon={<Camera className="w-4 h-4 text-emerald-400" />}
-                  label="Virtual Group Photo"
-                  badge="New"
-                  onClick={() => { setShowGroupPhotoModal(true); setShowMoreMenu(false); }}
-                />
                 <MoreMenuItem
                   icon={<BarChart3 className="w-4 h-4" />}
                   label="Polls"

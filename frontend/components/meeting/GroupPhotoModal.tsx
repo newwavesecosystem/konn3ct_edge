@@ -49,12 +49,35 @@ export function GroupPhotoModal() {
   const [cutouts, setCutouts] = useState<ParticipantCutoutResult[]>([]);
   const [isProcessingCutouts, setIsProcessingCutouts] = useState(false);
   const [compositeDataUrl, setCompositeDataUrl] = useState<string | null>(null);
+  const [shareableDataUrl, setShareableDataUrl] = useState<string | null>(null);
   const [activeSessionId, setActiveSessionId] = useState<string>(`gp-${Date.now()}`);
+  const [showShutterFlash, setShowShutterFlash] = useState(false);
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cutoutCacheRef = useRef<Map<string, { frameKey: string; result: ParticipantCutoutResult }>>(
+    new Map()
+  );
+  const lastFlashedSessionRef = useRef<string | null>(null);
 
   const isHostOrCoHost = currentUser.role === "host" || currentUser.role === "co-host";
+
+  // Transient 280ms camera shutter flash when countdown finishes — guaranteed to auto-clear
+  useEffect(() => {
+    if (!groupPhotoSession?.shutterFlash) {
+      setShowShutterFlash(false);
+      return;
+    }
+    if (lastFlashedSessionRef.current === groupPhotoSession.sessionId) {
+      return;
+    }
+    lastFlashedSessionRef.current = groupPhotoSession.sessionId;
+    setShowShutterFlash(true);
+    const t = setTimeout(() => {
+      setShowShutterFlash(false);
+    }, 280);
+    return () => clearTimeout(t);
+  }, [groupPhotoSession?.shutterFlash, groupPhotoSession?.sessionId]);
 
   // Collect frames from signaling + fallback to live DOM video tracks for any participant
   const buildParticipantInputs = useCallback((): ParticipantPhotoInput[] => {
@@ -62,7 +85,7 @@ export function GroupPhotoModal() {
       const signaled = groupPhotoFrames[p.id];
       let frameDataUrl = signaled?.frameDataUrl || null;
 
-      // Fallback: if participant has a live videoTrack, grab directly from an offscreen video element or DOM
+      // Fallback: if participant has a live videoTrack, grab directly from DOM camera tile
       if (!frameDataUrl && p.isCameraOn && typeof document !== "undefined") {
         const domVideo = document.querySelector(
           `video[data-participant-id="${p.id}"]`
@@ -82,13 +105,28 @@ export function GroupPhotoModal() {
     });
   }, [participants, groupPhotoFrames]);
 
-  const runSegmentationPipeline = useCallback(async () => {
+  const runSegmentationPipeline = useCallback(async (forceRecapture = false) => {
+    if (forceRecapture) {
+      cutoutCacheRef.current.clear();
+    }
     setIsProcessingCutouts(true);
     try {
       const inputs = buildParticipantInputs();
       const segmented: ParticipantCutoutResult[] = [];
       for (const input of inputs) {
+        const frameKey = `${input.participantId}:${input.frameDataUrl ? input.frameDataUrl.length + ":" + input.frameDataUrl.slice(-32) : "no-cam"}`;
+        const cached = cutoutCacheRef.current.get(input.participantId);
+        if (cached && cached.frameKey === frameKey) {
+          segmented.push({
+            ...cached.result,
+            participant: input,
+          });
+          continue;
+        }
+        // Yield briefly to keep UI animations & countdown responsive
+        await new Promise((r) => setTimeout(r, 0));
         const res = await segmentParticipantFrame(input);
+        cutoutCacheRef.current.set(input.participantId, { frameKey, result: res });
         segmented.push(res);
       }
       setCutouts(segmented);
@@ -99,25 +137,25 @@ export function GroupPhotoModal() {
     }
   }, [buildParticipantInputs]);
 
-  // Trigger segmentation automatically 900ms after countdown reaches 0 (when participant frames arrive)
+  // Trigger segmentation automatically after countdown reaches 0 (when participant frames arrive)
   useEffect(() => {
     if (!groupPhotoSession) return;
     setActiveSessionId(groupPhotoSession.sessionId);
     if (groupPhotoSession.secondsLeft === null && showGroupPhotoModal) {
       const timer = setTimeout(() => {
-        void runSegmentationPipeline();
-      }, 850);
+        void runSegmentationPipeline(false);
+      }, 650);
       return () => clearTimeout(timer);
     }
   }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft, showGroupPhotoModal, runSegmentationPipeline]);
 
-  // Also refresh cutouts if late participant frames arrive while modal is open
+  // Also refresh cutouts incrementally if late participant frames arrive while modal is open
   useEffect(() => {
     if (!showGroupPhotoModal || groupPhotoSession?.secondsLeft !== null) return;
     if (Object.keys(groupPhotoFrames).length > 0) {
       const timer = setTimeout(() => {
-        void runSegmentationPipeline();
-      }, 350);
+        void runSegmentationPipeline(false);
+      }, 300);
       return () => clearTimeout(timer);
     }
   }, [groupPhotoFrames, showGroupPhotoModal, groupPhotoSession?.secondsLeft, runSegmentationPipeline]);
@@ -134,9 +172,13 @@ export function GroupPhotoModal() {
       customBannerText: selectedTemplate === "party" ? celebrationText : undefined,
       targetCanvas: canvas,
     });
-    const dataUrl = rendered.toDataURL("image/png");
-    if (dataUrl) {
-      setCompositeDataUrl(dataUrl);
+    const pngDataUrl = rendered.toDataURL("image/png");
+    const jpegShareUrl = rendered.toDataURL("image/jpeg", 0.84);
+    if (pngDataUrl) {
+      setCompositeDataUrl(pngDataUrl);
+    }
+    if (jpegShareUrl) {
+      setShareableDataUrl(jpegShareUrl);
     }
   }, [
     showGroupPhotoModal,
@@ -217,78 +259,83 @@ export function GroupPhotoModal() {
         </div>
       )}
 
-      {/* White Shutter Flash */}
-      {groupPhotoSession?.shutterFlash && (
-        <div className="fixed inset-0 z-[130] pointer-events-none bg-white/90 animate-out fade-out duration-500" />
+      {/* White Shutter Flash (auto-unmounts after 280ms so it never lingers) */}
+      {showShutterFlash && (
+        <div
+          className="fixed inset-0 z-[130] pointer-events-none bg-white/80 transition-opacity duration-300"
+          aria-hidden="true"
+        />
       )}
 
       {/* 2. Host Group Photo Studio Modal */}
       {showGroupPhotoModal && (
-        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4 overflow-y-auto">
-          <div className="bg-[var(--mt-bg-elevated,#111827)] border border-[var(--mt-border,#1f2937)] text-[var(--mt-text,#f9fafb)] rounded-2xl max-w-5xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+        <div className="fixed inset-0 z-[110] flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-[var(--mt-bg-elevated,#111827)] border border-[var(--mt-border,#1f2937)] text-[var(--mt-text,#f9fafb)] rounded-2xl max-w-5xl w-full shadow-2xl overflow-hidden flex flex-col max-h-[90dvh] sm:max-h-[92vh]">
             {/* Header */}
-            <div className="px-6 py-4 border-b border-[var(--mt-border,#1f2937)] flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-                  <Camera className="w-5 h-5" />
+            <div className="px-4 py-3.5 sm:px-6 sm:py-4 border-b border-[var(--mt-border,#1f2937)] flex items-start sm:items-center justify-between gap-2 shrink-0">
+              <div className="flex items-start sm:items-center gap-3 min-w-0">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-500 shrink-0 mt-0.5 sm:mt-0">
+                  <Camera className="w-4 h-4 sm:w-5 sm:h-5" />
                 </div>
-                <div>
-                  <h2 className="text-base font-bold flex items-center gap-2">
-                    Konn3ct Virtual Group Photo Studio
-                    <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                    <h2 className="text-sm sm:text-base font-bold leading-snug">
+                      Konn3ct Virtual Group Photo Studio
+                    </h2>
+                    <span className="text-[10px] sm:text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30 whitespace-nowrap">
                       AI Cutout & Scene Compositor
                     </span>
-                  </h2>
-                  <p className="text-xs text-[var(--mt-text-secondary,#9ca3af)]">
+                  </div>
+                  <p className="text-[11px] sm:text-xs text-[var(--mt-text-secondary,#9ca3af)] mt-0.5 leading-snug">
                     Capture everyone in a single shared scene — switch templates anytime without retaking.
                   </p>
                 </div>
               </div>
               <button
                 onClick={() => setShowGroupPhotoModal(false)}
-                className="p-2 rounded-lg hover:bg-white/10 text-[var(--mt-text-secondary,#9ca3af)] transition-colors"
+                className="p-2 rounded-lg bg-[var(--mt-bg-control,rgba(255,255,255,0.07))] hover:bg-[var(--mt-bg-control-hover,rgba(255,255,255,0.12))] text-[var(--mt-text-secondary,#9ca3af)] transition-colors shrink-0"
                 aria-label="Close Group Photo Studio"
               >
-                <X className="w-5 h-5" />
+                <X className="w-4 h-4 sm:w-5 sm:h-5" />
               </button>
             </div>
 
             {/* Body */}
-            <div className="p-6 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="p-4 sm:p-6 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6">
               {/* Left Column: Canvas Preview */}
               <div className="lg:col-span-8 flex flex-col gap-3">
-                <div className="relative aspect-video w-full rounded-xl overflow-hidden bg-zinc-950 border border-[var(--mt-border,#1f2937)] shadow-inner flex items-center justify-center">
+                <div className="relative min-h-[230px] sm:min-h-0 sm:aspect-video w-full rounded-xl overflow-hidden bg-zinc-950 border border-[var(--mt-border-strong,#1f2937)] shadow-inner flex items-center justify-center">
                   <canvas
                     ref={previewCanvasRef}
                     className={`w-full h-full object-contain ${cutouts.length > 0 ? "block" : "hidden"}`}
                   />
 
                   {cutouts.length === 0 && !isProcessingCutouts && (
-                    <div className="flex flex-col items-center text-center p-8 max-w-md">
-                      <div className="w-16 h-16 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-4">
-                        <Users className="w-8 h-8" />
+                    <div className="flex flex-col items-center justify-center text-center p-4 sm:p-8 max-w-md text-white">
+                      <div className="w-11 h-11 sm:w-16 sm:h-16 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400 mb-2.5 sm:mb-4 shrink-0">
+                        <Users className="w-5 h-5 sm:w-8 sm:h-8" />
                       </div>
-                      <h3 className="text-base font-bold mb-1">
+                      <h3 className="text-sm sm:text-base font-bold text-white mb-1">
                         Ready to Capture ({participants.length} Participant{participants.length === 1 ? "" : "s"})
                       </h3>
-                      <p className="text-xs text-[var(--mt-text-secondary,#9ca3af)] mb-5">
+                      <p className="text-[11px] sm:text-xs text-zinc-300 mb-3.5 sm:mb-5 leading-relaxed">
                         Start a synchronized 3-second countdown so everyone in the room can look at their camera and smile, or capture current feeds immediately.
                       </p>
-                      <div className="flex flex-wrap items-center justify-center gap-3">
+                      <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 w-full">
                         {isHostOrCoHost && (
                           <button
                             onClick={() => startGroupPhoto(selectedTemplate, 3)}
-                            className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs flex items-center gap-2 shadow-lg transition-all"
+                            className="px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs flex items-center justify-center gap-2 shadow-lg transition-all"
                           >
-                            <Camera className="w-4 h-4" />
+                            <Camera className="w-4 h-4 shrink-0" />
                             Start 3s Room Countdown
                           </button>
                         )}
                         <button
-                          onClick={() => void runSegmentationPipeline()}
-                          className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-semibold flex items-center gap-2 transition-all"
+                          onClick={() => void runSegmentationPipeline(true)}
+                          className="px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-all"
                         >
-                          <Sparkles className="w-4 h-4 text-amber-400" />
+                          <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
                           Instant Capture Now
                         </button>
                       </div>
@@ -296,9 +343,9 @@ export function GroupPhotoModal() {
                   )}
 
                   {isProcessingCutouts && (
-                    <div className="absolute inset-0 bg-black/70 backdrop-blur-sm flex flex-col items-center justify-center gap-3 text-white">
+                    <div className="absolute inset-0 bg-black/75 backdrop-blur-sm flex flex-col items-center justify-center gap-3 text-white p-4 text-center">
                       <RefreshCw className="w-8 h-8 text-emerald-400 animate-spin" />
-                      <p className="text-sm font-semibold">
+                      <p className="text-xs sm:text-sm font-semibold">
                         Segmenting participants & composing 1080p scene…
                       </p>
                     </div>
@@ -306,50 +353,51 @@ export function GroupPhotoModal() {
                 </div>
 
                 {/* Action bar under preview */}
-                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                  <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-3 pt-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     {isHostOrCoHost && (
                       <button
                         onClick={() => startGroupPhoto(selectedTemplate, 3)}
-                        className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold flex items-center gap-2 transition-colors"
+                        className="px-3 py-2 sm:px-3.5 rounded-xl bg-[var(--mt-bg-control,rgba(255,255,255,0.07))] hover:bg-[var(--mt-bg-control-hover,rgba(255,255,255,0.12))] border border-[var(--mt-border-strong,#374151)] text-[var(--mt-text,#f9fafb)] text-xs font-semibold flex items-center gap-1.5 sm:gap-2 transition-colors"
                       >
-                        <Camera className="w-3.5 h-3.5 text-emerald-400" />
+                        <Camera className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
                         {cutouts.length > 0 ? "Retake (3s Countdown)" : "3s Room Countdown"}
                       </button>
                     )}
                     <button
-                      onClick={() => void runSegmentationPipeline()}
-                      className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold flex items-center gap-2 transition-colors"
+                      onClick={() => void runSegmentationPipeline(true)}
+                      className="px-3 py-2 sm:px-3.5 rounded-xl bg-[var(--mt-bg-control,rgba(255,255,255,0.07))] hover:bg-[var(--mt-bg-control-hover,rgba(255,255,255,0.12))] border border-[var(--mt-border-strong,#374151)] text-[var(--mt-text,#f9fafb)] text-xs font-semibold flex items-center gap-1.5 sm:gap-2 transition-colors"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" />
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" />
                       Refresh Feeds
                     </button>
                   </div>
 
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       disabled={!compositeDataUrl}
                       onClick={() => handleDownload(compositeDataUrl)}
-                      className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 disabled:opacity-40 border border-white/15 text-xs font-semibold flex items-center gap-2 transition-colors"
+                      className="px-3.5 py-2 sm:px-4 rounded-xl bg-[var(--mt-bg-control,rgba(255,255,255,0.07))] hover:bg-[var(--mt-bg-control-hover,rgba(255,255,255,0.12))] disabled:opacity-40 border border-[var(--mt-border-strong,#374151)] text-[var(--mt-text,#f9fafb)] text-xs font-semibold flex items-center gap-1.5 sm:gap-2 transition-colors"
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-3.5 h-3.5 shrink-0" />
                       Download HD PNG
                     </button>
                     {isHostOrCoHost && (
                       <button
                         disabled={!compositeDataUrl}
                         onClick={() => {
-                          if (!compositeDataUrl) return;
+                          const payloadUrl = shareableDataUrl || compositeDataUrl;
+                          if (!payloadUrl) return;
                           shareGroupPhoto(
                             activeSessionId,
-                            compositeDataUrl,
+                            payloadUrl,
                             selectedTemplate,
                             meetingInfo.roomName
                           );
                         }}
-                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-2 shadow-md transition-colors"
+                        className="px-3.5 py-2 sm:px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center gap-1.5 sm:gap-2 shadow-md transition-colors"
                       >
-                        <Share2 className="w-3.5 h-3.5" />
+                        <Share2 className="w-3.5 h-3.5 shrink-0" />
                         Share with Everyone
                       </button>
                     )}
@@ -373,17 +421,17 @@ export function GroupPhotoModal() {
                           className={`w-full text-left p-3 rounded-xl border transition-all flex items-start justify-between gap-2 ${
                             active
                               ? "bg-emerald-500/15 border-emerald-500 text-[var(--mt-text,#fff)] shadow-sm"
-                              : "bg-white/5 hover:bg-white/10 border-white/10 text-[var(--mt-text,#e5e7eb)]"
+                              : "bg-[var(--mt-bg-control,rgba(255,255,255,0.05))] hover:bg-[var(--mt-bg-control-hover,rgba(255,255,255,0.1))] border-[var(--mt-border,#374151)] text-[var(--mt-text,#e5e7eb)]"
                           }`}
                         >
                           <div>
-                            <div className="text-xs font-bold flex items-center gap-1.5">
+                            <div className="text-xs font-bold flex flex-wrap items-center gap-1.5">
                               {tpl.id === "party" && (
-                                <PartyPopper className="w-3.5 h-3.5 text-pink-400 shrink-0" />
+                                <PartyPopper className="w-3.5 h-3.5 text-pink-500 shrink-0" />
                               )}
                               <span>{tpl.label}</span>
                               {tpl.badge && (
-                                <span className="text-[10px] px-1.5 py-0.2 rounded-full bg-white/10 text-emerald-300 font-medium">
+                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 border border-emerald-500/25 font-semibold">
                                   {tpl.badge}
                                 </span>
                               )}
@@ -392,7 +440,7 @@ export function GroupPhotoModal() {
                               {tpl.description}
                             </p>
                           </div>
-                          {active && <Check className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />}
+                          {active && <Check className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />}
                         </button>
                       );
                     })}
@@ -402,7 +450,7 @@ export function GroupPhotoModal() {
                 {/* Party Mode Custom Celebration Headline */}
                 {selectedTemplate === "party" && (
                   <div className="p-3.5 rounded-xl bg-pink-500/10 border border-pink-500/30 flex flex-col gap-2">
-                    <label className="text-xs font-semibold text-pink-300 flex items-center gap-1.5">
+                    <label className="text-xs font-semibold text-pink-600 dark:text-pink-300 flex items-center gap-1.5">
                       <PartyPopper className="w-3.5 h-3.5" />
                       Party Celebration Banner
                     </label>
@@ -411,13 +459,13 @@ export function GroupPhotoModal() {
                       value={celebrationText}
                       onChange={(e) => setCelebrationText(e.target.value)}
                       placeholder="🎉 Happy Birthday / Milestone Celebration! 🎉"
-                      className="w-full px-3 py-1.5 rounded-lg bg-black/40 border border-pink-500/30 text-xs text-white focus:outline-none focus:border-pink-400"
+                      className="w-full px-3 py-1.5 rounded-lg bg-[var(--mt-bg-input,#111827)] border border-pink-500/30 text-xs text-[var(--mt-text,#fff)] focus:outline-none focus:border-pink-400"
                     />
                   </div>
                 )}
 
                 {/* Custom Background Upload for Studio */}
-                <div className="p-3.5 rounded-xl bg-white/5 border border-white/10 flex flex-col gap-2">
+                <div className="p-3.5 rounded-xl bg-[var(--mt-bg-control,rgba(255,255,255,0.05))] border border-[var(--mt-border,#374151)] flex flex-col gap-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold">Custom Brand Backdrop</span>
                     {customBgImage && (
@@ -426,7 +474,7 @@ export function GroupPhotoModal() {
                           setCustomBgImage(null);
                           setCustomBgName(null);
                         }}
-                        className="text-[11px] text-rose-400 hover:underline"
+                        className="text-[11px] text-rose-500 hover:underline font-medium"
                       >
                         Reset
                       </button>
@@ -444,7 +492,7 @@ export function GroupPhotoModal() {
                   />
                   <button
                     onClick={() => fileInputRef.current?.click()}
-                    className="w-full py-2 px-3 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-medium flex items-center justify-center gap-2 transition-colors"
+                    className="w-full py-2 px-3 rounded-lg bg-[var(--mt-bg-elevated,#1f2937)] hover:bg-[var(--mt-bg-hover,rgba(255,255,255,0.1))] border border-[var(--mt-border-strong,#374151)] text-[var(--mt-text,#f9fafb)] text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
                   >
                     <Upload className="w-3.5 h-3.5" />
                     {customBgName ? `Loaded: ${customBgName}` : "Upload Backdrop Image"}

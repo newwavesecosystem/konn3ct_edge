@@ -4213,15 +4213,23 @@ export function MeetingProvider({
     }
   }, [isCameraOn, clientParticipantId, currentUser]);
 
+  const captureLocalGroupPhotoFrameRef = useRef(captureLocalGroupPhotoFrame);
+  useEffect(() => {
+    captureLocalGroupPhotoFrameRef.current = captureLocalGroupPhotoFrame;
+  }, [captureLocalGroupPhotoFrame]);
+
   useEffect(() => {
     if (!groupPhotoSession || groupPhotoSession.secondsLeft === null) return;
     if (groupPhotoSession.secondsLeft <= 0) {
+      const sid = groupPhotoSession.sessionId;
       setGroupPhotoSession((prev) => prev ? { ...prev, secondsLeft: null, shutterFlash: true } : null);
-      void captureLocalGroupPhotoFrame(groupPhotoSession.sessionId);
-      const flashTimer = setTimeout(() => {
-        setGroupPhotoSession((prev) => prev ? { ...prev, shutterFlash: false } : null);
-      }, 650);
-      return () => clearTimeout(flashTimer);
+      void captureLocalGroupPhotoFrameRef.current(sid);
+      setTimeout(() => {
+        setGroupPhotoSession((prev) =>
+          prev && prev.sessionId === sid ? { ...prev, shutterFlash: false } : prev
+        );
+      }, 350);
+      return;
     }
     const timer = setTimeout(() => {
       setGroupPhotoSession((prev) =>
@@ -4229,7 +4237,7 @@ export function MeetingProvider({
       );
     }, 1000);
     return () => clearTimeout(timer);
-  }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft, captureLocalGroupPhotoFrame]);
+  }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft]);
 
   const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3) => {
     const sessionId = `gp-${Date.now()}`;

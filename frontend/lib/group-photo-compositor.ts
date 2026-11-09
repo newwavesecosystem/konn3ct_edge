@@ -330,26 +330,63 @@ export async function segmentParticipantFrame(
           const imgData = ctx.getImageData(0, 0, width, height);
           const pixels = imgData.data;
 
+          // Sample multiple points in the portrait zone and corners to reliably identify the person category
+          // (MediaPipe selfie_segmenter uses category 0 for person and >0 for background, or vice-versa depending on model variant)
+          const cornerIndices = [
+            0,
+            width - 1,
+            (height - 1) * width,
+            height * width - 1,
+            Math.floor(height * 0.05) * width + Math.floor(width * 0.5),
+          ];
+          let zeroInCorners = 0;
+          for (const cIdx of cornerIndices) {
+            if (maskArray[cIdx] === 0) zeroInCorners++;
+          }
+          // If the majority of corners are 0, then 0 is background and person is >0; otherwise 0 is person
+          const personIsZero = zeroInCorners <= 2;
+
+          let personPixels = 0;
+          let topCornersPersonPixels = 0;
+          const topCornerZoneW = Math.floor(width * 0.14);
+          const topCornerZoneH = Math.floor(height * 0.14);
+
           for (let i = 0; i < maskArray.length; i++) {
             const category = maskArray[i];
-            // In selfie_segmenter, background is 0 (or >0 depending on convention; check center pixel)
-            const centerCategory = maskArray[Math.floor(height * 0.55) * width + Math.floor(width * 0.5)];
-            const isPerson = category === centerCategory;
+            const isPerson = personIsZero ? category === 0 : category > 0;
             const pIdx = i * 4;
             if (isPerson) {
+              personPixels++;
               const x = i % width;
               const y = Math.floor(i / width);
               if (x < minX) minX = x;
               if (x > maxX) maxX = x;
               if (y < minY) minY = y;
               if (y > maxY) maxY = y;
+              if (y < topCornerZoneH && (x < topCornerZoneW || x >= width - topCornerZoneW)) {
+                topCornersPersonPixels++;
+              }
             } else {
               pixels[pIdx + 3] = 0;
             }
           }
+
+          const totalPixels = width * height;
+          const personRatio = personPixels / Math.max(1, totalPixels);
+          const topCornerTotal = Math.max(1, topCornerZoneW * topCornerZoneH * 2);
+          const topCornerRatio = topCornersPersonPixels / topCornerTotal;
+
           ctx.putImageData(imgData, 0, 0);
           mask.close();
-          if (maxX > minX + 40 && maxY > minY + 40) {
+
+          // Reject inverted/unsegmented rectangular masks (e.g. if >75% of the frame or >50% of top corners are marked as person)
+          if (
+            maxX > minX + 48 &&
+            maxY > minY + 48 &&
+            personRatio >= 0.06 &&
+            personRatio <= 0.76 &&
+            topCornerRatio <= 0.45
+          ) {
             segmentedSuccess = true;
           }
         }

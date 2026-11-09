@@ -3487,6 +3487,7 @@ export class WebRTCClient {
         });
 
         consumer.on('transportclose', () => {
+          this.consumers.delete(consumer!.id);
           this.unregisterConsumerMetadata(consumer!.id);
           this.producerToConsumer.delete(producerId);
         });
@@ -3671,6 +3672,11 @@ export class WebRTCClient {
   private async collectAndSendStats() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     for (const [consumerId, consumer] of this.consumers.entries()) {
+      if (!consumer || consumer.closed) {
+        this.consumers.delete(consumerId);
+        this.unregisterConsumerMetadata(consumerId);
+        continue;
+      }
       try {
         const stats = await consumer.getStats();
         let jitter = 0, packetsLost = 0, concealedSamples = 0, roundTripTime = 0, jitterBufferDelay = 0;
@@ -3704,7 +3710,14 @@ export class WebRTCClient {
         };
         
         this.ws.send(JSON.stringify(payload));
-      } catch (err) {
+      } catch (err: any) {
+        const errName = err?.name || '';
+        const errMsg = String(err?.message || err || '');
+        if (consumer.closed || errName === 'InvalidStateError' || errMsg.includes('closed')) {
+          this.consumers.delete(consumerId);
+          this.unregisterConsumerMetadata(consumerId);
+          continue;
+        }
         console.warn(`[WebRTC] Failed to collect stats for consumer ${consumerId}`, err);
       }
     }

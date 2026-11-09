@@ -215,4 +215,55 @@ describe('Virtual Group Photograph — Scene Compositor & Signaling', () => {
     expect(mobileMediasoupSrc).toContain("case 'group_photo_result':");
     expect(mobileMediasoupSrc).toContain('sendGroupPhotoFrame');
   });
+
+  it('prevents stuck white shutter flash, caches segmented cutouts, compresses shared payload, and prunes closed consumers in stats', () => {
+    const modalSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/GroupPhotoModal.tsx'),
+      'utf8'
+    );
+    // Uses transient showShutterFlash state instead of relying on un-forwarded CSS fade-out
+    expect(modalSrc).toContain('showShutterFlash');
+    expect(modalSrc).not.toContain('animate-out fade-out duration-500');
+    // Uses per-participant cutout cache so incoming frames do not re-segment the entire room
+    expect(modalSrc).toContain('cutoutCacheRef');
+    // Compresses shared group photo as JPEG for reliable WebSocket broadcast while keeping PNG for local download
+    expect(modalSrc).toContain('rendered.toDataURL("image/jpeg", 0.84)');
+    expect(modalSrc).toContain('shareableDataUrl || compositeDataUrl');
+
+    const contextSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/meeting-context.tsx'),
+      'utf8'
+    );
+    // Uses captureLocalGroupPhotoFrameRef so countdown effect is never cancelled by identity changes
+    expect(contextSrc).toContain('captureLocalGroupPhotoFrameRef');
+
+    const compositorSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/group-photo-compositor.ts'),
+      'utf8'
+    );
+    // Checks corner background vs person category and rejects unsegmented rectangular masks
+    expect(compositorSrc).toContain('zeroInCorners');
+    expect(compositorSrc).toContain('topCornerRatio <= 0.45');
+
+    const webrtcSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/webrtc.ts'),
+      'utf8'
+    );
+    expect(webrtcSrc).toContain('if (!consumer || consumer.closed)');
+    expect(webrtcSrc).toContain("errName === 'InvalidStateError'");
+
+    // Responsive mobile layout in GroupPhotoModal & non-duplicated Desktop button in MeetingControls
+    expect(modalSrc).toContain('min-h-[230px] sm:min-h-0 sm:aspect-video');
+    expect(modalSrc).toContain('text-white mb-1');
+
+    const controlsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/MeetingControls.tsx'),
+      'utf8'
+    );
+    const mobileOnlyIndex = controlsSrc.indexOf('<div className="sm:hidden">');
+    const pollsItemIndex = controlsSrc.indexOf('label="Polls"');
+    const groupPhotoMenuIndex = controlsSrc.indexOf('label="Virtual Group Photo"');
+    expect(groupPhotoMenuIndex).toBeGreaterThan(mobileOnlyIndex);
+    expect(groupPhotoMenuIndex).toBeLessThan(pollsItemIndex);
+  });
 });
