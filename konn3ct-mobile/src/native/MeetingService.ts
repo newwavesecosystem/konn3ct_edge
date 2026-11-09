@@ -50,6 +50,16 @@ const MeetingService = {
   },
 
   /**
+   * Enforce the desired audio output route natively via Android AudioManager
+   * (including MODE_IN_COMMUNICATION, setSpeakerphoneOn, and Android 12+ setCommunicationDevice).
+   */
+  enforceAudioRoute(mode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
+    if (Platform.OS === 'android' && KonnMeetingService?.enforceAudioRoute) {
+      KonnMeetingService.enforceAudioRoute(mode);
+    }
+  },
+
+  /**
    * Stop the foreground service and immediately dismiss the notification.
    * Call this when leaving a meeting or when the meeting ends.
    */

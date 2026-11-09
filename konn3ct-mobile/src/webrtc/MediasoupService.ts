@@ -388,6 +388,24 @@ export class MediasoupService {
     this.forceMute(userId);
   }
 
+  public sendGroupPhotoStart(sessionId: string, countdownSec: number = 3, templateId: string = 'auditorium') {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_start', sessionId, countdownSec, templateId }));
+    }
+  }
+
+  public sendGroupPhotoFrame(sessionId: string, frameDataUrl: string | null, hasCamera: boolean = true) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_frame', sessionId, frameDataUrl, hasCamera }));
+    }
+  }
+
+  public sendGroupPhotoShare(sessionId: string, photoDataUrl: string, templateId: string, title?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_share', sessionId, photoDataUrl, templateId, title }));
+    }
+  }
+
   /**
    * Mute all participants. Uses the backend's existing force_mute handler
    * with a target group instead of a specific userId.
@@ -1598,6 +1616,30 @@ export class MediasoupService {
             if (this.onSyncPanel) this.onSyncPanel(msg.panel);
             break;
 
+          case 'group_photo_countdown': {
+            const countdownSec = typeof msg.countdownSec === 'number' ? msg.countdownSec : 3;
+            useMeetingStore.getState().setGroupPhotoCountdown({
+              sessionId: msg.sessionId,
+              countdownSec,
+              secondsLeft: countdownSec,
+              templateId: msg.templateId || 'auditorium',
+              initiatedByName: msg.initiatedByName || 'Host',
+            });
+            break;
+          }
+
+          case 'group_photo_result': {
+            useMeetingStore.getState().setSharedGroupPhoto({
+              sessionId: msg.sessionId,
+              photoDataUrl: msg.photoDataUrl,
+              templateId: msg.templateId || 'auditorium',
+              title: msg.title,
+              sharedBy: msg.sharedBy,
+              timestamp: msg.timestamp || Date.now(),
+            });
+            break;
+          }
+
           case 'recording_started':
             if (this.onRecordingStarted) this.onRecordingStarted();
             break;
@@ -2520,6 +2562,8 @@ export class MediasoupService {
 
   public audioOutputMode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth' = 'speaker';
   public videoQualityMode: 'auto' | 'hd' | 'sd' = 'auto';
+  private _audioRouteRestoreTimers: ReturnType<typeof setTimeout>[] = [];
+  private _wasInterruptedByExternalCall: boolean = false;
 
   public getVideoEncodingForQuality(mode: 'auto' | 'hd' | 'sd'): { maxBitrate: number; maxFramerate: number; scaleResolutionDownBy?: number } {
     if (mode === 'hd') {
@@ -2534,27 +2578,108 @@ export class MediasoupService {
   public setAudioOutput(mode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
     this.audioOutputMode = mode;
     this._lastAudioRoute = mode;
+    // Always enforce on native Android AudioManager (handles MODE_IN_COMMUNICATION + Android 12+ setCommunicationDevice)
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const MeetingService = require('../native/MeetingService')?.default;
+      MeetingService?.enforceAudioRoute?.(mode);
+    } catch (_) {}
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const InCallManager = require('react-native-incall-manager')?.default;
-      if (!InCallManager) return;
-      if (mode === 'speaker') {
-        InCallManager.setForceSpeakerphoneOn?.(true);
-        InCallManager.chooseAudioRoute?.('SPEAKER_PHONE');
-      } else if (mode === 'earpiece') {
-        InCallManager.setForceSpeakerphoneOn?.(false);
-        InCallManager.chooseAudioRoute?.('EARPIECE');
-      } else if (mode === 'bluetooth') {
-        InCallManager.setForceSpeakerphoneOn?.(null);
-        InCallManager.chooseAudioRoute?.('BLUETOOTH');
-      } else {
-        // 'auto' — system default
-        InCallManager.setForceSpeakerphoneOn?.(null);
+      if (InCallManager) {
+        try {
+          InCallManager.requestAudioFocus?.();
+        } catch (_) {}
+        if (mode === 'speaker') {
+          // NOTE: InCallManager.chooseAudioRoute('SPEAKER_PHONE') and setForceSpeakerphoneOn(true)
+          // skip calling audioManager.setSpeakerphoneOn(true) if InCallManager's internal cached
+          // selectedAudioDevice is still SPEAKER_PHONE after a WhatsApp/VoIP call changed the OS
+          // route to earpiece. Calling setSpeakerphoneOn(true) checks the real OS AudioManager
+          // state and forces MODE_IN_COMMUNICATION + speakerphone on.
+          InCallManager.setSpeakerphoneOn?.(true);
+          InCallManager.setForceSpeakerphoneOn?.(true);
+          InCallManager.chooseAudioRoute?.('SPEAKER_PHONE');
+        } else if (mode === 'earpiece') {
+          InCallManager.setSpeakerphoneOn?.(false);
+          InCallManager.setForceSpeakerphoneOn?.(false);
+          InCallManager.chooseAudioRoute?.('EARPIECE');
+        } else if (mode === 'bluetooth') {
+          InCallManager.setSpeakerphoneOn?.(false);
+          InCallManager.setForceSpeakerphoneOn?.(null);
+          InCallManager.chooseAudioRoute?.('BLUETOOTH');
+        } else {
+          // 'auto' — default to speakerphone for video meetings unless headset is active
+          InCallManager.setForceSpeakerphoneOn?.(null);
+          InCallManager.setSpeakerphoneOn?.(true);
+        }
       }
       console.log(`[AudioOutput] Switched audio output route to: ${mode}`);
     } catch (e) {
       console.warn('[AudioOutput] Failed to switch audio route:', e);
     }
+  }
+
+  private _clearAudioRouteRestoreTimers(): void {
+    for (const timer of this._audioRouteRestoreTimers) {
+      clearTimeout(timer);
+    }
+    this._audioRouteRestoreTimers = [];
+  }
+
+  /**
+   * Re-asserts audio focus, communication mode, and the user's configured audio output route
+   * (e.g. Loudspeaker) immediately and with short delayed follow-ups so late hangup cleanup
+   * from WhatsApp / VoIP / cellular calls cannot leave audio stuck on the earpiece.
+   */
+  public restoreAudioRouteAfterInterruption(reason: string = 'interruption'): void {
+    if (this._intentionalDisconnect) return;
+    this._clearAudioRouteRestoreTimers();
+
+    const applyRoute = () => {
+      if (this._intentionalDisconnect) return;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const InCallManager = require('react-native-incall-manager')?.default;
+        InCallManager?.start?.({ media: 'video' });
+        InCallManager?.requestAudioFocus?.();
+      } catch (_) {}
+      this.setAudioOutput(this.audioOutputMode);
+    };
+
+    console.log(`[AudioOutput] Restoring audio route (${this.audioOutputMode}) after ${reason}`);
+    applyRoute();
+
+    // Follow-up passes handle asynchronous ConnectionService / Telecom teardown after WhatsApp/GSM hangup
+    for (const delayMs of [350, 1200]) {
+      const t = setTimeout(() => {
+        applyRoute();
+      }, delayMs);
+      this._audioRouteRestoreTimers.push(t);
+    }
+  }
+
+  /**
+   * Called when an external call or transient audio focus loss begins (e.g. WhatsApp or GSM call).
+   */
+  public notifyExternalAudioInterruption(reason: string = 'audiofocus_loss'): void {
+    if (this._intentionalDisconnect) return;
+    console.log(`[AudioInterruption] External audio interruption detected (${reason})`);
+    this._wasInterruptedByExternalCall = true;
+    this._micNeedsFreshTrackAfterInterruption = true;
+  }
+
+  /**
+   * Called when an external call ends (AUDIOFOCUS_GAIN or Android AudioManager mode return).
+   * Restores the configured audio output route (e.g. Loudspeaker) and refreshes the mic track.
+   */
+  public async handleExternalAudioInterruptionEnded(reason: string = 'audiofocus_gain'): Promise<void> {
+    if (this._intentionalDisconnect) return;
+    console.log(`[AudioInterruption] External audio interruption ended (${reason}) — restoring route & mic`);
+    this._wasInterruptedByExternalCall = false;
+    this._micNeedsFreshTrackAfterInterruption = true;
+    this.restoreAudioRouteAfterInterruption(reason);
+    await this._refreshActiveMicAfterInterruption();
   }
 
   public async setVideoQuality(mode: 'auto' | 'hd' | 'sd'): Promise<void> {
@@ -2886,6 +3011,7 @@ export class MediasoupService {
 
   public disconnect() {
     this._intentionalDisconnect = true;
+    this._clearAudioRouteRestoreTimers();
     if (this.pingInterval) clearInterval(this.pingInterval);
     this._stopNetworkMonitor();
     this._stopClientStatsTelemetry();
@@ -3115,12 +3241,7 @@ export class MediasoupService {
     // Clear deferred PiP reconnect flag if set — the background path handles all recovery.
     this._needsReconnectOnForeground = false;
     this._micNeedsFreshTrackAfterInterruption = true;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const InCallManager = require('react-native-incall-manager')?.default;
-      InCallManager?.start?.({ media: 'video' });
-      this.setAudioOutput(this.audioOutputMode);
-    } catch (_) {}
+    this.restoreAudioRouteAfterInterruption('foreground_return');
     const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
     this._activeRecoveryId = recoveryId;
 
@@ -3321,12 +3442,7 @@ export class MediasoupService {
 
     // Returning from PiP (e.g. after an incoming phone call) may have preempted AudioRecord
     this._micNeedsFreshTrackAfterInterruption = true;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const InCallManager = require('react-native-incall-manager')?.default;
-      InCallManager?.start?.({ media: 'video' });
-      this.setAudioOutput(this.audioOutputMode);
-    } catch (_) {}
+    this.restoreAudioRouteAfterInterruption('pip_return');
 
     // ── GUARD 1: An existing reconnect is already in progress ──────────────
     if (this._isReconnecting) {

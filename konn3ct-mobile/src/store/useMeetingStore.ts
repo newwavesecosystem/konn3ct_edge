@@ -213,6 +213,7 @@ interface MeetingState {
   queriedParticipantsTotal: number;
 
   /** Captions & collaboration panels */
+  isCaptionsEnabled: boolean;
   captionLanguage: string;
   translationLanguage: string;
   spokenLanguage: string;
@@ -224,6 +225,23 @@ interface MeetingState {
   ecinemaAction: { action: 'play' | 'pause'; time?: number } | null;
   isDonationActive: boolean;
   totalDonations: number;
+
+  /** Virtual Group Photograph state */
+  groupPhotoCountdown: {
+    sessionId: string;
+    countdownSec: number;
+    secondsLeft: number | null;
+    templateId: string;
+    initiatedByName?: string;
+  } | null;
+  sharedGroupPhoto: {
+    sessionId: string;
+    photoDataUrl: string;
+    templateId: string;
+    title?: string;
+    sharedBy?: string;
+    timestamp: number;
+  } | null;
 
   // Active UI Panes
   activePane: ActivePane;
@@ -303,6 +321,8 @@ interface MeetingState {
   setMicExempted: (exempted: boolean) => void;
   setAskToUnmuteHostName: (hostName: string | null) => void;
   setQueriedParticipants: (participants: Participant[] | null, total?: number) => void;
+  setIsCaptionsEnabled: (enabled: boolean) => void;
+  toggleCaptions: () => void;
   setCaptionLanguage: (lang: string) => void;
   setTranslationLanguage: (lang: string) => void;
   setSpokenLanguage: (lang: string) => void;
@@ -315,6 +335,25 @@ interface MeetingState {
   setEcinemaAction: (action: { action: 'play' | 'pause'; time?: number } | null) => void;
   setIsDonationActive: (active: boolean) => void;
   addDonationAmount: (amount: number) => void;
+  setGroupPhotoCountdown: (
+    countdown: {
+      sessionId: string;
+      countdownSec: number;
+      secondsLeft: number | null;
+      templateId: string;
+      initiatedByName?: string;
+    } | null
+  ) => void;
+  setSharedGroupPhoto: (
+    photo: {
+      sessionId: string;
+      photoDataUrl: string;
+      templateId: string;
+      title?: string;
+      sharedBy?: string;
+      timestamp: number;
+    } | null
+  ) => void;
   reset: () => void;
 }
 
@@ -353,6 +392,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   isLargeRoomRosterTruncated: false,
   queriedParticipants: null,
   queriedParticipantsTotal: 0,
+  isCaptionsEnabled: true,
   captionLanguage: 'en-US',
   translationLanguage: 'original',
   spokenLanguage: 'auto',
@@ -364,6 +404,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   ecinemaAction: null,
   isDonationActive: false,
   totalDonations: 0,
+  groupPhotoCountdown: null,
+  sharedGroupPhoto: null,
 
   setCurrentUser: (userId, role) => set({ 
     currentUserId: userId, 
@@ -691,6 +733,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
     queriedParticipants,
     queriedParticipantsTotal,
   }),
+  setIsCaptionsEnabled: (isCaptionsEnabled) => set({ isCaptionsEnabled }),
+  toggleCaptions: () => set((state) => ({ isCaptionsEnabled: !state.isCaptionsEnabled })),
   setCaptionLanguage: (captionLanguage) => set({ captionLanguage }),
   setTranslationLanguage: (translationLanguage) => set({ translationLanguage }),
   setSpokenLanguage: (spokenLanguage) => set({ spokenLanguage }),
@@ -721,6 +765,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   setEcinemaAction: (ecinemaAction) => set({ ecinemaAction }),
   setIsDonationActive: (isDonationActive) => set({ isDonationActive }),
   addDonationAmount: (amount) => set((state) => ({ totalDonations: state.totalDonations + amount })),
+  setGroupPhotoCountdown: (groupPhotoCountdown) => set({ groupPhotoCountdown }),
+  setSharedGroupPhoto: (sharedGroupPhoto) => set({ sharedGroupPhoto }),
 
   reset: () => {
     consecutiveShrinkSnapshots = 0;
@@ -759,6 +805,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isLargeRoomRosterTruncated: false,
       queriedParticipants: null,
       queriedParticipantsTotal: 0,
+      isCaptionsEnabled: true,
       captionLanguage: 'en-US',
       translationLanguage: 'original',
       spokenLanguage: 'auto',
