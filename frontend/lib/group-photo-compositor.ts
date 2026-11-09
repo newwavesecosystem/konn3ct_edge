@@ -56,6 +56,231 @@ export const GROUP_PHOTO_TEMPLATES: GroupPhotoTemplateMeta[] = [
   },
 ];
 
+export type GroupPhotoAspectRatio = '16:9' | '1:1' | '4:5';
+
+export type GroupPhotoNameTagMode = 'full' | 'first_name' | 'hidden';
+
+export type ParticipantCutoutStyle = 'cutout' | 'oval' | 'avatar';
+
+export type GroupPhotoPosePromptId = 'smile' | 'thumbs_up' | 'celebrate' | 'power_pose';
+
+export interface GroupPhotoPosePrompt {
+  id: GroupPhotoPosePromptId;
+  emoji: string;
+  label: string;
+  instruction: string;
+}
+
+export const GROUP_PHOTO_POSE_PROMPTS: GroupPhotoPosePrompt[] = [
+  {
+    id: 'smile',
+    emoji: '😊',
+    label: 'Classic Smile',
+    instruction: 'Look at your camera & give your warmest smile! 😊',
+  },
+  {
+    id: 'thumbs_up',
+    emoji: '👍',
+    label: 'Thumbs Up',
+    instruction: 'Give a big Thumbs Up to the camera! 👍',
+  },
+  {
+    id: 'celebrate',
+    emoji: '🎉',
+    label: 'Wave & Celebrate',
+    instruction: 'Raise your hands, wave & celebrate! 🎉🙌',
+  },
+  {
+    id: 'power_pose',
+    emoji: '💪',
+    label: 'Executive Pose',
+    instruction: 'Strike your sharpest confident executive pose! 💪✨',
+  },
+];
+
+export const GROUP_PHOTO_ASPECT_RATIOS: {
+  id: GroupPhotoAspectRatio;
+  label: string;
+  badge: string;
+  width: number;
+  height: number;
+}[] = [
+  { id: '16:9', label: '16:9 Widescreen', badge: 'HD 1080p', width: 1920, height: 1080 },
+  { id: '1:1', label: '1:1 Square', badge: 'LinkedIn / IG', width: 1200, height: 1200 },
+  { id: '4:5', label: '4:5 Portrait', badge: 'Mobile Feed', width: 1080, height: 1350 },
+];
+
+/**
+ * Synthesizes a realistic multi-stage DSLR mechanical mirror-slap + focal-plane shutter sound
+ * using the Web Audio API (zero external MP3 dependencies).
+ */
+export function playCameraShutterSound(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+
+    // 1. White noise buffer for crisp mechanical shutter curtain transient
+    const bufferSize = Math.floor(ctx.sampleRate * 0.18);
+    const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const output = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      output[i] = Math.random() * 2 - 1;
+    }
+
+    // First curtain + mirror flip up (t = 0.00s)
+    const burst1 = ctx.createBufferSource();
+    burst1.buffer = noiseBuffer;
+    const filter1 = ctx.createBiquadFilter();
+    filter1.type = 'bandpass';
+    filter1.frequency.setValueAtTime(1850, now);
+    filter1.Q.setValueAtTime(1.4, now);
+    const gain1 = ctx.createGain();
+    gain1.gain.setValueAtTime(0.001, now);
+    gain1.gain.exponentialRampToValueAtTime(0.75, now + 0.004);
+    gain1.gain.exponentialRampToValueAtTime(0.01, now + 0.042);
+    burst1.connect(filter1);
+    filter1.connect(gain1);
+    gain1.connect(ctx.destination);
+    burst1.start(now);
+    burst1.stop(now + 0.048);
+
+    // Metallic mechanism click (high-frequency transient at t = 0.002s)
+    const metalOsc = ctx.createOscillator();
+    metalOsc.type = 'triangle';
+    metalOsc.frequency.setValueAtTime(3200, now);
+    metalOsc.frequency.exponentialRampToValueAtTime(420, now + 0.022);
+    const metalGain = ctx.createGain();
+    metalGain.gain.setValueAtTime(0.32, now);
+    metalGain.gain.exponentialRampToValueAtTime(0.001, now + 0.024);
+    metalOsc.connect(metalGain);
+    metalGain.connect(ctx.destination);
+    metalOsc.start(now);
+    metalOsc.stop(now + 0.026);
+
+    // Second curtain + mirror return thud (t = 0.068s)
+    const burst2 = ctx.createBufferSource();
+    burst2.buffer = noiseBuffer;
+    const filter2 = ctx.createBiquadFilter();
+    filter2.type = 'bandpass';
+    filter2.frequency.setValueAtTime(1350, now + 0.068);
+    filter2.Q.setValueAtTime(1.8, now + 0.068);
+    const gain2 = ctx.createGain();
+    gain2.gain.setValueAtTime(0.001, now + 0.065);
+    gain2.gain.exponentialRampToValueAtTime(0.58, now + 0.071);
+    gain2.gain.exponentialRampToValueAtTime(0.008, now + 0.125);
+    burst2.connect(filter2);
+    filter2.connect(gain2);
+    gain2.connect(ctx.destination);
+    burst2.start(now + 0.065);
+    burst2.stop(now + 0.13);
+
+    // Low-end DSLR body resonance thump
+    const bodyOsc = ctx.createOscillator();
+    bodyOsc.type = 'sine';
+    bodyOsc.frequency.setValueAtTime(190, now + 0.068);
+    bodyOsc.frequency.exponentialRampToValueAtTime(55, now + 0.12);
+    const bodyGain = ctx.createGain();
+    bodyGain.gain.setValueAtTime(0.38, now + 0.068);
+    bodyGain.gain.exponentialRampToValueAtTime(0.001, now + 0.125);
+    bodyOsc.connect(bodyGain);
+    bodyGain.connect(ctx.destination);
+    bodyOsc.start(now + 0.068);
+    bodyOsc.stop(now + 0.13);
+
+    setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 300);
+  } catch {
+    // Ignore audio context restrictions if user has not interacted yet
+  }
+}
+
+/**
+ * Applies studio portrait lighting & white-balance harmonization to a canvas
+ * (triggered manually by the Host via the "Studio Lighting" button).
+ */
+export function harmonizeCutoutLighting(sourceCanvas: HTMLCanvasElement): HTMLCanvasElement {
+  try {
+    const width = sourceCanvas.width;
+    const height = sourceCanvas.height;
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = width;
+    outCanvas.height = height;
+    const ctx = outCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return sourceCanvas;
+
+    ctx.drawImage(sourceCanvas, 0, 0);
+    const imgData = ctx.getImageData(0, 0, width, height);
+    const data = imgData.data;
+
+    let sumY = 0;
+    let sumR = 0;
+    let sumG = 0;
+    let sumB = 0;
+    let count = 0;
+
+    for (let i = 0; i < data.length; i += 4) {
+      const a = data[i + 3];
+      if (a > 64) {
+        const r = data[i];
+        const g = data[i + 1];
+        const b = data[i + 2];
+        const y = 0.299 * r + 0.587 * g + 0.114 * b;
+        sumY += y;
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        count++;
+      }
+    }
+
+    if (count < 50) return sourceCanvas;
+
+    const avgY = sumY / count;
+    const avgR = sumR / count;
+    const avgG = sumG / count;
+    const avgB = sumB / count;
+    const avgGray = (avgR + avgG + avgB) / 3;
+
+    // Target balanced studio luminance ~ 138
+    const targetY = 138;
+    const rawExposure = targetY / Math.max(35, avgY);
+    const exposureGain = Math.max(0.82, Math.min(1.42, 1 + (rawExposure - 1) * 0.65));
+
+    // Gentle gray-world color cast neutralization (30% strength so natural skin tones stay warm)
+    const rBalance = Math.max(0.9, Math.min(1.12, 1 + ((avgGray / Math.max(20, avgR)) - 1) * 0.28));
+    const gBalance = Math.max(0.92, Math.min(1.08, 1 + ((avgGray / Math.max(20, avgG)) - 1) * 0.22));
+    const bBalance = Math.max(0.9, Math.min(1.12, 1 + ((avgGray / Math.max(20, avgB)) - 1) * 0.28));
+
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] === 0) continue;
+      let r = data[i] * exposureGain * rBalance;
+      let g = data[i + 1] * exposureGain * gBalance;
+      let b = data[i + 2] * exposureGain * bBalance;
+
+      // Subtle S-curve studio contrast boost around midpoint 128
+      r = 128 + (r - 128) * 1.06;
+      g = 128 + (g - 128) * 1.06;
+      b = 128 + (b - 128) * 1.06;
+
+      data[i] = Math.max(0, Math.min(255, Math.round(r)));
+      data[i + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      data[i + 2] = Math.max(0, Math.min(255, Math.round(b)));
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return outCanvas;
+  } catch {
+    return sourceCanvas;
+  }
+}
+
 export interface ParticipantPhotoInput {
   participantId: string;
   userId?: string;
@@ -131,21 +356,24 @@ export async function getGroupPhotoSegmenter(): Promise<ImageSegmenter | null> {
 
 /**
  * Computes tiered row placements (Front Row = 0, Middle Row = 1, Back Row = 2)
- * prioritizing hosts/co-hosts in the center of the front row.
+ * prioritizing hosts/co-hosts in the center of the front row unless preserveOrder is true.
  */
 export function computeRowDistribution(
   participants: ParticipantPhotoInput[],
   canvasWidth = 1920,
-  canvasHeight = 1080
+  canvasHeight = 1080,
+  preserveOrder = false
 ): RowSlotPlacement[] {
   if (participants.length === 0) return [];
 
-  const sorted = [...participants].sort((a, b) => {
-    const rank = (r?: string) => (r === 'host' ? 0 : r === 'co-host' ? 1 : 2);
-    const diff = rank(a.role) - rank(b.role);
-    if (diff !== 0) return diff;
-    return (a.name || '').localeCompare(b.name || '');
-  });
+  const sorted = preserveOrder
+    ? [...participants]
+    : [...participants].sort((a, b) => {
+        const rank = (r?: string) => (r === 'host' ? 0 : r === 'co-host' ? 1 : 2);
+        const diff = rank(a.role) - rank(b.role);
+        if (diff !== 0) return diff;
+        return (a.name || '').localeCompare(b.name || '');
+      });
 
   const total = sorted.length;
   let rowCounts: number[];
@@ -161,8 +389,9 @@ export function computeRowDistribution(
     rowCounts = [front, middle, back];
   }
 
-  // Reorder each row so highest priority participants sit near the horizontal center
+  // Reorder each row so highest priority participants sit near the horizontal center (when auto-sorted)
   const centerOrder = <T,>(items: T[]): T[] => {
+    if (preserveOrder) return items;
     const result: T[] = new Array(items.length);
     let left = Math.floor((items.length - 1) / 2);
     let right = left + 1;
@@ -376,9 +605,6 @@ export async function segmentParticipantFrame(
           const topCornerTotal = Math.max(1, topCornerZoneW * topCornerZoneH * 2);
           const topCornerRatio = topCornersPersonPixels / topCornerTotal;
 
-          ctx.putImageData(imgData, 0, 0);
-          mask.close();
-
           // Reject inverted/unsegmented rectangular masks (e.g. if >75% of the frame or >50% of top corners are marked as person)
           if (
             maxX > minX + 48 &&
@@ -387,8 +613,36 @@ export async function segmentParticipantFrame(
             personRatio <= 0.76 &&
             topCornerRatio <= 0.45
           ) {
+            // Soft 2px alpha edge feathering + gentle bottom torso blend for studio-grade compositing
+            const alphaCopy = new Uint8Array(totalPixels);
+            for (let i = 0; i < totalPixels; i++) {
+              alphaCopy[i] = pixels[i * 4 + 3];
+            }
+            const featherBottomStart = Math.max(minY, maxY - Math.round((maxY - minY) * 0.08));
+            for (let y = Math.max(1, minY); y < Math.min(height - 1, maxY); y++) {
+              const bottomFade =
+                y > featherBottomStart
+                  ? Math.max(0.25, 1 - (y - featherBottomStart) / Math.max(1, maxY - featherBottomStart + 4))
+                  : 1;
+              for (let x = Math.max(1, minX); x < Math.min(width - 1, maxX); x++) {
+                const idx = y * width + x;
+                const centerA = alphaCopy[idx];
+                const leftA = alphaCopy[idx - 1];
+                const rightA = alphaCopy[idx + 1];
+                const upA = alphaCopy[idx - width];
+                const downA = alphaCopy[idx + width];
+                if (centerA !== leftA || centerA !== rightA || centerA !== upA || centerA !== downA) {
+                  const avg = (centerA * 2 + leftA + rightA + upA + downA) / 6;
+                  pixels[idx * 4 + 3] = Math.round(avg * bottomFade);
+                } else if (bottomFade < 1 && centerA > 0) {
+                  pixels[idx * 4 + 3] = Math.round(centerA * bottomFade);
+                }
+              }
+            }
+            ctx.putImageData(imgData, 0, 0);
             segmentedSuccess = true;
           }
+          mask.close();
         }
       } catch (err) {
         console.warn('[GroupPhotoCompositor] Segmentation pass failed, using portrait vignette fallback:', err);
@@ -611,18 +865,53 @@ export interface RenderGroupPhotoOptions {
   meetingDate?: string;
   appName?: string;
   customBannerText?: string;
+  customSubtitleText?: string;
   customBgImage?: HTMLImageElement | null;
+  aspectRatio?: GroupPhotoAspectRatio;
+  nameTagMode?: GroupPhotoNameTagMode;
+  enhanceLighting?: boolean;
+  participantOverrides?: Record<
+    string,
+    {
+      style?: ParticipantCutoutStyle;
+      flipped?: boolean;
+    }
+  >;
   width?: number;
   height?: number;
   targetCanvas?: HTMLCanvasElement | null;
+  preserveOrder?: boolean;
+}
+
+function formatParticipantDisplayName(
+  name: string,
+  role: string | undefined,
+  mode: GroupPhotoNameTagMode,
+  includeRoleInFull = false
+): string {
+  if (mode === 'hidden') return '';
+  const clean = (name || 'Participant').trim();
+  if (mode === 'first_name') {
+    return (clean.split(/\s+/)[0] || clean).slice(0, 18);
+  }
+  const roleSuffix =
+    includeRoleInFull && role === 'host'
+      ? ' (Host)'
+      : includeRoleInFull && role === 'co-host'
+      ? ' (Co-Host)'
+      : '';
+  return `${clean}${roleSuffix}`.slice(0, 26);
 }
 
 /**
- * Renders the complete 1920x1080 HD Group Photograph onto a canvas and returns it.
+ * Renders the complete HD Group Photograph onto a canvas and returns it.
+ * Note: The "📸 Captured on Konn3ct" bottom watermark is permanently preserved.
  */
 export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCanvasElement {
-  const width = options.width || 1920;
-  const height = options.height || 1080;
+  const ratioPreset = GROUP_PHOTO_ASPECT_RATIOS.find((r) => r.id === options.aspectRatio);
+  const width = options.width || ratioPreset?.width || 1920;
+  const height = options.height || ratioPreset?.height || 1080;
+  const nameTagMode: GroupPhotoNameTagMode = options.nameTagMode || 'full';
   const canvas = options.targetCanvas || document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
@@ -641,38 +930,68 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
   const appName = options.appName || 'Konn3ct';
 
   // Top Header Pill
+  const headerPadX = Math.max(32, Math.round(width * 0.03));
+  const headerH = options.customSubtitleText ? 82 : 68;
   ctx.save();
-  drawRoundedRect(ctx, 56, 36, width - 112, 68, 18);
-  ctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+  drawRoundedRect(ctx, headerPadX, 32, width - headerPadX * 2, headerH, 18);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.58)';
   ctx.fill();
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
   ctx.lineWidth = 1.5;
   ctx.stroke();
 
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 26px Inter, system-ui, sans-serif';
+  ctx.font = `bold ${width < 1300 ? 22 : 26}px Inter, system-ui, sans-serif`;
   ctx.textBaseline = 'middle';
   const headerBanner =
     options.templateId === 'party'
       ? `🎉 ${options.customBannerText || title}`
       : options.customBannerText || title;
-  ctx.fillText(headerBanner, 84, 70);
+  const titleY = options.customSubtitleText ? 56 : 66;
+  ctx.fillText(headerBanner, headerPadX + 26, titleY);
 
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
-  ctx.font = '600 18px Inter, system-ui, sans-serif';
+  if (options.customSubtitleText) {
+    ctx.fillStyle = '#34d399';
+    ctx.font = '600 15px Inter, system-ui, sans-serif';
+    ctx.fillText(options.customSubtitleText.slice(0, 64), headerPadX + 26, 84);
+  }
+
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.78)';
+  ctx.font = `600 ${width < 1300 ? 15 : 18}px Inter, system-ui, sans-serif`;
   ctx.textAlign = 'right';
-  ctx.fillText(`${dateStr}  •  ${options.cutouts.length} Participants`, width - 84, 70);
+  ctx.fillText(
+    `${dateStr}  •  ${options.cutouts.length} Participant${options.cutouts.length === 1 ? '' : 's'}`,
+    width - headerPadX - 26,
+    titleY
+  );
   ctx.restore();
 
   if (options.templateId === 'mosaic') {
     // Framed Card Grid Layout
     const total = Math.max(1, options.cutouts.length);
-    const cols = total === 1 ? 1 : total <= 4 ? 2 : total <= 9 ? 3 : total <= 16 ? 4 : 5;
+    const cols =
+      width <= height
+        ? total === 1
+          ? 1
+          : total <= 4
+          ? 2
+          : total <= 9
+          ? 3
+          : 4
+        : total === 1
+        ? 1
+        : total <= 4
+        ? 2
+        : total <= 9
+        ? 3
+        : total <= 16
+        ? 4
+        : 5;
     const rows = Math.ceil(total / cols);
-    const padX = 72;
-    const topY = 132;
+    const padX = Math.max(40, Math.round(width * 0.038));
+    const topY = 32 + headerH + 24;
     const bottomPad = 92;
-    const gap = 20;
+    const gap = 18;
     const availW = width - padX * 2 - gap * (cols - 1);
     const availH = height - topY - bottomPad - gap * (rows - 1);
     const cardW = Math.floor(availW / cols);
@@ -685,6 +1004,9 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
       const rowOffsetX = ((cols - itemsInThisRow) * (cardW + gap)) / 2;
       const x = padX + rowOffsetX + c * (cardW + gap);
       const y = topY + r * (cardH + gap);
+      const override = options.participantOverrides?.[item.participant.participantId];
+      const forceAvatar = override?.style === 'avatar';
+      const isFlipped = Boolean(override?.flipped);
 
       ctx.save();
       drawRoundedRect(ctx, x, y, cardW, cardH, 20);
@@ -692,13 +1014,21 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
       ctx.fill();
       ctx.clip();
 
-      if (item.rawImage) {
+      if (item.rawImage && !forceAvatar) {
         const iw = (item.rawImage as any).naturalWidth || item.rawImage.width || 640;
         const ih = (item.rawImage as any).naturalHeight || item.rawImage.height || 480;
         const scale = Math.max(cardW / iw, cardH / ih);
         const dw = iw * scale;
         const dh = ih * scale;
-        ctx.drawImage(item.rawImage, x + (cardW - dw) / 2, y + (cardH - dh) / 2, dw, dh);
+        ctx.save();
+        if (isFlipped) {
+          ctx.translate(x + cardW, y);
+          ctx.scale(-1, 1);
+          ctx.drawImage(item.rawImage, (cardW - dw) / 2, (cardH - dh) / 2, dw, dh);
+        } else {
+          ctx.drawImage(item.rawImage, x + (cardW - dw) / 2, y + (cardH - dh) / 2, dw, dh);
+        }
+        ctx.restore();
       } else {
         const avatarR = Math.min(cardW, cardH) * 0.22;
         ctx.fillStyle = '#1B6B46';
@@ -713,24 +1043,22 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
       }
 
       // Nameplate pill
-      drawRoundedRect(ctx, x + 14, y + cardH - 46, Math.min(cardW - 28, 260), 32, 10);
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-      ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '600 15px Inter, system-ui, sans-serif';
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      const roleSuffix =
-        item.participant.role === 'host'
-          ? ' (Host)'
-          : item.participant.role === 'co-host'
-          ? ' (Co-Host)'
-          : '';
-      ctx.fillText(
-        `${item.participant.name}${roleSuffix}`.slice(0, 28),
-        x + 26,
-        y + cardH - 30
+      const displayLabel = formatParticipantDisplayName(
+        item.participant.name,
+        item.participant.role,
+        nameTagMode,
+        true
       );
+      if (displayLabel) {
+        drawRoundedRect(ctx, x + 14, y + cardH - 46, Math.min(cardW - 28, 260), 32, 10);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '600 15px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(displayLabel, x + 26, y + cardH - 30);
+      }
       ctx.restore();
 
       ctx.save();
@@ -745,7 +1073,8 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
     const placements = computeRowDistribution(
       options.cutouts.map((c) => c.participant),
       width,
-      height
+      height,
+      Boolean(options.preserveOrder)
     );
     const cutoutMap = new Map<string, SegmentedCutout>();
     for (const c of options.cutouts) {
@@ -757,12 +1086,48 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
 
     for (const slot of backToFront) {
       const seg = cutoutMap.get(slot.participant.participantId);
+      const override = options.participantOverrides?.[slot.participant.participantId];
+      const styleMode: ParticipantCutoutStyle = override?.style || 'cutout';
+      const isFlipped = Boolean(override?.flipped);
+
       ctx.save();
       ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
       ctx.shadowBlur = 24;
       ctx.shadowOffsetY = 8;
 
-      if (seg?.cutoutCanvas) {
+      if (styleMode === 'oval' && seg?.rawImage) {
+        // Framed Portrait Oval Badge
+        const rx = Math.round(slot.targetHeight * 0.34);
+        const ry = Math.round(slot.targetHeight * 0.42);
+        const cy = slot.anchorBottomY - ry - 12;
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(slot.centerX, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.closePath();
+        ctx.clip();
+        const iw = (seg.rawImage as any).naturalWidth || seg.rawImage.width || 640;
+        const ih = (seg.rawImage as any).naturalHeight || seg.rawImage.height || 480;
+        const scale = Math.max((rx * 2) / iw, (ry * 2) / ih);
+        const dw = iw * scale;
+        const dh = ih * scale;
+        if (isFlipped) {
+          ctx.translate(slot.centerX, cy);
+          ctx.scale(-1, 1);
+          ctx.drawImage(seg.rawImage, -dw / 2, -dh / 2, dw, dh);
+        } else {
+          ctx.drawImage(seg.rawImage, slot.centerX - dw / 2, cy - dh / 2, dw, dh);
+        }
+        ctx.restore();
+
+        ctx.beginPath();
+        ctx.ellipse(slot.centerX, cy, rx, ry, 0, 0, Math.PI * 2);
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.65)';
+        ctx.stroke();
+      } else if (styleMode !== 'avatar' && seg?.cutoutCanvas) {
+        const sourceCanvas = options.enhanceLighting
+          ? harmonizeCutoutLighting(seg.cutoutCanvas)
+          : seg.cutoutCanvas;
         const { minX, minY, width: bw, height: bh } = seg.bounds;
         const scale = slot.targetHeight / bh;
         const drawW = bw * scale;
@@ -770,19 +1135,37 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
         const drawX = slot.centerX - drawW / 2;
         const drawY = slot.anchorBottomY - drawH;
 
-        ctx.drawImage(
-          seg.cutoutCanvas,
-          minX,
-          minY,
-          bw,
-          bh,
-          drawX,
-          drawY,
-          drawW,
-          drawH
-        );
+        if (isFlipped) {
+          ctx.save();
+          ctx.translate(slot.centerX, drawY);
+          ctx.scale(-1, 1);
+          ctx.drawImage(
+            sourceCanvas,
+            minX,
+            minY,
+            bw,
+            bh,
+            -drawW / 2,
+            0,
+            drawW,
+            drawH
+          );
+          ctx.restore();
+        } else {
+          ctx.drawImage(
+            sourceCanvas,
+            minX,
+            minY,
+            bw,
+            bh,
+            drawX,
+            drawY,
+            drawW,
+            drawH
+          );
+        }
       } else {
-        // Styled circular avatar medallion when participant camera is off
+        // Styled circular avatar medallion when participant camera is off or avatar style selected
         const radius = Math.round(slot.targetHeight * 0.28);
         const cy = slot.anchorBottomY - slot.targetHeight * 0.48;
         ctx.fillStyle = '#1B6B46';
@@ -801,10 +1184,16 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
       }
       ctx.restore();
 
-      // Draw subtle floating name tag for front/middle rows or small rooms
-      if (placements.length <= 24) {
+      // Draw subtle floating name tag for front/middle rows or small rooms (respecting nameTagMode)
+      const labelText = formatParticipantDisplayName(
+        slot.participant.name,
+        slot.participant.role,
+        nameTagMode,
+        false
+      );
+      if (placements.length <= 24 && labelText) {
         ctx.save();
-        const tagW = Math.min(180, Math.max(96, slot.participant.name.length * 10 + 28));
+        const tagW = Math.min(190, Math.max(96, labelText.length * 9 + 28));
         const tagH = 28;
         const tagX = slot.centerX - tagW / 2;
         const tagY = slot.anchorBottomY - 36;
@@ -819,7 +1208,7 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
         ctx.font = '600 13px Inter, system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(slot.participant.name.slice(0, 18), slot.centerX, tagY + tagH / 2);
+        ctx.fillText(labelText, slot.centerX, tagY + tagH / 2);
         ctx.restore();
       }
     }
@@ -827,7 +1216,7 @@ export function renderGroupPhotoCanvas(options: RenderGroupPhotoOptions): HTMLCa
     drawForegroundProps(ctx, options.templateId, width, height);
   }
 
-  // Bottom Watermark Bar
+  // Bottom Watermark Bar — ALWAYS preserved ("📸 Captured on Konn3ct")
   ctx.save();
   drawRoundedRect(ctx, width - 310, height - 58, 260, 38, 12);
   ctx.fillStyle = 'rgba(15, 23, 42, 0.72)';

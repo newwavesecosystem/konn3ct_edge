@@ -264,14 +264,16 @@ export function MeetingControls() {
             tooltip={isHandRaised ? "Lower hand" : "Raise hand"}
             className="hidden sm:flex"
           />
-          {/* Virtual Group Photo */}
-          <ControlBtn
-            icon={<Camera className="w-5 h-5" />}
-            active={showGroupPhotoModal}
-            onClick={() => setShowGroupPhotoModal(!showGroupPhotoModal)}
-            tooltip="Group Photo"
-            className="hidden sm:flex"
-          />
+          {/* Virtual Group Photo (Host & Co-Host only) */}
+          {isHost && (
+            <ControlBtn
+              icon={<Camera className="w-5 h-5" />}
+              active={showGroupPhotoModal}
+              onClick={() => setShowGroupPhotoModal(!showGroupPhotoModal)}
+              tooltip="Group Photo"
+              className="hidden sm:flex"
+            />
+          )}
 
           <PillDivider />
 
@@ -338,12 +340,14 @@ export function MeetingControls() {
                       onClick={() => { setShowDonationModal(true); setShowMoreMenu(false); }}
                     />
                   )}
-                  <MoreMenuItem
-                    icon={<Camera className="w-4 h-4 text-emerald-500" />}
-                    label="Virtual Group Photo"
-                    badge="New"
-                    onClick={() => { setShowGroupPhotoModal(true); setShowMoreMenu(false); }}
-                  />
+                  {isHost && (
+                    <MoreMenuItem
+                      icon={<Camera className="w-4 h-4 text-emerald-500" />}
+                      label="Virtual Group Photo"
+                      badge="New"
+                      onClick={() => { setShowGroupPhotoModal(true); setShowMoreMenu(false); }}
+                    />
+                  )}
                   <div className="my-1" style={{ borderTop: "1px solid var(--mt-border)" }} />
                 </div>
 

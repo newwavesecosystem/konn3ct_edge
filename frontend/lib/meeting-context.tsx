@@ -247,6 +247,7 @@ interface MeetingContextValue {
     countdownSec: number;
     secondsLeft: number | null;
     templateId: string;
+    posePrompt?: string;
     initiatedBy?: string;
     initiatedByName?: string;
     shutterFlash?: boolean;
@@ -268,7 +269,7 @@ interface MeetingContextValue {
     timestamp: number;
   } | null;
   dismissSharedGroupPhoto: () => void;
-  startGroupPhoto: (templateId?: string, countdownSec?: number) => void;
+  startGroupPhoto: (templateId?: string, countdownSec?: number, posePrompt?: string) => void;
   shareGroupPhoto: (sessionId: string, photoDataUrl: string, templateId: string, title?: string) => void;
 }
 
@@ -1081,6 +1082,7 @@ export function MeetingProvider({
     countdownSec: number;
     secondsLeft: number | null;
     templateId: string;
+    posePrompt?: string;
     initiatedBy?: string;
     initiatedByName?: string;
     shutterFlash?: boolean;
@@ -1708,6 +1710,7 @@ export function MeetingProvider({
             countdownSec: msg.countdownSec,
             secondsLeft: msg.countdownSec,
             templateId: msg.templateId || 'auditorium',
+            posePrompt: msg.posePrompt || 'smile',
             initiatedBy: msg.initiatedBy,
             initiatedByName: msg.initiatedByName,
             shutterFlash: false,
@@ -2845,6 +2848,7 @@ export function MeetingProvider({
             countdownSec: msg.countdownSec,
             secondsLeft: msg.countdownSec,
             templateId: msg.templateId || 'auditorium',
+            posePrompt: msg.posePrompt || 'smile',
             initiatedBy: msg.initiatedBy,
             initiatedByName: msg.initiatedByName,
             shutterFlash: false,
@@ -4239,16 +4243,19 @@ export function MeetingProvider({
     return () => clearTimeout(timer);
   }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft]);
 
-  const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3) => {
+  const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3, posePrompt: string = 'smile') => {
     const sessionId = `gp-${Date.now()}`;
     setGroupPhotoFrames({});
-    webrtcClient.current?.sendGroupPhotoStart(sessionId, countdownSec, templateId);
+    webrtcClient.current?.sendGroupPhotoStart(sessionId, countdownSec, templateId, posePrompt);
   }, []);
 
   const shareGroupPhoto = useCallback((sessionId: string, photoDataUrl: string, templateId: string, title?: string) => {
     webrtcClient.current?.sendGroupPhotoShare(sessionId, photoDataUrl, templateId, title);
-    toast.success('Group photo shared with everyone in the room!');
-  }, []);
+    // Also post a persistent card into the Meeting Chat so participants can view/download it anytime during the call
+    const label = title || meetingInfo.roomName || 'Meeting Group Photo';
+    webrtcClient.current?.sendChatMessage(`📸 Shared the Virtual Group Photo (${label})`, undefined, photoDataUrl);
+    toast.success('Group photo shared with everyone & saved to Meeting Chat!');
+  }, [meetingInfo.roomName]);
 
   const dismissSharedGroupPhoto = useCallback(() => {
     setSharedGroupPhoto(null);

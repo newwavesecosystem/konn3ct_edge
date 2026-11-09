@@ -5152,6 +5152,7 @@ export function initializeSignaling(server: Server) {
           const sessionId = data.sessionId || crypto.randomUUID();
           const countdownSec = typeof data.countdownSec === 'number' ? Math.max(1, Math.min(10, data.countdownSec)) : 3;
           const templateId = data.templateId || 'auditorium';
+          const posePrompt = typeof data.posePrompt === 'string' ? data.posePrompt : 'smile';
           broadcastToRoom(roomId, {
             type: 'group_photo_countdown',
             sessionId,
@@ -5160,6 +5161,7 @@ export function initializeSignaling(server: Server) {
             initiatedByName: client.name,
             countdownSec,
             templateId,
+            posePrompt,
             timestamp: Date.now()
           });
         }

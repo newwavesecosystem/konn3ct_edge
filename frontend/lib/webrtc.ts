@@ -196,7 +196,7 @@ export class WebRTCClient {
   public onChatHistory?: (messages: any[]) => void;
   public onNoteHistory?: (content: string) => void;
   public onChatCleared?: () => void;
-  public onGroupPhotoCountdown?: (msg: { sessionId: string; initiatedBy?: string; initiatedByName?: string; countdownSec: number; templateId: string; timestamp: number }) => void;
+  public onGroupPhotoCountdown?: (msg: { sessionId: string; initiatedBy?: string; initiatedByName?: string; countdownSec: number; templateId: string; posePrompt?: string; timestamp: number }) => void;
   public onGroupPhotoFrame?: (msg: { sessionId: string; participantId: string; userId?: string; name: string; role?: string; frameDataUrl: string | null; hasCamera: boolean; timestamp: number }) => void;
   public onGroupPhotoResult?: (msg: { sessionId: string; photoDataUrl: string; templateId: string; title?: string; sharedBy?: string; timestamp: number }) => void;
   
@@ -3858,9 +3858,9 @@ export class WebRTCClient {
     }
   }
 
-  public sendGroupPhotoStart(sessionId: string, countdownSec: number = 3, templateId: string = 'auditorium') {
+  public sendGroupPhotoStart(sessionId: string, countdownSec: number = 3, templateId: string = 'auditorium', posePrompt: string = 'smile') {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'group_photo_start', sessionId, countdownSec, templateId }));
+      this.ws.send(JSON.stringify({ type: 'group_photo_start', sessionId, countdownSec, templateId, posePrompt }));
     }
   }
 
