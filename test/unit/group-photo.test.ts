@@ -3,6 +3,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import {
   GROUP_PHOTO_TEMPLATES,
+  GROUP_PHOTO_ASPECT_RATIOS,
+  GROUP_PHOTO_POSE_PROMPTS,
   computeRowDistribution,
   renderGroupPhotoCanvas,
   SegmentedCutout,
@@ -214,5 +216,181 @@ describe('Virtual Group Photograph — Scene Compositor & Signaling', () => {
     expect(mobileMediasoupSrc).toContain("case 'group_photo_countdown':");
     expect(mobileMediasoupSrc).toContain("case 'group_photo_result':");
     expect(mobileMediasoupSrc).toContain('sendGroupPhotoFrame');
+  });
+
+  it('prevents stuck white shutter flash, caches segmented cutouts, compresses shared payload, and prunes closed consumers in stats', () => {
+    const modalSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/GroupPhotoModal.tsx'),
+      'utf8'
+    );
+    // Uses transient showShutterFlash state instead of relying on un-forwarded CSS fade-out
+    expect(modalSrc).toContain('showShutterFlash');
+    expect(modalSrc).not.toContain('animate-out fade-out duration-500');
+    // Uses per-participant cutout cache so incoming frames do not re-segment the entire room
+    expect(modalSrc).toContain('cutoutCacheRef');
+    // Compresses shared group photo as JPEG for reliable WebSocket broadcast while keeping PNG for local download
+    expect(modalSrc).toContain('rendered.toDataURL("image/jpeg", 0.84)');
+    expect(modalSrc).toContain('shareableDataUrl || compositeDataUrl');
+
+    const contextSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/meeting-context.tsx'),
+      'utf8'
+    );
+    // Uses captureLocalGroupPhotoFrameRef so countdown effect is never cancelled by identity changes
+    expect(contextSrc).toContain('captureLocalGroupPhotoFrameRef');
+
+    const compositorSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/group-photo-compositor.ts'),
+      'utf8'
+    );
+    // Checks corner background vs person category and rejects unsegmented rectangular masks
+    expect(compositorSrc).toContain('zeroInCorners');
+    expect(compositorSrc).toContain('topCornerRatio <= 0.45');
+
+    const webrtcSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/webrtc.ts'),
+      'utf8'
+    );
+    expect(webrtcSrc).toContain('if (!consumer || consumer.closed)');
+    expect(webrtcSrc).toContain("errName === 'InvalidStateError'");
+
+    // Responsive mobile layout in GroupPhotoModal & non-duplicated Desktop button in MeetingControls
+    expect(modalSrc).toContain('min-h-[230px] sm:min-h-0 sm:aspect-video');
+    expect(modalSrc).toContain('text-white mb-1');
+
+    const controlsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/MeetingControls.tsx'),
+      'utf8'
+    );
+    const mobileOnlyIndex = controlsSrc.indexOf('<div className="sm:hidden">');
+    const pollsItemIndex = controlsSrc.indexOf('label="Polls"');
+    const groupPhotoMenuIndex = controlsSrc.indexOf('label="Virtual Group Photo"');
+    expect(groupPhotoMenuIndex).toBeGreaterThan(mobileOnlyIndex);
+    expect(groupPhotoMenuIndex).toBeLessThan(pollsItemIndex);
+  });
+
+  it('supports manual participant reordering (preserveOrder), Host & Co-Host Only / Camera-On Only filtering, and individual include/exclude', () => {
+    const manualList = [
+      { participantId: 'p-attendee-1', name: 'Zainab', role: 'attendee' },
+      { participantId: 'p-host', name: 'Samuel (Host)', role: 'host' },
+      { participantId: 'p-attendee-2', name: 'Ayo', role: 'attendee' },
+    ];
+    // With preserveOrder = true, exact left-to-right seating order is respected
+    const preserved = computeRowDistribution(manualList, 1920, 1080, true);
+    expect(preserved.map((s) => s.participant.participantId)).toEqual([
+      'p-attendee-1',
+      'p-host',
+      'p-attendee-2',
+    ]);
+    expect(preserved[0].centerX).toBeLessThan(preserved[1].centerX);
+    expect(preserved[1].centerX).toBeLessThan(preserved[2].centerX);
+
+    const modalSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/GroupPhotoModal.tsx'),
+      'utf8'
+    );
+    expect(modalSrc).toContain('Host & Co-Host Only');
+    expect(modalSrc).toContain('Camera-On Only');
+    expect(modalSrc).toContain('applyFilterPreset("hosts")');
+    expect(modalSrc).toContain('applyFilterPreset("cameras")');
+    expect(modalSrc).toContain('moveParticipantOrder');
+    expect(modalSrc).toContain('handleDropParticipant');
+    expect(modalSrc).toContain('toggleParticipantIncluded');
+  });
+
+  it('supports social aspect ratios (16:9, 1:1, 4:5), manual Studio Lighting toggle, per-participant cutout/flip overrides, DSLR shutter sound, pose prompts, chat sharing, and permanent Captured on Konn3ct watermark', () => {
+    expect(GROUP_PHOTO_ASPECT_RATIOS.map((r) => r.id)).toEqual(['16:9', '1:1', '4:5']);
+    expect(GROUP_PHOTO_POSE_PROMPTS.map((p) => p.id)).toEqual([
+      'smile',
+      'thumbs_up',
+      'celebrate',
+      'power_pose',
+    ]);
+
+    const sampleCutouts: SegmentedCutout[] = [
+      {
+        participant: {
+          participantId: 'p1',
+          name: 'Samuel Odejinmi',
+          role: 'host',
+          hasCamera: true,
+        },
+        cutoutCanvas: { width: 300, height: 380 } as any,
+        rawImage: { width: 640, height: 480 } as any,
+        bounds: { minX: 40, minY: 20, maxX: 260, maxY: 370, width: 220, height: 350 },
+      },
+    ];
+
+    // Verify 1:1 Square LinkedIn aspect ratio + first_name mode + custom subtitle + permanent "Captured on Konn3ct"
+    const squareCanvas = createMockCanvas();
+    squareCanvas._ctx.scale = vi.fn();
+    renderGroupPhotoCanvas({
+      cutouts: sampleCutouts,
+      templateId: 'sage_studio',
+      aspectRatio: '1:1',
+      nameTagMode: 'first_name',
+      customBannerText: 'Annual Leadership Summit',
+      customSubtitleText: '#Konn3ct2026',
+      participantOverrides: {
+        p1: { style: 'oval', flipped: true },
+      },
+      targetCanvas: squareCanvas,
+    });
+    expect(squareCanvas.width).toBe(1200);
+    expect(squareCanvas.height).toBe(1200);
+    const squareTextCalls = squareCanvas._ctx.calls.filter((c: string) =>
+      c.startsWith('fillText:')
+    );
+    expect(squareTextCalls.some((c: string) => c.includes('Annual Leadership Summit'))).toBe(true);
+    expect(squareTextCalls.some((c: string) => c.includes('#Konn3ct2026'))).toBe(true);
+    expect(squareTextCalls.some((c: string) => c === 'fillText:Samuel')).toBe(true);
+    // "Captured on Konn3ct" must never be replaced even when custom banners/subtitles are set
+    expect(squareTextCalls.some((c: string) => c.includes('Captured on Konn3ct'))).toBe(true);
+
+    // Verify 4:5 Portrait aspect ratio + hidden name tags
+    const portraitCanvas = createMockCanvas();
+    renderGroupPhotoCanvas({
+      cutouts: sampleCutouts,
+      templateId: 'summit',
+      aspectRatio: '4:5',
+      nameTagMode: 'hidden',
+      targetCanvas: portraitCanvas,
+    });
+    expect(portraitCanvas.width).toBe(1080);
+    expect(portraitCanvas.height).toBe(1350);
+    const portraitTextCalls = portraitCanvas._ctx.calls.filter((c: string) =>
+      c.startsWith('fillText:')
+    );
+    expect(portraitTextCalls.some((c: string) => c.includes('Samuel'))).toBe(false);
+    expect(portraitTextCalls.some((c: string) => c.includes('Captured on Konn3ct'))).toBe(true);
+
+    const modalSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/GroupPhotoModal.tsx'),
+      'utf8'
+    );
+    // Feature 2: Manual Host button for Studio Lighting (defaults to false, toggled by button)
+    expect(modalSrc).toContain('useState<boolean>(false)');
+    expect(modalSrc).toContain('Harmonize Lighting');
+    expect(modalSrc).toContain('Studio Lighting: ON');
+    // Feature 5: Per-person style cycle & horizontal flip
+    expect(modalSrc).toContain('cycleParticipantStyle');
+    expect(modalSrc).toContain('toggleParticipantFlip');
+    // Feature 6: Realistic DSLR shutter sound & pose prompts
+    expect(modalSrc).toContain('playCameraShutterSound');
+
+    const contextSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/lib/meeting-context.tsx'),
+      'utf8'
+    );
+    // Feature 7: Sharing group photo also posts to Meeting Chat
+    expect(contextSrc).toContain('Shared the Virtual Group Photo');
+    expect(contextSrc).toContain('sendChatMessage');
+    // Host & Co-Host access guard on GroupPhotoModal and MeetingControls
+    expect(modalSrc).toContain('{showGroupPhotoModal && isHostOrCoHost && (');
+    const controlsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/MeetingControls.tsx'),
+      'utf8'
+    );
+    expect(controlsSrc).toContain('/* Virtual Group Photo (Host & Co-Host only) */');
   });
 });

@@ -247,6 +247,7 @@ interface MeetingContextValue {
     countdownSec: number;
     secondsLeft: number | null;
     templateId: string;
+    posePrompt?: string;
     initiatedBy?: string;
     initiatedByName?: string;
     shutterFlash?: boolean;
@@ -268,7 +269,7 @@ interface MeetingContextValue {
     timestamp: number;
   } | null;
   dismissSharedGroupPhoto: () => void;
-  startGroupPhoto: (templateId?: string, countdownSec?: number) => void;
+  startGroupPhoto: (templateId?: string, countdownSec?: number, posePrompt?: string) => void;
   shareGroupPhoto: (sessionId: string, photoDataUrl: string, templateId: string, title?: string) => void;
 }
 
@@ -1081,6 +1082,7 @@ export function MeetingProvider({
     countdownSec: number;
     secondsLeft: number | null;
     templateId: string;
+    posePrompt?: string;
     initiatedBy?: string;
     initiatedByName?: string;
     shutterFlash?: boolean;
@@ -1708,6 +1710,7 @@ export function MeetingProvider({
             countdownSec: msg.countdownSec,
             secondsLeft: msg.countdownSec,
             templateId: msg.templateId || 'auditorium',
+            posePrompt: msg.posePrompt || 'smile',
             initiatedBy: msg.initiatedBy,
             initiatedByName: msg.initiatedByName,
             shutterFlash: false,
@@ -2845,6 +2848,7 @@ export function MeetingProvider({
             countdownSec: msg.countdownSec,
             secondsLeft: msg.countdownSec,
             templateId: msg.templateId || 'auditorium',
+            posePrompt: msg.posePrompt || 'smile',
             initiatedBy: msg.initiatedBy,
             initiatedByName: msg.initiatedByName,
             shutterFlash: false,
@@ -4213,15 +4217,23 @@ export function MeetingProvider({
     }
   }, [isCameraOn, clientParticipantId, currentUser]);
 
+  const captureLocalGroupPhotoFrameRef = useRef(captureLocalGroupPhotoFrame);
+  useEffect(() => {
+    captureLocalGroupPhotoFrameRef.current = captureLocalGroupPhotoFrame;
+  }, [captureLocalGroupPhotoFrame]);
+
   useEffect(() => {
     if (!groupPhotoSession || groupPhotoSession.secondsLeft === null) return;
     if (groupPhotoSession.secondsLeft <= 0) {
+      const sid = groupPhotoSession.sessionId;
       setGroupPhotoSession((prev) => prev ? { ...prev, secondsLeft: null, shutterFlash: true } : null);
-      void captureLocalGroupPhotoFrame(groupPhotoSession.sessionId);
-      const flashTimer = setTimeout(() => {
-        setGroupPhotoSession((prev) => prev ? { ...prev, shutterFlash: false } : null);
-      }, 650);
-      return () => clearTimeout(flashTimer);
+      void captureLocalGroupPhotoFrameRef.current(sid);
+      setTimeout(() => {
+        setGroupPhotoSession((prev) =>
+          prev && prev.sessionId === sid ? { ...prev, shutterFlash: false } : prev
+        );
+      }, 350);
+      return;
     }
     const timer = setTimeout(() => {
       setGroupPhotoSession((prev) =>
@@ -4229,18 +4241,21 @@ export function MeetingProvider({
       );
     }, 1000);
     return () => clearTimeout(timer);
-  }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft, captureLocalGroupPhotoFrame]);
+  }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft]);
 
-  const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3) => {
+  const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3, posePrompt: string = 'smile') => {
     const sessionId = `gp-${Date.now()}`;
     setGroupPhotoFrames({});
-    webrtcClient.current?.sendGroupPhotoStart(sessionId, countdownSec, templateId);
+    webrtcClient.current?.sendGroupPhotoStart(sessionId, countdownSec, templateId, posePrompt);
   }, []);
 
   const shareGroupPhoto = useCallback((sessionId: string, photoDataUrl: string, templateId: string, title?: string) => {
     webrtcClient.current?.sendGroupPhotoShare(sessionId, photoDataUrl, templateId, title);
-    toast.success('Group photo shared with everyone in the room!');
-  }, []);
+    // Also post a persistent card into the Meeting Chat so participants can view/download it anytime during the call
+    const label = title || meetingInfo.roomName || 'Meeting Group Photo';
+    webrtcClient.current?.sendChatMessage(`📸 Shared the Virtual Group Photo (${label})`, undefined, photoDataUrl);
+    toast.success('Group photo shared with everyone & saved to Meeting Chat!');
+  }, [meetingInfo.roomName]);
 
   const dismissSharedGroupPhoto = useCallback(() => {
     setSharedGroupPhoto(null);
