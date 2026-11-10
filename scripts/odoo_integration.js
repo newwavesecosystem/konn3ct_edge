@@ -26,8 +26,8 @@ const commitMessage = argv['commit-message'] || '';
 const author = argv['author'] || 'Unknown';
 const successStage = argv['success-stage'] || '';
 
-// The pattern matching the Blueprint Traceability IDs (e.g., KE-V06-MEDIA-REQ-001)
-const ID_REGEX = /KE-[A-Z0-9]+-[A-Z]+-[A-Z]+-\d+/i;
+// The pattern matching the Blueprint Traceability IDs (e.g., KE-V06-MEDIA-REQ-001 or KV1-PL-07 / KV1-PL07)
+const ID_REGEX = /(?:KE-[A-Z0-9]+-[A-Z]+-[A-Z]+-\d+|KV1-[A-Z0-9]+(?:-[A-Z0-9]+)*)/i;
 
 function extractId(text1, text2, text3) {
   const match = (text1 || '').match(ID_REGEX) || (text2 || '').match(ID_REGEX) || (text3 || '').match(ID_REGEX);
@@ -75,7 +75,7 @@ async function verifyPr() {
   const id = extractId(prTitle, branchName, commitMessage);
   if (!id) {
     console.error(`❌ PR Verification Failed: No valid Odoo Traceability ID found in branch (${branchName}) or title (${prTitle}).`);
-    console.error(`Expected format: KE-VXX-DOMAIN-TYPE-000 (e.g., KE-V06-MEDIA-REQ-001)`);
+    console.error(`Expected format: KE-VXX-DOMAIN-TYPE-000 (e.g., KE-V06-MEDIA-REQ-001) or KV1-PL-XX`);
     process.exit(1);
   }
   console.log(`✅ PR Verification Passed: Found Traceability ID ${id}`);
