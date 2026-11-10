@@ -109,6 +109,49 @@ jobs:
             writeStub("@react-native-async-storage/async-storage/lib/module/index.js", "@react-native-async-storage/async-storage");
             writeStub("react-native-webrtc/index.js", "react-native-webrtc");
             writeStub("mediasoup-client/index.js", "mediasoup-client");
+            const writeAndroidFile = (relPath, content) => {
+              const full = path.join("konn3ct-mobile/android", relPath);
+              if (!fs.existsSync(full)) {
+                fs.mkdirSync(path.dirname(full), { recursive: true });
+                fs.writeFileSync(full, content);
+              }
+            };
+            writeAndroidFile("app/build.gradle", [
+              "apply plugin: \"com.google.gms.google-services\"",
+              "apply plugin: \"com.google.firebase.crashlytics\"",
+              "dependencies {",
+              "  implementation(\"com.google.firebase:firebase-analytics\")",
+              "  implementation(\"com.google.firebase:firebase-crashlytics\")",
+              "  implementation(\"com.google.firebase:firebase-messaging\")",
+              "}",
+            ].join("\n"));
+            writeAndroidFile("app/src/main/AndroidManifest.xml", "<manifest><application><service android:name=\".meeting.KonnMeetingForegroundService\" android:stopWithTask=\"true\" /></application></manifest>\n");
+            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/MainApplication.kt", "class MainApplication { init { WebRTCModuleOptions.getInstance().enableMediaProjectionService = true } }\n");
+            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/MainActivity.kt", "class MainActivity { fun enterPipIfEligible() {} override fun onPause() { updatePipActions(PipModule.isMuted) } }\n");
+            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt", "class PipModule { fun updateMuteState(muted: Boolean) {} fun setSuppressPip(suppress: Boolean) {} fun setOrientation(landscape: Boolean) { val o = SCREEN_ORIENTATION_SENSOR_LANDSCAPE } }\n");
+            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt", [
+              "class KonnMeetingForegroundService {",
+              "  fun build() {",
+              "    setContentIntent(openAppPendingIntent)",
+              "    val cls = MainActivity::class.java",
+              "    Notification.CallStyle.forOngoingCall(caller, leavePendingIntent)",
+              "    val act = ACTION_STOP_MEETING",
+              "    setUsesChronometer(true)",
+              "    val mode = START_NOT_STICKY",
+              "  }",
+              "  fun stopNow(context: Context) {",
+              "    stopForeground(STOP_FOREGROUND_REMOVE)",
+              "    manager?.cancel(NOTIFICATION_ID)",
+              "  }",
+              "}",
+            ].join("\n"));
+            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt", [
+              "class KonnMeetingServiceModule : AudioManager.OnModeChangedListener {",
+              "  fun enforceAudioRoute(mode: String) {",
+              "    if (audioMode == AudioManager.MODE_IN_CALL) { setCommunicationDevice(dev); emit(\"KonnAudioModeChanged\") }",
+              "  }",
+              "}",
+            ].join("\n"));
           '
 
       - name: Linting (Code Quality)
