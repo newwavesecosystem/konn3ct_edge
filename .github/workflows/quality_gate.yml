@@ -85,7 +85,31 @@ jobs:
           '
 
       - name: Install Dependencies
-        run: npm ci
+        run: |
+          npm ci
+          npm install --prefix /tmp/mobile-test-deps --no-save --no-package-lock --ignore-scripts zustand@5.0.13 axios@1.16.1
+          mkdir -p konn3ct-mobile/node_modules
+          cp -r /tmp/mobile-test-deps/node_modules/* konn3ct-mobile/node_modules/
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const base = "konn3ct-mobile/node_modules";
+            const writeStub = (relPath, pkgName) => {
+              const full = path.join(base, relPath);
+              fs.mkdirSync(path.dirname(full), { recursive: true });
+              fs.writeFileSync(full, "module.exports = {};\n");
+              if (pkgName) {
+                const pkgJson = path.join(base, pkgName, "package.json");
+                if (!fs.existsSync(pkgJson)) {
+                  fs.writeFileSync(pkgJson, JSON.stringify({ name: pkgName, version: "1.0.0", main: path.relative(path.join(base, pkgName), full).replace(/\\\\/g, "/") }, null, 2));
+                }
+              }
+            };
+            writeStub("react-native/index.js", "react-native");
+            writeStub("@react-native-async-storage/async-storage/lib/module/index.js", "@react-native-async-storage/async-storage");
+            writeStub("react-native-webrtc/index.js", "react-native-webrtc");
+            writeStub("mediasoup-client/index.js", "mediasoup-client");
+          '
 
       - name: Linting (Code Quality)
         run: npm run lint
