@@ -312,6 +312,20 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(prodJobSection).not.toContain('conn3ct-secrets');
       expect(prodJobSection).not.toContain('k8s/gateway/overlays/prod');
       expect(prodJobSection).not.toContain('cloudflare.com/ips-v4');
+
+      // Merging to main must not automatically trigger deploy.yml via push; only workflow_dispatch is allowed
+      const onHeaderSection = deployYml.split('permissions:')[0] || '';
+      expect(onHeaderSection).not.toMatch(/^\s*push\s*:/m);
+      expect(onHeaderSection).toContain('workflow_dispatch:');
+
+      // Staging job must enforce explicit kubeconfig context guard rejecting Atlanta/prod and requiring London (do-lon1-*)
+      expect(preProdSection).toContain('kubectl config current-context');
+      expect(preProdSection).toContain('(do-atl1|atl1|newkonn3ct|prod)');
+      expect(preProdSection).toContain('^do-lon1-');
+      const evaluateStagingContext = (ctx: string) =>
+        !/(do-atl1|atl1|newkonn3ct|prod)/i.test(ctx) && /^do-lon1-/.test(ctx);
+      expect(evaluateStagingContext('do-atl1-k8s-1-35-1-do-5-atl1-newkonn3ct')).toBe(false);
+      expect(evaluateStagingContext('do-lon1-k8s-1-36-0-do-2-lon1-178281stag')).toBe(true);
     });
 
     it('should verify immutable OCI digest capture, registry provenance, and 3/3 N-1 rollback retention (c04daf3884d2b87ef7f24c23931d25c7b618b781)', () => {

@@ -48,9 +48,18 @@ jobs:
               console.error("::error::deploy.yml missing mandatory verify-deployment-gate / deploy-production job boundary.");
               process.exit(1);
             }
+            const onHeaderSection = deploy.split("permissions:")[0] || "";
+            if (/^\s*push\s*:/m.test(onHeaderSection)) {
+              console.error("::error::deploy.yml must not enable automatic push-based deployment triggers; only workflow_dispatch is permitted.");
+              process.exit(1);
+            }
             const preProdSection = deploy.split("deploy-production:")[0] || "";
             if (/PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME/.test(preProdSection)) {
               console.error("::error::PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME must never be referenced outside deploy-production.");
+              process.exit(1);
+            }
+            if (!preProdSection.includes("kubectl config current-context") || !preProdSection.includes("^do-lon1-")) {
+              console.error("::error::build-and-deploy-staging must verify kubectl config current-context against do-lon1-* and reject atl1/prod.");
               process.exit(1);
             }
             const prodJobSection = deploy.split("deploy-production:")[1] || "";

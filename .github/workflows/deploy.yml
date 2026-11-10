@@ -1,10 +1,6 @@
 name: Build and Deploy to DigitalOcean Kubernetes
 
 on:
-  push:
-    branches:
-      - main
-      - 1gov_stag
   workflow_dispatch:
     inputs:
       target_environment:
@@ -97,15 +93,17 @@ jobs:
           fi
 
           if [ "${REF_NAME}" = "refs/heads/main" ] || [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
-            if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-              if [ "${INPUT_ENV}" != "staging" ]; then
-                echo "::error::Ref ${REF_NAME} cannot dispatch with target_environment=${INPUT_ENV}."
-                exit 1
-              fi
-              if [ "${COMMIT_SHA}" != "${INPUT_SHA}" ]; then
-                echo "::error::Dispatch commit SHA (${COMMIT_SHA}) does not match approved_commit_sha input (${INPUT_SHA})."
-                exit 1
-              fi
+            if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+              echo "::error::Automatic push-based staging deployment is disabled pending credential boundary closure. Use controlled workflow_dispatch."
+              exit 1
+            fi
+            if [ "${INPUT_ENV}" != "staging" ]; then
+              echo "::error::Ref ${REF_NAME} cannot dispatch with target_environment=${INPUT_ENV}."
+              exit 1
+            fi
+            if [ "${COMMIT_SHA}" != "${INPUT_SHA}" ]; then
+              echo "::error::Dispatch commit SHA (${COMMIT_SHA}) does not match approved_commit_sha input (${INPUT_SHA})."
+              exit 1
             fi
           fi
 
@@ -393,10 +391,20 @@ jobs:
             docker push $IMAGE_NAME:staging-latest
           fi
 
-      - name: Authenticate with Staging Kubernetes Cluster
+      - name: Authenticate with Staging Kubernetes Cluster & Verify Non-Production Context
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
+          set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.DO_CLUSTER_NAME }}
+          CURRENT_CTX=$(kubectl config current-context)
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(do-atl1|atl1|newkonn3ct|prod)'; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to an Atlanta/production cluster!"
+            exit 1
+          fi
+          if ! printf '%s' "${CURRENT_CTX}" | grep -Eq '^do-lon1-'; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) is not in the designated London (do-lon1-*) staging region!"
+            exit 1
+          fi
 
       - name: Deploy Manifests to Staging Kubernetes
         if: github.ref != 'refs/heads/1gov_stag'
