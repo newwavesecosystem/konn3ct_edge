@@ -109,49 +109,99 @@ jobs:
             writeStub("@react-native-async-storage/async-storage/lib/module/index.js", "@react-native-async-storage/async-storage");
             writeStub("react-native-webrtc/index.js", "react-native-webrtc");
             writeStub("mediasoup-client/index.js", "mediasoup-client");
-            const writeAndroidFile = (relPath, content) => {
-              const full = path.join("konn3ct-mobile/android", relPath);
-              if (!fs.existsSync(full)) {
-                fs.mkdirSync(path.dirname(full), { recursive: true });
-                fs.writeFileSync(full, content);
+
+            // Execute the actual tracked Expo Config Plugins in konn3ct-mobile/plugins/*.js
+            // against minimal base Android template files so mobile-meeting-parity.test.ts
+            // tests the real plugin transformations rather than static strings.
+            const mobileRoot = path.resolve("konn3ct-mobile");
+            const androidRoot = path.join(mobileRoot, "android");
+            fs.mkdirSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting"), { recursive: true });
+
+            const modQueue = {
+              android: {
+                manifest: [],
+                projectBuildGradle: [],
+                appBuildGradle: [],
+                mainActivity: [],
+                mainApplication: [],
+                dangerous: []
               }
             };
-            writeAndroidFile("app/build.gradle", [
-              "apply plugin: \"com.google.gms.google-services\"",
-              "apply plugin: \"com.google.firebase.crashlytics\"",
-              "dependencies {",
-              "  implementation(\"com.google.firebase:firebase-analytics\")",
-              "  implementation(\"com.google.firebase:firebase-crashlytics\")",
-              "  implementation(\"com.google.firebase:firebase-messaging\")",
-              "}",
-            ].join("\n"));
-            writeAndroidFile("app/src/main/AndroidManifest.xml", "<manifest><application><service android:name=\".meeting.KonnMeetingForegroundService\" android:stopWithTask=\"true\" /></application></manifest>\n");
-            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/MainApplication.kt", "class MainApplication { init { WebRTCModuleOptions.getInstance().enableMediaProjectionService = true } }\n");
-            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/MainActivity.kt", "class MainActivity { fun enterPipIfEligible() {} override fun onPause() { updatePipActions(PipModule.isMuted) } }\n");
-            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt", "class PipModule { fun updateMuteState(muted: Boolean) {} fun setSuppressPip(suppress: Boolean) {} fun setOrientation(landscape: Boolean) { val o = SCREEN_ORIENTATION_SENSOR_LANDSCAPE } }\n");
-            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt", [
-              "class KonnMeetingForegroundService {",
-              "  fun build() {",
-              "    setContentIntent(openAppPendingIntent)",
-              "    val cls = MainActivity::class.java",
-              "    Notification.CallStyle.forOngoingCall(caller, leavePendingIntent)",
-              "    val act = ACTION_STOP_MEETING",
-              "    setUsesChronometer(true)",
-              "    val mode = START_NOT_STICKY",
-              "  }",
-              "  fun stopNow(context: Context) {",
-              "    stopForeground(STOP_FOREGROUND_REMOVE)",
-              "    manager?.cancel(NOTIFICATION_ID)",
-              "  }",
-              "}",
-            ].join("\n"));
-            writeAndroidFile("app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt", [
-              "class KonnMeetingServiceModule : AudioManager.OnModeChangedListener {",
-              "  fun enforceAudioRoute(mode: String) {",
-              "    if (audioMode == AudioManager.MODE_IN_CALL) { setCommunicationDevice(dev); emit(\"KonnAudioModeChanged\") }",
-              "  }",
-              "}",
-            ].join("\n"));
+            const configPluginsShim = {
+              withAndroidManifest: (cfg, action) => { modQueue.android.manifest.push(action); return cfg; },
+              withProjectBuildGradle: (cfg, action) => { modQueue.android.projectBuildGradle.push(action); return cfg; },
+              withAppBuildGradle: (cfg, action) => { modQueue.android.appBuildGradle.push(action); return cfg; },
+              withMainActivity: (cfg, action) => { modQueue.android.mainActivity.push(action); return cfg; },
+              withMainApplication: (cfg, action) => { modQueue.android.mainApplication.push(action); return cfg; },
+              withDangerousMod: (cfg, [platform, action]) => { if (platform === "android") modQueue.android.dangerous.push(action); return cfg; }
+            };
+            const Module = require("module");
+            const origLoad = Module._load;
+            Module._load = function(request, parent, isMain) {
+              if (request === "@expo/config-plugins") return configPluginsShim;
+              return origLoad.apply(this, arguments);
+            };
+
+            const appConfig = require(path.join(mobileRoot, "app.config.js"));
+            let cfg = appConfig.expo;
+            for (const pluginEntry of (cfg.plugins || [])) {
+              const pluginPath = Array.isArray(pluginEntry) ? pluginEntry[0] : pluginEntry;
+              if (typeof pluginPath === "string" && pluginPath.startsWith("./plugins/")) {
+                const pluginFn = require(path.join(mobileRoot, pluginPath));
+                cfg = pluginFn(cfg);
+              }
+            }
+
+            (async () => {
+              const modRequest = { projectRoot: mobileRoot, platformProjectRoot: androidRoot };
+              let manifestObj = {
+                manifest: {
+                  "uses-permission": [],
+                  application: [{ activity: [{ $: { "android:name": ".MainActivity" } }], service: [], receiver: [] }]
+                }
+              };
+              for (const fn of modQueue.android.manifest) {
+                const res = await fn({ ...cfg, modRequest, modResults: manifestObj });
+                manifestObj = res.modResults;
+              }
+              const servicesXml = (manifestObj.manifest.application[0].service || [])
+                .map(s => `<service ${Object.entries(s.$ || {}).map(([k, v]) => `${k}="${v}"`).join(" ")} />`)
+                .join("\n    ");
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/AndroidManifest.xml"), `<manifest>\n  <application>\n    ${servicesXml}\n  </application>\n</manifest>\n`);
+
+              let projGradle = "buildscript {\n  dependencies {\n    classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin\x27)\n  }\n}\n";
+              for (const fn of modQueue.android.projectBuildGradle) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: projGradle } });
+                projGradle = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "build.gradle"), projGradle);
+
+              let appGradle = "apply plugin: \"com.android.application\"\napply plugin: \"com.facebook.react\"\ndependencies {\n    implementation(\"com.facebook.react:react-android\")\n}\n";
+              for (const fn of modQueue.android.appBuildGradle) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: appGradle } });
+                appGradle = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "app/build.gradle"), appGradle);
+
+              let mainAct = "package com.onegov.govmeeting\nimport android.os.Bundle\nimport com.facebook.react.ReactActivity\nclass MainActivity : ReactActivity() {\n}\n";
+              for (const fn of modQueue.android.mainActivity) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: mainAct } });
+                mainAct = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting/MainActivity.kt"), mainAct);
+
+              let mainApp = "package com.onegov.govmeeting\nimport android.app.Application\nclass MainApplication : Application() {\n  fun getPackages() = PackageList(this).packages.apply {\n  }\n  override fun onCreate() {\n    super.onCreate()\n  }\n}\n";
+              for (const fn of modQueue.android.mainApplication) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: mainApp } });
+                mainApp = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting/MainApplication.kt"), mainApp);
+
+              for (const fn of modQueue.android.dangerous) {
+                await fn({ ...cfg, modRequest });
+              }
+              console.log("Executed konn3ct-mobile Expo Config Plugins to generate Android prebuild files.");
+            })().catch(err => { console.error(err); process.exit(1); });
           '
 
       - name: Linting (Code Quality)
