@@ -94,6 +94,8 @@ jobs:
         run: |
           npm run typecheck
           npm run prisma:validate
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/konn3ct_test"
 
       - name: Push Test Database Schema
         run: npx prisma db push --skip-generate --accept-data-loss
