@@ -41,8 +41,9 @@ describe('Phase 6F — Failure & Topology Integration Suite', () => {
 
     await RoomTopologyRegistry.reserveRelayCapacity(roomId, 'viewer-1', 2);
 
-    // 3. Simulate Primary Pod A Crash -> Failover to Pod C
+    // 3. Simulate Primary Pod A Crash and lease expiry -> Failover to Pod C
     await redis.del(`media:node:${podA}:heartbeat`);
+    await redis.hset(`room:${roomId}:primaryLease`, 'leaseExpiresAt', (Date.now() - 1000).toString());
 
     const failoverRes = await TopologyFailoverCoordinator.executePrimaryFailover(roomId, podC, 'inst-c', 'router-primary');
     expect(failoverRes.success).toBe(true);
