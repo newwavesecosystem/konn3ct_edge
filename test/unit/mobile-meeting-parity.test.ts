@@ -305,6 +305,72 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
     expect(controller.getDownlinkStats().tier).toBe('GOOD');
     expect(controller.getCurrentStats().cameraSuppressedByNetwork).toBe(false);
   });
+
+  it('does not trap mobile in poor_network (Weak Link) when recovering through FAIR->GOOD or under normal 4G/TURN RTT with 0% loss', () => {
+    const prodController = new NetworkAdaptationController(); // uses DEFAULT_ADAPTATION_CONFIG
+
+    // 1. Normal 4G/TURN RTT (e.g. 320ms) with 0% packet loss should NOT be classified as POOR (Weak Link)
+    for (let i = 0; i < 4; i++) {
+      prodController.ingestSample({
+        rttMs: 320,
+        uplinkLossPercent: 0,
+        downlinkLossPercent: 0,
+        uplinkBitrateBps: 500000,
+        downlinkBitrateBps: 800000,
+        jitterMs: 25,
+        activeUnmutedSpeakerCount: 1,
+        now: 1000 + i * 3000,
+      });
+    }
+    expect(prodController.getOverallQualityIndicator()).not.toBe('poor_network');
+
+    // 2. Induce POOR tier via sustained packet loss (12%) across 2 polls (6s >= 4.5s downgradeConfirmWindowMs)
+    prodController.ingestSample({
+      rttMs: 460,
+      uplinkLossPercent: 12,
+      downlinkLossPercent: 12,
+      uplinkBitrateBps: 200000,
+      downlinkBitrateBps: 200000,
+      jitterMs: 75,
+      activeUnmutedSpeakerCount: 1,
+      now: 20000,
+    });
+    prodController.ingestSample({
+      rttMs: 460,
+      uplinkLossPercent: 12,
+      downlinkLossPercent: 12,
+      uplinkBitrateBps: 200000,
+      downlinkBitrateBps: 200000,
+      jitterMs: 75,
+      activeUnmutedSpeakerCount: 1,
+      now: 25000,
+    });
+    expect(prodController.getOverallQualityIndicator()).toBe('poor_network');
+
+    // 3. Recover: even if candidate transitions from FAIR (t=28s) to GOOD (t=33s),
+    // the upgrade timer is preserved and exits poor_network within upgradeHoldWindowMs (4.5s)
+    prodController.ingestSample({
+      rttMs: 250, // FAIR
+      uplinkLossPercent: 0,
+      downlinkLossPercent: 0,
+      uplinkBitrateBps: 800000,
+      downlinkBitrateBps: 1200000,
+      jitterMs: 15,
+      activeUnmutedSpeakerCount: 1,
+      now: 28000,
+    });
+    prodController.ingestSample({
+      rttMs: 120, // GOOD
+      uplinkLossPercent: 0,
+      downlinkLossPercent: 0,
+      uplinkBitrateBps: 1200000,
+      downlinkBitrateBps: 1500000,
+      jitterMs: 8,
+      activeUnmutedSpeakerCount: 1,
+      now: 33000, // 5s after recovery started at 28s (>= 4500ms upgradeHoldWindowMs)
+    });
+    expect(prodController.getOverallQualityIndicator()).toBe('good');
+  });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2593,5 +2659,140 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
 
     getSpy.mockRestore();
     postSpy.mockRestore();
+  });
+
+  it('prevents background mic silencing & 10-minute screen share drops when viewing a PDF via Recents', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const {
+      default: MeetingService,
+      FG_TYPE_MEDIA_PLAYBACK,
+      FG_TYPE_MICROPHONE,
+      FG_TYPE_CAMERA,
+    } = await import('../../konn3ct-mobile/src/native/MeetingService');
+
+    // 1. Verify FG_TYPE_MICROPHONE matches Android ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE (1 << 7 = 128)
+    // and NOT ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION (1 << 3 = 8)
+    expect(FG_TYPE_MEDIA_PLAYBACK).toBe(2);
+    expect(FG_TYPE_CAMERA).toBe(64);
+    expect(FG_TYPE_MICROPHONE).toBe(128);
+
+    mockReactNative.NativeModules.KonnMeetingService.start.mockClear();
+    MeetingService.start('Konn3ct • meetsamuel');
+    expect(mockReactNative.NativeModules.KonnMeetingService.start).toHaveBeenCalledWith(
+      'Konn3ct • meetsamuel',
+      FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE
+    );
+
+    // 2. Verify native foreground service & PiP lifecycle protections in Kotlin sources
+    const fgServiceKt = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
+      ),
+      'utf8'
+    );
+    expect(fgServiceKt).toContain('FOREGROUND_SERVICE_TYPE_MICROPHONE');
+    expect(fgServiceKt).toContain('PARTIAL_WAKE_LOCK');
+    expect(fgServiceKt).toContain('MeetingWifiLock');
+    expect(fgServiceKt).toContain('START_STICKY');
+
+    const fgModuleKt = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
+      ),
+      'utf8'
+    );
+    expect(fgModuleKt).toContain('KonnMeetingHeartbeat');
+
+    const mainActivityKt = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
+      ),
+      'utf8'
+    );
+    expect(mainActivityKt).toContain('enterPipFromBackgroundIfNeeded');
+    expect(mainActivityKt).toContain('override fun onStop()');
+
+    // 3. Verify enableScreenShare clears setSuppressPip(false) synchronously in finally
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc = new MediasoupService('room-pdf-share');
+    const sent: any[] = [];
+    (svc as any).ws = {
+      readyState: WebSocket.OPEN,
+      send: (raw: string) => sent.push(JSON.parse(raw)),
+      close: vi.fn(),
+    };
+    (svc as any).device = {
+      loaded: true,
+      rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', kind: 'video' }] },
+    };
+    (svc as any).sendTransport = {
+      id: 'send-t-pdf',
+      connectionState: 'connected',
+      close: vi.fn(),
+      produce: vi.fn().mockImplementation(async (opts: any) => ({
+        id: 'prod-screen-pdf',
+        kind: 'video',
+        track: opts.track,
+        paused: false,
+        closed: false,
+        close: vi.fn(),
+        rtpParameters: { codecs: [{ mimeType: 'video/VP8' }], encodings: [{ ssrc: 1111 }] },
+      })),
+    };
+
+    const mockScreenTrack = {
+      id: 'screen-track-pdf',
+      kind: 'video',
+      enabled: true,
+      readyState: 'live',
+      stop: vi.fn(),
+      onended: null as any,
+    };
+    mockWebRTC.mediaDevices.getDisplayMedia.mockResolvedValueOnce({
+      id: 'display-stream-pdf',
+      getVideoTracks: () => [mockScreenTrack],
+      getAudioTracks: () => [],
+    });
+
+    mockReactNative.NativeModules.KonnPip.setSuppressPip.mockClear();
+    await svc.enableScreenShare();
+    // Both true (before prompt) and false (immediately in finally) must have been called synchronously without waiting 600ms
+    expect(mockReactNative.NativeModules.KonnPip.setSuppressPip).toHaveBeenNthCalledWith(1, true);
+    expect(mockReactNative.NativeModules.KonnPip.setSuppressPip).toHaveBeenNthCalledWith(2, false);
+
+    // 4. Verify handleNativeHeartbeat sends WebSocket ping and refreshes expiring TURN credentials while in PDF viewer
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    (svc as any)._lastPongTime = nowMs;
+    (svc as any).lastPingAt = nowMs - 9000;
+    svc.extractAndScheduleTurnRefresh({
+      turnCredentials: {
+        issuedAt: nowSec - 600,
+        expiresAt: nowSec + 60,
+        ttlSeconds: 660,
+        refreshAfterSeconds: 500,
+        refreshAt: nowSec - 10, // Already due for refresh
+      },
+    });
+    const refreshSpy = vi.spyOn(svc, 'refreshTurnCredentials').mockResolvedValue(true);
+
+    svc.handleNativeHeartbeat(nowMs);
+    expect(sent).toContainEqual({ type: 'ping', timestamp: nowMs });
+    expect(refreshSpy).toHaveBeenCalled();
+
+    // 5. Verify reconcileHealthySessionMedia re-publishes localScreenTrack if missing on server after brief signaling blip
+    (svc as any).request = vi.fn().mockResolvedValue({ producers: [] });
+    await svc.reconcileHealthySessionMedia(['some-other-producer-id']);
+    expect((svc as any).sendTransport.produce).toHaveBeenCalledTimes(2);
+
+    refreshSpy.mockRestore();
+    svc.disconnect();
   });
 });
