@@ -406,48 +406,17 @@ jobs:
             exit 1
           fi
 
-      - name: Deploy Manifests to Staging Kubernetes
+      - name: Deploy Manifests to Staging Kubernetes (Workloads Only — Zero Secret Mutation)
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
           set -euo pipefail
           sed -i "s/__NEXT_PUBLIC_BACKEND_DOMAIN__/${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}/g" k8s/base/ingress.yaml
 
-          kubectl create secret generic conn3ct-secrets \
-            --from-literal=DATABASE_URL="${{ secrets.DATABASE_URL }}" \
-            --from-literal=JWT_SECRET="${{ secrets.JWT_SECRET }}" \
-            --from-literal=TURN_SECRET="${{ secrets.TURN_SECRET }}" \
-            --from-literal=OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
-            --from-literal=GEMINI_API_KEY="${{ secrets.GEMINI_API_KEY }}" \
-            --from-literal=DEEPGRAM_API_KEY="${{ secrets.DEEPGRAM_API_KEY }}" \
-            --from-literal=YARNGPT_API_KEY="${{ secrets.YARNGPT_API_KEY }}" \
-            --from-literal=SPITCH_API_KEY="${{ secrets.SPITCH_API_KEY }}" \
-            --from-literal=ODOO_URL="${{ vars.ODOO_URL }}" \
-            --from-literal=ODOO_DB="${{ vars.ODOO_DB }}" \
-            --from-literal=ODOO_USER="${{ vars.ODOO_USER }}" \
-            --from-literal=ODOO_API_KEY="${{ secrets.ODOO_API_KEY }}" \
-            --from-literal=EXTERNAL_API_KEY="${{ secrets.EXTERNAL_API_KEY }}" \
-            --from-literal=BOT_SECRET="${{ secrets.BOT_SECRET }}" \
-            --from-literal=NEXT_PUBLIC_BACKEND_DOMAIN="${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}" \
-            --from-literal=NEXT_PUBLIC_FRONTEND_DOMAIN="${{ secrets.NEXT_PUBLIC_FRONTEND_DOMAIN }}" \
-            --from-literal=NEXT_PUBLIC_FRONTEND_URL="${{ secrets.NEXT_PUBLIC_FRONTEND_URL }}" \
-            --from-literal=NEXT_PUBLIC_APP_NAME="${{ secrets.NEXT_PUBLIC_APP_NAME }}" \
-            --from-literal=NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
-            --from-literal=NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
-            --from-literal=PAYSTACK_SECRET_KEY="${{ secrets.PAYSTACK_SECRET_KEY }}" \
-            --from-literal=NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY="${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }}" \
-            --from-literal=DO_SPACES_ENDPOINT="${{ secrets.DO_SPACES_ENDPOINT }}" \
-            --from-literal=DO_SPACES_REGION="${{ secrets.DO_SPACES_REGION }}" \
-            --from-literal=DO_SPACES_KEY="${{ secrets.DO_SPACES_KEY }}" \
-            --from-literal=DO_SPACES_SECRET="${{ secrets.DO_SPACES_SECRET }}" \
-            --from-literal=DO_SPACES_BUCKET="${{ vars.DO_SPACES_BUCKET }}" \
-            --from-literal=S3_FORCE_PATH_STYLE="${{ vars.S3_FORCE_PATH_STYLE }}" \
-            --from-literal=TELEMETRY_S3_BUCKET_NAME="${{ vars.TELEMETRY_S3_BUCKET_NAME }}" \
-            --from-literal=NEXT_PUBLIC_MEETING_ONLY_MODE="${{ secrets.NEXT_PUBLIC_MEETING_ONLY_MODE }}" \
-            --from-literal=NEXT_PUBLIC_QA_DIAGNOSTICS="${{ secrets.NEXT_PUBLIC_QA_DIAGNOSTICS }}" \
-            --from-literal=NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
-            --from-literal=MAX_CONCURRENT_BROWSERS="${{ vars.MAX_CONCURRENT_BROWSERS || '5' }}" \
-            --from-literal=MAX_CONCURRENT_TRANSCODES="${{ vars.MAX_CONCURRENT_TRANSCODES || '5' }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
+          RENDERED_STAGING_YAML=$(kubectl kustomize k8s/overlays/test)
+          if printf '%s\n' "${RENDERED_STAGING_YAML}" | grep -Eq '^kind:\s*Secret\b'; then
+            echo "::error::Rendered staging overlay contains forbidden Secret object; runtime Secrets are managed out-of-band in cluster."
+            exit 1
+          fi
 
           echo "Applying Test/Staging Overlay (staging-latest)..."
           kubectl apply -k k8s/overlays/test

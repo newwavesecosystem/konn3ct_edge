@@ -81,8 +81,8 @@ jobs:
               process.exit(1);
             }
             const prodJobSection = deploy.split("deploy-production:")[1] || "";
-            if (prodJobSection.includes("conn3ct-secrets") || prodJobSection.includes("k8s/gateway/overlays/prod") || prodJobSection.includes("cloudflare.com/ips-v4")) {
-              console.error("::error::deploy-production job must not mutate conn3ct-secrets or k8s/gateway/overlays/prod.");
+            if (deploy.includes("conn3ct-secrets") || deploy.includes("kubectl create secret") || prodJobSection.includes("k8s/gateway/overlays/prod") || prodJobSection.includes("cloudflare.com/ips-v4")) {
+              console.error("::error::deploy.yml must never create or mutate conn3ct-secrets (staging or production) or k8s/gateway/overlays/prod.");
               process.exit(1);
             }
             const prodKust = fs.readFileSync("k8s/overlays/prod/kustomization.yaml", "utf8");
