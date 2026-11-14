@@ -76,11 +76,15 @@ jobs:
               console.error("::error::PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME must never be referenced outside deploy-production.");
               process.exit(1);
             }
-            if (!preProdSection.includes("kubectl config current-context") || !preProdSection.includes("^do-lon1-")) {
-              console.error("::error::build-and-deploy-staging must verify kubectl config current-context against do-lon1-* and reject atl1/prod.");
+            if (!preProdSection.includes("kubectl config current-context") || !preProdSection.includes("do-lon1-k8s-1-36-0-do-2-lon1-178281stag")) {
+              console.error("::error::build-and-deploy-staging must verify kubectl config current-context against do-lon1-k8s-1-36-0-do-2-lon1-178281stag and reject prod/atl1.");
               process.exit(1);
             }
             const prodJobSection = deploy.split("deploy-production:")[1] || "";
+            if (!prodJobSection.includes("kubectl config current-context") || !prodJobSection.includes("do-lon1-k8s-1-37-2-do-0-lon1-prod")) {
+              console.error("::error::deploy-production must verify kubectl config current-context against do-lon1-k8s-1-37-2-do-0-lon1-prod and reject staging/atl1.");
+              process.exit(1);
+            }
             if (deploy.includes("conn3ct-secrets") || deploy.includes("kubectl create secret") || prodJobSection.includes("k8s/gateway/overlays/prod") || prodJobSection.includes("cloudflare.com/ips-v4")) {
               console.error("::error::deploy.yml must never create or mutate conn3ct-secrets (staging or production) or k8s/gateway/overlays/prod.");
               process.exit(1);

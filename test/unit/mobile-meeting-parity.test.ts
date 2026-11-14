@@ -2820,15 +2820,19 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(lobbySrc).toContain("String(r.name || '').trim().toLowerCase() === normalizedRoomId");
 
-    // 4. eas.json production (api.konn3ct.com) & staging/preview (backend-api.konn3ct.ng) profiles embed EXPO_PUBLIC_* URLs
+    // 4. eas.json production (api.konn3ct.com / meetingapi.konn3ct.com / meet.konn3ct.com) & staging/preview (backend-api.konn3ct.ng / meetingapi.konn3ct.net / meet.konn3ct.net)
     const easJson = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/eas.json'), 'utf8')
     );
     expect(easJson.build.production.env.EXPO_PUBLIC_API_URL).toBe('https://api.konn3ct.com/api/app');
-    expect(easJson.build.production.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('konn3ctedge.konn3ct.net');
-    expect(easJson.build.production.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://edge.konn3ct.net');
+    expect(easJson.build.production.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('meetingapi.konn3ct.com');
+    expect(easJson.build.production.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://meet.konn3ct.com');
     expect(easJson.build.preview.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.preview.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('meetingapi.konn3ct.net');
+    expect(easJson.build.preview.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://meet.konn3ct.net');
     expect(easJson.build.development.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.development.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('meetingapi.konn3ct.net');
+    expect(easJson.build.development.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://meet.konn3ct.net');
 
     const clientSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/api/client.ts'),

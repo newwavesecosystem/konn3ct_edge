@@ -397,12 +397,12 @@ jobs:
           set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.DO_CLUSTER_NAME }}
           CURRENT_CTX=$(kubectl config current-context)
-          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(do-atl1|atl1|newkonn3ct|prod)'; then
-            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to an Atlanta/production cluster!"
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)'; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to a production cluster!"
             exit 1
           fi
-          if ! printf '%s' "${CURRENT_CTX}" | grep -Eq '^do-lon1-'; then
-            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) is not in the designated London (do-lon1-*) staging region!"
+          if ! printf '%s' "${CURRENT_CTX}" | grep -Eq '^do-lon1-' || [ "${CURRENT_CTX}" != "do-lon1-k8s-1-36-0-do-2-lon1-178281stag" ]; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) is not the designated staging cluster (do-lon1-k8s-1-36-0-do-2-lon1-178281stag)!"
             exit 1
           fi
 
@@ -614,9 +614,19 @@ jobs:
           RECORDER_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
           echo "digest=${RECORDER_DIGEST}" >> "$GITHUB_OUTPUT"
 
-      - name: Authenticate with Production Kubernetes Cluster
+      - name: Authenticate with Production Kubernetes Cluster & Verify Exact Context
         run: |
+          set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.PROD_DO_CLUSTER_NAME }}
+          CURRENT_CTX=$(kubectl config current-context)
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(178281stag|stag|do-atl1|atl1|newkonn3ct)'; then
+            echo "::error::Production deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to a staging or retired cluster!"
+            exit 1
+          fi
+          if [ "${CURRENT_CTX}" != "do-lon1-k8s-1-37-2-do-0-lon1-prod" ]; then
+            echo "::error::Production deployment blocked: kubeconfig current-context (${CURRENT_CTX}) does not match do-lon1-k8s-1-37-2-do-0-lon1-prod!"
+            exit 1
+          fi
 
       - name: Deploy Application Image Manifests Only (Immutable Digest Pinning — Zero Secret or Gateway Mutation)
         env:

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Safely updates a single runtime key in Kubernetes Secret/conn3ct-secrets on London (lon1) or Atlanta (atl1).
+    Safely updates a single runtime key in Kubernetes Secret/conn3ct-secrets on Staging (k8s-1-36-0-do-2-lon1-178281stag) or Production (k8s-1-37-2-do-0-lon1-prod).
 
 .DESCRIPTION
     Supports both interactive prompts (when run with no flags) and CLI flags.
@@ -44,18 +44,21 @@ Set-StrictMode -Version Latest
 
 $KubectlBin = if (-not [string]::IsNullOrWhiteSpace($env:KONN3CT_KUBECTL_BIN)) { $env:KONN3CT_KUBECTL_BIN } else { "kubectl" }
 
+$StagingServerUrl = "https://eadab830-d0e8-4cc6-9b9a-6c5dfc953ef8.k8s.ondigitalocean.com"
+$RetiredAtl1Url   = "https://bbc4123a-3e78-4cf5-8db8-ef1acab80fd1.k8s.ondigitalocean.com"
+
 $ClusterTargets = @{
-    lon1 = @{
-        Short   = "lon1"
-        Label   = "London Staging (lon1)"
+    staging = @{
+        Short   = "staging"
+        Label   = "Staging (k8s-1-36-0-do-2-lon1-178281stag)"
         Context = "do-lon1-k8s-1-36-0-do-2-lon1-178281stag"
-        Server  = "https://eadab830-d0e8-4cc6-9b9a-6c5dfc953ef8.k8s.ondigitalocean.com"
+        Server  = $StagingServerUrl
     }
-    atl1 = @{
-        Short   = "atl1"
-        Label   = "Atlanta Production (atl1)"
-        Context = "do-atl1-k8s-1-35-1-do-5-atl1-newkonn3ct"
-        Server  = "https://bbc4123a-3e78-4cf5-8db8-ef1acab80fd1.k8s.ondigitalocean.com"
+    prod = @{
+        Short   = "prod"
+        Label   = "Production (k8s-1-37-2-do-0-lon1-prod)"
+        Context = "do-lon1-k8s-1-37-2-do-0-lon1-prod"
+        Server  = ""
     }
 }
 
@@ -63,16 +66,20 @@ function Resolve-TargetCluster {
     param([string]$RawInput)
     $norm = $RawInput.Trim().ToLowerInvariant()
     switch ($norm) {
-        "1"       { return $ClusterTargets["lon1"] }
-        "lon1"    { return $ClusterTargets["lon1"] }
-        "london"  { return $ClusterTargets["lon1"] }
-        "staging" { return $ClusterTargets["lon1"] }
-        "2"       { return $ClusterTargets["atl1"] }
-        "atl1"    { return $ClusterTargets["atl1"] }
-        "atlanta" { return $ClusterTargets["atl1"] }
-        "prod"    { return $ClusterTargets["atl1"] }
-        "production" { return $ClusterTargets["atl1"] }
-        default   { return $null }
+        "1"                                  { return $ClusterTargets["staging"] }
+        "stag"                               { return $ClusterTargets["staging"] }
+        "staging"                            { return $ClusterTargets["staging"] }
+        "lon1"                               { return $ClusterTargets["staging"] }
+        "london"                             { return $ClusterTargets["staging"] }
+        "k8s-1-36-0-do-2-lon1-178281stag"    { return $ClusterTargets["staging"] }
+        "do-lon1-k8s-1-36-0-do-2-lon1-178281stag" { return $ClusterTargets["staging"] }
+        "2"                                  { return $ClusterTargets["prod"] }
+        "prod"                               { return $ClusterTargets["prod"] }
+        "production"                         { return $ClusterTargets["prod"] }
+        "lon1-prod"                          { return $ClusterTargets["prod"] }
+        "k8s-1-37-2-do-0-lon1-prod"          { return $ClusterTargets["prod"] }
+        "do-lon1-k8s-1-37-2-do-0-lon1-prod"  { return $ClusterTargets["prod"] }
+        default                              { return $null }
     }
 }
 
@@ -94,13 +101,13 @@ function Get-ConsumingDeployments {
 if ([string]::IsNullOrWhiteSpace($Cluster)) {
     Write-Host ""
     Write-Host "Select target Kubernetes cluster:" -ForegroundColor Cyan
-    Write-Host "  [1] London Staging     (do-lon1-k8s-1-36-0-do-2-lon1-178281stag)"
-    Write-Host "  [2] Atlanta Production (do-atl1-k8s-1-35-1-do-5-atl1-newkonn3ct)"
-    $Cluster = Read-Host -Prompt "Enter 1 (london) or 2 (atlanta)"
+    Write-Host "  [1] Staging    (do-lon1-k8s-1-36-0-do-2-lon1-178281stag | meetingapi.konn3ct.net)"
+    Write-Host "  [2] Production (do-lon1-k8s-1-37-2-do-0-lon1-prod       | meetingapi.konn3ct.com)"
+    $Cluster = Read-Host -Prompt "Enter 1 (staging) or 2 (prod)"
 }
 $Target = Resolve-TargetCluster -RawInput $Cluster
 if ($null -eq $Target) {
-    throw "Invalid cluster '$Cluster'. Expected 'london'/'lon1'/'1' or 'atlanta'/'atl1'/'2'."
+    throw "Invalid cluster '$Cluster'. Expected 'staging'/'1' or 'prod'/'production'/'2'."
 }
 
 # 2. Resolve KeyName (via -KeyName flag or interactive prompt)
@@ -148,11 +155,20 @@ try {
 try {
     $Ctx = $Target.Context
 
-    # 4. Verify cluster API server URL matches expected DigitalOcean cluster UUID
+    # 4. Verify cluster API server URL matches expected DigitalOcean cluster isolation boundary
     $global:LASTEXITCODE = 0
-    $LiveServer = (& $KubectlBin config view --minify --context $Ctx -o jsonpath="{.clusters[0].cluster.server}" 2>&1) -join ""
-    if ($LASTEXITCODE -ne 0 -or $LiveServer.Trim() -ne $Target.Server) {
-        throw "Cluster server verification failed for '$Ctx': got '$LiveServer', expected '$($Target.Server)'."
+    $LiveServer = ((& $KubectlBin config view --minify --context $Ctx -o jsonpath="{.clusters[0].cluster.server}" 2>&1) -join "").Trim()
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($LiveServer)) {
+        throw "Cluster context '$Ctx' not found or unreadable in kubeconfig: $LiveServer"
+    }
+    if ($Target.Short -eq "staging") {
+        if ($LiveServer -ne $Target.Server) {
+            throw "Cluster server verification failed for '$Ctx': got '$LiveServer', expected '$($Target.Server)'."
+        }
+    } else {
+        if ($LiveServer -notmatch '^https://[a-z0-9-]+\.k8s\.ondigitalocean\.com$' -or $LiveServer -eq $StagingServerUrl -or $LiveServer -eq $RetiredAtl1Url) {
+            throw "Production cluster server verification failed for '$Ctx': got '$LiveServer' (must be distinct DO K8s API server, not staging or retired atl1)."
+        }
     }
 
     # 5. Fetch current Secret/conn3ct-secrets and check London S2-A quarantine guard
@@ -173,7 +189,7 @@ try {
     $SigRepProp = $SigObj.spec.PSObject.Properties["replicas"]
     $SigReplicas = if ($null -ne $SigRepProp -and $null -ne $SigRepProp.Value) { [int]$SigRepProp.Value } else { 1 }
 
-    if ($Target.Short -eq "lon1" -and ($SigReplicas -eq 0 -or $PreRv -eq "52136955") -and -not $AllowQuarantinedLon1) {
+    if ($Target.Short -eq "staging" -and ($SigReplicas -eq 0 -or $PreRv -eq "52136955") -and -not $AllowQuarantinedLon1) {
         throw "HOLD GUARD: London is currently in S2-A quarantined state (conn3ct-signaling replicas=$SigReplicas, Secret rv=$PreRv). Complete S2-A Rev 2.2 recovery before updating London secrets."
     }
 
@@ -196,7 +212,7 @@ try {
         } else {
             Write-Host "  Pod Restart : $($RestartTargets -join ', ')"
         }
-        if ($Target.Short -eq "atl1" -and -not $NoRestart) {
+        if ($Target.Short -eq "prod" -and -not $NoRestart) {
             Write-Warning "PRODUCTION NOTICE: conn3ct-signaling and conn3ct-media use Recreate strategy. Run only in an approved 01:00-02:00 UTC zero-active-room window!"
         }
         $Confirm = Read-Host -Prompt "Proceed with Secret update? (y/N)"

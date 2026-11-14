@@ -128,7 +128,7 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
     const recording = result.newRecording!;
     await setRecordingControlState(recording.id, 'STARTING', 'ANY');
 
-    const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'edge.konn3ct.net';
+    const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'meet.konn3ct.com';
     
     // Generate secure short-lived token for the bot
     const participantId = crypto.randomUUID();

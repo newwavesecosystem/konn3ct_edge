@@ -17,14 +17,14 @@ spec:
     - name: http
       protocol: HTTP
       port: 80
-      hostname: "*.konn3ct.net"
+      hostname: "*.konn3ct.com"
       allowedRoutes:
         namespaces:
           from: Same
     - name: https-backend
       protocol: HTTPS
       port: 443
-      hostname: "konn3ctedge.konn3ct.net"
+      hostname: "meetingapi.konn3ct.com"
       tls:
         mode: Terminate
         certificateRefs:
@@ -37,7 +37,7 @@ spec:
     - name: https-frontend
       protocol: HTTPS
       port: 443
-      hostname: "edge.konn3ct.net"
+      hostname: "meet.konn3ct.com"
       tls:
         mode: Terminate
         certificateRefs:

@@ -323,14 +323,35 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(onHeaderSection).not.toMatch(/^\s*push\s*:/m);
       expect(onHeaderSection).toContain('workflow_dispatch:');
 
-      // Staging job must enforce explicit kubeconfig context guard rejecting Atlanta/prod and requiring London (do-lon1-*)
+      // Staging job must enforce explicit kubeconfig context guard rejecting prod/atl1 and requiring do-lon1-k8s-1-36-0-do-2-lon1-178281stag
       expect(preProdSection).toContain('kubectl config current-context');
-      expect(preProdSection).toContain('(do-atl1|atl1|newkonn3ct|prod)');
+      expect(preProdSection).toContain('(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)');
       expect(preProdSection).toContain('^do-lon1-');
+      expect(preProdSection).toContain('do-lon1-k8s-1-36-0-do-2-lon1-178281stag');
+      expect(prodJobSection).toContain('do-lon1-k8s-1-37-2-do-0-lon1-prod');
       const evaluateStagingContext = (ctx: string) =>
-        !/(do-atl1|atl1|newkonn3ct|prod)/i.test(ctx) && /^do-lon1-/.test(ctx);
+        !/(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)/i.test(ctx) &&
+        /^do-lon1-/.test(ctx) &&
+        ctx === 'do-lon1-k8s-1-36-0-do-2-lon1-178281stag';
       expect(evaluateStagingContext('do-atl1-k8s-1-35-1-do-5-atl1-newkonn3ct')).toBe(false);
+      expect(evaluateStagingContext('do-lon1-k8s-1-37-2-do-0-lon1-prod')).toBe(false);
       expect(evaluateStagingContext('do-lon1-k8s-1-36-0-do-2-lon1-178281stag')).toBe(true);
+
+      // Gateway overlays must map Production -> meetingapi.konn3ct.com / meet.konn3ct.com and Staging -> meetingapi.konn3ct.net / meet.konn3ct.net
+      const prodGatewayPatch = fs.readFileSync(
+        path.resolve(__dirname, '../../k8s/gateway/overlays/prod/patch-prod-domains.yaml'),
+        'utf8'
+      );
+      const stagGatewayPatch = fs.readFileSync(
+        path.resolve(__dirname, '../../k8s/gateway/overlays/test/patch-test-domains.yaml'),
+        'utf8'
+      );
+      expect(prodGatewayPatch).toContain('meetingapi.konn3ct.com');
+      expect(prodGatewayPatch).toContain('meet.konn3ct.com');
+      expect(prodGatewayPatch).toContain('*.konn3ct.com');
+      expect(stagGatewayPatch).toContain('meetingapi.konn3ct.net');
+      expect(stagGatewayPatch).toContain('meet.konn3ct.net');
+      expect(stagGatewayPatch).toContain('*.konn3ct.net');
     });
 
     it('should verify immutable OCI digest capture, registry provenance, and 3/3 N-1 rollback retention (c04daf3884d2b87ef7f24c23931d25c7b618b781)', () => {

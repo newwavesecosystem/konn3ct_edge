@@ -8,7 +8,7 @@ import MeetingService from '../native/MeetingService';
 
 // Signal server domain — read from EXPO_PUBLIC_BACKEND_DOMAIN.
 // Falls back to extracting the hostname from EXPO_PUBLIC_EDGE_FRONTEND_URL.
-const EDGE_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://edge.konn3ct.net';
+const EDGE_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com';
 export const SIGNAL_SERVER_DOMAIN =
   process.env.EXPO_PUBLIC_BACKEND_DOMAIN ||
   EDGE_URL.replace(/^https?:\/\//, '').split('/')[0];

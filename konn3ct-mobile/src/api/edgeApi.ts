@@ -19,7 +19,7 @@ import { joinRoomKv4 } from './rooms';
 
 // Override via env var for other environments.
 const EDGE_FRONTEND_URL =
-  process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://edge.konn3ct.net';
+  process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com';
 
 /**
  * Get a WebRTC connection JWT for the signal server.

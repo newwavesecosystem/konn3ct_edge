@@ -12,8 +12,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://backend-api.konn3ct.ng/api/app",
-        "EXPO_PUBLIC_BACKEND_DOMAIN": "konn3ctedge.konn3ct.net",
-        "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://edge.konn3ct.net"
+        "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.net",
+        "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.net"
       }
     },
     "preview": {
@@ -26,8 +26,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://backend-api.konn3ct.ng/api/app",
-        "EXPO_PUBLIC_BACKEND_DOMAIN": "konn3ctedge.konn3ct.net",
-        "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://edge.konn3ct.net",
+        "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.net",
+        "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.net",
         "EXPO_PUBLIC_APP_NAME": "Konn3ct",
         "EXPO_PUBLIC_APP_LOGO": "konn3ct",
         "EXPO_PUBLIC_SHOW_ADDONS_TAB": "false",
@@ -48,8 +48,8 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://api.konn3ct.com/api/app",
-        "EXPO_PUBLIC_BACKEND_DOMAIN": "konn3ctedge.konn3ct.net",
-        "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://edge.konn3ct.net",
+        "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.com",
+        "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.com",
         "EXPO_PUBLIC_APP_NAME": "Konn3ct",
         "EXPO_PUBLIC_APP_LOGO": "konn3ct",
         "EXPO_PUBLIC_SHOW_ADDONS_TAB": "false",

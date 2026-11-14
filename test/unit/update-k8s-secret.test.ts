@@ -220,7 +220,7 @@ process.exit(2);
     expect(finalState.restartedDeployments).toEqual([]);
   });
 
-  it('blocks accidental London edits while S2-A quarantine (rv=52136955 / replicas=0) is active', () => {
+  it('blocks accidental London edits while S2-A quarantine (rv=52136955 / replicas=0) is active and supports new lon1-prod context', () => {
     writeMockClusterState({ secretRv: '52136955', signalingReplicas: 0 });
     expect(() =>
       execFileSync(
@@ -232,7 +232,7 @@ process.exit(2);
           '-File',
           SCRIPT_PATH,
           '-Cluster',
-          'lon1',
+          'staging',
           '-KeyName',
           'DEEPGRAM_API_KEY',
           '-Value',
@@ -249,6 +249,36 @@ process.exit(2);
 
     const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     expect(finalState.secret.metadata.resourceVersion).toBe('52136955');
+
+    // Verify new Production cluster (k8s-1-37-2-do-0-lon1-prod) resolves cleanly on a distinct DO API server
+    writeMockClusterState({
+      server: 'https://11111111-2222-3333-4444-555555555555.k8s.ondigitalocean.com',
+      secretRv: '70000010',
+      signalingReplicas: 4
+    });
+    const prodOut = execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        SCRIPT_PATH,
+        '-Cluster',
+        'k8s-1-37-2-do-0-lon1-prod',
+        '-KeyName',
+        'DEEPGRAM_API_KEY',
+        '-Value',
+        'dg_prod_2026',
+        '-NoRestart',
+        '-Force'
+      ],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
+      }
+    );
+    expect(prodOut).toContain('Production (k8s-1-37-2-do-0-lon1-prod)');
   });
 
   it('rejects invalid key names and SecureString empty values without mutating cluster state', () => {

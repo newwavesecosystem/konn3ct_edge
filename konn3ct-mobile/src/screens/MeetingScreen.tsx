@@ -1801,7 +1801,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const copyMeetingLink = async () => {
     const edgeFrontendUrl =
       process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL ||
-      "https://meetingapp.konn3ct.net";
+      "https://meet.konn3ct.com";
     const meetingUrl = `${edgeFrontendUrl}/join/${roomId}`;
     await Clipboard.setStringAsync(meetingUrl);
 
