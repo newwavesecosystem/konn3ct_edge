@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: conn3ct-signaling
 spec:
-  replicas: 2
+  replicas: 4
   template:
     spec:
       affinity:
@@ -34,7 +34,7 @@ kind: Deployment
 metadata:
   name: conn3ct-media
 spec:
-  replicas: 1
+  replicas: 3
   template:
     spec:
       affinity:

@@ -4,7 +4,7 @@ import axios from 'axios';
 // Public API base (no /app suffix)
 const PUBLIC_API_URL =
   process.env.EXPO_PUBLIC_API_URL?.replace('/api/app', '/api') ||
-  'https://dev.konn3ct.ng/api';
+  'https://api.konn3ct.com/api';
 
 const publicApi = axios.create({ baseURL: PUBLIC_API_URL });
 

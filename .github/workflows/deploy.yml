@@ -1,22 +1,331 @@
 name: Build and Deploy to DigitalOcean Kubernetes
 
 on:
-  push:
-    branches:
-      - main
-      - prod
-      - 1gov_stag
+  workflow_dispatch:
+    inputs:
+      target_environment:
+        description: 'Target deployment environment (staging or prod)'
+        required: true
+        type: choice
+        options:
+          - staging
+          - prod
+      approved_commit_sha:
+        description: 'Exact 40-char Git commit SHA authorized for deployment'
+        required: true
+        type: string
+      governance_approval_ref:
+        description: 'Mandatory NEOS GOV-002 approval reference for prod (e.g. MSG:2305900)'
+        required: false
+        type: string
+      change_record_ref:
+        description: 'Mandatory approved change record ID for prod (e.g. CHG-INFRA-KV1-PL07-V6-REPIN)'
+        required: false
+        type: string
+      execution_scope:
+        description: 'Mandatory execution scope for prod (PRODUCTION-DEPLOYMENT)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  checks: read
+  actions: read
 
 jobs:
-  build-and-deploy:
+  verify-deployment-gate:
+    name: Enforce Production Deployment Safeguard
+    runs-on: ubuntu-latest
+    outputs:
+      deploy_authorized: ${{ steps.gate.outputs.deploy_authorized }}
+      verified_sha: ${{ steps.gate.outputs.verified_sha }}
+      target_env: ${{ steps.gate.outputs.target_env }}
+    steps:
+      - name: Checkout code with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js for Gate & NEOS Verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify Deployment Permissions, Exact Commit, Workflow Integrity, Quality Gate & Live NEOS Approval
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+          ACTOR: ${{ github.actor }}
+          INPUT_ENV: ${{ inputs.target_environment }}
+          INPUT_SHA: ${{ inputs.approved_commit_sha }}
+          INPUT_GOV_REF: ${{ inputs.governance_approval_ref }}
+          INPUT_CHANGE_REF: ${{ inputs.change_record_ref }}
+          INPUT_SCOPE: ${{ inputs.execution_scope }}
+          REPO_APPROVED_SHA: ${{ vars.APPROVED_PROD_COMMIT_SHA }}
+          REPO_APPROVED_GOV_REF: ${{ vars.APPROVED_PROD_GOVERNANCE_REF }}
+          REPO_APPROVED_CHANGE_REF: ${{ vars.APPROVED_PROD_CHANGE_REF }}
+          ODOO_URL: ${{ vars.ODOO_URL }}
+          ODOO_DB: ${{ vars.ODOO_DB }}
+          ODOO_USER: ${{ vars.ODOO_USER }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          set -euo pipefail
+          ACTUAL_HEAD_SHA=$(git rev-parse HEAD)
+          echo "Evaluating deployment gate for ref=${REF_NAME}, sha=${COMMIT_SHA}, head=${ACTUAL_HEAD_SHA}, actor=${ACTOR}, event=${EVENT_NAME}"
+
+          if [ "${ACTUAL_HEAD_SHA}" != "${COMMIT_SHA}" ]; then
+            echo "::error::Checkout HEAD (${ACTUAL_HEAD_SHA}) does not match github.sha (${COMMIT_SHA})."
+            exit 1
+          fi
+
+          # Enforce strict branch whitelist so non-governed branches can never trigger deployment jobs
+          if [ "${REF_NAME}" != "refs/heads/main" ] && [ "${REF_NAME}" != "refs/heads/1gov_stag" ] && [ "${REF_NAME}" != "refs/heads/prod" ]; then
+            echo "::error::Unauthorized ref (${REF_NAME}). Only refs/heads/main, refs/heads/1gov_stag, and refs/heads/prod are permitted."
+            exit 1
+          fi
+
+          TARGET_ENV="staging"
+          if [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
+            TARGET_ENV="1gov_stag"
+          fi
+
+          if [ "${REF_NAME}" = "refs/heads/main" ] || [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
+            if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+              echo "::error::Automatic push-based staging deployment is disabled pending credential boundary closure. Use controlled workflow_dispatch."
+              exit 1
+            fi
+            if [ "${INPUT_ENV}" != "staging" ]; then
+              echo "::error::Ref ${REF_NAME} cannot dispatch with target_environment=${INPUT_ENV}."
+              exit 1
+            fi
+            if [ "${COMMIT_SHA}" != "${INPUT_SHA}" ]; then
+              echo "::error::Dispatch commit SHA (${COMMIT_SHA}) does not match approved_commit_sha input (${INPUT_SHA})."
+              exit 1
+            fi
+          fi
+
+          if [ "${REF_NAME}" = "refs/heads/prod" ] || [ "${INPUT_ENV}" = "prod" ]; then
+            TARGET_ENV="production"
+            # 1. Prevent automatic push-triggered or bot-initiated deployment to production
+            if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+              echo "::error::Direct push deployment to prod is prohibited (CHG-CICD-KV1-PL07-DEPLOY-SAFEGUARD). Use controlled workflow_dispatch."
+              exit 1
+            fi
+            if [ "${REF_NAME}" != "refs/heads/prod" ] || [ "${INPUT_ENV}" != "prod" ]; then
+              echo "::error::Production deployment requires workflow_dispatch on refs/heads/prod with target_environment=prod."
+              exit 1
+            fi
+            if printf '%s' "${ACTOR}" | grep -Eqi '(\[bot\]|^github-actions|^antigravity|^dependabot|^renovate)'; then
+              echo "::error::Automated or bot identities (${ACTOR}) are prohibited from dispatching production deployments."
+              exit 1
+            fi
+
+            # 2. Enforce exact approved 40-character commit SHA match against checkout HEAD, dispatch input, and repo variable
+            if ! printf '%s' "${COMMIT_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error::Invalid 40-char commit SHA (${COMMIT_SHA})."
+              exit 1
+            fi
+            if [ -z "${REPO_APPROVED_SHA}" ] || [ "${COMMIT_SHA}" != "${INPUT_SHA}" ] || [ "${COMMIT_SHA}" != "${REPO_APPROVED_SHA}" ]; then
+              echo "::error::Commit SHA mismatch. Running SHA (${COMMIT_SHA}) must match both input SHA (${INPUT_SHA}) and vars.APPROVED_PROD_COMMIT_SHA (${REPO_APPROVED_SHA})."
+              exit 1
+            fi
+
+            # 3. Verify lineage ancestry from current production baseline (c04daf3884d2b87ef7f24c23931d25c7b618b781)
+            if ! git merge-base --is-ancestor c04daf3884d2b87ef7f24c23931d25c7b618b781 "${COMMIT_SHA}"; then
+              echo "::error::Commit ${COMMIT_SHA} is not a fast-forward descendant of the governed production baseline c04daf3884d2b87ef7f24c23931d25c7b618b781."
+              exit 1
+            fi
+
+            # 4. Enforce exact change record, execution scope, and attributable GOV-002 NEOS governance reference
+            if ! printf '%s' "${INPUT_GOV_REF}" | grep -Eq '^MSG:[0-9]+$'; then
+              echo "::error::Missing or invalid governance_approval_ref (${INPUT_GOV_REF}). Expected MSG:<id>."
+              exit 1
+            fi
+            if [ "${INPUT_GOV_REF}" = "MSG:2305549" ] || [ "${INPUT_GOV_REF}" = "MSG:2305659" ]; then
+              echo "::error::${INPUT_GOV_REF} is a rejected Stage B wizard or governance hold directive and cannot authorize production deployment."
+              exit 1
+            fi
+            if [ -z "${REPO_APPROVED_GOV_REF}" ] || [ "${INPUT_GOV_REF}" != "${REPO_APPROVED_GOV_REF}" ]; then
+              echo "::error::Governance approval ref (${INPUT_GOV_REF}) does not match vars.APPROVED_PROD_GOVERNANCE_REF (${REPO_APPROVED_GOV_REF})."
+              exit 1
+            fi
+            if ! printf '%s' "${INPUT_CHANGE_REF}" | grep -Eq '^CHG-[A-Z0-9-]+$'; then
+              echo "::error::Missing or invalid change_record_ref (${INPUT_CHANGE_REF}). Expected CHG-<ID>."
+              exit 1
+            fi
+            if [ -z "${REPO_APPROVED_CHANGE_REF}" ] || [ "${INPUT_CHANGE_REF}" != "${REPO_APPROVED_CHANGE_REF}" ]; then
+              echo "::error::Change record ref (${INPUT_CHANGE_REF}) does not match vars.APPROVED_PROD_CHANGE_REF (${REPO_APPROVED_CHANGE_REF})."
+              exit 1
+            fi
+            if [ "${INPUT_SCOPE}" != "PRODUCTION-DEPLOYMENT" ]; then
+              echo "::error::Invalid or missing execution_scope (${INPUT_SCOPE}). Production rollout requires execution_scope=PRODUCTION-DEPLOYMENT."
+              exit 1
+            fi
+
+            node -e '
+              (async () => {
+                const {
+                  ODOO_URL, ODOO_DB, ODOO_USER, ODOO_API_KEY,
+                  INPUT_GOV_REF, INPUT_CHANGE_REF, INPUT_SCOPE, COMMIT_SHA
+                } = process.env;
+                if (!ODOO_URL || !ODOO_DB || !ODOO_USER || !ODOO_API_KEY) {
+                  console.error("::error::Missing NEOS Odoo credentials for live governance approval verification.");
+                  process.exit(1);
+                }
+                const msgId = parseInt(INPUT_GOV_REF.replace("MSG:", ""), 10);
+                async function rpc(service, method, args) {
+                  const res = await fetch(ODOO_URL.replace(/\/$/, "") + "/jsonrpc", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ jsonrpc: "2.0", method: "call", params: { service, method, args } })
+                  });
+                  const data = await res.json();
+                  if (data.error) throw new Error(JSON.stringify(data.error));
+                  return data.result;
+                }
+                const uid = await rpc("common", "authenticate", [ODOO_DB, ODOO_USER, ODOO_API_KEY, {}]);
+                if (!uid) {
+                  console.error("::error::NEOS authentication failed.");
+                  process.exit(1);
+                }
+                const msgs = await rpc("object", "execute_kw", [
+                  ODOO_DB, uid, ODOO_API_KEY, "mail.message", "search_read",
+                  [[["id", "=", msgId]]],
+                  { fields: ["id", "model", "res_id", "author_id", "subject", "body", "message_type"], limit: 1 }
+                ]);
+                if (!msgs || msgs.length !== 1) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " not found.");
+                  process.exit(1);
+                }
+                const msg = msgs[0];
+                const authorPartnerId = Array.isArray(msg.author_id) ? msg.author_id[0] : msg.author_id;
+                const authorName = Array.isArray(msg.author_id) ? String(msg.author_id[1] || "") : "";
+                const governedRecords = {
+                  "project.task": [2435],
+                  "neos.execution.pack": [129],
+                  "neos.release.readiness": [4],
+                  "neos.release.candidate": [4]
+                };
+                const rawText = String(msg.subject || "") + " " + String(msg.body || "");
+                const plainBody = rawText.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+
+                // 4a. Authenticated approver must be GOV-002 (Samuel Odejinmi, Partner ID 8)
+                if (authorPartnerId !== 8 || !/Samuel Odejinmi/i.test(authorName)) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " was not authored by GOV-002 (Samuel Odejinmi, Partner ID 8). Found author_id=" + JSON.stringify(msg.author_id));
+                  process.exit(1);
+                }
+
+                // 4b. Exact governed NEOS record binding (model + res_id)
+                const allowedIds = governedRecords[msg.model];
+                if (!allowedIds || !allowedIds.includes(Number(msg.res_id))) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " is attached to non-governed record " + msg.model + ":" + msg.res_id);
+                  process.exit(1);
+                }
+
+                // 4c. Reject Stage B wizard, unsigned placeholders, advisory notes, qualification-planning directives, or HOLD/NO-GO messages
+                const holdOrAdvisoryPattern = /STAGE B POST-DEPLOYMENT VERIFICATION|PENDING GOV-002 SIGNATURE|\b(REMAINS\s+ON\s+HOLD|ON\s+HOLD|PRODUCTION\s+EXECUTION\s+HOLD|HOLD\s+REMAINS|DO\s+NOT\s+EXECUTE|DO\s+NOT\s+MERGE|NOT\s+AS\s+AUTHORIZATION|ASSESSMENT\s+AND\s+PREPARATION\s+ONLY|QUALIFICATION\s+PLANNING|ADVISORY\s+ONLY|NO-GO|DECISION\s*:\s*HOLD|DECISION\s*:\s*NO|REJECTED|SUSPENDED)\b/i;
+                if (holdOrAdvisoryPattern.test(plainBody)) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " contains HOLD, advisory, qualification-planning, or non-authorization restrictions and cannot authorize production deployment.");
+                  process.exit(1);
+                }
+
+                // 4d. Exact change record identifier match
+                const escapedChangeRef = INPUT_CHANGE_REF.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                if (!new RegExp("\\b" + escapedChangeRef + "\\b").test(plainBody)) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " does not reference exact change record " + INPUT_CHANGE_REF);
+                  process.exit(1);
+                }
+
+                // 4e. Complete 40-char commit SHA match (short SHAs are rejected)
+                if (!new RegExp("\\b" + COMMIT_SHA.toLowerCase() + "\\b", "i").test(plainBody)) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " does not contain the complete 40-character approved commit SHA " + COMMIT_SHA);
+                  process.exit(1);
+                }
+
+                // 4f. Explicit formal GO decision and allowed execution scope (PRODUCTION-DEPLOYMENT)
+                const goDecisionPattern = /\b(GOV-002\s+DECISION|DECISION|PRODUCTION\s+EXECUTION(?:\s+DECISION)?|CHANGE\s+AUTHORIZATION|DEPLOYMENT\s+DECISION)\s*:\s*GO\b/i;
+                if (!goDecisionPattern.test(plainBody)) {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " lacks a formal GO decision (e.g. GOV-002 DECISION: GO).");
+                  process.exit(1);
+                }
+                const scopePattern = /\b(EXECUTION\s+SCOPE|AUTHORIZED\s+SCOPE|ALLOWED\s+EXECUTION\s+SCOPE)\s*:\s*PRODUCTION[-_\s]DEPLOYMENT\b/i;
+                if (!scopePattern.test(plainBody) || INPUT_SCOPE !== "PRODUCTION-DEPLOYMENT") {
+                  console.error("::error::NEOS message " + INPUT_GOV_REF + " lacks explicit ALLOWED EXECUTION SCOPE: PRODUCTION-DEPLOYMENT.");
+                  process.exit(1);
+                }
+
+                console.log("Verified live NEOS GOV-002 formal GO authorization " + INPUT_GOV_REF + " on " + msg.model + ":" + msg.res_id + " for change " + INPUT_CHANGE_REF + ", scope " + INPUT_SCOPE + ", commit " + COMMIT_SHA);
+              })().catch(err => {
+                console.error("::error::Live NEOS verification failed: " + err.message);
+                process.exit(1);
+              });
+            '
+
+            # 5. Prevent stale, modified, or rogue workflow definitions from bypassing the approved path
+            git fetch origin main --depth=50
+            MAIN_WF_TREE=$(git rev-parse "origin/main:.github/workflows")
+            CURR_WF_TREE=$(git rev-parse "HEAD:.github/workflows")
+            if [ "${MAIN_WF_TREE}" != "${CURR_WF_TREE}" ]; then
+              echo "::error::Workflow directory tree (.github/workflows) on prod (${CURR_WF_TREE}) does not match origin/main (${MAIN_WF_TREE})."
+              exit 1
+            fi
+          fi
+
+          # 6. Require passing 'Enforce Quality & Security' check-run on the exact commit SHA for prod and main
+          if [ "${REF_NAME}" = "refs/heads/prod" ] || [ "${REF_NAME}" = "refs/heads/main" ]; then
+            echo "Verifying 'Enforce Quality & Security' check-run status on commit ${COMMIT_SHA}..."
+            CHECK_JSON=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/${COMMIT_SHA}/check-runs?check_name=Enforce%20Quality%20%26%20Security")
+            SUCCESS_COUNT=$(printf '%s' "${CHECK_JSON}" | node -e '
+              const data = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const runs = (data.check_runs || []).filter(
+                r => r.name === "Enforce Quality & Security" && r.status === "completed" && r.conclusion === "success" && r.head_sha === process.env.COMMIT_SHA
+              );
+              process.stdout.write(String(runs.length));
+            ')
+            if [ "${SUCCESS_COUNT}" -lt 1 ]; then
+              echo "::error::Commit ${COMMIT_SHA} does NOT have a completed & passing 'Enforce Quality & Security' check-run (found=${SUCCESS_COUNT}). Deployment blocked."
+              exit 1
+            fi
+            echo "Verified ${SUCCESS_COUNT} passing 'Enforce Quality & Security' check-run(s) for ${COMMIT_SHA}."
+          fi
+
+          echo "deploy_authorized=true" >> "$GITHUB_OUTPUT"
+          echo "verified_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "target_env=${TARGET_ENV}" >> "$GITHUB_OUTPUT"
+
+  build-and-deploy-staging:
+    name: Build and Deploy to Staging
+    needs: verify-deployment-gate
+    if: >-
+      needs.verify-deployment-gate.outputs.deploy_authorized == 'true' &&
+      needs.verify-deployment-gate.outputs.target_env != 'production' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/1gov_stag')
     runs-on: ubuntu-latest
     environment:
-      name: ${{ github.ref == 'refs/heads/1gov_stag' && '1gov_stag' || (github.ref == 'refs/heads/main' && 'staging' || 'production') }}
+      name: ${{ github.ref == 'refs/heads/1gov_stag' && '1gov_stag' || 'staging' }}
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      VERIFIED_SHA: ${{ needs.verify-deployment-gate.outputs.verified_sha }}
     steps:
-      - name: Checkout code
+      - name: Checkout verified commit SHA (TOCTOU Protection)
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-deployment-gate.outputs.verified_sha }}
+
+      - name: Assert Checkout Commit Matches Verified Gate SHA
+        run: |
+          set -euo pipefail
+          CHECKED_OUT_SHA=$(git rev-parse HEAD)
+          if [ "${CHECKED_OUT_SHA}" != "${VERIFIED_SHA}" ]; then
+            echo "::error::TOCTOU integrity violation: checked out SHA (${CHECKED_OUT_SHA}) != verified gate SHA (${VERIFIED_SHA})."
+            exit 1
+          fi
 
       - name: Install DigitalOcean doctl
         uses: digitalocean/action-doctl@v2
@@ -26,22 +335,21 @@ jobs:
       - name: Log in to DigitalOcean Container Registry
         run: docker login registry.digitalocean.com -u ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }} -p ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
 
-      - name: Build and Push Backend Docker Image
+      - name: Build and Push Backend Docker Image (Staging)
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
+          set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-backend"
-          docker build -t $IMAGE_NAME:${{ github.sha }} .
-          docker push $IMAGE_NAME:${{ github.sha }}
+          docker build -t $IMAGE_NAME:${VERIFIED_SHA} .
+          docker push $IMAGE_NAME:${VERIFIED_SHA}
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:staging-latest
+            docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
             docker push $IMAGE_NAME:staging-latest
-          elif [ "${{ github.ref }}" = "refs/heads/prod" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:prod-latest
-            docker push $IMAGE_NAME:prod-latest
           fi
 
-      - name: Build and Push Frontend Docker Image
+      - name: Build and Push Frontend Docker Image (Staging)
         run: |
+          set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-frontend"
           docker build \
             --build-arg NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY=${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }} \
@@ -61,125 +369,64 @@ jobs:
             --build-arg NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
             --build-arg NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
             --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
-            -t $IMAGE_NAME:${{ github.sha }} ./frontend
-          docker push $IMAGE_NAME:${{ github.sha }}
+            -t $IMAGE_NAME:${VERIFIED_SHA} ./frontend
+          docker push $IMAGE_NAME:${VERIFIED_SHA}
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:staging-latest
+            docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
             docker push $IMAGE_NAME:staging-latest
-          elif [ "${{ github.ref }}" = "refs/heads/prod" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:prod-latest
-            docker push $IMAGE_NAME:prod-latest
           elif [ "${{ github.ref }}" = "refs/heads/1gov_stag" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:1gov_stag
+            docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:1gov_stag
             docker push $IMAGE_NAME:1gov_stag
           fi
 
-      - name: Build and Push Recorder Docker Image
+      - name: Build and Push Recorder Docker Image (Staging)
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
+          set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-recorder"
-          docker build -t $IMAGE_NAME:${{ github.sha }} ./recorder
-          docker push $IMAGE_NAME:${{ github.sha }}
+          docker build -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
+          docker push $IMAGE_NAME:${VERIFIED_SHA}
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:staging-latest
+            docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
             docker push $IMAGE_NAME:staging-latest
-          elif [ "${{ github.ref }}" = "refs/heads/prod" ]; then
-            docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:prod-latest
-            docker push $IMAGE_NAME:prod-latest
           fi
 
-      # - name: Build and Push Streaming Worker Docker Image
-      #   run: |
-      #     IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-streaming-worker"
-      #     docker build -t $IMAGE_NAME:${{ github.sha }} ./streaming-worker
-      #     docker tag $IMAGE_NAME:${{ github.sha }} $IMAGE_NAME:latest
-      #     docker push $IMAGE_NAME:${{ github.sha }}
-      #     docker push $IMAGE_NAME:latest
-
-      - name: Authenticate with Kubernetes Cluster
+      - name: Authenticate with Staging Kubernetes Cluster & Verify Non-Production Context
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
-          # The cluster name is now pulled from the environment-specific secrets
+          set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.DO_CLUSTER_NAME }}
+          CURRENT_CTX=$(kubectl config current-context)
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)'; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to a production cluster!"
+            exit 1
+          fi
+          if ! printf '%s' "${CURRENT_CTX}" | grep -Eq '^do-lon1-' || [ "${CURRENT_CTX}" != "do-lon1-k8s-1-36-0-do-2-lon1-178281stag" ]; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) is not the designated staging cluster (do-lon1-k8s-1-36-0-do-2-lon1-178281stag)!"
+            exit 1
+          fi
 
-      - name: Deploy Manifests to Kubernetes
+      - name: Deploy Manifests to Staging Kubernetes (Workloads Only — Zero Secret Mutation)
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
-          # Inject dynamic backend domain into base ingress manifest
+          set -euo pipefail
           sed -i "s/__NEXT_PUBLIC_BACKEND_DOMAIN__/${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}/g" k8s/base/ingress.yaml
-          
-          # Safely inject GitHub Secrets into a Kubernetes Secret called 'conn3ct-secrets'
-          kubectl create secret generic conn3ct-secrets \
-            --from-literal=DATABASE_URL="${{ secrets.DATABASE_URL }}" \
-            --from-literal=JWT_SECRET="${{ secrets.JWT_SECRET }}" \
-            --from-literal=TURN_SECRET="${{ secrets.TURN_SECRET }}" \
-            --from-literal=OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
-            --from-literal=GEMINI_API_KEY="${{ secrets.GEMINI_API_KEY }}" \
-            --from-literal=DEEPGRAM_API_KEY="${{ secrets.DEEPGRAM_API_KEY }}" \
-            --from-literal=YARNGPT_API_KEY="${{ secrets.YARNGPT_API_KEY }}" \
-            --from-literal=SPITCH_API_KEY="${{ secrets.SPITCH_API_KEY }}" \
-            --from-literal=ODOO_URL="${{ vars.ODOO_URL }}" \
-            --from-literal=ODOO_DB="${{ vars.ODOO_DB }}" \
-            --from-literal=ODOO_USER="${{ vars.ODOO_USER }}" \
-            --from-literal=ODOO_API_KEY="${{ secrets.ODOO_API_KEY }}" \
-            --from-literal=EXTERNAL_API_KEY="${{ secrets.EXTERNAL_API_KEY }}" \
-            --from-literal=BOT_SECRET="${{ secrets.BOT_SECRET }}" \
-            --from-literal=NEXT_PUBLIC_BACKEND_DOMAIN="${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}" \
-            --from-literal=NEXT_PUBLIC_FRONTEND_DOMAIN="${{ secrets.NEXT_PUBLIC_FRONTEND_DOMAIN }}" \
-            --from-literal=NEXT_PUBLIC_FRONTEND_URL="${{ secrets.NEXT_PUBLIC_FRONTEND_URL }}" \
-            --from-literal=NEXT_PUBLIC_APP_NAME="${{ secrets.NEXT_PUBLIC_APP_NAME }}" \
-            --from-literal=NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
-            --from-literal=NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
-            --from-literal=PAYSTACK_SECRET_KEY="${{ secrets.PAYSTACK_SECRET_KEY }}" \
-            --from-literal=NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY="${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }}" \
-            --from-literal=DO_SPACES_ENDPOINT="${{ secrets.DO_SPACES_ENDPOINT }}" \
-            --from-literal=DO_SPACES_REGION="${{ secrets.DO_SPACES_REGION }}" \
-            --from-literal=DO_SPACES_KEY="${{ secrets.DO_SPACES_KEY }}" \
-            --from-literal=DO_SPACES_SECRET="${{ secrets.DO_SPACES_SECRET }}" \
-            --from-literal=DO_SPACES_BUCKET="${{ vars.DO_SPACES_BUCKET }}" \
-            --from-literal=S3_FORCE_PATH_STYLE="${{ vars.S3_FORCE_PATH_STYLE }}" \
-            --from-literal=TELEMETRY_S3_BUCKET_NAME="${{ vars.TELEMETRY_S3_BUCKET_NAME }}" \
-            --from-literal=NEXT_PUBLIC_MEETING_ONLY_MODE="${{ secrets.NEXT_PUBLIC_MEETING_ONLY_MODE }}" \
-            --from-literal=NEXT_PUBLIC_QA_DIAGNOSTICS="${{ secrets.NEXT_PUBLIC_QA_DIAGNOSTICS }}" \
-            --from-literal=NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
-            --from-literal=MAX_CONCURRENT_BROWSERS="${{ vars.MAX_CONCURRENT_BROWSERS || '5' }}" \
-            --from-literal=MAX_CONCURRENT_TRANSCODES="${{ vars.MAX_CONCURRENT_TRANSCODES || '5' }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
-            
-          # Dynamically refresh Cloudflare IPv4 CIDRs in k8s/gateway/base/gateway.yaml (with safe fallback to committed baseline)
-          CF_RAW=$(curl -fsSL --max-time 10 https://www.cloudflare.com/ips-v4 2>/dev/null || true)
-          CF_VALID=$(printf '%s\n' "$CF_RAW" | tr -d '\r' | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' || true)
-          CF_COUNT=$(printf '%s\n' "$CF_VALID" | sed '/^$/d' | wc -l | tr -d ' ')
-          if [ "$CF_COUNT" -ge 10 ]; then
-            CF_ALLOW_RULES=$(printf '%s\n' "$CF_VALID" | sed 's/^/cidr:/' | paste -sd, -)
-            echo "Validated $CF_COUNT live Cloudflare IPv4 CIDRs for Gateway LoadBalancer firewall."
-            sed -i "s|service.beta.kubernetes.io/do-loadbalancer-allow-rules:.*|service.beta.kubernetes.io/do-loadbalancer-allow-rules: \"$CF_ALLOW_RULES\"|" k8s/gateway/base/gateway.yaml
-          else
-            echo "Warning: Could not validate live Cloudflare IPv4 list (count=$CF_COUNT); using committed baseline in k8s/gateway/base/gateway.yaml."
+
+          RENDERED_STAGING_YAML=$(kubectl kustomize k8s/overlays/test)
+          if printf '%s\n' "${RENDERED_STAGING_YAML}" | grep -Eq '^kind:\s*Secret\b'; then
+            echo "::error::Rendered staging overlay contains forbidden Secret object; runtime Secrets are managed out-of-band in cluster."
+            exit 1
           fi
 
-          # Apply the appropriate Kustomize overlay based on branch/environment
-          if [ "${{ github.ref }}" = "refs/heads/prod" ]; then
-            echo "Applying Production Overlay (prod-latest)..."
-            kubectl apply -k k8s/overlays/prod
-            if kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
-              echo "Applying Production Gateway Overlay (k8s/gateway/overlays/prod)..."
-              kubectl apply -k k8s/gateway/overlays/prod
-            else
-              echo "Skipping Gateway overlay: cert-manager CRDs not yet installed in cluster."
-            fi
+          echo "Applying Test/Staging Overlay (staging-latest)..."
+          kubectl apply -k k8s/overlays/test
+          if kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
+            echo "Applying Test/Staging Gateway Overlay (k8s/gateway/overlays/test)..."
+            kubectl apply -k k8s/gateway/overlays/test
           else
-            echo "Applying Test/Staging Overlay (staging-latest)..."
-            kubectl apply -k k8s/overlays/test
-            if kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
-              echo "Applying Test/Staging Gateway Overlay (k8s/gateway/overlays/test)..."
-              kubectl apply -k k8s/gateway/overlays/test
-            else
-              echo "Skipping Gateway overlay: cert-manager CRDs not yet installed in cluster."
-            fi
+            echo "Skipping Gateway overlay: cert-manager CRDs not yet installed in cluster."
           fi
-          
-          # Gracefully rollout restart deployments so newly pushed images are pulled immediately
+
           kubectl rollout restart deployment conn3ct-signaling
           kubectl rollout restart deployment conn3ct-media
           kubectl rollout restart deployment conn3ct-frontend
@@ -206,12 +453,12 @@ jobs:
             --build-status "${{ job.status }}" \
             --repo "${{ github.repository }}" \
             --run-id "${{ github.run_id }}" \
-            --commit-sha "${{ github.sha }}" \
+            --commit-sha "${VERIFIED_SHA}" \
             --commit-message "${{ github.event.head_commit.message }}" \
             --success-stage "Completed"
-            
+
       - name: Automated Defect Creation
-        if: failure() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/prod')
+        if: failure() && github.ref == 'refs/heads/main'
         env:
           ODOO_URL: ${{ vars.ODOO_URL }}
           ODOO_DB: ${{ vars.ODOO_DB }}
@@ -224,6 +471,292 @@ jobs:
             --pr-title "${{ github.event.pull_request.title }}" \
             --repo "${{ github.repository }}" \
             --run-id "${{ github.run_id }}" \
-            --commit-sha "${{ github.sha }}" \
+            --commit-sha "${VERIFIED_SHA}" \
+            --commit-message "${{ github.event.head_commit.message }}" \
+            --author "${{ github.actor }}"
+
+  deploy-production:
+    name: Controlled Production Application Image Rollout
+    needs: verify-deployment-gate
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/prod' &&
+      inputs.target_environment == 'prod' &&
+      needs.verify-deployment-gate.outputs.deploy_authorized == 'true' &&
+      needs.verify-deployment-gate.outputs.target_env == 'production'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      VERIFIED_SHA: ${{ needs.verify-deployment-gate.outputs.verified_sha }}
+    steps:
+      - name: Checkout verified commit SHA (TOCTOU Protection)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-deployment-gate.outputs.verified_sha }}
+
+      - name: Assert Checkout Commit Matches Verified Gate SHA
+        run: |
+          set -euo pipefail
+          CHECKED_OUT_SHA=$(git rev-parse HEAD)
+          if [ "${CHECKED_OUT_SHA}" != "${VERIFIED_SHA}" ]; then
+            echo "::error::TOCTOU integrity violation: checked out SHA (${CHECKED_OUT_SHA}) != verified gate SHA (${VERIFIED_SHA})."
+            exit 1
+          fi
+
+      - name: Verify Dedicated Production Credential Isolation
+        env:
+          PROD_TOKEN: ${{ secrets.PROD_DO_ACCESS_TOKEN }}
+          PROD_CLUSTER: ${{ secrets.PROD_DO_CLUSTER_NAME }}
+          STAGING_TOKEN: ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
+          STAGING_CLUSTER: ${{ secrets.DO_CLUSTER_NAME }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PROD_TOKEN}" ] || [ -z "${PROD_CLUSTER}" ]; then
+            echo "::error::Dedicated production credentials (PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME) are not provisioned. Production deployment credentials must be kept separate from standing repository staging credentials."
+            exit 1
+          fi
+          if [ "${PROD_TOKEN}" = "${STAGING_TOKEN}" ] || [ "${PROD_CLUSTER}" = "${STAGING_CLUSTER}" ]; then
+            echo "::error::Credential isolation violation: PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME must not share the staging DIGITALOCEAN_ACCESS_TOKEN or DO_CLUSTER_NAME."
+            exit 1
+          fi
+
+      - name: Install DigitalOcean doctl
+        uses: digitalocean/action-doctl@v2
+        with:
+          token: ${{ secrets.PROD_DO_ACCESS_TOKEN }}
+
+      - name: Log in to DigitalOcean Container Registry
+        run: docker login registry.digitalocean.com -u ${{ secrets.PROD_DO_ACCESS_TOKEN }} -p ${{ secrets.PROD_DO_ACCESS_TOKEN }}
+
+      - name: Verify N-1 Rollback Baseline Retention in DOCR Before Build/Deploy
+        env:
+          DO_TOKEN: ${{ secrets.PROD_DO_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+          node -e '
+            (async () => {
+              const token = process.env.DO_TOKEN;
+              const auth = Buffer.from(token + ":" + token).toString("base64");
+              const rollbackImages = [
+                { repo: "conn3ct-backend", digest: "sha256:986b3a5e231846f7c09ec65f4718c666f9ad9cffd43ffa3f6306d8789e97fdfb" },
+                { repo: "conn3ct-frontend", digest: "sha256:eb61d9390b3cf2f8067252dbe7696a5fb3069d39724ce02bc770b6517578adfa" },
+                { repo: "conn3ct-recorder", digest: "sha256:da78c21200dc9d46709c0f7af33e33f5f69cdac63706c165e9e6cce0f158812b" }
+              ];
+              for (const item of rollbackImages) {
+                const url = `https://registry.digitalocean.com/v2/konn3ct-registry/${item.repo}/manifests/${item.digest}`;
+                const res = await fetch(url, {
+                  method: "HEAD",
+                  headers: {
+                    "Authorization": "Basic " + auth,
+                    "Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
+                  }
+                });
+                const hdrDigest = res.headers.get("docker-content-digest");
+                if (res.status !== 200 || hdrDigest !== item.digest) {
+                  console.error(`::error::N-1 rollback image missing or digest mismatch for ${item.repo}@${item.digest} (status=${res.status}, header=${hdrDigest}). Aborting deployment.`);
+                  process.exit(1);
+                }
+                console.log(`Verified N-1 rollback retention: ${item.repo}@${item.digest} (HTTP ${res.status})`);
+              }
+            })().catch(err => {
+              console.error("::error::Failed to verify N-1 rollback images in DOCR: " + err.message);
+              process.exit(1);
+            });
+          '
+
+      - name: Build and Push Backend Docker Image (Immutable SHA Tag Only)
+        id: build_backend
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-backend"
+          docker build -t $IMAGE_NAME:${VERIFIED_SHA} .
+          docker push $IMAGE_NAME:${VERIFIED_SHA}
+          BACKEND_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
+          echo "digest=${BACKEND_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and Push Frontend Docker Image (Immutable SHA Tag Only)
+        id: build_frontend
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-frontend"
+          docker build \
+            --build-arg NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY=${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }} \
+            --build-arg NEXT_PUBLIC_BACKEND_DOMAIN=${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }} \
+            --build-arg NEXT_PUBLIC_APP_NAME="${{ secrets.NEXT_PUBLIC_APP_NAME }}" \
+            --build-arg NEXT_PUBLIC_MEETING_ONLY_MODE="${{ secrets.NEXT_PUBLIC_MEETING_ONLY_MODE }}" \
+            --build-arg NEXT_PUBLIC_QA_DIAGNOSTICS="${{ secrets.NEXT_PUBLIC_QA_DIAGNOSTICS }}" \
+            --build-arg NEXT_PUBLIC_POOR_NETWORK_RTT="${{ secrets.NEXT_PUBLIC_POOR_NETWORK_RTT }}" \
+            --build-arg NEXT_PUBLIC_POOR_NETWORK_LOSS="${{ secrets.NEXT_PUBLIC_POOR_NETWORK_LOSS }}" \
+            --build-arg NEXT_PUBLIC_POOR_NETWORK_JITTER="${{ secrets.NEXT_PUBLIC_POOR_NETWORK_JITTER }}" \
+            --build-arg NEXT_PUBLIC_UNSTABLE_NETWORK_RTT="${{ secrets.NEXT_PUBLIC_UNSTABLE_NETWORK_RTT }}" \
+            --build-arg NEXT_PUBLIC_UNSTABLE_NETWORK_LOSS="${{ secrets.NEXT_PUBLIC_UNSTABLE_NETWORK_LOSS }}" \
+            --build-arg NEXT_PUBLIC_UNSTABLE_NETWORK_JITTER="${{ secrets.NEXT_PUBLIC_UNSTABLE_NETWORK_JITTER }}" \
+            --build-arg NEXT_PUBLIC_NETWORK_WINDOW_SIZE="${{ secrets.NEXT_PUBLIC_NETWORK_WINDOW_SIZE }}" \
+            --build-arg NEXT_PUBLIC_NETWORK_MONITOR_INTERVAL="${{ secrets.NEXT_PUBLIC_NETWORK_MONITOR_INTERVAL }}" \
+            --build-arg NEXT_PUBLIC_HIDE_SIGNUP_BUTTON="${{ vars.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON }}" \
+            --build-arg NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
+            --build-arg NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
+            --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
+            -t $IMAGE_NAME:${VERIFIED_SHA} ./frontend
+          docker push $IMAGE_NAME:${VERIFIED_SHA}
+          FRONTEND_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
+          echo "digest=${FRONTEND_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and Push Recorder Docker Image (Immutable SHA Tag Only)
+        id: build_recorder
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-recorder"
+          docker build -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
+          docker push $IMAGE_NAME:${VERIFIED_SHA}
+          RECORDER_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
+          echo "digest=${RECORDER_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with Production Kubernetes Cluster & Verify Exact Context
+        run: |
+          set -euo pipefail
+          doctl kubernetes cluster kubeconfig save ${{ secrets.PROD_DO_CLUSTER_NAME }}
+          CURRENT_CTX=$(kubectl config current-context)
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(178281stag|stag|do-atl1|atl1|newkonn3ct)'; then
+            echo "::error::Production deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to a staging or retired cluster!"
+            exit 1
+          fi
+          if [ "${CURRENT_CTX}" != "do-lon1-k8s-1-37-2-do-0-lon1-prod" ]; then
+            echo "::error::Production deployment blocked: kubeconfig current-context (${CURRENT_CTX}) does not match do-lon1-k8s-1-37-2-do-0-lon1-prod!"
+            exit 1
+          fi
+
+      - name: Deploy Application Image Manifests Only (Immutable Digest Pinning — Zero Secret or Gateway Mutation)
+        env:
+          DO_TOKEN: ${{ secrets.PROD_DO_ACCESS_TOKEN }}
+          BACKEND_DIGEST: ${{ steps.build_backend.outputs.digest }}
+          FRONTEND_DIGEST: ${{ steps.build_frontend.outputs.digest }}
+          RECORDER_DIGEST: ${{ steps.build_recorder.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for DIGEST_VAL in "${BACKEND_DIGEST}" "${FRONTEND_DIGEST}" "${RECORDER_DIGEST}"; do
+            if ! printf '%s' "${DIGEST_VAL}" | grep -Eq '^sha256:[a-f0-9]{64}$'; then
+              echo "::error::Invalid or non-immutable image digest (${DIGEST_VAL}). Production requires immutable sha256 digests."
+              exit 1
+            fi
+          done
+
+          # Verify registry provenance: confirm each tag in DOCR resolves to the exact extracted OCI digest
+          node -e '
+            (async () => {
+              const token = process.env.DO_TOKEN;
+              const sha = process.env.VERIFIED_SHA;
+              const auth = Buffer.from(token + ":" + token).toString("base64");
+              const targets = [
+                { repo: "conn3ct-backend", digest: process.env.BACKEND_DIGEST },
+                { repo: "conn3ct-frontend", digest: process.env.FRONTEND_DIGEST },
+                { repo: "conn3ct-recorder", digest: process.env.RECORDER_DIGEST }
+              ];
+              for (const t of targets) {
+                const url = `https://registry.digitalocean.com/v2/konn3ct-registry/${t.repo}/manifests/${sha}`;
+                const res = await fetch(url, {
+                  method: "HEAD",
+                  headers: {
+                    "Authorization": "Basic " + auth,
+                    "Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
+                  }
+                });
+                const remoteDigest = res.headers.get("docker-content-digest");
+                if (res.status !== 200 || remoteDigest !== t.digest) {
+                  console.error(`::error::Registry provenance mismatch for ${t.repo}:${sha}: expected ${t.digest}, got ${remoteDigest} (HTTP ${res.status})`);
+                  process.exit(1);
+                }
+                console.log(`Verified DOCR registry provenance: ${t.repo}:${sha} -> ${remoteDigest}`);
+              }
+            })().catch(err => {
+              console.error("::error::Registry provenance verification failed: " + err.message);
+              process.exit(1);
+            });
+          '
+
+          sed -i "s/__NEXT_PUBLIC_BACKEND_DOMAIN__/${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}/g" k8s/base/ingress.yaml
+
+          node -e '
+            const fs = require("fs");
+            let content = fs.readFileSync("k8s/overlays/prod/kustomization.yaml", "utf8");
+            content = content
+              .replace(/(name:\s*registry\.digitalocean\.com\/konn3ct-registry\/conn3ct-backend\s*\n\s*(?:digest|newTag):\s*)[^\s\n]+/, "$1" + process.env.BACKEND_DIGEST)
+              .replace(/(name:\s*registry\.digitalocean\.com\/konn3ct-registry\/conn3ct-frontend\s*\n\s*(?:digest|newTag):\s*)[^\s\n]+/, "$1" + process.env.FRONTEND_DIGEST)
+              .replace(/(name:\s*registry\.digitalocean\.com\/konn3ct-registry\/conn3ct-recorder\s*\n\s*(?:digest|newTag):\s*)[^\s\n]+/, "$1" + process.env.RECORDER_DIGEST);
+            fs.writeFileSync("k8s/overlays/prod/kustomization.yaml", content, "utf8");
+          '
+
+          # Render and validate Kustomize manifests before applying to cluster (application workloads only)
+          RENDERED_YAML=$(kubectl kustomize k8s/overlays/prod)
+          printf '%s\n' "${RENDERED_YAML}" | node -e '
+            const rendered = require("fs").readFileSync(0, "utf8");
+            if (rendered.includes(":prod-latest") || rendered.includes("kind: Secret") || rendered.includes("kind: Gateway")) {
+              console.error("::error::Rendered production overlay contains forbidden mutable tags (:prod-latest) or unauthorized Secret/Gateway objects.");
+              process.exit(1);
+            }
+            const expected = [
+              "registry.digitalocean.com/konn3ct-registry/conn3ct-backend@" + process.env.BACKEND_DIGEST,
+              "registry.digitalocean.com/konn3ct-registry/conn3ct-frontend@" + process.env.FRONTEND_DIGEST,
+              "registry.digitalocean.com/konn3ct-registry/conn3ct-recorder@" + process.env.RECORDER_DIGEST
+            ];
+            for (const exp of expected) {
+              if (!rendered.includes(exp)) {
+                console.error("::error::Rendered production overlay missing expected immutable image pin: " + exp);
+                process.exit(1);
+              }
+            }
+            console.log("Verified rendered Kubernetes production overlay pins all 3 workloads by immutable sha256 digest with zero Secret/Gateway mutations.");
+          '
+
+          echo "Applying Production Application Overlay (k8s/overlays/prod) with immutable OCI digests (${BACKEND_DIGEST}, ${FRONTEND_DIGEST}, ${RECORDER_DIGEST})..."
+          kubectl apply -k k8s/overlays/prod
+
+          kubectl rollout status deployment/conn3ct-signaling --timeout=180s
+          kubectl rollout status deployment/conn3ct-media --timeout=180s
+          kubectl rollout status deployment/conn3ct-frontend --timeout=180s
+          kubectl rollout status deployment/conn3ct-recorder --timeout=180s
+
+      - name: Setup Node.js for Odoo Integration
+        if: always()
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Post Evidence to Odoo
+        if: always()
+        env:
+          ODOO_URL: ${{ vars.ODOO_URL }}
+          ODOO_DB: ${{ vars.ODOO_DB }}
+          ODOO_USER: ${{ vars.ODOO_USER }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          node scripts/odoo_integration.js \
+            --action post_evidence \
+            --branch-name "${{ github.head_ref || github.ref_name }}" \
+            --pr-title "${{ github.event.pull_request.title }}" \
+            --build-status "${{ job.status }}" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --commit-sha "${VERIFIED_SHA}" \
+            --commit-message "${{ github.event.head_commit.message }}" \
+            --success-stage "Completed"
+
+      - name: Automated Defect Creation
+        if: failure()
+        env:
+          ODOO_URL: ${{ vars.ODOO_URL }}
+          ODOO_DB: ${{ vars.ODOO_DB }}
+          ODOO_USER: ${{ vars.ODOO_USER }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          node scripts/odoo_integration.js \
+            --action create_defect \
+            --branch-name "${{ github.head_ref || github.ref_name }}" \
+            --pr-title "${{ github.event.pull_request.title }}" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --commit-sha "${VERIFIED_SHA}" \
             --commit-message "${{ github.event.head_commit.message }}" \
             --author "${{ github.actor }}"

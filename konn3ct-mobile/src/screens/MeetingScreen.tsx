@@ -1486,9 +1486,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
           }
 
           // Start foreground service with appropriate type flags (only if meeting is still active)
+          // Always include FG_TYPE_MICROPHONE so Android 11-14 keeps mic capture alive in background/Recents
           if (isMounted && !leavingRef.current) {
-            let serviceFlags = FG_TYPE_MEDIA_PLAYBACK;
-            if (audioTrack) serviceFlags |= FG_TYPE_MICROPHONE;
+            let serviceFlags = FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE;
             if (videoTrack) serviceFlags |= FG_TYPE_CAMERA;
             MeetingService.start(roomId ? `Konn3ct • ${roomId}` : 'Konn3ct Meeting', serviceFlags);
             MeetingService.updateMuteState(!audioTrack);
@@ -1645,10 +1645,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
       },
     );
 
+    // Native foreground-service heartbeat (fires every 8s on Android main Looper even when
+    // JS timers are throttled while viewing a PDF or another app during screen share)
+    const heartbeatSub = DeviceEventEmitter.addListener(
+      'KonnMeetingHeartbeat',
+      (data?: { timestamp?: number }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        serviceRef.current.handleNativeHeartbeat(data?.timestamp);
+      },
+    );
+
     return () => {
       subscription.remove();
       audioFocusSub?.remove?.();
       audioModeSub?.remove?.();
+      heartbeatSub?.remove?.();
     };
   }, []);
 
@@ -1790,7 +1801,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const copyMeetingLink = async () => {
     const edgeFrontendUrl =
       process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL ||
-      "https://meetingapp.konn3ct.net";
+      "https://meet.konn3ct.com";
     const meetingUrl = `${edgeFrontendUrl}/join/${roomId}`;
     await Clipboard.setStringAsync(meetingUrl);
 

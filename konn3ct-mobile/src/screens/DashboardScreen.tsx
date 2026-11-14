@@ -22,7 +22,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
-import { apiClient } from '../api/client';
+import { apiClient, IS_DEV } from '../api/client';
 import { fetchDashboardStats, fetchTodayMeetings, DashboardStats, TodayMeeting } from '../api/dashboard';
 import { fetchSchedules } from '../api/schedule';
 import { createRoom, fetchMyRooms, fetchMyRoomsData, startRoom, joinRoomKv4, validateMeetingKv4 } from '../api/rooms';
@@ -56,8 +56,6 @@ import { useLanguageStore } from '../store/useLanguageStore';
 import { t } from '../config/translations';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
-
-const IS_DEV = (process.env.EXPO_PUBLIC_API_URL || 'https://dev.konn3ct.ng/api/app').includes('dev.konn3ct.ng');
 
 // Brand colors matching dashboard design system
 const COLORS = {
@@ -127,6 +125,7 @@ export default function DashboardScreen({ navigation }: Props) {
   const [isCreating, setIsCreating] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
   const [joinStatus, setJoinStatus] = useState('Join Room');
+  const [joinError, setJoinError] = useState('');
   const [showJoinInput, setShowJoinInput] = useState(false);
   const [joinRoomId, setJoinRoomId] = useState('');
   const [joinMicOn, setJoinMicOn] = useState(true);
@@ -260,36 +259,90 @@ export default function DashboardScreen({ navigation }: Props) {
   };
 
   const handleJoin = async () => {
-    const roomId = joinRoomId.trim();
+    const rawInput = joinRoomId.trim();
+    const roomId = rawInput.includes('/')
+      ? (rawInput.split('/').filter(Boolean).pop()?.split('?')[0]?.trim() || rawInput)
+      : rawInput;
+
     if (!roomId) {
-      Alert.alert("Error", "Please enter a valid Room ID.");
+      setJoinError('Please enter a valid Room ID.');
       return;
     }
 
+    setJoinError('');
     Keyboard.dismiss();
     setIsJoining(true);
 
     try {
+      // Step 0: Check if the authenticated user owns this room (by URL slug, ID, or room name)
+      // If so, start the room as Host directly so the owner doesn't fail validation or get stuck in waiting room
+      try {
+        const myRooms = await fetchMyRooms();
+        const normalizedInput = roomId.toLowerCase();
+        const ownedRoom = (myRooms || []).find(
+          (r: any) =>
+            String(r.url || '').toLowerCase() === normalizedInput ||
+            String(r.slug || '').toLowerCase() === normalizedInput ||
+            String(r.id || '') === roomId ||
+            String(r.name || '').trim().toLowerCase() === normalizedInput
+        );
+        if (ownedRoom && ownedRoom.id) {
+          setJoinStatus('Starting your room...');
+          const startRes = await startRoom(ownedRoom.id);
+          const hostToken = startRes?.sessionToken || startRes?.url?.match(/[?&]t=([^&]+)/)?.[1];
+          const hostSignalUrl = startRes?.signalUrl || startRes?.signal_url;
+          const resolvedOwnerSlug = ownedRoom.url || ownedRoom.slug || String(ownedRoom.id);
+          if (hostToken) {
+            setShowJoinInput(false);
+            setJoinRoomId('');
+            setJoinError('');
+            setJoinStatus('Join Room');
+            setIsJoining(false);
+            navigation.navigate('Meeting', {
+              roomId: resolvedOwnerSlug,
+              meetingToken: hostToken,
+              signalUrl: hostSignalUrl,
+              micOn: joinMicOn,
+              cameraOn: joinCameraOn,
+            });
+            return;
+          }
+        }
+      } catch (ownerCheckErr) {
+        console.warn('[JOIN] Owner room check skipped:', ownerCheckErr);
+      }
+
       // Step 1: Validate the room exists (case-insensitive on REST API)
       setJoinStatus('Validating room...');
       const validation = await validateMeetingKv4(roomId);
       console.log('[JOIN] validateMeetingKv4 response:', JSON.stringify(validation, null, 2));
-      if (!validation.success) {
+      if (!validation?.success) {
         console.warn('[JOIN] Room not found. Full response:', validation);
-        Alert.alert('Room Not Found', 'No room found with that ID. Please check and try again.');
+        setJoinError(
+          validation?.message ||
+          'No room found with that ID. Please check the Room ID shown on the host\'s screen and try again.'
+        );
         setIsJoining(false);
         setJoinStatus('Join Room');
         return;
       }
 
-      // Step 2: Get an ATTENDEE token via the Edge frontend API
-      // This calls /api/prejoin → /api/join which force-locks role to "attendee",
-      // ensuring the signal server puts the user in the waiting room.
+      // Use canonical room slug from validation response if provided
+      const canonicalRoomId =
+        validation?.room?.url ||
+        validation?.room?.slug ||
+        validation?.data?.url ||
+        validation?.data?.slug ||
+        roomId;
+
+      // Step 2: Get an ATTENDEE token via the Edge/main API
       setJoinStatus('Connecting...');
       const tokenRes = await getAttendeeToken(
-        roomId,
+        canonicalRoomId,
         user?.name || 'Guest',
-        user?.email || 'guest@conn3ct.com'
+        user?.email || 'guest@conn3ct.com',
+        joinCameraOn,
+        joinMicOn
       );
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
@@ -299,13 +352,25 @@ export default function DashboardScreen({ navigation }: Props) {
       // connection and waiting room UI, including error states (404, host not ready).
       setShowJoinInput(false);
       setJoinRoomId('');
+      setJoinError('');
       setJoinStatus('Join Room');
       setIsJoining(false);
-      navigation.navigate('Lobby', { roomId, meetingToken, signalUrl, micOn: joinMicOn, cameraOn: joinCameraOn });
+      navigation.navigate('Lobby', {
+        roomId: canonicalRoomId,
+        meetingToken,
+        signalUrl,
+        micOn: joinMicOn,
+        cameraOn: joinCameraOn,
+      });
       return;
     } catch (e: any) {
       console.error('Join failed:', e.response?.data || e.message);
-      Alert.alert('Join Failed', e.response?.data?.message || 'Could not connect. Check the Room ID and try again.');
+      const errMessage =
+        e.response?.data?.message ||
+        e.response?.data?.error ||
+        e.message ||
+        'Could not connect. Check the Room ID and try again.';
+      setJoinError(errMessage);
     }
 
     setIsJoining(false);
@@ -535,7 +600,10 @@ export default function DashboardScreen({ navigation }: Props) {
               <View style={styles.meetingButtonRow}>
                 <TouchableOpacity
                   style={styles.joinButton}
-                  onPress={() => setShowJoinInput(true)}
+                  onPress={() => {
+                    setJoinError('');
+                    setShowJoinInput(true);
+                  }}
                   activeOpacity={0.85}
                   testID="join-meeting-btn"
                 >
@@ -605,6 +673,7 @@ export default function DashboardScreen({ navigation }: Props) {
               Keyboard.dismiss();
               setShowJoinInput(false);
               setJoinRoomId('');
+              setJoinError('');
             }
           }}
         >
@@ -620,97 +689,106 @@ export default function DashboardScreen({ navigation }: Props) {
                 Keyboard.dismiss();
                 setShowJoinInput(false);
                 setJoinRoomId('');
+                setJoinError('');
               }
             }}>
               <View style={RNStyleSheet.absoluteFill} />
             </TouchableWithoutFeedback>
 
-            {/* Sheet card — sits at the bottom, moves above keyboard */}
-            <TouchableWithoutFeedback>
-              <View style={styles.modalContent}>
-                <View style={styles.modalHandle} />
+            {/* Sheet card — sits at the bottom, moves above keyboard (no TouchableWithoutFeedback wrapper so iOS child buttons receive taps directly) */}
+            <View style={styles.modalContent}>
+              <View style={styles.modalHandle} />
 
-                <View style={styles.modalHeader}>
-                  <Text style={styles.modalTitle}>Join Meeting</Text>
-                  <TouchableOpacity
-                    onPress={() => {
-                      if (!isJoining) {
-                        Keyboard.dismiss();
-                        setShowJoinInput(false);
-                        setJoinRoomId('');
-                      }
-                    }}
-                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                  >
-                    <X color={COLORS.textMuted} size={24} />
-                  </TouchableOpacity>
-                </View>
-
-                <Text style={styles.modalSubtitle}>
-                  Enter the Room ID exactly as shown on the host's screen.{' '}
-                  <Text style={{ fontStyle: 'italic' }}>Room IDs are case-sensitive.</Text>
-                </Text>
-
-                <TextInput
-                  style={[styles.modalInput, isJoining && { opacity: 0.5 }]}
-                  placeholder="e.g. general-meeting"
-                  placeholderTextColor={COLORS.textMuted}
-                  value={joinRoomId}
-                  onChangeText={setJoinRoomId}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  editable={!isJoining}
-                  onSubmitEditing={handleJoin}
-                  returnKeyType="go"
-                  testID="join-room-id-input"
-                />
-
-                <View style={styles.togglesContainer}>
-                  <TouchableOpacity
-                    style={[styles.toggleButton, joinMicOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
-                    onPress={() => setJoinMicOn(!joinMicOn)}
-                    activeOpacity={0.7}
-                  >
-                    {joinMicOn ? <Mic color={COLORS.white} size={20} /> : <MicOff color={COLORS.textMuted} size={20} />}
-                    <Text style={[styles.toggleButtonText, joinMicOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
-                      {joinMicOn ? 'Mic On' : 'Mic Off'}
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.toggleButton, joinCameraOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
-                    onPress={() => setJoinCameraOn(!joinCameraOn)}
-                    activeOpacity={0.7}
-                  >
-                    {joinCameraOn ? <Video color={COLORS.white} size={20} /> : <VideoOff color={COLORS.textMuted} size={20} />}
-                    <Text style={[styles.toggleButtonText, joinCameraOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
-                      {joinCameraOn ? 'Camera On' : 'Camera Off'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Join Meeting</Text>
                 <TouchableOpacity
-                  style={styles.modalJoinBtn}
-                  onPress={handleJoin}
-                  activeOpacity={0.85}
-                  disabled={isJoining}
-                  testID="join-room-submit-btn"
+                  onPress={() => {
+                    if (!isJoining) {
+                      Keyboard.dismiss();
+                      setShowJoinInput(false);
+                      setJoinRoomId('');
+                      setJoinError('');
+                    }
+                  }}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                 >
-                  {isJoining ? (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <ActivityIndicator color="#fff" size="small" />
-                      <Text style={[styles.modalJoinBtnText, { fontSize: 13 }]}>{joinStatus}</Text>
-                    </View>
-                  ) : (
-                    <Text style={styles.modalJoinBtnText}>{joinStatus}</Text>
-                  )}
+                  <X color={COLORS.textMuted} size={24} />
+                </TouchableOpacity>
+              </View>
+
+              <Text style={styles.modalSubtitle}>
+                Enter the Room ID exactly as shown on the host's screen.{' '}
+                <Text style={{ fontStyle: 'italic' }}>Room IDs are case-sensitive.</Text>
+              </Text>
+
+              {joinError ? (
+                <View style={styles.modalErrorBox} testID="join-room-error-box">
+                  <Text style={styles.modalErrorText}>{joinError}</Text>
+                </View>
+              ) : null}
+
+              <TextInput
+                style={[styles.modalInput, isJoining && { opacity: 0.5 }, joinError ? { borderColor: COLORS.danger, marginBottom: 16 } : null]}
+                placeholder="e.g. general-meeting"
+                placeholderTextColor={COLORS.textMuted}
+                value={joinRoomId}
+                onChangeText={(text) => {
+                  setJoinRoomId(text);
+                  if (joinError) setJoinError('');
+                }}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!isJoining}
+                onSubmitEditing={handleJoin}
+                returnKeyType="go"
+                testID="join-room-id-input"
+              />
+
+              <View style={styles.togglesContainer}>
+                <TouchableOpacity
+                  style={[styles.toggleButton, joinMicOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
+                  onPress={() => setJoinMicOn(!joinMicOn)}
+                  activeOpacity={0.7}
+                >
+                  {joinMicOn ? <Mic color={COLORS.white} size={20} /> : <MicOff color={COLORS.textMuted} size={20} />}
+                  <Text style={[styles.toggleButtonText, joinMicOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
+                    {joinMicOn ? 'Mic On' : 'Mic Off'}
+                  </Text>
                 </TouchableOpacity>
 
-                <Text style={styles.modalHint}>
-                  💡 The host must tap Host and be in the meeting first.
-                </Text>
+                <TouchableOpacity
+                  style={[styles.toggleButton, joinCameraOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
+                  onPress={() => setJoinCameraOn(!joinCameraOn)}
+                  activeOpacity={0.7}
+                >
+                  {joinCameraOn ? <Video color={COLORS.white} size={20} /> : <VideoOff color={COLORS.textMuted} size={20} />}
+                  <Text style={[styles.toggleButtonText, joinCameraOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
+                    {joinCameraOn ? 'Camera On' : 'Camera Off'}
+                  </Text>
+                </TouchableOpacity>
               </View>
-            </TouchableWithoutFeedback>
+
+              <TouchableOpacity
+                style={styles.modalJoinBtn}
+                onPress={handleJoin}
+                activeOpacity={0.85}
+                disabled={isJoining}
+                testID="join-room-submit-btn"
+              >
+                {isJoining ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <ActivityIndicator color="#fff" size="small" />
+                    <Text style={[styles.modalJoinBtnText, { fontSize: 13 }]}>{joinStatus}</Text>
+                  </View>
+                ) : (
+                  <Text style={styles.modalJoinBtnText}>{joinStatus}</Text>
+                )}
+              </TouchableOpacity>
+
+              <Text style={styles.modalHint}>
+                💡 The host must tap Host and be in the meeting first.
+              </Text>
+            </View>
           </Animated.View>
         </Modal>
 
@@ -1341,6 +1419,21 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: COLORS.textSecondary,
     marginBottom: 20,
+  },
+  modalErrorBox: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: 'rgba(204, 80, 92, 0.35)',
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 14,
+  },
+  modalErrorText: {
+    color: COLORS.danger,
+    fontSize: 13,
+    fontWeight: '600',
+    lineHeight: 18,
   },
   modalInput: {
     backgroundColor: COLORS.pageBg,
