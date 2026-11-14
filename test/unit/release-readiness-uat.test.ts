@@ -318,10 +318,15 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(prodJobSection).not.toContain('k8s/gateway/overlays/prod');
       expect(prodJobSection).not.toContain('cloudflare.com/ips-v4');
 
-      // Merging to main must not automatically trigger deploy.yml via push; only workflow_dispatch is allowed
+      // Merging to main must not automatically trigger deploy.yml via raw push; prod auto-deploys only via workflow_run after DevSecOps Quality Gate succeeds
       const onHeaderSection = deployYml.split('permissions:')[0] || '';
       expect(onHeaderSection).not.toMatch(/^\s*push\s*:/m);
+      expect(onHeaderSection).toContain('workflow_run:');
+      expect(onHeaderSection).toContain('workflows: ["DevSecOps Quality Gate"]');
       expect(onHeaderSection).toContain('workflow_dispatch:');
+      expect(prodJobSection).toContain("github.event.workflow_run.conclusion == 'success'");
+      expect(prodJobSection).toContain("github.event.workflow_run.event == 'push'");
+      expect(prodJobSection).toContain("github.event.workflow_run.head_branch == 'prod'");
 
       // Staging job must enforce explicit kubeconfig context guard rejecting prod/atl1 and requiring do-lon1-k8s-1-36-0-do-2-lon1-178281stag
       expect(preProdSection).toContain('kubectl config current-context');

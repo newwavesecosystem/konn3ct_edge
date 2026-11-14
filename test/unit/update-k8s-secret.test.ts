@@ -1,10 +1,38 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
 const SCRIPT_PATH = path.resolve(__dirname, '../../scripts/update-k8s-secret.ps1');
+
+function resolvePowerShellBin(): string | null {
+  const candidates = process.platform === 'win32' ? ['powershell.exe', 'pwsh.exe'] : ['pwsh', 'powershell'];
+  for (const bin of candidates) {
+    const probe = spawnSync(bin, ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' });
+    if (!probe.error && probe.status === 0) {
+      return bin;
+    }
+  }
+  return null;
+}
+
+const PS_BIN = resolvePowerShellBin();
+
+function runPsScript(args: string[], envOverrides: NodeJS.ProcessEnv): string {
+  if (!PS_BIN) {
+    throw new Error('PowerShell runtime (powershell.exe or pwsh) not available');
+  }
+  const baseArgs =
+    process.platform === 'win32'
+      ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', SCRIPT_PATH, ...args]
+      : ['-NoProfile', '-File', SCRIPT_PATH, ...args];
+  return execFileSync(PS_BIN, baseArgs, {
+    encoding: 'utf8',
+    stdio: 'pipe',
+    env: { ...process.env, ...envOverrides }
+  });
+}
 
 describe('scripts/update-k8s-secret.ps1', { timeout: 25000 }, () => {
   let tmpDir: string;
@@ -48,7 +76,7 @@ describe('scripts/update-k8s-secret.ps1', { timeout: 25000 }, () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'konn3ct-k8s-sec-test-'));
     statePath = path.join(tmpDir, 'cluster-state.json');
     const mockJsPath = path.join(tmpDir, 'mock-kubectl.cjs');
-    mockKubectlCmd = path.join(tmpDir, 'mock-kubectl.cmd');
+    mockKubectlCmd = path.join(tmpDir, process.platform === 'win32' ? 'mock-kubectl.cmd' : 'mock-kubectl');
 
     fs.writeFileSync(
       mockJsPath,
@@ -105,7 +133,15 @@ process.exit(2);
       'utf8'
     );
 
-    fs.writeFileSync(mockKubectlCmd, `@echo off\r\nnode "${mockJsPath}" %*\r\n`, 'ascii');
+    if (process.platform === 'win32') {
+      fs.writeFileSync(mockKubectlCmd, `@echo off\r\n"${process.execPath}" "${mockJsPath}" %*\r\n`, 'ascii');
+    } else {
+      fs.writeFileSync(mockKubectlCmd, `#!/usr/bin/env sh\nexec "${process.execPath}" "${mockJsPath}" "$@"\n`, {
+        encoding: 'utf8',
+        mode: 0o755
+      });
+      fs.chmodSync(mockKubectlCmd, 0o755);
+    }
     writeMockClusterState();
   });
 
@@ -113,12 +149,15 @@ process.exit(2);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('parses cleanly in Windows PowerShell AST and contains only 7-bit ASCII', () => {
+  it('parses cleanly in PowerShell AST and contains only 7-bit ASCII', () => {
     const raw = fs.readFileSync(SCRIPT_PATH, 'utf8');
     expect(/[^\x00-\x7F]/.test(raw)).toBe(false);
+    expect(raw).toContain('do-lon1-k8s-1-36-0-do-2-lon1-178281stag');
+    expect(raw).toContain('do-lon1-k8s-1-37-2-do-0-lon1-prod');
 
+    if (!PS_BIN) return;
     const astCheck = execFileSync(
-      'powershell.exe',
+      PS_BIN,
       [
         '-NoProfile',
         '-Command',
@@ -129,60 +168,29 @@ process.exit(2);
     expect(astCheck).toBe('0');
   });
 
-  it('updates SPITCH_API_KEY via flags, strips apply annotations, preserves other keys, and restarts 3 backend deployments', () => {
-    const out = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        SCRIPT_PATH,
-        '-Cluster',
-        'london',
-        '-KeyName',
-        'SPITCH_API_KEY',
-        '-Value',
-        'spitch_rotated_2026',
-        '-Force'
-      ],
-      {
-        encoding: 'utf8',
-        env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
-      }
-    );
+  it.skipIf(!PS_BIN)(
+    'updates SPITCH_API_KEY via flags, strips apply annotations, preserves other keys, and restarts 3 backend deployments',
+    () => {
+      const out = runPsScript(
+        ['-Cluster', 'london', '-KeyName', 'SPITCH_API_KEY', '-Value', 'spitch_rotated_2026', '-Force'],
+        { KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
+      );
 
-    expect(out).toContain('[COMPLETE] Secret [SPITCH_API_KEY] updated cleanly');
-    const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    expect(finalState.secret.metadata.resourceVersion).toBe('60000101');
-    expect(finalState.secret.metadata.annotations?.['kubectl.kubernetes.io/last-applied-configuration']).toBeUndefined();
-    expect(Buffer.from(finalState.secret.data.SPITCH_API_KEY, 'base64').toString('utf8')).toBe('spitch_rotated_2026');
-    expect(Buffer.from(finalState.secret.data.DATABASE_URL, 'base64').toString('utf8')).toBe('postgresql://keep-same');
-    expect(finalState.restartedDeployments).toEqual(['conn3ct-recorder', 'conn3ct-media', 'conn3ct-signaling']);
-    expect(finalState.statusCheckedDeployments).toEqual(['conn3ct-recorder', 'conn3ct-media', 'conn3ct-signaling']);
-  });
+      expect(out).toContain('[COMPLETE] Secret [SPITCH_API_KEY] updated cleanly');
+      const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      expect(finalState.secret.metadata.resourceVersion).toBe('60000101');
+      expect(finalState.secret.metadata.annotations?.['kubectl.kubernetes.io/last-applied-configuration']).toBeUndefined();
+      expect(Buffer.from(finalState.secret.data.SPITCH_API_KEY, 'base64').toString('utf8')).toBe('spitch_rotated_2026');
+      expect(Buffer.from(finalState.secret.data.DATABASE_URL, 'base64').toString('utf8')).toBe('postgresql://keep-same');
+      expect(finalState.restartedDeployments).toEqual(['conn3ct-recorder', 'conn3ct-media', 'conn3ct-signaling']);
+      expect(finalState.statusCheckedDeployments).toEqual(['conn3ct-recorder', 'conn3ct-media', 'conn3ct-signaling']);
+    }
+  );
 
-  it('includes conn3ct-frontend for OPENAI_API_KEY and honors -NoRestart when batching', () => {
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        SCRIPT_PATH,
-        '-Cluster',
-        'lon1',
-        '-KeyName',
-        'OPENAI_API_KEY',
-        '-Value',
-        'sk-openai-new',
-        '-Force'
-      ],
-      {
-        encoding: 'utf8',
-        env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
-      }
+  it.skipIf(!PS_BIN)('includes conn3ct-frontend for OPENAI_API_KEY and honors -NoRestart when batching', () => {
+    runPsScript(
+      ['-Cluster', 'lon1', '-KeyName', 'OPENAI_API_KEY', '-Value', 'sk-openai-new', '-Force'],
+      { KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
     );
     let finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     expect(finalState.restartedDeployments).toEqual([
@@ -193,117 +201,48 @@ process.exit(2);
     ]);
 
     writeMockClusterState();
-    execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        SCRIPT_PATH,
-        '-Cluster',
-        'lon1',
-        '-KeyName',
-        'YARNGPT_API_KEY',
-        '-Value',
-        'yarn-new',
-        '-NoRestart',
-        '-Force'
-      ],
-      {
-        encoding: 'utf8',
-        env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
-      }
+    runPsScript(
+      ['-Cluster', 'lon1', '-KeyName', 'YARNGPT_API_KEY', '-Value', 'yarn-new', '-NoRestart', '-Force'],
+      { KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
     );
     finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     expect(Buffer.from(finalState.secret.data.YARNGPT_API_KEY, 'base64').toString('utf8')).toBe('yarn-new');
     expect(finalState.restartedDeployments).toEqual([]);
   });
 
-  it('blocks accidental London edits while S2-A quarantine (rv=52136955 / replicas=0) is active and supports new lon1-prod context', () => {
-    writeMockClusterState({ secretRv: '52136955', signalingReplicas: 0 });
+  it.skipIf(!PS_BIN)(
+    'blocks accidental London edits while S2-A quarantine (rv=52136955 / replicas=0) is active and supports new lon1-prod context',
+    () => {
+      writeMockClusterState({ secretRv: '52136955', signalingReplicas: 0 });
+      expect(() =>
+        runPsScript(
+          ['-Cluster', 'staging', '-KeyName', 'DEEPGRAM_API_KEY', '-Value', 'dg_blocked', '-Force'],
+          { KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
+        )
+      ).toThrow(/HOLD GUARD/);
+
+      const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      expect(finalState.secret.metadata.resourceVersion).toBe('52136955');
+
+      // Verify new Production cluster (k8s-1-37-2-do-0-lon1-prod) resolves cleanly on a distinct DO API server
+      writeMockClusterState({
+        server: 'https://11111111-2222-3333-4444-555555555555.k8s.ondigitalocean.com',
+        secretRv: '70000010',
+        signalingReplicas: 4
+      });
+      const prodOut = runPsScript(
+        ['-Cluster', 'k8s-1-37-2-do-0-lon1-prod', '-KeyName', 'DEEPGRAM_API_KEY', '-Value', 'dg_prod_2026', '-NoRestart', '-Force'],
+        { KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
+      );
+      expect(prodOut).toContain('Production (k8s-1-37-2-do-0-lon1-prod)');
+    }
+  );
+
+  it.skipIf(!PS_BIN)('rejects invalid key names and SecureString empty values without mutating cluster state', () => {
     expect(() =>
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          SCRIPT_PATH,
-          '-Cluster',
-          'staging',
-          '-KeyName',
-          'DEEPGRAM_API_KEY',
-          '-Value',
-          'dg_blocked',
-          '-Force'
-        ],
-        {
-          encoding: 'utf8',
-          stdio: 'pipe',
-          env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
-        }
-      )
-    ).toThrow(/HOLD GUARD/);
-
-    const finalState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    expect(finalState.secret.metadata.resourceVersion).toBe('52136955');
-
-    // Verify new Production cluster (k8s-1-37-2-do-0-lon1-prod) resolves cleanly on a distinct DO API server
-    writeMockClusterState({
-      server: 'https://11111111-2222-3333-4444-555555555555.k8s.ondigitalocean.com',
-      secretRv: '70000010',
-      signalingReplicas: 4
-    });
-    const prodOut = execFileSync(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-File',
-        SCRIPT_PATH,
-        '-Cluster',
-        'k8s-1-37-2-do-0-lon1-prod',
-        '-KeyName',
-        'DEEPGRAM_API_KEY',
-        '-Value',
-        'dg_prod_2026',
-        '-NoRestart',
-        '-Force'
-      ],
-      {
-        encoding: 'utf8',
-        env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
-      }
-    );
-    expect(prodOut).toContain('Production (k8s-1-37-2-do-0-lon1-prod)');
-  });
-
-  it('rejects invalid key names and SecureString empty values without mutating cluster state', () => {
-    expect(() =>
-      execFileSync(
-        'powershell.exe',
-        [
-          '-NoProfile',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          SCRIPT_PATH,
-          '-Cluster',
-          'lon1',
-          '-KeyName',
-          'invalid-hyphen-key',
-          '-Value',
-          'some_val',
-          '-Force'
-        ],
-        {
-          encoding: 'utf8',
-          stdio: 'pipe',
-          env: { ...process.env, KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
-        }
+      runPsScript(
+        ['-Cluster', 'lon1', '-KeyName', 'invalid-hyphen-key', '-Value', 'some_val', '-Force'],
+        { KONN3CT_KUBECTL_BIN: mockKubectlCmd, MOCK_K8S_STATE_FILE: statePath }
       )
     ).toThrow(/UPPER_SNAKE_CASE/);
 
