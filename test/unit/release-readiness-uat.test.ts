@@ -306,6 +306,11 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(prCheckYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
       expect(qualityGateYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
 
+      // Neither build-and-deploy-staging nor deploy-production may create or overwrite conn3ct-secrets or reference purged runtime secrets
+      expect(deployYml).not.toContain('conn3ct-secrets');
+      expect(deployYml).not.toContain('kubectl create secret');
+      expect(preProdSection).not.toMatch(/\$\{\{[^}]*secrets\.(DATABASE_URL|JWT_SECRET|TURN_SECRET|OPENAI_API_KEY|GEMINI_API_KEY|DEEPGRAM_API_KEY|YARNGPT_API_KEY|SPITCH_API_KEY|PAYSTACK_SECRET_KEY|DO_SPACES_KEY|DO_SPACES_SECRET|BOT_SECRET|EXTERNAL_API_KEY)/);
+
       // deploy-production must require PROD_DO_ACCESS_TOKEN and PROD_DO_CLUSTER_NAME and exclude conn3ct-secrets and k8s/gateway/overlays/prod
       expect(prodJobSection).toContain('secrets.PROD_DO_ACCESS_TOKEN');
       expect(prodJobSection).toContain('secrets.PROD_DO_CLUSTER_NAME');

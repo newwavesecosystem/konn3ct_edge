@@ -2795,4 +2795,38 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     refreshSpy.mockRestore();
     svc.disconnect();
   });
+
+  it('ensures iOS TestFlight Join Meeting modal responds to button taps, displays inline errors, auto-starts owned rooms, and embeds production env in eas.json', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const dashboardSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    // 1. No bare <TouchableWithoutFeedback> wrapping styles.modalContent (which blocks child TouchableOpacity taps on iOS)
+    expect(dashboardSrc).not.toMatch(/<TouchableWithoutFeedback>\s*<View style=\{styles\.modalContent\}>/);
+    // 2. Renders inline joinError banner inside the Join Meeting modal so errors are visible on iOS
+    expect(dashboardSrc).toContain('testID="join-room-error-box"');
+    expect(dashboardSrc).toContain('styles.modalErrorBox');
+    // 3. Checks user's owned rooms (by slug, id, or name) and auto-starts as host if owned
+    expect(dashboardSrc).toContain("setJoinStatus('Starting your room...')");
+
+    const lobbySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LobbyScreen.tsx'),
+      'utf8'
+    );
+    expect(lobbySrc).toContain("String(r.name || '').trim().toLowerCase() === normalizedRoomId");
+
+    // 4. eas.json production & preview profiles embed production EXPO_PUBLIC_* URLs for TestFlight builds
+    const easJson = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/eas.json'), 'utf8')
+    );
+    expect(easJson.build.production.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.production.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('konn3ctedge.konn3ct.net');
+    expect(easJson.build.production.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://edge.konn3ct.net');
+    expect(easJson.build.preview.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+  });
 });
