@@ -2820,13 +2820,26 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(lobbySrc).toContain("String(r.name || '').trim().toLowerCase() === normalizedRoomId");
 
-    // 4. eas.json production & preview profiles embed production EXPO_PUBLIC_* URLs for TestFlight builds
+    // 4. eas.json production (api.konn3ct.com) & staging/preview (backend-api.konn3ct.ng) profiles embed EXPO_PUBLIC_* URLs
     const easJson = JSON.parse(
       fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/eas.json'), 'utf8')
     );
-    expect(easJson.build.production.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.production.env.EXPO_PUBLIC_API_URL).toBe('https://api.konn3ct.com/api/app');
     expect(easJson.build.production.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('konn3ctedge.konn3ct.net');
     expect(easJson.build.production.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://edge.konn3ct.net');
     expect(easJson.build.preview.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.development.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+
+    const clientSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/client.ts'),
+      'utf8'
+    );
+    expect(clientSrc).toContain("'https://api.konn3ct.com/api/app'");
+
+    const eventsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/events.ts'),
+      'utf8'
+    );
+    expect(eventsSrc).toContain("'https://api.konn3ct.com/api'");
   });
 });

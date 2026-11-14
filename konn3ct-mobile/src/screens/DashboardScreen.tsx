@@ -22,7 +22,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
-import { apiClient } from '../api/client';
+import { apiClient, IS_DEV } from '../api/client';
 import { fetchDashboardStats, fetchTodayMeetings, DashboardStats, TodayMeeting } from '../api/dashboard';
 import { fetchSchedules } from '../api/schedule';
 import { createRoom, fetchMyRooms, fetchMyRoomsData, startRoom, joinRoomKv4, validateMeetingKv4 } from '../api/rooms';
@@ -56,8 +56,6 @@ import { useLanguageStore } from '../store/useLanguageStore';
 import { t } from '../config/translations';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
-
-const IS_DEV = (process.env.EXPO_PUBLIC_API_URL || 'https://dev.konn3ct.ng/api/app').includes('dev.konn3ct.ng');
 
 // Brand colors matching dashboard design system
 const COLORS = {
