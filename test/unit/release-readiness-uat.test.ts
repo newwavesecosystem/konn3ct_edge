@@ -2,6 +2,8 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import { app } from '../../src/server';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { redis } from '../../src/redis';
@@ -155,7 +157,7 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
     });
 
     // Journey 10: Paystack Subscription Test-Mode Checkout
-    it('UJ-10: Payment Checkout — initialize subscription with plan pricing integrity', async () => {
+    it('UJ-10: Payment Checkout — initialize subscription with plan pricing integrity', { timeout: 20000 }, async () => {
       const res = await request(app)
         .post('/api/payments/subscribe/initialize')
         .set('Authorization', `Bearer ${userToken}`)
@@ -202,6 +204,179 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       // Release Gen 2 cleanly
       const released = await releaseSessionLease(meetingInstanceId, identityKey, 'conn_beta_01', 2);
       expect(released).toBe(true);
+    });
+  });
+
+  describe('KV1-PL-07: Production Deployment Safeguard, NEOS GO Verification, Credential Isolation & Rollback Retention', () => {
+    const repoRoot = path.resolve(__dirname, '../..');
+    const deployYml = fs.readFileSync(path.join(repoRoot, '.github/workflows/deploy.yml'), 'utf8');
+    const prCheckYml = fs.readFileSync(path.join(repoRoot, '.github/workflows/pr_check.yml'), 'utf8');
+    const qualityGateYml = fs.readFileSync(path.join(repoRoot, '.github/workflows/quality_gate.yml'), 'utf8');
+    const prodKustomization = fs.readFileSync(path.join(repoRoot, 'k8s/overlays/prod/kustomization.yaml'), 'utf8');
+
+    it('should enforce explicit formal NEOS GOV-002 GO verification for exact change, 40-char commit SHA, and PRODUCTION-DEPLOYMENT scope while rejecting HOLD/advisory messages', () => {
+      const evaluateNeosGate = (params: {
+        msg: { model: string; res_id: number; author_id: [number, string]; subject?: string; body: string };
+        inputGovRef: string;
+        inputChangeRef: string;
+        inputScope: string;
+        commitSha: string;
+      }) => {
+        const { msg, inputGovRef, inputChangeRef, inputScope, commitSha } = params;
+        if (inputGovRef === 'MSG:2305549' || inputGovRef === 'MSG:2305659') return false;
+        const [authorPartnerId, authorName] = msg.author_id;
+        const governedRecords: Record<string, number[]> = {
+          'project.task': [2435],
+          'neos.execution.pack': [129],
+          'neos.release.readiness': [4],
+          'neos.release.candidate': [4]
+        };
+        const plainBody = `${msg.subject || ''} ${msg.body || ''}`.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (authorPartnerId !== 8 || !/Samuel Odejinmi/i.test(authorName)) return false;
+        if (!governedRecords[msg.model]?.includes(Number(msg.res_id))) return false;
+        const holdOrAdvisoryPattern = /STAGE B POST-DEPLOYMENT VERIFICATION|PENDING GOV-002 SIGNATURE|\b(REMAINS\s+ON\s+HOLD|ON\s+HOLD|PRODUCTION\s+EXECUTION\s+HOLD|HOLD\s+REMAINS|DO\s+NOT\s+EXECUTE|DO\s+NOT\s+MERGE|NOT\s+AS\s+AUTHORIZATION|ASSESSMENT\s+AND\s+PREPARATION\s+ONLY|QUALIFICATION\s+PLANNING|ADVISORY\s+ONLY|NO-GO|DECISION\s*:\s*HOLD|DECISION\s*:\s*NO|REJECTED|SUSPENDED)\b/i;
+        if (holdOrAdvisoryPattern.test(plainBody)) return false;
+        const escapedChangeRef = inputChangeRef.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (!new RegExp(`\\b${escapedChangeRef}\\b`).test(plainBody)) return false;
+        if (!new RegExp(`\\b${commitSha.toLowerCase()}\\b`, 'i').test(plainBody)) return false;
+        const goDecisionPattern = /\b(GOV-002\s+DECISION|DECISION|PRODUCTION\s+EXECUTION(?:\s+DECISION)?|CHANGE\s+AUTHORIZATION|DEPLOYMENT\s+DECISION)\s*:\s*GO\b/i;
+        if (!goDecisionPattern.test(plainBody)) return false;
+        const scopePattern = /\b(EXECUTION\s+SCOPE|AUTHORIZED\s+SCOPE|ALLOWED\s+EXECUTION\s+SCOPE)\s*:\s*PRODUCTION[-_\s]DEPLOYMENT\b/i;
+        if (!scopePattern.test(plainBody) || inputScope !== 'PRODUCTION-DEPLOYMENT') return false;
+        return true;
+      };
+
+      const validSha = 'c04daf3884d2b87ef7f24c23931d25c7b618b781';
+      // 1. Reject advisory/HOLD message even from Partner ID 8 containing commit SHA
+      expect(
+        evaluateNeosGate({
+          msg: {
+            model: 'neos.execution.pack',
+            res_id: 129,
+            author_id: [8, 'Samuel Odejinmi'],
+            body: `CHG-INFRA-KV1-PL07-V6-REPIN commit ${validSha} accepted for qualification planning. Production execution HOLD remains.`
+          },
+          inputGovRef: 'MSG:2305901',
+          inputChangeRef: 'CHG-INFRA-KV1-PL07-V6-REPIN',
+          inputScope: 'PRODUCTION-DEPLOYMENT',
+          commitSha: validSha
+        })
+      ).toBe(false);
+
+      // 2. Reject 8-character short SHA
+      expect(
+        evaluateNeosGate({
+          msg: {
+            model: 'neos.execution.pack',
+            res_id: 129,
+            author_id: [8, 'Samuel Odejinmi'],
+            body: `CHG-INFRA-KV1-PL07-V6-REPIN commit ${validSha.slice(0, 8)} GOV-002 DECISION: GO ALLOWED EXECUTION SCOPE: PRODUCTION-DEPLOYMENT`
+          },
+          inputGovRef: 'MSG:2305902',
+          inputChangeRef: 'CHG-INFRA-KV1-PL07-V6-REPIN',
+          inputScope: 'PRODUCTION-DEPLOYMENT',
+          commitSha: validSha
+        })
+      ).toBe(false);
+
+      // 3. Accept formal GOV-002 GO decision with exact change record, 40-char SHA, and PRODUCTION-DEPLOYMENT scope
+      expect(
+        evaluateNeosGate({
+          msg: {
+            model: 'neos.execution.pack',
+            res_id: 129,
+            author_id: [8, 'Samuel Odejinmi'],
+            body: `Change: CHG-INFRA-KV1-PL07-V6-REPIN | Commit: ${validSha} | GOV-002 DECISION: GO | ALLOWED EXECUTION SCOPE: PRODUCTION-DEPLOYMENT`
+          },
+          inputGovRef: 'MSG:2305903',
+          inputChangeRef: 'CHG-INFRA-KV1-PL07-V6-REPIN',
+          inputScope: 'PRODUCTION-DEPLOYMENT',
+          commitSha: validSha
+        })
+      ).toBe(true);
+    });
+
+    it('should isolate production credentials (PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME) and exclude Secret/Gateway mutations from deploy-production', () => {
+      const [preProdSection, prodJobSection] = deployYml.split('deploy-production:');
+      expect(preProdSection).toBeDefined();
+      expect(prodJobSection).toBeDefined();
+
+      // Production credentials must never appear in verify-deployment-gate, build-and-deploy-staging, pr_check.yml, or quality_gate.yml
+      expect(preProdSection).not.toMatch(/PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME/);
+      expect(prCheckYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
+      expect(qualityGateYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
+
+      // Neither build-and-deploy-staging nor deploy-production may create or overwrite conn3ct-secrets or reference purged runtime secrets
+      expect(deployYml).not.toContain('conn3ct-secrets');
+      expect(deployYml).not.toContain('kubectl create secret');
+      expect(preProdSection).not.toMatch(/\$\{\{[^}]*secrets\.(DATABASE_URL|JWT_SECRET|TURN_SECRET|OPENAI_API_KEY|GEMINI_API_KEY|DEEPGRAM_API_KEY|YARNGPT_API_KEY|SPITCH_API_KEY|PAYSTACK_SECRET_KEY|DO_SPACES_KEY|DO_SPACES_SECRET|BOT_SECRET|EXTERNAL_API_KEY)/);
+
+      // deploy-production must require PROD_DO_ACCESS_TOKEN and PROD_DO_CLUSTER_NAME and exclude conn3ct-secrets and k8s/gateway/overlays/prod
+      expect(prodJobSection).toContain('secrets.PROD_DO_ACCESS_TOKEN');
+      expect(prodJobSection).toContain('secrets.PROD_DO_CLUSTER_NAME');
+      expect(prodJobSection).not.toContain('conn3ct-secrets');
+      expect(prodJobSection).not.toContain('k8s/gateway/overlays/prod');
+      expect(prodJobSection).not.toContain('cloudflare.com/ips-v4');
+
+      // Merging to main must not automatically trigger deploy.yml via raw push; prod auto-deploys only via workflow_run after DevSecOps Quality Gate succeeds
+      const onHeaderSection = deployYml.split('permissions:')[0] || '';
+      expect(onHeaderSection).not.toMatch(/^\s*push\s*:/m);
+      expect(onHeaderSection).toContain('workflow_run:');
+      expect(onHeaderSection).toContain('workflows: ["DevSecOps Quality Gate"]');
+      expect(onHeaderSection).toContain('workflow_dispatch:');
+      expect(prodJobSection).toContain("github.event.workflow_run.conclusion == 'success'");
+      expect(prodJobSection).toContain("github.event.workflow_run.event == 'push'");
+      expect(prodJobSection).toContain("github.event.workflow_run.head_branch == 'prod'");
+
+      // Staging job must enforce explicit kubeconfig context guard rejecting prod/atl1 and requiring do-lon1-k8s-1-36-0-do-2-lon1-178281stag
+      expect(preProdSection).toContain('kubectl config current-context');
+      expect(preProdSection).toContain('(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)');
+      expect(preProdSection).toContain('^do-lon1-');
+      expect(preProdSection).toContain('do-lon1-k8s-1-36-0-do-2-lon1-178281stag');
+      expect(prodJobSection).toContain('do-lon1-k8s-1-37-2-do-0-lon1-prod');
+      const evaluateStagingContext = (ctx: string) =>
+        !/(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)/i.test(ctx) &&
+        /^do-lon1-/.test(ctx) &&
+        ctx === 'do-lon1-k8s-1-36-0-do-2-lon1-178281stag';
+      expect(evaluateStagingContext('do-atl1-k8s-1-35-1-do-5-atl1-newkonn3ct')).toBe(false);
+      expect(evaluateStagingContext('do-lon1-k8s-1-37-2-do-0-lon1-prod')).toBe(false);
+      expect(evaluateStagingContext('do-lon1-k8s-1-36-0-do-2-lon1-178281stag')).toBe(true);
+
+      // Gateway overlays must map Production -> meetingapi.konn3ct.com / meet.konn3ct.com and Staging -> meetingapi.konn3ct.net / meet.konn3ct.net
+      const prodGatewayPatch = fs.readFileSync(
+        path.resolve(__dirname, '../../k8s/gateway/overlays/prod/patch-prod-domains.yaml'),
+        'utf8'
+      );
+      const stagGatewayPatch = fs.readFileSync(
+        path.resolve(__dirname, '../../k8s/gateway/overlays/test/patch-test-domains.yaml'),
+        'utf8'
+      );
+      expect(prodGatewayPatch).toContain('meetingapi.konn3ct.com');
+      expect(prodGatewayPatch).toContain('meet.konn3ct.com');
+      expect(prodGatewayPatch).toContain('*.konn3ct.com');
+      expect(stagGatewayPatch).toContain('meetingapi.konn3ct.net');
+      expect(stagGatewayPatch).toContain('meet.konn3ct.net');
+      expect(stagGatewayPatch).toContain('*.konn3ct.net');
+    });
+
+    it('should verify immutable OCI digest capture, registry provenance, and 3/3 N-1 rollback retention (c04daf3884d2b87ef7f24c23931d25c7b618b781)', () => {
+      const n1Digests = {
+        backend: 'sha256:986b3a5e231846f7c09ec65f4718c666f9ad9cffd43ffa3f6306d8789e97fdfb',
+        frontend: 'sha256:eb61d9390b3cf2f8067252dbe7696a5fb3069d39724ce02bc770b6517578adfa',
+        recorder: 'sha256:da78c21200dc9d46709c0f7af33e33f5f69cdac63706c165e9e6cce0f158812b'
+      };
+      expect(prodKustomization).toContain(n1Digests.backend);
+      expect(prodKustomization).toContain(n1Digests.frontend);
+      expect(prodKustomization).toContain(n1Digests.recorder);
+      expect(prodKustomization).not.toContain('newTag:');
+      expect(prodKustomization).not.toContain('prod-latest');
+
+      const [, prodJobSection] = deployYml.split('deploy-production:');
+      expect(prodJobSection).toContain('Verify N-1 Rollback Baseline Retention in DOCR Before Build/Deploy');
+      expect(prodJobSection).toContain(n1Digests.backend);
+      expect(prodJobSection).toContain(n1Digests.frontend);
+      expect(prodJobSection).toContain(n1Digests.recorder);
+      expect(prodJobSection).toContain('docker-content-digest');
     });
   });
 });

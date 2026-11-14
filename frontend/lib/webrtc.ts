@@ -196,6 +196,9 @@ export class WebRTCClient {
   public onChatHistory?: (messages: any[]) => void;
   public onNoteHistory?: (content: string) => void;
   public onChatCleared?: () => void;
+  public onGroupPhotoCountdown?: (msg: { sessionId: string; initiatedBy?: string; initiatedByName?: string; countdownSec: number; templateId: string; posePrompt?: string; timestamp: number }) => void;
+  public onGroupPhotoFrame?: (msg: { sessionId: string; participantId: string; userId?: string; name: string; role?: string; frameDataUrl: string | null; hasCamera: boolean; timestamp: number }) => void;
+  public onGroupPhotoResult?: (msg: { sessionId: string; photoDataUrl: string; templateId: string; title?: string; sharedBy?: string; timestamp: number }) => void;
   
   public onForceMute?: (reason?: string) => void;
   public onForceVideoOff?: (reason?: string) => void;
@@ -1008,6 +1011,15 @@ export class WebRTCClient {
           break;
         case 'sync_panel':
           this.onSyncPanel?.(msg.panel);
+          break;
+        case 'group_photo_countdown':
+          this.onGroupPhotoCountdown?.(msg);
+          break;
+        case 'group_photo_frame':
+          this.onGroupPhotoFrame?.(msg);
+          break;
+        case 'group_photo_result':
+          this.onGroupPhotoResult?.(msg);
           break;
       }
     };
@@ -3475,6 +3487,7 @@ export class WebRTCClient {
         });
 
         consumer.on('transportclose', () => {
+          this.consumers.delete(consumer!.id);
           this.unregisterConsumerMetadata(consumer!.id);
           this.producerToConsumer.delete(producerId);
         });
@@ -3659,6 +3672,11 @@ export class WebRTCClient {
   private async collectAndSendStats() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     for (const [consumerId, consumer] of this.consumers.entries()) {
+      if (!consumer || consumer.closed) {
+        this.consumers.delete(consumerId);
+        this.unregisterConsumerMetadata(consumerId);
+        continue;
+      }
       try {
         const stats = await consumer.getStats();
         let jitter = 0, packetsLost = 0, concealedSamples = 0, roundTripTime = 0, jitterBufferDelay = 0;
@@ -3692,7 +3710,14 @@ export class WebRTCClient {
         };
         
         this.ws.send(JSON.stringify(payload));
-      } catch (err) {
+      } catch (err: any) {
+        const errName = err?.name || '';
+        const errMsg = String(err?.message || err || '');
+        if (consumer.closed || errName === 'InvalidStateError' || errMsg.includes('closed')) {
+          this.consumers.delete(consumerId);
+          this.unregisterConsumerMetadata(consumerId);
+          continue;
+        }
         console.warn(`[WebRTC] Failed to collect stats for consumer ${consumerId}`, err);
       }
     }
@@ -3830,6 +3855,24 @@ export class WebRTCClient {
   public sendStopRecording() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'stop_recording' }));
+    }
+  }
+
+  public sendGroupPhotoStart(sessionId: string, countdownSec: number = 3, templateId: string = 'auditorium', posePrompt: string = 'smile') {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_start', sessionId, countdownSec, templateId, posePrompt }));
+    }
+  }
+
+  public sendGroupPhotoFrame(sessionId: string, frameDataUrl: string | null, hasCamera: boolean) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_frame', sessionId, frameDataUrl, hasCamera }));
+    }
+  }
+
+  public sendGroupPhotoShare(sessionId: string, photoDataUrl: string, templateId: string = 'auditorium', title?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_share', sessionId, photoDataUrl, templateId, title }));
     }
   }
 

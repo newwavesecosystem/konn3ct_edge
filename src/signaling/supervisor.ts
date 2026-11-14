@@ -69,7 +69,7 @@ export function startRecordingSupervisor() {
                     { expiresIn: '4h' }
                  );
 
-                 const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || process.env.FRONTEND_DOMAIN || 'edge.konn3ct.net';
+                 const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || process.env.FRONTEND_DOMAIN || 'meet.konn3ct.com';
                  const protocol = frontendDomain.includes('localhost') ? 'http' : 'https';
                  const botUrl = `${protocol}://${frontendDomain}/recording/${room.slug}?botToken=${validToken}`;
                  

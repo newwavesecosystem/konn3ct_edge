@@ -26,6 +26,7 @@ const mockReactNative = {
     KonnMeetingService: {
       start: vi.fn(),
       updateMuteState: vi.fn(),
+      enforceAudioRoute: vi.fn(),
       stop: vi.fn(),
       isAvailable: vi.fn().mockReturnValue(true),
     },
@@ -115,12 +116,26 @@ const mockMediasoupClient = {
 vi.mock('mediasoup-client', () => mockMediasoupClient);
 vi.mock('../../konn3ct-mobile/node_modules/mediasoup-client', () => mockMediasoupClient);
 
+const mockAuthState: {
+  user: any;
+  token: string | null;
+  login: (user: any, token: string) => void;
+  updateUser: (partial: any) => void;
+} = {
+  user: { id: 'u-local', name: 'Test User' },
+  token: 'mock-token',
+  login(user: any, token: string) {
+    mockAuthState.user = user;
+    mockAuthState.token = token;
+  },
+  updateUser(partial: any) {
+    mockAuthState.user = { ...(mockAuthState.user || {}), ...partial };
+  },
+};
+
 vi.mock('../../konn3ct-mobile/src/store/useAuthStore', () => ({
   useAuthStore: {
-    getState: () => ({
-      user: { id: 'u-local', name: 'Test User' },
-      token: 'mock-token',
-    }),
+    getState: () => mockAuthState,
   },
 }));
 
@@ -289,6 +304,72 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
     expect(controller.getUplinkStats().tier).toBe('GOOD');
     expect(controller.getDownlinkStats().tier).toBe('GOOD');
     expect(controller.getCurrentStats().cameraSuppressedByNetwork).toBe(false);
+  });
+
+  it('does not trap mobile in poor_network (Weak Link) when recovering through FAIR->GOOD or under normal 4G/TURN RTT with 0% loss', () => {
+    const prodController = new NetworkAdaptationController(); // uses DEFAULT_ADAPTATION_CONFIG
+
+    // 1. Normal 4G/TURN RTT (e.g. 320ms) with 0% packet loss should NOT be classified as POOR (Weak Link)
+    for (let i = 0; i < 4; i++) {
+      prodController.ingestSample({
+        rttMs: 320,
+        uplinkLossPercent: 0,
+        downlinkLossPercent: 0,
+        uplinkBitrateBps: 500000,
+        downlinkBitrateBps: 800000,
+        jitterMs: 25,
+        activeUnmutedSpeakerCount: 1,
+        now: 1000 + i * 3000,
+      });
+    }
+    expect(prodController.getOverallQualityIndicator()).not.toBe('poor_network');
+
+    // 2. Induce POOR tier via sustained packet loss (12%) across 2 polls (6s >= 4.5s downgradeConfirmWindowMs)
+    prodController.ingestSample({
+      rttMs: 460,
+      uplinkLossPercent: 12,
+      downlinkLossPercent: 12,
+      uplinkBitrateBps: 200000,
+      downlinkBitrateBps: 200000,
+      jitterMs: 75,
+      activeUnmutedSpeakerCount: 1,
+      now: 20000,
+    });
+    prodController.ingestSample({
+      rttMs: 460,
+      uplinkLossPercent: 12,
+      downlinkLossPercent: 12,
+      uplinkBitrateBps: 200000,
+      downlinkBitrateBps: 200000,
+      jitterMs: 75,
+      activeUnmutedSpeakerCount: 1,
+      now: 25000,
+    });
+    expect(prodController.getOverallQualityIndicator()).toBe('poor_network');
+
+    // 3. Recover: even if candidate transitions from FAIR (t=28s) to GOOD (t=33s),
+    // the upgrade timer is preserved and exits poor_network within upgradeHoldWindowMs (4.5s)
+    prodController.ingestSample({
+      rttMs: 250, // FAIR
+      uplinkLossPercent: 0,
+      downlinkLossPercent: 0,
+      uplinkBitrateBps: 800000,
+      downlinkBitrateBps: 1200000,
+      jitterMs: 15,
+      activeUnmutedSpeakerCount: 1,
+      now: 28000,
+    });
+    prodController.ingestSample({
+      rttMs: 120, // GOOD
+      uplinkLossPercent: 0,
+      downlinkLossPercent: 0,
+      uplinkBitrateBps: 1200000,
+      downlinkBitrateBps: 1500000,
+      jitterMs: 8,
+      activeUnmutedSpeakerCount: 1,
+      now: 33000, // 5s after recovery started at 28s (>= 4500ms upgradeHoldWindowMs)
+    });
+    expect(prodController.getOverallQualityIndicator()).toBe('good');
   });
 });
 
@@ -2142,5 +2223,627 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('allows enabling and disabling live captions via useMeetingStore, Meeting Options, SettingsPanel, and CaptionsOverlay', async () => {
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+
+    // Default state: captions enabled
+    useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Toggle off and back on
+    useMeetingStore.getState().toggleCaptions();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+    useMeetingStore.getState().toggleCaptions();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Explicit setter
+    useMeetingStore.getState().setIsCaptionsEnabled(false);
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+    // Reset restores default true
+    useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Verify UI wiring in CaptionsOverlay, SettingsPanel, and MeetingScreen
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const captionsOverlaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/CaptionsOverlay.tsx'),
+      'utf8'
+    );
+    expect(captionsOverlaySrc).toContain('if (!isCaptionsEnabled) return null;');
+    expect(captionsOverlaySrc).toContain('testID="disable-captions-overlay-btn"');
+
+    const settingsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsPanelSrc).toContain('testID="live-captions-switch"');
+    expect(settingsPanelSrc).toContain('setIsCaptionsEnabled');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('testID="toggle-captions-option"');
+    expect(meetingScreenSrc).toContain('{isCaptionsEnabled ? "Hide Captions" : "Captions"}');
+  });
+
+  it('restores loudspeaker route and mic after WhatsApp / VoIP / cellular call interruptions via AudioFocus and OnModeChangedListener', async () => {
+    vi.useFakeTimers();
+    try {
+      const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+      const { default: MeetingService } = await import('../../konn3ct-mobile/src/native/MeetingService');
+      const svc = new MediasoupService('room-whatsapp-audio-test') as any;
+
+      mockReactNative.NativeModules.KonnMeetingService.enforceAudioRoute.mockClear();
+      MeetingService.enforceAudioRoute('speaker');
+      expect(mockReactNative.NativeModules.KonnMeetingService.enforceAudioRoute).toHaveBeenCalledWith('speaker');
+
+      const setAudioSpy = vi.spyOn(svc, 'setAudioOutput');
+      const refreshMicSpy = vi.spyOn(svc, '_refreshActiveMicAfterInterruption').mockResolvedValue(undefined);
+
+      svc.audioOutputMode = 'speaker';
+      svc.notifyExternalAudioInterruption('AUDIOFOCUS_LOSS_TRANSIENT');
+      expect(svc._wasInterruptedByExternalCall).toBe(true);
+      expect(svc._micNeedsFreshTrackAfterInterruption).toBe(true);
+
+      await svc.handleExternalAudioInterruptionEnded('AUDIOFOCUS_GAIN');
+      expect(svc._wasInterruptedByExternalCall).toBe(false);
+      // Immediate pass
+      expect(setAudioSpy).toHaveBeenCalledWith('speaker');
+      expect(refreshMicSpy).toHaveBeenCalledTimes(1);
+
+      // Delayed passes at 350ms and 1200ms to override late WhatsApp ConnectionService teardown
+      await vi.advanceTimersByTimeAsync(400);
+      expect(setAudioSpy).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(setAudioSpy).toHaveBeenCalledTimes(3);
+
+      svc.disconnect();
+
+      // Verify native module and MeetingScreen listeners
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const fs = require('fs');
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const path = require('path');
+
+      const kotlinModuleSrc = fs.readFileSync(
+        path.resolve(
+          __dirname,
+          '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
+        ),
+        'utf8'
+      );
+      expect(kotlinModuleSrc).toContain('fun enforceAudioRoute(mode: String)');
+      expect(kotlinModuleSrc).toContain('AudioManager.OnModeChangedListener');
+      expect(kotlinModuleSrc).toContain('AudioManager.MODE_IN_CALL');
+      expect(kotlinModuleSrc).toContain('setCommunicationDevice');
+      expect(kotlinModuleSrc).toContain('KonnAudioModeChanged');
+
+      const meetingScreenSrc = fs.readFileSync(
+        path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+        'utf8'
+      );
+      expect(meetingScreenSrc).toContain("'onAudioFocusChange'");
+      expect(meetingScreenSrc).toContain("'KonnAudioModeChanged'");
+      expect(meetingScreenSrc).toContain('handleExternalAudioInterruptionEnded');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('implements pricing plans (FREE, STARTER, PROFESSIONAL, BUSINESS, ENTERPRISE), checkout initialization, and payment verification', async () => {
+    const { apiClient } = await import('../../konn3ct-mobile/src/api/client');
+    const {
+      fetchPricingPlans,
+      fetchPricingPlansWithMeta,
+      initializeCheckout,
+      verifyCheckoutPayment,
+      formatPriceStr,
+    } = await import('../../konn3ct-mobile/src/api/payments');
+    const { useAuthStore } = await import('../../konn3ct-mobile/src/store/useAuthStore');
+
+    // 1. Mock GET /pricing-plans with exact backend payload
+    const mockPricingPlansResponse = {
+      success: true,
+      message: 'Fetched successfully',
+      data: {
+        lite_monthly: '$10.99 / #2500',
+        lite_yearly: '$120 / #27500',
+        pro_monthly: '$15.99 / #10000',
+        pro_yearly: '$175 / #100000',
+        plan: [
+          {
+            id: 1,
+            name: 'FREE',
+            monthly_cost: '0',
+            yearly_cost: '0',
+            recording: 0,
+            duration: 40,
+            participant: 50,
+            rooms: 1,
+            customize_link: 0,
+            breakout_rooms: 0,
+            access_code: 0,
+            dialin: 0,
+            cloud_storage: '0',
+            audio_video_preview: 1,
+            screen_sharing: 1,
+            whiteboard: 1,
+            user_status: 1,
+            admin_controls: 0,
+            share_webcam: 1,
+            shared_notes: 1,
+            youtube_sharing: 1,
+            attendance: 0,
+            status: 'active',
+            created_at: '2021-12-20T11:00:01.000000Z',
+            updated_at: '2026-08-27T16:08:35.000000Z',
+          },
+          {
+            id: 2,
+            name: 'STARTER',
+            monthly_cost: '2500',
+            yearly_cost: '27500',
+            recording: 1,
+            duration: 600,
+            participant: 100,
+            rooms: 2,
+            customize_link: 0,
+            breakout_rooms: 1,
+            access_code: 0,
+            dialin: 1,
+            cloud_storage: '5GB',
+            audio_video_preview: 1,
+            screen_sharing: 1,
+            whiteboard: 1,
+            user_status: 1,
+            admin_controls: 1,
+            share_webcam: 1,
+            shared_notes: 1,
+            youtube_sharing: 1,
+            attendance: 1,
+            status: 'active',
+            created_at: '2022-11-15T08:18:02.000000Z',
+            updated_at: '2026-11-02T14:35:59.000000Z',
+          },
+          {
+            id: 3,
+            name: 'PROFESSIONAL',
+            monthly_cost: '10000',
+            yearly_cost: '100000',
+            recording: 1,
+            duration: 1440,
+            participant: 250,
+            rooms: 5,
+            customize_link: 1,
+            breakout_rooms: 1,
+            access_code: 1,
+            dialin: 1,
+            cloud_storage: '15GB',
+            audio_video_preview: 1,
+            screen_sharing: 1,
+            whiteboard: 1,
+            user_status: 1,
+            admin_controls: 1,
+            share_webcam: 1,
+            shared_notes: 1,
+            youtube_sharing: 1,
+            attendance: 1,
+            status: 'active',
+            created_at: '2022-11-15T08:18:02.000000Z',
+            updated_at: '2026-11-02T14:37:14.000000Z',
+          },
+          {
+            id: 4,
+            name: 'BUSINESS',
+            monthly_cost: '20000',
+            yearly_cost: '200000',
+            recording: 1,
+            duration: 1440,
+            participant: 500,
+            rooms: 15,
+            customize_link: 1,
+            breakout_rooms: 1,
+            access_code: 1,
+            dialin: 1,
+            cloud_storage: '50GB',
+            audio_video_preview: 1,
+            screen_sharing: 1,
+            whiteboard: 1,
+            user_status: 1,
+            admin_controls: 1,
+            share_webcam: 1,
+            shared_notes: 1,
+            youtube_sharing: 1,
+            attendance: 1,
+            status: 'active',
+            created_at: '2026-08-27T16:08:35.000000Z',
+            updated_at: '2026-11-02T14:38:07.000000Z',
+          },
+          {
+            id: 5,
+            name: 'ENTERPRISE',
+            monthly_cost: 'Custom',
+            yearly_cost: 'Custom',
+            recording: 1,
+            duration: 1440,
+            participant: 1000,
+            rooms: 50,
+            customize_link: 1,
+            breakout_rooms: 1,
+            access_code: 1,
+            dialin: 1,
+            cloud_storage: 'Unlimited',
+            audio_video_preview: 1,
+            screen_sharing: 1,
+            whiteboard: 1,
+            user_status: 1,
+            admin_controls: 1,
+            share_webcam: 1,
+            shared_notes: 1,
+            youtube_sharing: 1,
+            attendance: 1,
+            status: 'active',
+            created_at: '2026-08-27T16:08:35.000000Z',
+            updated_at: '2026-11-02T15:06:46.000000Z',
+          },
+        ],
+      },
+    };
+
+    const getSpy = vi.spyOn(apiClient, 'get').mockResolvedValueOnce({ data: mockPricingPlansResponse } as any);
+    const plans = await fetchPricingPlans();
+    expect(getSpy).toHaveBeenCalledWith('/pricing-plans');
+    expect(plans).toHaveLength(5);
+    expect(plans.map((p) => p.name)).toEqual([
+      'FREE',
+      'STARTER',
+      'PROFESSIONAL',
+      'BUSINESS',
+      'ENTERPRISE',
+    ]);
+    expect(plans[1].cloud_storage).toBe('5GB');
+    expect(plans[2].cloud_storage).toBe('15GB');
+    expect(plans[3].cloud_storage).toBe('50GB');
+    expect(plans[4].cloud_storage).toBe('Unlimited');
+
+    getSpy.mockResolvedValueOnce({ data: mockPricingPlansResponse } as any);
+    const meta = await fetchPricingPlansWithMeta();
+    expect(meta.lite_monthly).toBe('$10.99 / #2500');
+    expect(meta.pro_yearly).toBe('$175 / #100000');
+    expect(meta.plans).toHaveLength(5);
+
+    // Verify price formatting for all 5 tiers
+    expect(formatPriceStr('0')).toBe('Free');
+    expect(formatPriceStr('2500')).toBe('₦2,500');
+    expect(formatPriceStr('27500')).toBe('₦27,500');
+    expect(formatPriceStr('100000')).toBe('₦100,000');
+    expect(formatPriceStr('200000')).toBe('₦200,000');
+    expect(formatPriceStr('Custom')).toBe('Custom');
+
+    // 2. Test POST /checkout/initialize for STARTER (2), PROFESSIONAL (3), BUSINESS (4)
+    const postSpy = vi.spyOn(apiClient, 'post');
+
+    postSpy.mockResolvedValueOnce({
+      data: {
+        payment_url: 'https://checkout.paystack.com/e1hq8iwqf19pezh',
+        access_code: 'e1hq8iwqf19pezh',
+        local_reference: 'KNT-PHFZDREY4MDXWLYH',
+        ticket_number: 'TICK-2026-CNXMEWGNM88V',
+        provider: 'paystack',
+        item_type: 'plan',
+      },
+    } as any);
+
+    const starterInit = await initializeCheckout({
+      item_type: 'plan',
+      plan_id: 2,
+      plan_name: 'STARTER',
+      billing_cycle: 'yearly',
+      currency: 'NGN',
+      provider: 'paystack',
+    });
+    expect(postSpy).toHaveBeenCalledWith('/checkout/initialize', {
+      item_type: 'plan',
+      plan_id: 2,
+      plan_name: 'STARTER',
+      billing_cycle: 'yearly',
+      currency: 'NGN',
+      provider: 'paystack',
+    });
+    expect(starterInit.payment_url).toBe('https://checkout.paystack.com/e1hq8iwqf19pezh');
+    expect(starterInit.local_reference).toBe('KNT-PHFZDREY4MDXWLYH');
+    expect(starterInit.ticket_number).toBe('TICK-2026-CNXMEWGNM88V');
+
+    postSpy.mockResolvedValueOnce({
+      data: {
+        payment_url: 'https://checkout.paystack.com/t0m3nqxz0b7acbb',
+        access_code: 't0m3nqxz0b7acbb',
+        local_reference: 'KNT-VXTE8V5LCRIWOSVD',
+        ticket_number: 'TICK-2026-IURKICXB6BUI',
+        provider: 'paystack',
+        item_type: 'plan',
+      },
+    } as any);
+
+    const proInit = await initializeCheckout({
+      item_type: 'plan',
+      plan_id: 3,
+      plan_name: 'PROFESSIONAL',
+      billing_cycle: 'yearly',
+      currency: 'NGN',
+      provider: 'paystack',
+    });
+    expect(proInit.access_code).toBe('t0m3nqxz0b7acbb');
+    expect(proInit.local_reference).toBe('KNT-VXTE8V5LCRIWOSVD');
+
+    postSpy.mockResolvedValueOnce({
+      data: {
+        payment_url: 'https://checkout.paystack.com/5dsirdj9y8azxgp',
+        access_code: '5dsirdj9y8azxgp',
+        local_reference: 'KNT-RWNXK0RZ1BS66BND',
+        ticket_number: 'TICK-2026-S4JRV8WLWOC0',
+        provider: 'paystack',
+        item_type: 'plan',
+      },
+    } as any);
+
+    const bizInit = await initializeCheckout({
+      item_type: 'plan',
+      plan_id: 4,
+      plan_name: 'BUSINESS',
+      billing_cycle: 'yearly',
+      currency: 'NGN',
+      provider: 'paystack',
+    });
+    expect(bizInit.access_code).toBe('5dsirdj9y8azxgp');
+    expect(bizInit.local_reference).toBe('KNT-RWNXK0RZ1BS66BND');
+
+    // 3. Test POST /checkout/verify/KNT-5PHYDCKMWITWBKAC
+    postSpy.mockResolvedValueOnce({
+      data: {
+        success: true,
+        message: 'Payment already verified.',
+        status: 'paid',
+        ticket_number: 'TICK-2026-CNXMEWGNM88V',
+        reference: 'KNT-5PHYDCKMWITWBKAC',
+        item_type: 'plan',
+        item_id: 2,
+        billing_cycle: 'yearly',
+        user: {
+          id: 1,
+          firstname: 'Samuel',
+          lastname: 'Odejinmi',
+          email: 'odejinmisamuel@gmail.com',
+          plan: 2,
+          subscription: '2027-11-06 07:53:29',
+        },
+        user_plan: mockPricingPlansResponse.data.plan[1],
+      },
+    } as any);
+
+    const verifyRes = await verifyCheckoutPayment('KNT-5PHYDCKMWITWBKAC');
+    expect(postSpy).toHaveBeenCalledWith('/checkout/verify/KNT-5PHYDCKMWITWBKAC', {
+      reference: 'KNT-5PHYDCKMWITWBKAC',
+    });
+    expect(verifyRes.success).toBe(true);
+    expect(verifyRes.status).toBe('paid');
+    expect(verifyRes.item_id).toBe(2);
+    expect(verifyRes.billing_cycle).toBe('yearly');
+    expect(verifyRes.user?.plan).toBe(2);
+    expect(verifyRes.user?.subscription).toBe('2027-11-06 07:53:29');
+    expect(verifyRes.user_plan?.name).toBe('STARTER');
+    expect(verifyRes.user_plan?.cloud_storage).toBe('5GB');
+
+    // 4. Verify useAuthStore.updateUser persists the verified plan & subscription
+    useAuthStore.getState().login(
+      { id: '1', email: 'odejinmisamuel@gmail.com', name: 'Samuel Odejinmi' },
+      'jwt-token-test'
+    );
+    useAuthStore.getState().updateUser({
+      plan: verifyRes.user?.plan,
+      subscription: verifyRes.user?.subscription,
+      user_plan: verifyRes.user_plan,
+    });
+    expect(useAuthStore.getState().user?.plan).toBe(2);
+    expect(useAuthStore.getState().user?.subscription).toBe('2027-11-06 07:53:29');
+    expect(useAuthStore.getState().user?.user_plan?.name).toBe('STARTER');
+
+    getSpy.mockRestore();
+    postSpy.mockRestore();
+  });
+
+  it('prevents background mic silencing & 10-minute screen share drops when viewing a PDF via Recents', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const {
+      default: MeetingService,
+      FG_TYPE_MEDIA_PLAYBACK,
+      FG_TYPE_MICROPHONE,
+      FG_TYPE_CAMERA,
+    } = await import('../../konn3ct-mobile/src/native/MeetingService');
+
+    // 1. Verify FG_TYPE_MICROPHONE matches Android ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE (1 << 7 = 128)
+    // and NOT ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION (1 << 3 = 8)
+    expect(FG_TYPE_MEDIA_PLAYBACK).toBe(2);
+    expect(FG_TYPE_CAMERA).toBe(64);
+    expect(FG_TYPE_MICROPHONE).toBe(128);
+
+    mockReactNative.NativeModules.KonnMeetingService.start.mockClear();
+    MeetingService.start('Konn3ct • meetsamuel');
+    expect(mockReactNative.NativeModules.KonnMeetingService.start).toHaveBeenCalledWith(
+      'Konn3ct • meetsamuel',
+      FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE
+    );
+
+    // 2. Verify native foreground service & PiP lifecycle protections in Kotlin sources
+    const fgServiceKt = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
+      ),
+      'utf8'
+    );
+    expect(fgServiceKt).toContain('FOREGROUND_SERVICE_TYPE_MICROPHONE');
+    expect(fgServiceKt).toContain('PARTIAL_WAKE_LOCK');
+    expect(fgServiceKt).toContain('MeetingWifiLock');
+    expect(fgServiceKt).toContain('START_STICKY');
+
+    const fgModuleKt = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
+      ),
+      'utf8'
+    );
+    expect(fgModuleKt).toContain('KonnMeetingHeartbeat');
+
+    const mainActivityKt = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
+      ),
+      'utf8'
+    );
+    expect(mainActivityKt).toContain('enterPipFromBackgroundIfNeeded');
+    expect(mainActivityKt).toContain('override fun onStop()');
+
+    // 3. Verify enableScreenShare clears setSuppressPip(false) synchronously in finally
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc = new MediasoupService('room-pdf-share');
+    const sent: any[] = [];
+    (svc as any).ws = {
+      readyState: WebSocket.OPEN,
+      send: (raw: string) => sent.push(JSON.parse(raw)),
+      close: vi.fn(),
+    };
+    (svc as any).device = {
+      loaded: true,
+      rtpCapabilities: { codecs: [{ mimeType: 'video/VP8', kind: 'video' }] },
+    };
+    (svc as any).sendTransport = {
+      id: 'send-t-pdf',
+      connectionState: 'connected',
+      close: vi.fn(),
+      produce: vi.fn().mockImplementation(async (opts: any) => ({
+        id: 'prod-screen-pdf',
+        kind: 'video',
+        track: opts.track,
+        paused: false,
+        closed: false,
+        close: vi.fn(),
+        rtpParameters: { codecs: [{ mimeType: 'video/VP8' }], encodings: [{ ssrc: 1111 }] },
+      })),
+    };
+
+    const mockScreenTrack = {
+      id: 'screen-track-pdf',
+      kind: 'video',
+      enabled: true,
+      readyState: 'live',
+      stop: vi.fn(),
+      onended: null as any,
+    };
+    mockWebRTC.mediaDevices.getDisplayMedia.mockResolvedValueOnce({
+      id: 'display-stream-pdf',
+      getVideoTracks: () => [mockScreenTrack],
+      getAudioTracks: () => [],
+    });
+
+    mockReactNative.NativeModules.KonnPip.setSuppressPip.mockClear();
+    await svc.enableScreenShare();
+    // Both true (before prompt) and false (immediately in finally) must have been called synchronously without waiting 600ms
+    expect(mockReactNative.NativeModules.KonnPip.setSuppressPip).toHaveBeenNthCalledWith(1, true);
+    expect(mockReactNative.NativeModules.KonnPip.setSuppressPip).toHaveBeenNthCalledWith(2, false);
+
+    // 4. Verify handleNativeHeartbeat sends WebSocket ping and refreshes expiring TURN credentials while in PDF viewer
+    const nowMs = Date.now();
+    const nowSec = Math.floor(nowMs / 1000);
+    (svc as any)._lastPongTime = nowMs;
+    (svc as any).lastPingAt = nowMs - 9000;
+    svc.extractAndScheduleTurnRefresh({
+      turnCredentials: {
+        issuedAt: nowSec - 600,
+        expiresAt: nowSec + 60,
+        ttlSeconds: 660,
+        refreshAfterSeconds: 500,
+        refreshAt: nowSec - 10, // Already due for refresh
+      },
+    });
+    const refreshSpy = vi.spyOn(svc, 'refreshTurnCredentials').mockResolvedValue(true);
+
+    svc.handleNativeHeartbeat(nowMs);
+    expect(sent).toContainEqual({ type: 'ping', timestamp: nowMs });
+    expect(refreshSpy).toHaveBeenCalled();
+
+    // 5. Verify reconcileHealthySessionMedia re-publishes localScreenTrack if missing on server after brief signaling blip
+    (svc as any).request = vi.fn().mockResolvedValue({ producers: [] });
+    await svc.reconcileHealthySessionMedia(['some-other-producer-id']);
+    expect((svc as any).sendTransport.produce).toHaveBeenCalledTimes(2);
+
+    refreshSpy.mockRestore();
+    svc.disconnect();
+  });
+
+  it('ensures iOS TestFlight Join Meeting modal responds to button taps, displays inline errors, auto-starts owned rooms, and embeds production env in eas.json', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const dashboardSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    // 1. No bare <TouchableWithoutFeedback> wrapping styles.modalContent (which blocks child TouchableOpacity taps on iOS)
+    expect(dashboardSrc).not.toMatch(/<TouchableWithoutFeedback>\s*<View style=\{styles\.modalContent\}>/);
+    // 2. Renders inline joinError banner inside the Join Meeting modal so errors are visible on iOS
+    expect(dashboardSrc).toContain('testID="join-room-error-box"');
+    expect(dashboardSrc).toContain('styles.modalErrorBox');
+    // 3. Checks user's owned rooms (by slug, id, or name) and auto-starts as host if owned
+    expect(dashboardSrc).toContain("setJoinStatus('Starting your room...')");
+
+    const lobbySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LobbyScreen.tsx'),
+      'utf8'
+    );
+    expect(lobbySrc).toContain("String(r.name || '').trim().toLowerCase() === normalizedRoomId");
+
+    // 4. eas.json production (api.konn3ct.com / meetingapi.konn3ct.com / meet.konn3ct.com) & staging/preview (backend-api.konn3ct.ng / meetingapi.konn3ct.net / meet.konn3ct.net)
+    const easJson = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/eas.json'), 'utf8')
+    );
+    expect(easJson.build.production.env.EXPO_PUBLIC_API_URL).toBe('https://api.konn3ct.com/api/app');
+    expect(easJson.build.production.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('meetingapi.konn3ct.com');
+    expect(easJson.build.production.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://meet.konn3ct.com');
+    expect(easJson.build.preview.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.preview.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('meetingapi.konn3ct.net');
+    expect(easJson.build.preview.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://meet.konn3ct.net');
+    expect(easJson.build.development.env.EXPO_PUBLIC_API_URL).toBe('https://backend-api.konn3ct.ng/api/app');
+    expect(easJson.build.development.env.EXPO_PUBLIC_BACKEND_DOMAIN).toBe('meetingapi.konn3ct.net');
+    expect(easJson.build.development.env.EXPO_PUBLIC_EDGE_FRONTEND_URL).toBe('https://meet.konn3ct.net');
+
+    const clientSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/client.ts'),
+      'utf8'
+    );
+    expect(clientSrc).toContain("'https://api.konn3ct.com/api/app'");
+
+    const eventsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/events.ts'),
+      'utf8'
+    );
+    expect(eventsSrc).toContain("'https://api.konn3ct.com/api'");
   });
 });

@@ -278,11 +278,20 @@ export function ChatPanel() {
                   
                   {msg.fileUrl && (
                     <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--mt-border)" }}>
-                      {msg.fileUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
-                        <a href={msg.fileUrl} target="_blank" rel="noreferrer">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img src={msg.fileUrl} alt="attachment" className="max-w-full rounded-lg max-h-48 object-cover" />
-                        </a>
+                      {msg.fileUrl.startsWith("data:image/") || msg.fileUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
+                        <div className="flex flex-col gap-1.5">
+                          <a href={msg.fileUrl} download="konn3ct-group-photo.jpg" target="_blank" rel="noreferrer">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={msg.fileUrl} alt="attachment" className="max-w-full rounded-lg max-h-48 object-cover border border-white/10" />
+                          </a>
+                          <a
+                            href={msg.fileUrl}
+                            download="konn3ct-group-photo.jpg"
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold underline opacity-90 hover:opacity-100"
+                          >
+                            <Paperclip className="w-3 h-3" /> Save Photo
+                          </a>
+                        </div>
                       ) : (
                         <a href={msg.fileUrl} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 text-xs underline opacity-80 hover:opacity-100">
                           <Paperclip className="w-3.5 h-3.5" /> Download File

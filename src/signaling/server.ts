@@ -5147,6 +5147,59 @@ export function initializeSignaling(server: Server) {
         break;
       }
 
+      case 'group_photo_start': {
+        if (['host', 'co-host', 'admin'].includes(client.role)) {
+          const sessionId = data.sessionId || crypto.randomUUID();
+          const countdownSec = typeof data.countdownSec === 'number' ? Math.max(1, Math.min(10, data.countdownSec)) : 3;
+          const templateId = data.templateId || 'auditorium';
+          const posePrompt = typeof data.posePrompt === 'string' ? data.posePrompt : 'smile';
+          broadcastToRoom(roomId, {
+            type: 'group_photo_countdown',
+            sessionId,
+            initiatedBy: client.participantId,
+            initiatedByUserId: client.userId,
+            initiatedByName: client.name,
+            countdownSec,
+            templateId,
+            posePrompt,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
+      case 'group_photo_frame': {
+        if (data.sessionId) {
+          broadcastToRoom(roomId, {
+            type: 'group_photo_frame',
+            sessionId: data.sessionId,
+            participantId: client.participantId,
+            userId: client.userId,
+            name: client.name || 'Participant',
+            role: client.role,
+            frameDataUrl: typeof data.frameDataUrl === 'string' ? data.frameDataUrl : null,
+            hasCamera: !!data.hasCamera,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
+      case 'group_photo_share': {
+        if (['host', 'co-host', 'admin'].includes(client.role) && typeof data.photoDataUrl === 'string') {
+          broadcastToRoom(roomId, {
+            type: 'group_photo_result',
+            sessionId: data.sessionId || crypto.randomUUID(),
+            photoDataUrl: data.photoDataUrl,
+            templateId: data.templateId || 'auditorium',
+            title: data.title || client.roomSlug,
+            sharedBy: client.name,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
       case 'webrtc_client_stats':
         logger.info(`[ClientStats] Room ${roomId} | User ${client.userId}: RTT=${data.roundTripTime || 0}ms, Jitter=${data.jitter || 0}, Loss=${data.packetsLost || 0}`);
         break;

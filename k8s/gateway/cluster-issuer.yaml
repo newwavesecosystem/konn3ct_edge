@@ -19,4 +19,5 @@ spec:
               key: api-token
         selector:
           dnsZones:
+            - "konn3ct.com"
             - "konn3ct.net"

@@ -12,7 +12,7 @@ spec:
       namespace: default
       sectionName: https-frontend
   hostnames:
-    - "edge.konn3ct.net"
+    - "meet.konn3ct.com"
   rules:
     - matches:
         - path:

@@ -27,6 +27,7 @@ import { NetworkDebugOverlay } from "./NetworkDebugOverlay";
 import dynamic from "next/dynamic";
 
 const DonationModal = dynamic(() => import("./DonationModal").then(mod => mod.DonationModal), { ssr: false });
+const GroupPhotoModal = dynamic(() => import("./GroupPhotoModal").then(mod => mod.GroupPhotoModal), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
 import { X, Circle, RefreshCw } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -461,6 +462,7 @@ export function MeetingShell() {
       <MicIssueDialog />
       <CamIssueDialog />
       {showDonationModal && <DonationModal onClose={() => setShowDonationModal(false)} />}
+      <GroupPhotoModal />
     </div>
   );
 }

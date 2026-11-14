@@ -933,7 +933,7 @@ export default function EventsScreen() {
                   String(evt.room_id);
                 const edgeFrontendUrl =
                   process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL ||
-                  'https://meetingapp.konn3ct.net';
+                  'https://meet.konn3ct.com';
                 const meetingUrl = `${edgeFrontendUrl}/join/${roomSlug}`;
                 await Clipboard.setStringAsync(meetingUrl);
                 Alert.alert('Meeting Link Copied', `Meeting link copied!\n\n${meetingUrl}`);

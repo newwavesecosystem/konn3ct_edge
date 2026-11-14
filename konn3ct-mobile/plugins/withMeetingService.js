@@ -291,18 +291,34 @@ class KonnMeetingForegroundService : Service() {
 
 const MEETING_MODULE_CODE = `package com.onegov.govmeeting.meeting
 
+import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
 
 class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
+
+    @Volatile private var desiredAudioRoute: String = "speaker"
+    @Volatile private var isMeetingActive: Boolean = false
+    @Volatile private var wasInExternalCall: Boolean = false
+    private var modeChangedListener: AudioManager.OnModeChangedListener? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun getName(): String = "KonnMeetingService"
 
     @ReactMethod
     fun start(title: String, serviceTypeFlags: Int) {
+        isMeetingActive = true
+        registerAudioModeWatchdog()
         val intent = Intent(reactContext, KonnMeetingForegroundService::class.java).apply {
             putExtra("title", title)
             putExtra("serviceType", serviceTypeFlags)
@@ -316,12 +332,146 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     }
 
     @ReactMethod
+    fun enforceAudioRoute(mode: String) {
+        desiredAudioRoute = mode
+        applyAudioRouteInternal(mode)
+    }
+
+    @ReactMethod
     fun stop() {
+        isMeetingActive = false
+        wasInExternalCall = false
+        unregisterAudioModeWatchdog()
         KonnMeetingForegroundService.stopNow(reactContext)
     }
 
     @ReactMethod(isBlockingSynchronousMethod = true)
     fun isAvailable(): Boolean = true
+
+    private fun applyAudioRouteInternal(mode: String) {
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (audioManager.mode == AudioManager.MODE_IN_CALL || audioManager.mode == AudioManager.MODE_RINGTONE) {
+                wasInExternalCall = true
+                return
+            }
+
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+
+            when (mode) {
+                "speaker" -> {
+                    audioManager.isSpeakerphoneOn = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        }
+                        if (speaker != null) {
+                            audioManager.setCommunicationDevice(speaker)
+                        }
+                    }
+                }
+                "earpiece" -> {
+                    audioManager.isSpeakerphoneOn = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val earpiece = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        }
+                        if (earpiece != null) {
+                            audioManager.setCommunicationDevice(earpiece)
+                        }
+                    }
+                }
+                "bluetooth" -> {
+                    audioManager.isSpeakerphoneOn = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val bt = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                        }
+                        if (bt != null) {
+                            audioManager.setCommunicationDevice(bt)
+                        }
+                    }
+                }
+                else -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val externalDevice = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        }
+                        if (externalDevice != null) {
+                            audioManager.isSpeakerphoneOn = false
+                            audioManager.setCommunicationDevice(externalDevice)
+                        } else {
+                            audioManager.isSpeakerphoneOn = true
+                            val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            }
+                            if (speaker != null) {
+                                audioManager.setCommunicationDevice(speaker)
+                            }
+                        }
+                    } else {
+                        audioManager.isSpeakerphoneOn = true
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun registerAudioModeWatchdog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || modeChangedListener != null) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val listener = AudioManager.OnModeChangedListener { newMode ->
+                if (!isMeetingActive) return@OnModeChangedListener
+                if (newMode == AudioManager.MODE_IN_CALL || newMode == AudioManager.MODE_RINGTONE) {
+                    wasInExternalCall = true
+                    emitAudioModeEvent(newMode, "call_active")
+                } else if (newMode == AudioManager.MODE_NORMAL || (wasInExternalCall && newMode == AudioManager.MODE_IN_COMMUNICATION)) {
+                    wasInExternalCall = false
+                    mainHandler.postDelayed({
+                        if (isMeetingActive) {
+                            applyAudioRouteInternal(desiredAudioRoute)
+                            emitAudioModeEvent(newMode, "call_ended")
+                        }
+                    }, 250L)
+                }
+            }
+            audioManager.addOnModeChangedListener(reactContext.mainExecutor, listener)
+            modeChangedListener = listener
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterAudioModeWatchdog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            modeChangedListener?.let { listener ->
+                audioManager?.removeOnModeChangedListener(listener)
+            }
+        } catch (_: Exception) {}
+        modeChangedListener = null
+    }
+
+    private fun emitAudioModeEvent(mode: Int, state: String) {
+        try {
+            if (reactContext.hasActiveCatalystInstance()) {
+                val params = Arguments.createMap().apply {
+                    putInt("mode", mode)
+                    putString("state", state)
+                    putString("desiredRoute", desiredAudioRoute)
+                }
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("KonnAudioModeChanged", params)
+            }
+        } catch (_: Exception) {}
+    }
 }
 `;
 

@@ -56,7 +56,7 @@ import { APP_CONFIG } from '../config/appConfig';
 import { useLanguageStore } from '../store/useLanguageStore';
 import { t } from '../config/translations';
 
-const EDGE_FRONTEND_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meetingapp.konn3ct.net';
+const EDGE_FRONTEND_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com';
 
 const { width } = Dimensions.get('window');
 

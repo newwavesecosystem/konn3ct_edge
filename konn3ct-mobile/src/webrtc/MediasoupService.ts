@@ -3,10 +3,12 @@ import { MediaStream, mediaDevices } from 'react-native-webrtc';
 import { useAuthStore } from '../store/useAuthStore';
 import { useMeetingStore, type ConnectionState, type CatchUpSummary } from '../store/useMeetingStore';
 import { NetworkAdaptationController, type DirectionalStats } from './NetworkAdaptationController';
+import PipService from '../native/KonnPip';
+import MeetingService from '../native/MeetingService';
 
 // Signal server domain — read from EXPO_PUBLIC_BACKEND_DOMAIN.
 // Falls back to extracting the hostname from EXPO_PUBLIC_EDGE_FRONTEND_URL.
-const EDGE_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://edge-test.konn3ct.net';
+const EDGE_URL = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com';
 export const SIGNAL_SERVER_DOMAIN =
   process.env.EXPO_PUBLIC_BACKEND_DOMAIN ||
   EDGE_URL.replace(/^https?:\/\//, '').split('/')[0];
@@ -386,6 +388,24 @@ export class MediasoupService {
 
   public forceMuteUser(userId?: string) {
     this.forceMute(userId);
+  }
+
+  public sendGroupPhotoStart(sessionId: string, countdownSec: number = 3, templateId: string = 'auditorium') {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_start', sessionId, countdownSec, templateId }));
+    }
+  }
+
+  public sendGroupPhotoFrame(sessionId: string, frameDataUrl: string | null, hasCamera: boolean = true) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_frame', sessionId, frameDataUrl, hasCamera }));
+    }
+  }
+
+  public sendGroupPhotoShare(sessionId: string, photoDataUrl: string, templateId: string, title?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'group_photo_share', sessionId, photoDataUrl, templateId, title }));
+    }
   }
 
   /**
@@ -984,7 +1004,15 @@ export class MediasoupService {
           this._lastPingWallClockTime = now;
 
           // Detect deep device sleep / suspension (> 5 minutes)
-          if (wallGap > 5 * 60 * 1000 && !this._intentionalDisconnect) {
+          // Do NOT treat background JS timer throttling as device sleep if screen sharing is active
+          // or if server messages/pongs were received within the last 90 seconds.
+          const recentlyHeardFromServer = this._lastPongTime > 0 && (now - this._lastPongTime) < 90000;
+          if (
+            wallGap > 5 * 60 * 1000 &&
+            !this._intentionalDisconnect &&
+            !this.isScreenSharing &&
+            !recentlyHeardFromServer
+          ) {
             console.warn(`[WS] Device sleep detected (wallGap=${Math.round(wallGap / 1000)}s)`);
             useMeetingStore.getState().setSleepDisconnectReason('sleep_timeout');
             this.onSessionExpiredOrSlept?.('sleep_timeout');
@@ -1598,6 +1626,30 @@ export class MediasoupService {
             if (this.onSyncPanel) this.onSyncPanel(msg.panel);
             break;
 
+          case 'group_photo_countdown': {
+            const countdownSec = typeof msg.countdownSec === 'number' ? msg.countdownSec : 3;
+            useMeetingStore.getState().setGroupPhotoCountdown({
+              sessionId: msg.sessionId,
+              countdownSec,
+              secondsLeft: countdownSec,
+              templateId: msg.templateId || 'auditorium',
+              initiatedByName: msg.initiatedByName || 'Host',
+            });
+            break;
+          }
+
+          case 'group_photo_result': {
+            useMeetingStore.getState().setSharedGroupPhoto({
+              sessionId: msg.sessionId,
+              photoDataUrl: msg.photoDataUrl,
+              templateId: msg.templateId || 'auditorium',
+              title: msg.title,
+              sharedBy: msg.sharedBy,
+              timestamp: msg.timestamp || Date.now(),
+            });
+            break;
+          }
+
           case 'recording_started':
             if (this.onRecordingStarted) this.onRecordingStarted();
             break;
@@ -2007,39 +2059,51 @@ export class MediasoupService {
         this.setAudioOutput(this.audioOutputMode);
       } catch (_) {}
 
-      // Mark that the pre-interruption microphone track may have been silenced by an OS/cellular call
-      this._micNeedsFreshTrackAfterInterruption = true;
+      // Mark that the pre-interruption microphone track may have been silenced ONLY if an external call occurred
+      if (this._wasInterruptedByExternalCall) {
+        this._micNeedsFreshTrackAfterInterruption = true;
+      }
 
-      // Mic: republish if desired, acquiring a fresh track after background/call interruption
+      // Mic: republish if desired. Reuse existing live track first when not interrupted by a cellular/VoIP call
+      // so background rebuilds (e.g. while viewing a PDF during screen share) never lose mic capture.
       if (this._desiredMicEnabled) {
         let audioTrack: MediaStreamTrack | null = null;
         const previousAudioTrack = this._lastAudioTrack;
-        try {
-          console.log('[RebuildMedia] Acquiring fresh microphone track after session rebuild...');
-          const stream = await (mediaDevices as any).getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-          const freshTrack = stream?.getAudioTracks?.()?.[0] || null;
-          if (freshTrack) {
-            if (previousAudioTrack && previousAudioTrack !== freshTrack) {
-              try { previousAudioTrack.stop(); } catch (_) {}
-            }
-            audioTrack = freshTrack;
-            this._lastAudioTrack = freshTrack;
-            this._micNeedsFreshTrackAfterInterruption = false;
-            if (!replacementStream) replacementStream = new MediaStream();
-            replacementStream.addTrack(freshTrack as any);
-          }
-        } catch (e) {
-          console.warn('[RebuildMedia] Fresh audio track acquisition failed, checking fallback track:', e);
-        }
+        const shouldAcquireFreshMic =
+          this._wasInterruptedByExternalCall ||
+          !previousAudioTrack ||
+          previousAudioTrack.readyState !== 'live';
 
-        if (!audioTrack && previousAudioTrack && previousAudioTrack.readyState === 'live') {
+        if (!shouldAcquireFreshMic && previousAudioTrack && previousAudioTrack.readyState === 'live') {
           audioTrack = previousAudioTrack;
+        } else {
+          try {
+            console.log('[RebuildMedia] Acquiring fresh microphone track after session rebuild...');
+            const stream = await (mediaDevices as any).getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+            const freshTrack = stream?.getAudioTracks?.()?.[0] || null;
+            if (freshTrack) {
+              if (previousAudioTrack && previousAudioTrack !== freshTrack) {
+                try { previousAudioTrack.stop(); } catch (_) {}
+              }
+              audioTrack = freshTrack;
+              this._lastAudioTrack = freshTrack;
+              this._micNeedsFreshTrackAfterInterruption = false;
+              if (!replacementStream) replacementStream = new MediaStream();
+              replacementStream.addTrack(freshTrack as any);
+            }
+          } catch (e) {
+            console.warn('[RebuildMedia] Fresh audio track acquisition failed, checking fallback track:', e);
+          }
+
+          if (!audioTrack && previousAudioTrack && previousAudioTrack.readyState === 'live') {
+            audioTrack = previousAudioTrack;
+          }
         }
 
         if (audioTrack && audioTrack.readyState === 'live') {
@@ -2486,6 +2550,11 @@ export class MediasoupService {
    * with the server and all remote participants.
    */
   public syncPostRecoveryState(): void {
+    this.adaptationController.resetMetrics();
+    this._prevPacketsSent = 0;
+    this._prevPacketsLostSent = 0;
+    this._prevPacketsReceived = 0;
+    this._prevPacketsLostRecv = 0;
     const activeDegradation = this.degradationStage === 'normal' ? 'normal' : this.degradationStage;
     this.sendNetworkQuality('good', activeDegradation);
     this.sendMuteState(this._desiredMicMuted || !this._desiredMicEnabled);
@@ -2520,6 +2589,8 @@ export class MediasoupService {
 
   public audioOutputMode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth' = 'speaker';
   public videoQualityMode: 'auto' | 'hd' | 'sd' = 'auto';
+  private _audioRouteRestoreTimers: ReturnType<typeof setTimeout>[] = [];
+  private _wasInterruptedByExternalCall: boolean = false;
 
   public getVideoEncodingForQuality(mode: 'auto' | 'hd' | 'sd'): { maxBitrate: number; maxFramerate: number; scaleResolutionDownBy?: number } {
     if (mode === 'hd') {
@@ -2534,27 +2605,106 @@ export class MediasoupService {
   public setAudioOutput(mode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
     this.audioOutputMode = mode;
     this._lastAudioRoute = mode;
+    // Always enforce on native Android AudioManager (handles MODE_IN_COMMUNICATION + Android 12+ setCommunicationDevice)
+    try {
+      MeetingService?.enforceAudioRoute?.(mode);
+    } catch (_) {}
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const InCallManager = require('react-native-incall-manager')?.default;
-      if (!InCallManager) return;
-      if (mode === 'speaker') {
-        InCallManager.setForceSpeakerphoneOn?.(true);
-        InCallManager.chooseAudioRoute?.('SPEAKER_PHONE');
-      } else if (mode === 'earpiece') {
-        InCallManager.setForceSpeakerphoneOn?.(false);
-        InCallManager.chooseAudioRoute?.('EARPIECE');
-      } else if (mode === 'bluetooth') {
-        InCallManager.setForceSpeakerphoneOn?.(null);
-        InCallManager.chooseAudioRoute?.('BLUETOOTH');
-      } else {
-        // 'auto' — system default
-        InCallManager.setForceSpeakerphoneOn?.(null);
+      if (InCallManager) {
+        try {
+          InCallManager.requestAudioFocus?.();
+        } catch (_) {}
+        if (mode === 'speaker') {
+          // NOTE: InCallManager.chooseAudioRoute('SPEAKER_PHONE') and setForceSpeakerphoneOn(true)
+          // skip calling audioManager.setSpeakerphoneOn(true) if InCallManager's internal cached
+          // selectedAudioDevice is still SPEAKER_PHONE after a WhatsApp/VoIP call changed the OS
+          // route to earpiece. Calling setSpeakerphoneOn(true) checks the real OS AudioManager
+          // state and forces MODE_IN_COMMUNICATION + speakerphone on.
+          InCallManager.setSpeakerphoneOn?.(true);
+          InCallManager.setForceSpeakerphoneOn?.(true);
+          InCallManager.chooseAudioRoute?.('SPEAKER_PHONE');
+        } else if (mode === 'earpiece') {
+          InCallManager.setSpeakerphoneOn?.(false);
+          InCallManager.setForceSpeakerphoneOn?.(false);
+          InCallManager.chooseAudioRoute?.('EARPIECE');
+        } else if (mode === 'bluetooth') {
+          InCallManager.setSpeakerphoneOn?.(false);
+          InCallManager.setForceSpeakerphoneOn?.(null);
+          InCallManager.chooseAudioRoute?.('BLUETOOTH');
+        } else {
+          // 'auto' — default to speakerphone for video meetings unless headset is active
+          InCallManager.setForceSpeakerphoneOn?.(null);
+          InCallManager.setSpeakerphoneOn?.(true);
+        }
       }
       console.log(`[AudioOutput] Switched audio output route to: ${mode}`);
     } catch (e) {
       console.warn('[AudioOutput] Failed to switch audio route:', e);
     }
+  }
+
+  private _clearAudioRouteRestoreTimers(): void {
+    for (const timer of this._audioRouteRestoreTimers) {
+      clearTimeout(timer);
+    }
+    this._audioRouteRestoreTimers = [];
+  }
+
+  /**
+   * Re-asserts audio focus, communication mode, and the user's configured audio output route
+   * (e.g. Loudspeaker) immediately and with short delayed follow-ups so late hangup cleanup
+   * from WhatsApp / VoIP / cellular calls cannot leave audio stuck on the earpiece.
+   */
+  public restoreAudioRouteAfterInterruption(reason: string = 'interruption'): void {
+    if (this._intentionalDisconnect) return;
+    this._clearAudioRouteRestoreTimers();
+
+    const applyRoute = () => {
+      if (this._intentionalDisconnect) return;
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const InCallManager = require('react-native-incall-manager')?.default;
+        InCallManager?.start?.({ media: 'video' });
+        InCallManager?.requestAudioFocus?.();
+      } catch (_) {}
+      this.setAudioOutput(this.audioOutputMode);
+    };
+
+    console.log(`[AudioOutput] Restoring audio route (${this.audioOutputMode}) after ${reason}`);
+    applyRoute();
+
+    // Follow-up passes handle asynchronous ConnectionService / Telecom teardown after WhatsApp/GSM hangup
+    for (const delayMs of [350, 1200]) {
+      const t = setTimeout(() => {
+        applyRoute();
+      }, delayMs);
+      this._audioRouteRestoreTimers.push(t);
+    }
+  }
+
+  /**
+   * Called when an external call or transient audio focus loss begins (e.g. WhatsApp or GSM call).
+   */
+  public notifyExternalAudioInterruption(reason: string = 'audiofocus_loss'): void {
+    if (this._intentionalDisconnect) return;
+    console.log(`[AudioInterruption] External audio interruption detected (${reason})`);
+    this._wasInterruptedByExternalCall = true;
+    this._micNeedsFreshTrackAfterInterruption = true;
+  }
+
+  /**
+   * Called when an external call ends (AUDIOFOCUS_GAIN or Android AudioManager mode return).
+   * Restores the configured audio output route (e.g. Loudspeaker) and refreshes the mic track.
+   */
+  public async handleExternalAudioInterruptionEnded(reason: string = 'audiofocus_gain'): Promise<void> {
+    if (this._intentionalDisconnect) return;
+    console.log(`[AudioInterruption] External audio interruption ended (${reason}) — restoring route & mic`);
+    this._wasInterruptedByExternalCall = false;
+    this._micNeedsFreshTrackAfterInterruption = true;
+    this.restoreAudioRouteAfterInterruption(reason);
+    await this._refreshActiveMicAfterInterruption();
   }
 
   public async setVideoQuality(mode: 'auto' | 'hd' | 'sd'): Promise<void> {
@@ -2796,6 +2946,39 @@ export class MediasoupService {
             await this.enableCamera(this._lastVideoTrack);
           }
         }
+        const screenMissingOnServer =
+          (this.screenShareProducer && !serverProducerIds.includes(this.screenShareProducer.id)) ||
+          (!this.screenShareProducer && this.localScreenTrack?.readyState === 'live');
+        if (screenMissingOnServer && this.localScreenTrack?.readyState === 'live' && this.sendTransport) {
+          if (this.screenShareProducer) {
+            try { this.screenShareProducer.close(); } catch (_) {}
+            this.screenShareProducer = null;
+          }
+          if (this.screenAudioShareProducer) {
+            try { this.screenAudioShareProducer.close(); } catch (_) {}
+            this.screenAudioShareProducer = null;
+          }
+          const screenCodec = this.device?.rtpCapabilities.codecs?.find(
+            (c: any) => c.mimeType.toLowerCase() === 'video/vp8'
+          ) || this.device?.rtpCapabilities.codecs?.find(
+            (c: any) => c.mimeType.toLowerCase() === 'video/h264' && c.parameters?.['profile-level-id'] === '42e01f'
+          );
+          this.screenShareProducer = await this.sendTransport.produce({
+            track: this.localScreenTrack as any,
+            codec: screenCodec,
+            appData: { source: 'screen' },
+            encodings: [{ maxBitrate: 1500000, maxFramerate: 15 }],
+            codecOptions: { videoGoogleStartBitrate: 1000 },
+            stopTracks: false
+          });
+          if (this.localScreenAudioTrack?.readyState === 'live') {
+            this.screenAudioShareProducer = await this.sendTransport.produce({
+              track: this.localScreenAudioTrack as any,
+              appData: { source: 'screen-audio' },
+              stopTracks: false
+            });
+          }
+        }
       }
       this.syncPostRecoveryState();
     } catch (err) {
@@ -2886,6 +3069,7 @@ export class MediasoupService {
 
   public disconnect() {
     this._intentionalDisconnect = true;
+    this._clearAudioRouteRestoreTimers();
     if (this.pingInterval) clearInterval(this.pingInterval);
     this._stopNetworkMonitor();
     this._stopClientStatsTelemetry();
@@ -2913,6 +3097,40 @@ export class MediasoupService {
     this.consumers.clear();
     this.adaptationController.reset();
     this.notifyStreamUpdate();
+  }
+
+  /**
+   * Driven by the native Android KonnMeetingServiceModule main-looper heartbeat (every 8s)
+   * while a meeting is active. Keeps WebSocket ping/pong, TURN credential refresh, and
+   * transport watchdog alive even when React Native JS timers are throttled in the background
+   * (e.g. after 10+ minutes of sharing a PDF in another app).
+   */
+  public handleNativeHeartbeat(nowMs: number = Date.now()): void {
+    if (this._intentionalDisconnect) return;
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+    this._lastPingWallClockTime = now;
+
+    if (this.isTurnCredentialExpired(now) || this.isTurnCredentialExpiringSoon(now)) {
+      void this.refreshTurnCredentials().catch(() => false);
+    }
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (this.lastPingAt > 0 && this._lastPongTime > 0 && (now - this._lastPongTime > 45000)) {
+        console.warn(`[WS] NativeHeartbeat Watchdog: No pong in ${now - this._lastPongTime}ms. Forcing reconnect.`);
+        try { this.ws.close(); } catch (_) {}
+        return;
+      }
+      if (now - this.lastPingAt >= 7500) {
+        this.lastPingAt = now;
+        try {
+          this.ws.send(JSON.stringify({ type: 'ping', timestamp: now }));
+        } catch (_) {}
+      }
+    } else if (!this._isReconnecting && this._lastMeetingToken && this.device?.loaded) {
+      console.warn('[WS] NativeHeartbeat detected closed WebSocket during active meeting — reconnecting');
+      this.preserveMediaState();
+      this._forceReconnect();
+    }
   }
 
   /**
@@ -3115,12 +3333,7 @@ export class MediasoupService {
     // Clear deferred PiP reconnect flag if set — the background path handles all recovery.
     this._needsReconnectOnForeground = false;
     this._micNeedsFreshTrackAfterInterruption = true;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const InCallManager = require('react-native-incall-manager')?.default;
-      InCallManager?.start?.({ media: 'video' });
-      this.setAudioOutput(this.audioOutputMode);
-    } catch (_) {}
+    this.restoreAudioRouteAfterInterruption('foreground_return');
     const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
     this._activeRecoveryId = recoveryId;
 
@@ -3321,12 +3534,7 @@ export class MediasoupService {
 
     // Returning from PiP (e.g. after an incoming phone call) may have preempted AudioRecord
     this._micNeedsFreshTrackAfterInterruption = true;
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
-      const InCallManager = require('react-native-incall-manager')?.default;
-      InCallManager?.start?.({ media: 'video' });
-      this.setAudioOutput(this.audioOutputMode);
-    } catch (_) {}
+    this.restoreAudioRouteAfterInterruption('pip_return');
 
     // ── GUARD 1: An existing reconnect is already in progress ──────────────
     if (this._isReconnecting) {
@@ -3697,7 +3905,7 @@ export class MediasoupService {
     } else if (state === 'failed' && !this._isReconnecting) {
       console.warn(`[Transport] ${direction} transport ICE failed (inPiP=${this._isInPiP})`);
       this._setConnectionState('temporarily_disconnected');
-      if (this._isInPiP && !this._isRebuildingMedia && !this._intentionalDisconnect) {
+      if ((this._isInPiP || this.isScreenSharing || this._desiredMicEnabled) && !this._isRebuildingMedia && !this._intentionalDisconnect) {
         setTimeout(() => {
           if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
           const currentIceState =
@@ -3932,7 +4140,6 @@ export class MediasoupService {
 
     this._isRequestingDisplayMedia = true;
     try {
-      const PipService = require('../native/KonnPip').default;
       PipService?.setSuppressPip?.(true);
     } catch (_) {}
     let stream: any;
@@ -3957,12 +4164,9 @@ export class MediasoupService {
     } finally {
       this._isRequestingDisplayMedia = false;
       this._displayMediaGraceUntil = Date.now() + 4000;
-      setTimeout(() => {
-        try {
-          const PipService = require('../native/KonnPip').default;
-          PipService?.setSuppressPip?.(false);
-        } catch (_) {}
-      }, 600);
+      try {
+        PipService?.setSuppressPip?.(false);
+      } catch (_) {}
     }
 
     const screenTrack = stream.getVideoTracks()[0];
@@ -4425,41 +4629,130 @@ export class MediasoupService {
   }
 
   private async _pollAndAdaptNetwork(): Promise<void> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this._isReconnecting) return;
     try {
       const sendStats = await this.getSendTransportStats();
       if (!sendStats) return;
 
-      let rttMs = 0;
-      let lossPercent = 0;
-      let jitterMs = 0;
-
       const entries: any[] = [];
-      if (typeof (sendStats as any).forEach === 'function') {
-        (sendStats as any).forEach((v: any) => entries.push(v));
-      } else if (Array.isArray(sendStats)) {
-        entries.push(...sendStats);
-      }
+      const appendStats = (reportObj: any) => {
+        if (!reportObj) return;
+        if (typeof reportObj.forEach === 'function') {
+          reportObj.forEach((v: any) => entries.push(v));
+        } else if (Array.isArray(reportObj)) {
+          entries.push(...reportObj);
+        } else if (typeof reportObj === 'object') {
+          entries.push(...Object.values(reportObj));
+        }
+      };
+
+      appendStats(sendStats);
+
+      // Also collect recvTransport stats if distinct from sendTransport
+      try {
+        const recvPc =
+          (this.recvTransport as any)?._handler?._pc ||
+          (this.recvTransport as any)?.handler?._pc ||
+          (this.recvTransport as any)?.handler?.pc;
+        const sendPc =
+          (this.sendTransport as any)?._handler?._pc ||
+          (this.sendTransport as any)?.handler?._pc ||
+          (this.sendTransport as any)?.handler?.pc;
+        if (recvPc && recvPc !== sendPc && typeof recvPc.getStats === 'function') {
+          const recvStats = await recvPc.getStats();
+          appendStats(recvStats);
+        }
+      } catch (_) {}
+
+      let rttMs = 0;
+      let nominatedRttFound = false;
+      let jitterMs = 0;
+      let totalPacketsSent = 0;
+      let totalPacketsLostSent = 0;
+      let totalPacketsReceived = 0;
+      let totalPacketsLostRecv = 0;
+      let fallbackFractionLost = 0;
 
       for (const report of entries) {
-        if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+        if (report.type === 'candidate-pair' && (report.state === 'succeeded' || report.nominated)) {
           if (typeof report.currentRoundTripTime === 'number') {
-            rttMs = report.currentRoundTripTime * 1000;
+            const candidateRtt = report.currentRoundTripTime * 1000;
+            if (report.nominated === true) {
+              rttMs = candidateRtt;
+              nominatedRttFound = true;
+            } else if (!nominatedRttFound) {
+              rttMs = rttMs > 0 ? Math.min(rttMs, candidateRtt) : candidateRtt;
+            }
           }
         }
-        if (report.type === 'remote-inbound-rtp' || report.type === 'inbound-rtp') {
+        if (report.type === 'outbound-rtp') {
+          if (typeof report.packetsSent === 'number') {
+            totalPacketsSent += report.packetsSent;
+          }
+        }
+        if (report.type === 'remote-inbound-rtp') {
           if (typeof report.jitter === 'number') {
             jitterMs = Math.max(jitterMs, report.jitter * 1000);
           }
-          if (typeof report.fractionLost === 'number') {
-            lossPercent = Math.max(lossPercent, report.fractionLost * 100);
+          if (typeof report.packetsLost === 'number') {
+            totalPacketsLostSent += Math.max(0, report.packetsLost);
+          } else if (typeof report.fractionLost === 'number') {
+            fallbackFractionLost = Math.max(fallbackFractionLost, report.fractionLost * 100);
+          }
+        }
+        if (report.type === 'inbound-rtp') {
+          if (typeof report.jitter === 'number') {
+            jitterMs = Math.max(jitterMs, report.jitter * 1000);
+          }
+          if (typeof report.packetsReceived === 'number') {
+            totalPacketsReceived += report.packetsReceived;
+          }
+          if (typeof report.packetsLost === 'number') {
+            totalPacketsLostRecv += Math.max(0, report.packetsLost);
+          } else if (typeof report.fractionLost === 'number') {
+            fallbackFractionLost = Math.max(fallbackFractionLost, report.fractionLost * 100);
           }
         }
       }
 
-      const rawStats = { rttMs, packetLossPercent: lossPercent, jitterMs, availableBitrateBps: 0 };
-      this.adaptationController.ingestUplinkSample(rawStats);
-      this.adaptationController.ingestDownlinkSample(rawStats);
+      // Compute interval delta packet loss % so stale cumulative/snapshot fractionLost on paused tracks never sticks
+      let uplinkLossPercent = 0;
+      if (this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent) {
+        const dSent = totalPacketsSent - this._prevPacketsSent;
+        const dLost = Math.max(0, totalPacketsLostSent - this._prevPacketsLostSent);
+        if (dSent + dLost > 0) {
+          uplinkLossPercent = Math.min(100, (dLost / (dSent + dLost)) * 100);
+        }
+      } else if (totalPacketsSent === 0 && totalPacketsReceived === 0) {
+        uplinkLossPercent = fallbackFractionLost;
+      }
+
+      let downlinkLossPercent = 0;
+      if (this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived) {
+        const dRecv = totalPacketsReceived - this._prevPacketsReceived;
+        const dLost = Math.max(0, totalPacketsLostRecv - this._prevPacketsLostRecv);
+        if (dRecv + dLost > 0) {
+          downlinkLossPercent = Math.min(100, (dLost / (dRecv + dLost)) * 100);
+        }
+      } else if (totalPacketsReceived === 0 && totalPacketsSent === 0) {
+        downlinkLossPercent = fallbackFractionLost;
+      }
+
+      this._prevPacketsSent = totalPacketsSent;
+      this._prevPacketsLostSent = totalPacketsLostSent;
+      this._prevPacketsReceived = totalPacketsReceived;
+      this._prevPacketsLostRecv = totalPacketsLostRecv;
+
+      // Ingest a single directional sample per poll (avoids double EWMA/hysteresis mutation)
+      this.adaptationController.ingestSample({
+        rttMs,
+        uplinkLossPercent,
+        downlinkLossPercent,
+        uplinkBitrateBps: 0,
+        downlinkBitrateBps: 0,
+        jitterMs,
+        activeUnmutedSpeakerCount: 1,
+      });
       const uplink = this.adaptationController.getUplinkStats();
       const downlink = this.adaptationController.getDownlinkStats();
       const overallQuality = this.adaptationController.getOverallQualityIndicator();

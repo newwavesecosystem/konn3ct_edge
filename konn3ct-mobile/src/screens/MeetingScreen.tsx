@@ -24,6 +24,7 @@ import {
   Share,
   StatusBar,
   PanResponder,
+  Image,
 } from "react-native";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../App";
@@ -117,6 +118,7 @@ import {
   ArrowLeftRight,
   ZoomIn,
   ZoomOut,
+  Subtitles,
 } from "lucide-react-native";
 import { useAuthStore } from "../store/useAuthStore";
 import PipService from "../native/KonnPip";
@@ -224,6 +226,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
     setAskToUnmuteHostName,
     totalParticipantCount,
     isDonationActive,
+    groupPhotoCountdown,
+    setGroupPhotoCountdown,
+    sharedGroupPhoto,
+    setSharedGroupPhoto,
   } = useMeetingStore();
   const currentUserId = useMeetingStore((state) => state.currentUserId);
   const isLocalUserSpeaking = useMeetingStore(
@@ -234,6 +240,27 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const localUserName = localParticipant?.name || user?.name || "Me";
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
+
+  // Synchronized Room Group Photo countdown timer for mobile participants
+  useEffect(() => {
+    if (!groupPhotoCountdown || groupPhotoCountdown.secondsLeft === null) return;
+    if (groupPhotoCountdown.secondsLeft <= 0) {
+      serviceRef.current?.sendGroupPhotoFrame(
+        groupPhotoCountdown.sessionId,
+        null,
+        !isCameraOff
+      );
+      setGroupPhotoCountdown(null);
+      return;
+    }
+    const timer = setTimeout(() => {
+      const curr = useMeetingStore.getState().groupPhotoCountdown;
+      if (curr && curr.secondsLeft !== null) {
+        setGroupPhotoCountdown({ ...curr, secondsLeft: curr.secondsLeft - 1 });
+      }
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [groupPhotoCountdown?.sessionId, groupPhotoCountdown?.secondsLeft, isCameraOff, setGroupPhotoCountdown]);
 
   const effectiveScreenSharePermission = useMemo(() => {
     if (
@@ -452,6 +479,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   };
 
   // ── Live Caption Translation & Voice Interpreter (TTS) ────────────────────
+  const isCaptionsEnabled = useMeetingStore((s) => s.isCaptionsEnabled);
+  const toggleCaptions = useMeetingStore((s) => s.toggleCaptions);
   const translationLanguage = useMeetingStore((s) => s.translationLanguage);
   const isVoiceTranslationEnabled = useMeetingStore((s) => s.isVoiceTranslationEnabled);
   const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
@@ -1150,7 +1179,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
             });
           };
 
-          const needsClientFallback = isTranslating && !resolvedTranslation;
+          const needsClientFallback =
+            isTranslating &&
+            !resolvedTranslation &&
+            (storeState.isCaptionsEnabled || storeState.isVoiceTranslationEnabled);
           upsertCaption(displayText, needsClientFallback);
 
           // Speak translated final caption if Voice Translation is enabled
@@ -1454,9 +1486,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
           }
 
           // Start foreground service with appropriate type flags (only if meeting is still active)
+          // Always include FG_TYPE_MICROPHONE so Android 11-14 keeps mic capture alive in background/Recents
           if (isMounted && !leavingRef.current) {
-            let serviceFlags = FG_TYPE_MEDIA_PLAYBACK;
-            if (audioTrack) serviceFlags |= FG_TYPE_MICROPHONE;
+            let serviceFlags = FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE;
             if (videoTrack) serviceFlags |= FG_TYPE_CAMERA;
             MeetingService.start(roomId ? `Konn3ct • ${roomId}` : 'Konn3ct Meeting', serviceFlags);
             MeetingService.updateMuteState(!audioTrack);
@@ -1577,7 +1609,58 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
       appStateRef.current = nextAppState;
     });
-    return () => subscription.remove();
+
+    // Listen to Android AudioFocus & AudioManager mode changes (WhatsApp / VoIP / cellular calls)
+    // so loudspeaker and microphone recover automatically even if the app stayed in PiP or foreground
+    const audioFocusSub = DeviceEventEmitter.addListener(
+      'onAudioFocusChange',
+      (data: { eventText?: string; eventCode?: number }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        const eventText = data?.eventText || '';
+        if (
+          eventText === 'AUDIOFOCUS_LOSS' ||
+          eventText === 'AUDIOFOCUS_LOSS_TRANSIENT' ||
+          eventText === 'AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK'
+        ) {
+          serviceRef.current.notifyExternalAudioInterruption(eventText);
+        } else if (
+          eventText === 'AUDIOFOCUS_GAIN' ||
+          eventText === 'AUDIOFOCUS_GAIN_TRANSIENT' ||
+          eventText === 'AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK'
+        ) {
+          void serviceRef.current.handleExternalAudioInterruptionEnded(eventText);
+        }
+      },
+    );
+
+    const audioModeSub = DeviceEventEmitter.addListener(
+      'KonnAudioModeChanged',
+      (data: { mode?: number; state?: string }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        if (data?.state === 'call_active') {
+          serviceRef.current.notifyExternalAudioInterruption(`audio_mode_${data.mode}`);
+        } else if (data?.state === 'call_ended') {
+          void serviceRef.current.handleExternalAudioInterruptionEnded(`audio_mode_${data.mode}`);
+        }
+      },
+    );
+
+    // Native foreground-service heartbeat (fires every 8s on Android main Looper even when
+    // JS timers are throttled while viewing a PDF or another app during screen share)
+    const heartbeatSub = DeviceEventEmitter.addListener(
+      'KonnMeetingHeartbeat',
+      (data?: { timestamp?: number }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        serviceRef.current.handleNativeHeartbeat(data?.timestamp);
+      },
+    );
+
+    return () => {
+      subscription.remove();
+      audioFocusSub?.remove?.();
+      audioModeSub?.remove?.();
+      heartbeatSub?.remove?.();
+    };
   }, []);
 
   const leavingRef = useRef(false);
@@ -1718,7 +1801,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const copyMeetingLink = async () => {
     const edgeFrontendUrl =
       process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL ||
-      "https://meetingapp.konn3ct.net";
+      "https://meet.konn3ct.com";
     const meetingUrl = `${edgeFrontendUrl}/join/${roomId}`;
     await Clipboard.setStringAsync(meetingUrl);
 
@@ -2669,7 +2752,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Sparkles size={15} color={tokens.primary} />
               <Text style={styles.catchUpTitle}>
-                AI Catch-Up ({catchUpSummary.awayDurationSec}s missed)
+                Konn3ctAI Catch-Up ({catchUpSummary.awayDurationSec}s missed)
               </Text>
               {catchUpSummary.mentionedYou && (
                 <View style={styles.mentionPill}>
@@ -3624,6 +3707,37 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   </TouchableOpacity>
 
                   <TouchableOpacity
+                    style={[
+                      styles.gridOption,
+                      isCaptionsEnabled && styles.gridOptionActive,
+                    ]}
+                    onPress={() => {
+                      toggleCaptions();
+                      setIsMoreMenuVisible(false);
+                    }}
+                    testID="toggle-captions-option"
+                  >
+                    <View
+                      style={[
+                        styles.optionIconContainer,
+                        isCaptionsEnabled && styles.optionIconContainerActive,
+                      ]}
+                    >
+                      <Subtitles
+                        size={22}
+                        color={
+                          isCaptionsEnabled
+                            ? tokens.textInverse
+                            : tokens.textSecondary
+                        }
+                      />
+                    </View>
+                    <Text style={styles.optionLabel}>
+                      {isCaptionsEnabled ? "Hide Captions" : "Captions"}
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
                     style={styles.gridOption}
                     onPress={() => {
                       setIsMoreMenuVisible(false);
@@ -3642,6 +3756,161 @@ export default function MeetingScreen({ route, navigation }: Props) {
             </TouchableWithoutFeedback>
           </View>
         </TouchableWithoutFeedback>
+      </Modal>
+
+      {/* Virtual Group Photograph Countdown Overlay */}
+      {groupPhotoCountdown && groupPhotoCountdown.secondsLeft !== null && groupPhotoCountdown.secondsLeft > 0 && (
+        <View
+          style={{
+            position: "absolute",
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            backgroundColor: "rgba(0,0,0,0.45)",
+            justifyContent: "center",
+            alignItems: "center",
+            zIndex: 999,
+            padding: 24,
+          }}
+          pointerEvents="box-none"
+        >
+          <View
+            style={{
+              backgroundColor: tokens.bgSurface || tokens.bgElevated,
+              borderColor: tokens.primary,
+              borderWidth: 2,
+              borderRadius: 24,
+              paddingVertical: 24,
+              paddingHorizontal: 28,
+              alignItems: "center",
+              maxWidth: 320,
+            }}
+          >
+            <Text
+              style={{
+                color: tokens.primary,
+                fontSize: 13,
+                fontWeight: "700",
+                marginBottom: 8,
+                textAlign: "center",
+              }}
+            >
+              📸 {groupPhotoCountdown.initiatedByName || "Host"} started a Group Photo!
+            </Text>
+            <View
+              style={{
+                width: 88,
+                height: 88,
+                borderRadius: 44,
+                backgroundColor: tokens.primary,
+                justifyContent: "center",
+                alignItems: "center",
+                marginVertical: 10,
+              }}
+            >
+              <Text style={{ color: "#ffffff", fontSize: 44, fontWeight: "900" }}>
+                {groupPhotoCountdown.secondsLeft}
+              </Text>
+            </View>
+            <Text
+              style={{
+                color: tokens.textPrimary,
+                fontSize: 15,
+                fontWeight: "700",
+                textAlign: "center",
+              }}
+            >
+              Look at your camera & smile!
+            </Text>
+          </View>
+        </View>
+      )}
+
+      {/* Shared Virtual Group Photograph Modal */}
+      <Modal
+        visible={Boolean(sharedGroupPhoto)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSharedGroupPhoto(null)}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(0,0,0,0.82)",
+            justifyContent: "center",
+            alignItems: "center",
+            padding: 16,
+          }}
+        >
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 420,
+              backgroundColor: tokens.bgSurface || tokens.bgElevated,
+              borderRadius: 20,
+              borderWidth: 1,
+              borderColor: tokens.borderStrong || tokens.border,
+              overflow: "hidden",
+              padding: 16,
+            }}
+          >
+            <Text
+              style={{
+                color: tokens.textPrimary,
+                fontSize: 16,
+                fontWeight: "700",
+                marginBottom: 4,
+              }}
+            >
+              📸 {sharedGroupPhoto?.title || "Meeting Group Photograph"}
+            </Text>
+            <Text
+              style={{
+                color: tokens.textSecondary,
+                fontSize: 12,
+                marginBottom: 12,
+              }}
+            >
+              Shared by {sharedGroupPhoto?.sharedBy || "Host"}
+            </Text>
+            {sharedGroupPhoto?.photoDataUrl ? (
+              <Image
+                source={{ uri: sharedGroupPhoto.photoDataUrl }}
+                style={{
+                  width: "100%",
+                  height: 220,
+                  borderRadius: 12,
+                  backgroundColor: "#090d16",
+                }}
+                resizeMode="contain"
+              />
+            ) : null}
+            <View
+              style={{
+                flexDirection: "row",
+                justifyContent: "flex-end",
+                gap: 10,
+                marginTop: 16,
+              }}
+            >
+              <TouchableOpacity
+                onPress={() => setSharedGroupPhoto(null)}
+                style={{
+                  paddingVertical: 10,
+                  paddingHorizontal: 16,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: tokens.border,
+                }}
+              >
+                <Text style={{ color: tokens.textPrimary, fontWeight: "600", fontSize: 13 }}>
+                  Close
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );
