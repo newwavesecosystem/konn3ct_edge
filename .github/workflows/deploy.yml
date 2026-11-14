@@ -594,6 +594,40 @@ jobs:
             (async () => {
               const token = process.env.DO_TOKEN;
               const auth = Buffer.from(token + ":" + token).toString("base64");
+              const acceptHdr = "application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json";
+              async function fetchOciManifestHead(url) {
+                let res = await fetch(url, {
+                  method: "HEAD",
+                  headers: { "Authorization": "Basic " + auth, "Accept": acceptHdr }
+                });
+                if (res.status === 401) {
+                  const wwwAuth = res.headers.get("www-authenticate") || "";
+                  const realmMatch = wwwAuth.match(/realm="([^"]+)"/i);
+                  const serviceMatch = wwwAuth.match(/service="([^"]+)"/i);
+                  const scopeMatch = wwwAuth.match(/scope="([^"]+)"/i);
+                  if (realmMatch && realmMatch[1]) {
+                    const tokenUrl = new URL(realmMatch[1]);
+                    if (serviceMatch && serviceMatch[1]) tokenUrl.searchParams.set("service", serviceMatch[1]);
+                    if (scopeMatch && scopeMatch[1]) tokenUrl.searchParams.set("scope", scopeMatch[1]);
+                    const tokRes = await fetch(tokenUrl.toString(), {
+                      headers: { "Authorization": "Basic " + auth }
+                    });
+                    if (!tokRes.ok) {
+                      throw new Error(`OCI Bearer token exchange failed (HTTP ${tokRes.status})`);
+                    }
+                    const tokJson = await tokRes.json();
+                    const bearer = tokJson.token || tokJson.access_token;
+                    if (!bearer) {
+                      throw new Error("OCI Bearer token response missing token field");
+                    }
+                    res = await fetch(url, {
+                      method: "HEAD",
+                      headers: { "Authorization": "Bearer " + bearer, "Accept": acceptHdr }
+                    });
+                  }
+                }
+                return res;
+              }
               const rollbackImages = [
                 { repo: "conn3ct-backend", digest: "sha256:986b3a5e231846f7c09ec65f4718c666f9ad9cffd43ffa3f6306d8789e97fdfb" },
                 { repo: "conn3ct-frontend", digest: "sha256:eb61d9390b3cf2f8067252dbe7696a5fb3069d39724ce02bc770b6517578adfa" },
@@ -601,13 +635,7 @@ jobs:
               ];
               for (const item of rollbackImages) {
                 const url = `https://registry.digitalocean.com/v2/konn3ct-registry/${item.repo}/manifests/${item.digest}`;
-                const res = await fetch(url, {
-                  method: "HEAD",
-                  headers: {
-                    "Authorization": "Basic " + auth,
-                    "Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
-                  }
-                });
+                const res = await fetchOciManifestHead(url);
                 const hdrDigest = res.headers.get("docker-content-digest");
                 if (res.status !== 200 || hdrDigest !== item.digest) {
                   console.error(`::error::N-1 rollback image missing or digest mismatch for ${item.repo}@${item.digest} (status=${res.status}, header=${hdrDigest}). Aborting deployment.`);
@@ -704,6 +732,40 @@ jobs:
               const token = process.env.DO_TOKEN;
               const sha = process.env.VERIFIED_SHA;
               const auth = Buffer.from(token + ":" + token).toString("base64");
+              const acceptHdr = "application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json";
+              async function fetchOciManifestHead(url) {
+                let res = await fetch(url, {
+                  method: "HEAD",
+                  headers: { "Authorization": "Basic " + auth, "Accept": acceptHdr }
+                });
+                if (res.status === 401) {
+                  const wwwAuth = res.headers.get("www-authenticate") || "";
+                  const realmMatch = wwwAuth.match(/realm="([^"]+)"/i);
+                  const serviceMatch = wwwAuth.match(/service="([^"]+)"/i);
+                  const scopeMatch = wwwAuth.match(/scope="([^"]+)"/i);
+                  if (realmMatch && realmMatch[1]) {
+                    const tokenUrl = new URL(realmMatch[1]);
+                    if (serviceMatch && serviceMatch[1]) tokenUrl.searchParams.set("service", serviceMatch[1]);
+                    if (scopeMatch && scopeMatch[1]) tokenUrl.searchParams.set("scope", scopeMatch[1]);
+                    const tokRes = await fetch(tokenUrl.toString(), {
+                      headers: { "Authorization": "Basic " + auth }
+                    });
+                    if (!tokRes.ok) {
+                      throw new Error(`OCI Bearer token exchange failed (HTTP ${tokRes.status})`);
+                    }
+                    const tokJson = await tokRes.json();
+                    const bearer = tokJson.token || tokJson.access_token;
+                    if (!bearer) {
+                      throw new Error("OCI Bearer token response missing token field");
+                    }
+                    res = await fetch(url, {
+                      method: "HEAD",
+                      headers: { "Authorization": "Bearer " + bearer, "Accept": acceptHdr }
+                    });
+                  }
+                }
+                return res;
+              }
               const targets = [
                 { repo: "conn3ct-backend", digest: process.env.BACKEND_DIGEST },
                 { repo: "conn3ct-frontend", digest: process.env.FRONTEND_DIGEST },
@@ -711,13 +773,7 @@ jobs:
               ];
               for (const t of targets) {
                 const url = `https://registry.digitalocean.com/v2/konn3ct-registry/${t.repo}/manifests/${sha}`;
-                const res = await fetch(url, {
-                  method: "HEAD",
-                  headers: {
-                    "Authorization": "Basic " + auth,
-                    "Accept": "application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json"
-                  }
-                });
+                const res = await fetchOciManifestHead(url);
                 const remoteDigest = res.headers.get("docker-content-digest");
                 if (res.status !== 200 || remoteDigest !== t.digest) {
                   console.error(`::error::Registry provenance mismatch for ${t.repo}:${sha}: expected ${t.digest}, got ${remoteDigest} (HTTP ${res.status})`);
