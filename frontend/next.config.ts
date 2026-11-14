@@ -12,7 +12,7 @@ const nextConfig: NextConfig = {
       fallback: [
         {
           source: "/api/:path*",
-          destination: `${process.env.BACKEND_URL || `https://${process.env.NEXT_PUBLIC_BACKEND_DOMAIN || 'konn3ctedge.konn3ct.net'}`}/api/:path*`, // Proxy to Backend
+          destination: `${process.env.BACKEND_URL || `https://${process.env.NEXT_PUBLIC_BACKEND_DOMAIN || 'meetingapi.konn3ct.com'}`}/api/:path*`, // Proxy to Backend
         },
       ],
     };

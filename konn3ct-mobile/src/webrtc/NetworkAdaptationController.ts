@@ -67,14 +67,14 @@ export interface AdaptationConfig {
 
 export const DEFAULT_ADAPTATION_CONFIG: AdaptationConfig = {
   ewmaAlpha: 0.35,
-  downgradeConfirmWindowMs: 2500,
-  upgradeHoldWindowMs: 10000,
-  cameraReenableHoldWindowMs: 14000,
+  downgradeConfirmWindowMs: 4000,
+  upgradeHoldWindowMs: 3000,
+  cameraReenableHoldWindowMs: 8000,
   perSpeakerAudioBitrateBps: 42000, // ~32kbps Opus + RTP/SRTP/UDP/IP overhead
   baseControlReserveBps: 35000,     // Signaling + RTCP + safety reserve
-  fairRttMs: 180,
-  poorRttMs: 300,
-  criticalRttMs: 500,
+  fairRttMs: 240,
+  poorRttMs: 420,
+  criticalRttMs: 650,
   fairLossPercent: 3,
   poorLossPercent: 8,
   criticalLossPercent: 15,
@@ -148,7 +148,7 @@ export class NetworkAdaptationController {
     this.consumers.clear();
   }
 
-  public reset() {
+  public resetMetrics() {
     this.ewmaRttMs = 0;
     this.ewmaUplinkLoss = 0;
     this.ewmaDownlinkLoss = 0;
@@ -162,6 +162,10 @@ export class NetworkAdaptationController {
     this.pendingDownlinkSince = 0;
     this.lastUplinkUpgradeAt = 0;
     this.lastDownlinkUpgradeAt = 0;
+  }
+
+  public reset() {
+    this.resetMetrics();
     this.cameraSuppressedByNetwork = false;
     this.cameraStableGoodSince = 0;
     this.consumers.clear();
@@ -275,8 +279,10 @@ export class NetworkAdaptationController {
     lossPercent: number,
     jitterMs: number,
     availableBitrateBps: number | undefined,
-    requiredAudioReserveBps: number
+    requiredAudioReserveBps: number,
+    instantLossPercent?: number
   ): NetworkQualityTier {
+    const activeLoss = instantLossPercent !== undefined ? instantLossPercent : lossPercent;
     if (
       lossPercent >= this.config.criticalLossPercent ||
       rttMs >= this.config.criticalRttMs ||
@@ -288,7 +294,9 @@ export class NetworkAdaptationController {
     if (
       lossPercent >= this.config.poorLossPercent ||
       rttMs >= this.config.poorRttMs ||
-      jitterMs >= 80 ||
+      (rttMs >= 320 && lossPercent >= 2.0 && activeLoss > 0) ||
+      jitterMs >= 100 ||
+      (jitterMs >= 65 && lossPercent >= 2.0 && activeLoss > 0) ||
       (availableBitrateBps !== undefined && availableBitrateBps > 0 && availableBitrateBps < requiredAudioReserveBps + 180_000)
     ) {
       return 'POOR';
@@ -297,7 +305,7 @@ export class NetworkAdaptationController {
     if (
       lossPercent >= this.config.fairLossPercent ||
       rttMs >= this.config.fairRttMs ||
-      jitterMs >= 45 ||
+      jitterMs >= 55 ||
       (availableBitrateBps !== undefined && availableBitrateBps > 0 && availableBitrateBps < requiredAudioReserveBps + 500_000)
     ) {
       return 'FAIR';
@@ -325,11 +333,19 @@ export class NetworkAdaptationController {
     const holdMs = isDowngrade ? this.config.downgradeConfirmWindowMs : this.config.upgradeHoldWindowMs;
 
     if (direction === 'uplink') {
-      if (this.pendingUplinkTier !== candidate) {
+      const wasAlreadyPendingSameDirection =
+        this.pendingUplinkTier !== null &&
+        (isDowngrade
+          ? TIER_SEVERITY[this.pendingUplinkTier] > TIER_SEVERITY[current]
+          : TIER_SEVERITY[this.pendingUplinkTier] < TIER_SEVERITY[current]);
+
+      if (!wasAlreadyPendingSameDirection) {
         this.pendingUplinkTier = candidate;
         this.pendingUplinkSince = now;
         return current;
       }
+      // Preserve pendingUplinkSince across FAIR <-> GOOD upgrade progression so timer doesn't reset
+      this.pendingUplinkTier = candidate;
       if (now - this.pendingUplinkSince >= holdMs) {
         this.currentUplinkTier = candidate;
         this.pendingUplinkTier = null;
@@ -338,11 +354,19 @@ export class NetworkAdaptationController {
       }
       return current;
     } else {
-      if (this.pendingDownlinkTier !== candidate) {
+      const wasAlreadyPendingSameDirection =
+        this.pendingDownlinkTier !== null &&
+        (isDowngrade
+          ? TIER_SEVERITY[this.pendingDownlinkTier] > TIER_SEVERITY[current]
+          : TIER_SEVERITY[this.pendingDownlinkTier] < TIER_SEVERITY[current]);
+
+      if (!wasAlreadyPendingSameDirection) {
         this.pendingDownlinkTier = candidate;
         this.pendingDownlinkSince = now;
         return current;
       }
+      // Preserve pendingDownlinkSince across FAIR <-> GOOD upgrade progression so timer doesn't reset
+      this.pendingDownlinkTier = candidate;
       if (now - this.pendingDownlinkSince >= holdMs) {
         this.currentDownlinkTier = candidate;
         this.pendingDownlinkTier = null;
@@ -372,6 +396,7 @@ export class NetworkAdaptationController {
   } {
     const now = sample.now ?? Date.now();
     const alpha = this.config.ewmaAlpha;
+    const recoveryAlpha = Math.max(alpha, 0.65);
 
     if (!this.initialized) {
       this.ewmaRttMs = sample.rttMs;
@@ -380,10 +405,15 @@ export class NetworkAdaptationController {
       this.ewmaJitterMs = sample.jitterMs;
       this.initialized = true;
     } else {
-      this.ewmaRttMs = alpha * sample.rttMs + (1 - alpha) * this.ewmaRttMs;
-      this.ewmaUplinkLoss = alpha * sample.uplinkLossPercent + (1 - alpha) * this.ewmaUplinkLoss;
-      this.ewmaDownlinkLoss = alpha * sample.downlinkLossPercent + (1 - alpha) * this.ewmaDownlinkLoss;
-      this.ewmaJitterMs = alpha * sample.jitterMs + (1 - alpha) * this.ewmaJitterMs;
+      const rttAlpha = sample.rttMs < this.ewmaRttMs ? recoveryAlpha : alpha;
+      const ulLossAlpha = sample.uplinkLossPercent < this.ewmaUplinkLoss ? recoveryAlpha : alpha;
+      const dlLossAlpha = sample.downlinkLossPercent < this.ewmaDownlinkLoss ? recoveryAlpha : alpha;
+      const jitterAlpha = sample.jitterMs < this.ewmaJitterMs ? recoveryAlpha : alpha;
+
+      this.ewmaRttMs = rttAlpha * sample.rttMs + (1 - rttAlpha) * this.ewmaRttMs;
+      this.ewmaUplinkLoss = ulLossAlpha * sample.uplinkLossPercent + (1 - ulLossAlpha) * this.ewmaUplinkLoss;
+      this.ewmaDownlinkLoss = dlLossAlpha * sample.downlinkLossPercent + (1 - dlLossAlpha) * this.ewmaDownlinkLoss;
+      this.ewmaJitterMs = jitterAlpha * sample.jitterMs + (1 - jitterAlpha) * this.ewmaJitterMs;
     }
 
     const audioReserveBps = this.computeAudioReserveBps(sample.activeUnmutedSpeakerCount);
@@ -393,7 +423,8 @@ export class NetworkAdaptationController {
       this.ewmaUplinkLoss,
       this.ewmaJitterMs,
       sample.availableUplinkBps,
-      this.config.baseControlReserveBps + this.config.perSpeakerAudioBitrateBps
+      this.config.baseControlReserveBps + this.config.perSpeakerAudioBitrateBps,
+      sample.uplinkLossPercent
     );
 
     const rawDownlink = this.evaluateRawTier(
@@ -401,7 +432,8 @@ export class NetworkAdaptationController {
       this.ewmaDownlinkLoss,
       this.ewmaJitterMs,
       sample.availableDownlinkBps,
-      audioReserveBps
+      audioReserveBps,
+      sample.downlinkLossPercent
     );
 
     const prevUplink = this.currentUplinkTier;

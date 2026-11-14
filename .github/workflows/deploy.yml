@@ -1,6 +1,12 @@
 name: Build and Deploy to DigitalOcean Kubernetes
 
 on:
+  workflow_run:
+    workflows: ["DevSecOps Quality Gate"]
+    types:
+      - completed
+    branches:
+      - prod
   workflow_dispatch:
     inputs:
       target_environment:
@@ -35,6 +41,14 @@ permissions:
 jobs:
   verify-deployment-gate:
     name: Enforce Production Deployment Safeguard
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'prod' &&
+        github.event.workflow_run.conclusion == 'success'
+      )
     runs-on: ubuntu-latest
     outputs:
       deploy_authorized: ${{ steps.gate.outputs.deploy_authorized }}
@@ -44,6 +58,7 @@ jobs:
       - name: Checkout code with full history
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
 
       - name: Setup Node.js for Gate & NEOS Verification
@@ -59,6 +74,10 @@ jobs:
           REF_NAME: ${{ github.ref }}
           COMMIT_SHA: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
+          WR_EVENT: ${{ github.event.workflow_run.event }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WR_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           INPUT_ENV: ${{ inputs.target_environment }}
           INPUT_SHA: ${{ inputs.approved_commit_sha }}
           INPUT_GOV_REF: ${{ inputs.governance_approval_ref }}
@@ -74,40 +93,65 @@ jobs:
         run: |
           set -euo pipefail
           ACTUAL_HEAD_SHA=$(git rev-parse HEAD)
-          echo "Evaluating deployment gate for ref=${REF_NAME}, sha=${COMMIT_SHA}, head=${ACTUAL_HEAD_SHA}, actor=${ACTOR}, event=${EVENT_NAME}"
 
-          if [ "${ACTUAL_HEAD_SHA}" != "${COMMIT_SHA}" ]; then
-            echo "::error::Checkout HEAD (${ACTUAL_HEAD_SHA}) does not match github.sha (${COMMIT_SHA})."
-            exit 1
-          fi
-
-          # Enforce strict branch whitelist so non-governed branches can never trigger deployment jobs
-          if [ "${REF_NAME}" != "refs/heads/main" ] && [ "${REF_NAME}" != "refs/heads/1gov_stag" ] && [ "${REF_NAME}" != "refs/heads/prod" ]; then
-            echo "::error::Unauthorized ref (${REF_NAME}). Only refs/heads/main, refs/heads/1gov_stag, and refs/heads/prod are permitted."
-            exit 1
-          fi
-
-          TARGET_ENV="staging"
-          if [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
-            TARGET_ENV="1gov_stag"
-          fi
-
-          if [ "${REF_NAME}" = "refs/heads/main" ] || [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
-            if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
-              echo "::error::Automatic push-based staging deployment is disabled pending credential boundary closure. Use controlled workflow_dispatch."
+          if [ "${EVENT_NAME}" = "workflow_run" ]; then
+            echo "Evaluating automatic post-Quality-Gate deployment for branch=${WR_HEAD_BRANCH}, sha=${WR_HEAD_SHA}, conclusion=${WR_CONCLUSION}, wr_event=${WR_EVENT}, actor=${ACTOR}"
+            if [ "${WR_EVENT}" != "push" ] || [ "${WR_CONCLUSION}" != "success" ] || [ "${WR_HEAD_BRANCH}" != "prod" ]; then
+              echo "::error::Automatic production deployment requires a passing push-triggered DevSecOps Quality Gate run on prod (got event=${WR_EVENT}, branch=${WR_HEAD_BRANCH}, conclusion=${WR_CONCLUSION})."
               exit 1
             fi
-            if [ "${INPUT_ENV}" != "staging" ]; then
-              echo "::error::Ref ${REF_NAME} cannot dispatch with target_environment=${INPUT_ENV}."
+            if ! printf '%s' "${WR_HEAD_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "::error::Invalid 40-char workflow_run head_sha (${WR_HEAD_SHA})."
               exit 1
             fi
-            if [ "${COMMIT_SHA}" != "${INPUT_SHA}" ]; then
-              echo "::error::Dispatch commit SHA (${COMMIT_SHA}) does not match approved_commit_sha input (${INPUT_SHA})."
+            if [ "${ACTUAL_HEAD_SHA}" != "${WR_HEAD_SHA}" ]; then
+              echo "::error::Checkout HEAD (${ACTUAL_HEAD_SHA}) does not match workflow_run.head_sha (${WR_HEAD_SHA})."
               exit 1
+            fi
+            git fetch origin prod --depth=50
+            if ! git merge-base --is-ancestor "${WR_HEAD_SHA}" origin/prod; then
+              echo "::error::Commit ${WR_HEAD_SHA} is not present in origin/prod."
+              exit 1
+            fi
+            export COMMIT_SHA="${WR_HEAD_SHA}"
+            export REF_NAME="refs/heads/prod"
+            TARGET_ENV="production"
+          else
+            echo "Evaluating deployment gate for ref=${REF_NAME}, sha=${COMMIT_SHA}, head=${ACTUAL_HEAD_SHA}, actor=${ACTOR}, event=${EVENT_NAME}"
+
+            if [ "${ACTUAL_HEAD_SHA}" != "${COMMIT_SHA}" ]; then
+              echo "::error::Checkout HEAD (${ACTUAL_HEAD_SHA}) does not match github.sha (${COMMIT_SHA})."
+              exit 1
+            fi
+
+            # Enforce strict branch whitelist so non-governed branches can never trigger deployment jobs
+            if [ "${REF_NAME}" != "refs/heads/main" ] && [ "${REF_NAME}" != "refs/heads/1gov_stag" ] && [ "${REF_NAME}" != "refs/heads/prod" ]; then
+              echo "::error::Unauthorized ref (${REF_NAME}). Only refs/heads/main, refs/heads/1gov_stag, and refs/heads/prod are permitted."
+              exit 1
+            fi
+
+            TARGET_ENV="staging"
+            if [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
+              TARGET_ENV="1gov_stag"
+            fi
+
+            if [ "${REF_NAME}" = "refs/heads/main" ] || [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
+              if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
+                echo "::error::Automatic push-based staging deployment is disabled pending credential boundary closure. Use controlled workflow_dispatch."
+                exit 1
+              fi
+              if [ "${INPUT_ENV}" != "staging" ]; then
+                echo "::error::Ref ${REF_NAME} cannot dispatch with target_environment=${INPUT_ENV}."
+                exit 1
+              fi
+              if [ "${COMMIT_SHA}" != "${INPUT_SHA}" ]; then
+                echo "::error::Dispatch commit SHA (${COMMIT_SHA}) does not match approved_commit_sha input (${INPUT_SHA})."
+                exit 1
+              fi
             fi
           fi
 
-          if [ "${REF_NAME}" = "refs/heads/prod" ] || [ "${INPUT_ENV}" = "prod" ]; then
+          if [ "${EVENT_NAME}" != "workflow_run" ] && { [ "${REF_NAME}" = "refs/heads/prod" ] || [ "${INPUT_ENV}" = "prod" ]; }; then
             TARGET_ENV="production"
             # 1. Prevent automatic push-triggered or bot-initiated deployment to production
             if [ "${EVENT_NAME}" != "workflow_dispatch" ]; then
@@ -303,6 +347,7 @@ jobs:
     name: Build and Deploy to Staging
     needs: verify-deployment-gate
     if: >-
+      github.event_name == 'workflow_dispatch' &&
       needs.verify-deployment-gate.outputs.deploy_authorized == 'true' &&
       needs.verify-deployment-gate.outputs.target_env != 'production' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/1gov_stag')
@@ -397,57 +442,26 @@ jobs:
           set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.DO_CLUSTER_NAME }}
           CURRENT_CTX=$(kubectl config current-context)
-          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(do-atl1|atl1|newkonn3ct|prod)'; then
-            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to an Atlanta/production cluster!"
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(do-atl1|atl1|newkonn3ct|prod|k8s-1-37-2-do-0-lon1-prod)'; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to a production cluster!"
             exit 1
           fi
-          if ! printf '%s' "${CURRENT_CTX}" | grep -Eq '^do-lon1-'; then
-            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) is not in the designated London (do-lon1-*) staging region!"
+          if ! printf '%s' "${CURRENT_CTX}" | grep -Eq '^do-lon1-' || [ "${CURRENT_CTX}" != "do-lon1-k8s-1-36-0-do-2-lon1-178281stag" ]; then
+            echo "::error::Staging deployment blocked: kubeconfig current-context (${CURRENT_CTX}) is not the designated staging cluster (do-lon1-k8s-1-36-0-do-2-lon1-178281stag)!"
             exit 1
           fi
 
-      - name: Deploy Manifests to Staging Kubernetes
+      - name: Deploy Manifests to Staging Kubernetes (Workloads Only — Zero Secret Mutation)
         if: github.ref != 'refs/heads/1gov_stag'
         run: |
           set -euo pipefail
           sed -i "s/__NEXT_PUBLIC_BACKEND_DOMAIN__/${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}/g" k8s/base/ingress.yaml
 
-          kubectl create secret generic conn3ct-secrets \
-            --from-literal=DATABASE_URL="${{ secrets.DATABASE_URL }}" \
-            --from-literal=JWT_SECRET="${{ secrets.JWT_SECRET }}" \
-            --from-literal=TURN_SECRET="${{ secrets.TURN_SECRET }}" \
-            --from-literal=OPENAI_API_KEY="${{ secrets.OPENAI_API_KEY }}" \
-            --from-literal=GEMINI_API_KEY="${{ secrets.GEMINI_API_KEY }}" \
-            --from-literal=DEEPGRAM_API_KEY="${{ secrets.DEEPGRAM_API_KEY }}" \
-            --from-literal=YARNGPT_API_KEY="${{ secrets.YARNGPT_API_KEY }}" \
-            --from-literal=SPITCH_API_KEY="${{ secrets.SPITCH_API_KEY }}" \
-            --from-literal=ODOO_URL="${{ vars.ODOO_URL }}" \
-            --from-literal=ODOO_DB="${{ vars.ODOO_DB }}" \
-            --from-literal=ODOO_USER="${{ vars.ODOO_USER }}" \
-            --from-literal=ODOO_API_KEY="${{ secrets.ODOO_API_KEY }}" \
-            --from-literal=EXTERNAL_API_KEY="${{ secrets.EXTERNAL_API_KEY }}" \
-            --from-literal=BOT_SECRET="${{ secrets.BOT_SECRET }}" \
-            --from-literal=NEXT_PUBLIC_BACKEND_DOMAIN="${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}" \
-            --from-literal=NEXT_PUBLIC_FRONTEND_DOMAIN="${{ secrets.NEXT_PUBLIC_FRONTEND_DOMAIN }}" \
-            --from-literal=NEXT_PUBLIC_FRONTEND_URL="${{ secrets.NEXT_PUBLIC_FRONTEND_URL }}" \
-            --from-literal=NEXT_PUBLIC_APP_NAME="${{ secrets.NEXT_PUBLIC_APP_NAME }}" \
-            --from-literal=NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
-            --from-literal=NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
-            --from-literal=PAYSTACK_SECRET_KEY="${{ secrets.PAYSTACK_SECRET_KEY }}" \
-            --from-literal=NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY="${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }}" \
-            --from-literal=DO_SPACES_ENDPOINT="${{ secrets.DO_SPACES_ENDPOINT }}" \
-            --from-literal=DO_SPACES_REGION="${{ secrets.DO_SPACES_REGION }}" \
-            --from-literal=DO_SPACES_KEY="${{ secrets.DO_SPACES_KEY }}" \
-            --from-literal=DO_SPACES_SECRET="${{ secrets.DO_SPACES_SECRET }}" \
-            --from-literal=DO_SPACES_BUCKET="${{ vars.DO_SPACES_BUCKET }}" \
-            --from-literal=S3_FORCE_PATH_STYLE="${{ vars.S3_FORCE_PATH_STYLE }}" \
-            --from-literal=TELEMETRY_S3_BUCKET_NAME="${{ vars.TELEMETRY_S3_BUCKET_NAME }}" \
-            --from-literal=NEXT_PUBLIC_MEETING_ONLY_MODE="${{ secrets.NEXT_PUBLIC_MEETING_ONLY_MODE }}" \
-            --from-literal=NEXT_PUBLIC_QA_DIAGNOSTICS="${{ secrets.NEXT_PUBLIC_QA_DIAGNOSTICS }}" \
-            --from-literal=NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
-            --from-literal=MAX_CONCURRENT_BROWSERS="${{ vars.MAX_CONCURRENT_BROWSERS || '5' }}" \
-            --from-literal=MAX_CONCURRENT_TRANSCODES="${{ vars.MAX_CONCURRENT_TRANSCODES || '5' }}" \
-            --dry-run=client -o yaml | kubectl apply -f -
+          RENDERED_STAGING_YAML=$(kubectl kustomize k8s/overlays/test)
+          if printf '%s\n' "${RENDERED_STAGING_YAML}" | grep -Eq '^kind:\s*Secret\b'; then
+            echo "::error::Rendered staging overlay contains forbidden Secret object; runtime Secrets are managed out-of-band in cluster."
+            exit 1
+          fi
 
           echo "Applying Test/Staging Overlay (staging-latest)..."
           kubectl apply -k k8s/overlays/test
@@ -510,9 +524,19 @@ jobs:
     name: Controlled Production Application Image Rollout
     needs: verify-deployment-gate
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/prod' &&
-      inputs.target_environment == 'prod' &&
+      (
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'prod' &&
+          github.event.workflow_run.conclusion == 'success'
+        ) ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          github.ref == 'refs/heads/prod' &&
+          inputs.target_environment == 'prod'
+        )
+      ) &&
       needs.verify-deployment-gate.outputs.deploy_authorized == 'true' &&
       needs.verify-deployment-gate.outputs.target_env == 'production'
     runs-on: ubuntu-latest
@@ -645,9 +669,19 @@ jobs:
           RECORDER_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
           echo "digest=${RECORDER_DIGEST}" >> "$GITHUB_OUTPUT"
 
-      - name: Authenticate with Production Kubernetes Cluster
+      - name: Authenticate with Production Kubernetes Cluster & Verify Exact Context
         run: |
+          set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.PROD_DO_CLUSTER_NAME }}
+          CURRENT_CTX=$(kubectl config current-context)
+          if printf '%s' "${CURRENT_CTX}" | grep -Eqi '(178281stag|stag|do-atl1|atl1|newkonn3ct)'; then
+            echo "::error::Production deployment blocked: kubeconfig current-context (${CURRENT_CTX}) resolves to a staging or retired cluster!"
+            exit 1
+          fi
+          if [ "${CURRENT_CTX}" != "do-lon1-k8s-1-37-2-do-0-lon1-prod" ]; then
+            echo "::error::Production deployment blocked: kubeconfig current-context (${CURRENT_CTX}) does not match do-lon1-k8s-1-37-2-do-0-lon1-prod!"
+            exit 1
+          fi
 
       - name: Deploy Application Image Manifests Only (Immutable Digest Pinning — Zero Secret or Gateway Mutation)
         env:
@@ -755,13 +789,13 @@ jobs:
         run: |
           node scripts/odoo_integration.js \
             --action post_evidence \
-            --branch-name "${{ github.head_ref || github.ref_name }}" \
+            --branch-name "${{ github.event.workflow_run.head_branch || github.head_ref || github.ref_name }}" \
             --pr-title "${{ github.event.pull_request.title }}" \
             --build-status "${{ job.status }}" \
             --repo "${{ github.repository }}" \
             --run-id "${{ github.run_id }}" \
             --commit-sha "${VERIFIED_SHA}" \
-            --commit-message "${{ github.event.head_commit.message }}" \
+            --commit-message "${{ github.event.workflow_run.head_commit.message || github.event.head_commit.message }}" \
             --success-stage "Completed"
 
       - name: Automated Defect Creation
@@ -774,10 +808,10 @@ jobs:
         run: |
           node scripts/odoo_integration.js \
             --action create_defect \
-            --branch-name "${{ github.head_ref || github.ref_name }}" \
+            --branch-name "${{ github.event.workflow_run.head_branch || github.head_ref || github.ref_name }}" \
             --pr-title "${{ github.event.pull_request.title }}" \
             --repo "${{ github.repository }}" \
             --run-id "${{ github.run_id }}" \
             --commit-sha "${VERIFIED_SHA}" \
-            --commit-message "${{ github.event.head_commit.message }}" \
+            --commit-message "${{ github.event.workflow_run.head_commit.message || github.event.head_commit.message }}" \
             --author "${{ github.actor }}"

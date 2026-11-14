@@ -69,7 +69,8 @@ describe('KV1-001: Security Remediation Test Suite', () => {
       expect(mediaYaml).not.toContain('my-super-strong-conn3ct-secret-123');
       expect(signalingYaml).toMatch(/- name: TURN_SECRET\s+valueFrom:\s+secretKeyRef:\s+name: conn3ct-secrets\s+key: TURN_SECRET/);
       expect(mediaYaml).toMatch(/- name: TURN_SECRET\s+valueFrom:\s+secretKeyRef:\s+name: conn3ct-secrets\s+key: TURN_SECRET/);
-      expect(deployWorkflow).toContain('--from-literal=TURN_SECRET="${{ secrets.TURN_SECRET }}"');
+      expect(deployWorkflow).not.toContain('kubectl create secret');
+      expect(deployWorkflow).not.toContain('secrets.TURN_SECRET');
     });
   });
 

@@ -102,7 +102,7 @@ export default function ProfileScreen() {
   const phone = profile?.user?.phone || '';
   const plan = profile?.user_plan?.name || 'Basic Plan';
   const referralCode = profile?.user?.referral_code || 'KONN3CT-2026';
-  const referralLink = `https://konn3ct.com/r/${referralCode}`;
+  const referralLink = `https://dashboard.konn3ct.com/register?ref=${referralCode}`;
   
   const handleEditProfilePress = () => {
     setFormFirstname(actualFirstName || user?.name?.split(' ')[1] || '');

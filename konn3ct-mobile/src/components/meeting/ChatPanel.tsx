@@ -128,7 +128,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
         return;
       }
       setIsUploading(true);
-      const res = await fetch("https://edge.konn3ct.net/api/upload", {
+      const edgeUploadBase = (process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com').replace(/\/$/, '');
+      const res = await fetch(`${edgeUploadBase}/api/upload`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ filename: file.name, contentType: file.mimeType || 'application/octet-stream', fileSize: file.size }),

@@ -4,10 +4,10 @@ metadata:
   name: konn3ct-edge-certificate
   namespace: default
 spec:
-  commonName: konn3ctedge-test.konn3ct.net
+  commonName: meetingapi.konn3ct.net
   dnsNames:
-    - konn3ctedge-test.konn3ct.net
-    - edge-test.konn3ct.net
+    - meetingapi.konn3ct.net
+    - meet.konn3ct.net
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -26,7 +26,7 @@ spec:
     - name: https-backend
       protocol: HTTPS
       port: 443
-      hostname: "konn3ctedge-test.konn3ct.net"
+      hostname: "meetingapi.konn3ct.net"
       tls:
         mode: Terminate
         certificateRefs:
@@ -39,7 +39,7 @@ spec:
     - name: https-frontend
       protocol: HTTPS
       port: 443
-      hostname: "edge-test.konn3ct.net"
+      hostname: "meet.konn3ct.net"
       tls:
         mode: Terminate
         certificateRefs:
@@ -57,7 +57,7 @@ metadata:
   namespace: default
 spec:
   hostnames:
-    - "konn3ctedge-test.konn3ct.net"
+    - "meetingapi.konn3ct.net"
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -66,4 +66,4 @@ metadata:
   namespace: default
 spec:
   hostnames:
-    - "edge-test.konn3ct.net"
+    - "meet.konn3ct.net"

@@ -11,10 +11,10 @@ spec:
     name: letsencrypt-cloudflare
     kind: ClusterIssuer
     group: cert-manager.io
-  commonName: konn3ctedge.konn3ct.net
+  commonName: meetingapi.konn3ct.com
   dnsNames:
-    - konn3ctedge.konn3ct.net
-    - edge.konn3ct.net
+    - meetingapi.konn3ct.com
+    - meet.konn3ct.com
   privateKey:
     algorithm: ECDSA
     size: 256
