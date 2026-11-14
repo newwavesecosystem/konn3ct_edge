@@ -122,6 +122,32 @@ jobs:
             writeStub("@react-native-async-storage/async-storage/lib/module/index.js", "@react-native-async-storage/async-storage");
             writeStub("react-native-webrtc/index.js", "react-native-webrtc");
             writeStub("mediasoup-client/index.js", "mediasoup-client");
+            writeStub("react-native-incall-manager/index.js", "react-native-incall-manager");
+            writeStub("expo/index.js", "expo");
+            writeStub("expo-device/index.js", "expo-device");
+            writeStub("expo-constants/index.js", "expo-constants");
+            writeStub("expo-secure-store/index.js", "expo-secure-store");
+            writeStub("expo-notifications/index.js", "expo-notifications");
+            writeStub("expo-notifications/build/DevicePushTokenAutoRegistration.fx.js");
+            fs.writeFileSync(
+              path.join(base, "expo/tsconfig.base.json"),
+              JSON.stringify({
+                compilerOptions: {
+                  allowJs: true,
+                  esModuleInterop: true,
+                  jsx: "react-jsx",
+                  lib: ["DOM", "ESNext"],
+                  module: "preserve",
+                  moduleDetection: "force",
+                  moduleResolution: "bundler",
+                  customConditions: ["react-native"],
+                  noEmit: true,
+                  resolveJsonModule: true,
+                  skipLibCheck: true,
+                  target: "ESNext"
+                }
+              }, null, 2)
+            );
 
             // Execute the actual tracked Expo Config Plugins in konn3ct-mobile/plugins/*.js
             // against minimal base Android template files so mobile-meeting-parity.test.ts

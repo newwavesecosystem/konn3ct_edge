@@ -18,6 +18,7 @@ const path = require('path');
 
 const MEETING_SERVICE_CODE = `package com.onegov.govmeeting.meeting
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -26,14 +27,18 @@ import android.app.Person
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.drawable.Icon
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.onegov.govmeeting.MainActivity
@@ -57,6 +62,7 @@ class KonnMeetingForegroundService : Service() {
         fun stopNow(context: Context) {
             try {
                 instance?.let { svc ->
+                    svc.releaseKeepAliveLocks()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         svc.stopForeground(STOP_FOREGROUND_REMOVE)
                     } else {
@@ -78,6 +84,85 @@ class KonnMeetingForegroundService : Service() {
                 manager?.cancel(NOTIFICATION_ID)
             } catch (_: Exception) {}
         }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private fun acquireKeepAliveLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "Konn3ct:MeetingWakeLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                // Hold up to 4 hours per meeting session to prevent Doze/CPU sleep during screen share
+                wakeLock?.acquire(4 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {}
+
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(lockMode, "Konn3ct:MeetingWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun releaseKeepAliveLocks() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {}
+        wakeLock = null
+
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Exception) {}
+        wifiLock = null
+    }
+
+    private fun resolveValidServiceType(rawFlags: Int): Int {
+        var resolved = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val hasMicPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            // Always include MICROPHONE foreground service type when RECORD_AUDIO permission is granted
+            // so Android 11-14 never silences AudioRecord when the user switches to another app (e.g. PDF viewer)
+            if (hasMicPerm) {
+                resolved = resolved or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            val wantsCamera = (rawFlags and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (wantsCamera && hasCameraPerm) {
+                resolved = resolved or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+        }
+        return resolved
     }
 
     override fun onCreate() {
@@ -106,15 +191,20 @@ class KonnMeetingForegroundService : Service() {
         if (intent?.hasExtra("title") == true) {
             currentTitle = intent.getStringExtra("title") ?: currentTitle
         }
-        if (intent?.hasExtra("serviceType") == true) {
-            currentServiceType = intent.getIntExtra(
+        val requestedType = if (intent?.hasExtra("serviceType") == true) {
+            intent.getIntExtra(
                 "serviceType",
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             )
+        } else {
+            currentServiceType
         }
+        currentServiceType = resolveValidServiceType(requestedType)
         if (meetingStartedAtMs == 0L) {
             meetingStartedAtMs = System.currentTimeMillis()
         }
+
+        acquireKeepAliveLocks()
 
         val isMuted = PipModule.isMuted
         val notification = buildMeetingNotification(currentTitle, isMuted)
@@ -127,11 +217,19 @@ class KonnMeetingForegroundService : Service() {
             }
         } catch (_: Exception) {
             try {
-                startForeground(NOTIFICATION_ID, notification)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
             } catch (_: Exception) {}
         }
 
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     fun refreshNotification(isMuted: Boolean) {
@@ -255,6 +353,7 @@ class KonnMeetingForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseKeepAliveLocks()
         instance = null
         meetingStartedAtMs = 0L
         try {
@@ -312,6 +411,14 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     @Volatile private var wasInExternalCall: Boolean = false
     private var modeChangedListener: AudioManager.OnModeChangedListener? = null
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val heartbeatIntervalMs = 8000L
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (!isMeetingActive) return
+            emitMeetingHeartbeat()
+            mainHandler.postDelayed(this, heartbeatIntervalMs)
+        }
+    }
 
     override fun getName(): String = "KonnMeetingService"
 
@@ -319,6 +426,7 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     fun start(title: String, serviceTypeFlags: Int) {
         isMeetingActive = true
         registerAudioModeWatchdog()
+        startNativeHeartbeat()
         val intent = Intent(reactContext, KonnMeetingForegroundService::class.java).apply {
             putExtra("title", title)
             putExtra("serviceType", serviceTypeFlags)
@@ -341,8 +449,31 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     fun stop() {
         isMeetingActive = false
         wasInExternalCall = false
+        stopNativeHeartbeat()
         unregisterAudioModeWatchdog()
         KonnMeetingForegroundService.stopNow(reactContext)
+    }
+
+    private fun startNativeHeartbeat() {
+        mainHandler.removeCallbacks(heartbeatRunnable)
+        mainHandler.postDelayed(heartbeatRunnable, heartbeatIntervalMs)
+    }
+
+    private fun stopNativeHeartbeat() {
+        mainHandler.removeCallbacks(heartbeatRunnable)
+    }
+
+    private fun emitMeetingHeartbeat() {
+        try {
+            if (reactContext.hasActiveCatalystInstance()) {
+                val params = Arguments.createMap().apply {
+                    putDouble("timestamp", System.currentTimeMillis().toDouble())
+                }
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("KonnMeetingHeartbeat", params)
+            }
+        } catch (_: Exception) {}
     }
 
     @ReactMethod(isBlockingSynchronousMethod = true)
@@ -508,6 +639,8 @@ function addMeetingServiceSupport(androidManifest) {
     'android.permission.FOREGROUND_SERVICE_MICROPHONE',
     'android.permission.FOREGROUND_SERVICE_CAMERA',
     'android.permission.POST_NOTIFICATIONS',
+    'android.permission.WAKE_LOCK',
+    'android.permission.ACCESS_WIFI_STATE',
   ];
 
   for (const perm of requiredPermissions) {
