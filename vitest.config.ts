@@ -2,6 +2,42 @@ import { defineConfig } from 'vitest/config';
 import path from 'path';
 import fs from 'fs';
 
+// Ensure konn3ct-mobile/node_modules/expo/tsconfig.base.json exists in lightweight CI / fresh checkouts
+// so Vite 8's oxc transformer can resolve `"extends": "expo/tsconfig.base"` in konn3ct-mobile/tsconfig.json.
+const expoTsconfigPath = path.resolve(__dirname, './konn3ct-mobile/node_modules/expo/tsconfig.base.json');
+if (!fs.existsSync(expoTsconfigPath)) {
+  fs.mkdirSync(path.dirname(expoTsconfigPath), { recursive: true });
+  fs.writeFileSync(
+    expoTsconfigPath,
+    JSON.stringify(
+      {
+        $schema: 'https://json.schemastore.org/tsconfig',
+        display: 'Expo',
+        compilerOptions: {
+          allowJs: true,
+          esModuleInterop: true,
+          jsx: 'react-jsx',
+          lib: ['DOM', 'ESNext'],
+          module: 'preserve',
+          moduleDetection: 'force',
+          moduleResolution: 'bundler',
+          customConditions: ['react-native'],
+          noEmit: true,
+          resolveJsonModule: true,
+          skipLibCheck: true,
+          target: 'ESNext',
+        },
+      },
+      null,
+      2
+    )
+  );
+  const expoPkgJsonPath = path.resolve(__dirname, './konn3ct-mobile/node_modules/expo/package.json');
+  if (!fs.existsSync(expoPkgJsonPath)) {
+    fs.writeFileSync(expoPkgJsonPath, JSON.stringify({ name: 'expo', version: '56.0.0', main: 'index.js' }, null, 2));
+  }
+}
+
 const resolveFrontendOrRoot = (pkgPath: string, fallbackPath?: string) => {
   const frontendCandidate = path.resolve(__dirname, './frontend/node_modules', pkgPath);
   if (fs.existsSync(frontendCandidate)) return frontendCandidate;
