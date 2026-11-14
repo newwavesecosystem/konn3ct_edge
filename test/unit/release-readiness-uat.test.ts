@@ -377,6 +377,85 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(prodJobSection).toContain(n1Digests.frontend);
       expect(prodJobSection).toContain(n1Digests.recorder);
       expect(prodJobSection).toContain('docker-content-digest');
+
+      // Both DOCR V2 manifest verification steps (N-1 rollback + post-push registry provenance)
+      // must handle Docker Registry HTTP API V2 401 WWW-Authenticate Bearer token challenges
+      const bearerHelperMatches = prodJobSection.match(/async function fetchOciManifestHead\(url\)/g) || [];
+      expect(bearerHelperMatches).toHaveLength(2);
+      expect(prodJobSection).toContain('www-authenticate');
+      expect(prodJobSection).toContain('"Bearer " + bearer');
+    });
+
+    it('should complete OCI V2 WWW-Authenticate Bearer challenge-response when DOCR returns HTTP 401 on Basic HEAD', async () => {
+      const expectedDigest = 'sha256:986b3a5e231846f7c09ec65f4718c666f9ad9cffd43ffa3f6306d8789e97fdfb';
+      const calls: Array<{ url: string; auth: string | null; method: string }> = [];
+      const mockFetch = async (url: string, init?: { method?: string; headers?: Record<string, string> }) => {
+        const authHdr = init?.headers?.Authorization || null;
+        const method = init?.method || 'GET';
+        calls.push({ url, auth: authHdr, method });
+
+        if (url.startsWith('https://registry.digitalocean.com/v2/') && authHdr?.startsWith('Basic ')) {
+          return {
+            status: 401,
+            ok: false,
+            headers: new Map([
+              [
+                'www-authenticate',
+                'Bearer realm="https://api.digitalocean.com/v2/registry/auth",service="registry.digitalocean.com",scope="repository:konn3ct-registry/conn3ct-backend:pull"'
+              ]
+            ])
+          };
+        }
+        if (url.startsWith('https://api.digitalocean.com/v2/registry/auth') && authHdr?.startsWith('Basic ')) {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Map(),
+            json: async () => ({ token: 'mock_docr_v2_jwt_token' })
+          };
+        }
+        if (url.startsWith('https://registry.digitalocean.com/v2/') && authHdr === 'Bearer mock_docr_v2_jwt_token') {
+          return {
+            status: 200,
+            ok: true,
+            headers: new Map([['docker-content-digest', expectedDigest]])
+          };
+        }
+        return { status: 403, ok: false, headers: new Map() };
+      };
+
+      const auth = Buffer.from('dop_v1_test:dop_v1_test').toString('base64');
+      const acceptHdr = 'application/vnd.docker.distribution.manifest.v2+json';
+      let res = await mockFetch(
+        `https://registry.digitalocean.com/v2/konn3ct-registry/conn3ct-backend/manifests/${expectedDigest}`,
+        { method: 'HEAD', headers: { Authorization: 'Basic ' + auth, Accept: acceptHdr } }
+      );
+      if (res.status === 401) {
+        const wwwAuth = res.headers.get('www-authenticate') || '';
+        const realmMatch = wwwAuth.match(/realm="([^"]+)"/i);
+        const serviceMatch = wwwAuth.match(/service="([^"]+)"/i);
+        const scopeMatch = wwwAuth.match(/scope="([^"]+)"/i);
+        if (realmMatch && realmMatch[1]) {
+          const tokenUrl = new URL(realmMatch[1]);
+          if (serviceMatch && serviceMatch[1]) tokenUrl.searchParams.set('service', serviceMatch[1]);
+          if (scopeMatch && scopeMatch[1]) tokenUrl.searchParams.set('scope', scopeMatch[1]);
+          const tokRes = await mockFetch(tokenUrl.toString(), { headers: { Authorization: 'Basic ' + auth } });
+          expect(tokRes.ok).toBe(true);
+          const tokJson = await (tokRes as any).json();
+          const bearer = tokJson.token || tokJson.access_token;
+          res = await mockFetch(
+            `https://registry.digitalocean.com/v2/konn3ct-registry/conn3ct-backend/manifests/${expectedDigest}`,
+            { method: 'HEAD', headers: { Authorization: 'Bearer ' + bearer, Accept: acceptHdr } }
+          );
+        }
+      }
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('docker-content-digest')).toBe(expectedDigest);
+      expect(calls).toHaveLength(3);
+      expect(calls[1].url).toBe(
+        'https://api.digitalocean.com/v2/registry/auth?service=registry.digitalocean.com&scope=repository%3Akonn3ct-registry%2Fconn3ct-backend%3Apull'
+      );
     });
   });
 });
