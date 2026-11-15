@@ -1,19 +1,18 @@
 {
   "cli": {
     "version": ">= 7.6.0",
-    "appVersionSource": "local"
+    "appVersionSource": "remote"
   },
   "build": {
     "development": {
       "developmentClient": true,
       "distribution": "internal",
-      "env": {
-        "EXPO_NO_CAPABILITY_SYNC": "1"
-      },
+      "autoIncrement": true,
       "ios": {
         "resourceClass": "m-medium"
       },
       "env": {
+        "EXPO_NO_CAPABILITY_SYNC": "1",
         "EXPO_PUBLIC_API_URL": "https://backend-api.konn3ct.ng/api/app",
         "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.net",
         "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.net"
@@ -21,9 +20,7 @@
     },
     "preview": {
       "distribution": "internal",
-      "env": {
-        "EXPO_NO_CAPABILITY_SYNC": "1"
-      },
+      "autoIncrement": true,
       "android": {
         "buildType": "apk"
       },
@@ -31,6 +28,7 @@
         "resourceClass": "m-medium"
       },
       "env": {
+        "EXPO_NO_CAPABILITY_SYNC": "1",
         "EXPO_PUBLIC_API_URL": "https://backend-api.konn3ct.ng/api/app",
         "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.net",
         "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.net",
@@ -49,13 +47,12 @@
       }
     },
     "production": {
-      "env": {
-        "EXPO_NO_CAPABILITY_SYNC": "1"
-      },
+      "autoIncrement": true,
       "ios": {
         "resourceClass": "m-medium"
       },
       "env": {
+        "EXPO_NO_CAPABILITY_SYNC": "1",
         "EXPO_PUBLIC_API_URL": "https://api.konn3ct.com/api/app",
         "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.com",
         "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.com",
