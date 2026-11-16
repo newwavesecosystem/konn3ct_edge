@@ -32,6 +32,7 @@ import { redis } from '../../src/redis';
 import { RedisMediaController } from '../../src/services/RedisMediaController';
 import { WebRTCClient } from '../../frontend/lib/webrtc';
 import { isSystemParticipant, getVisibleHumanParticipants } from '../../frontend/lib/participants';
+import { S3Transport } from '../../src/logger/s3Transport';
 
 describe('Multi-Pod Large-Room Stability Optimizations (500–3,000+ Participants)', () => {
   beforeEach(() => {
@@ -210,6 +211,34 @@ describe('Multi-Pod Large-Room Stability Optimizations (500–3,000+ Participant
         'Max Johnson',
         'Jasmine Lawson',
       ]);
+    });
+  });
+
+  describe('Optimization 11: S3Transport Quote Sanitization & Backoff Guard (OOM / GC Loop Prevention)', () => {
+    it('strips surrounding quotes from DO_SPACES_REGION and backs off for 30s on S3 upload error without growing logBuffer past 500', async () => {
+      const transport = new S3Transport({
+        bucketName: '"konn3ct-telemetry"',
+        region: '"nyc3"',
+        accessKeyId: '"test-key"',
+        secretAccessKey: '"test-secret"',
+        endpoint: '"https://nyc3.digitaloceanspaces.com"',
+        batchSize: 5,
+      });
+
+      expect((transport as any).bucketName).toBe('konn3ct-telemetry');
+      const sendSpy = vi
+        .spyOn((transport as any).s3Client, 'send')
+        .mockRejectedValue(new Error('Simulated S3 failure'));
+
+      // Push 600 log entries; flush should only be called once because nextRetryAt backs off for 30s
+      for (let i = 0; i < 600; i++) {
+        transport.log({ level: 'info', message: `msg-${i}` }, () => {});
+      }
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect((transport as any).logBuffer.length).toBeLessThanOrEqual(500);
+      expect((transport as any).nextRetryAt).toBeGreaterThan(Date.now());
     });
   });
 });
