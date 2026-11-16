@@ -2845,5 +2845,33 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(eventsSrc).toContain("'https://api.konn3ct.com/api'");
+
+    // 5. NotificationsScreen has no hardcoded sample/mock notifications or fake '20' badge
+    const notificationsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/NotificationsScreen.tsx'),
+      'utf8'
+    );
+    expect(notificationsSrc).not.toContain('INITIAL_MOCK_NOTIFICATIONS');
+    expect(notificationsSrc).not.toContain('Quarterly Planning');
+    expect(notificationsSrc).toContain('useState<NotificationItem[]>([])');
+    expect(dashboardSrc).not.toContain('<Text style={styles.notificationBadgeText}>20</Text>');
+
+    // 6. Top support (Headset) icon opens https://www.konn3ct.com/support across MoreScreen, ProfileScreen, and AddOnsScreen
+    const moreSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MoreScreen.tsx'),
+      'utf8'
+    );
+    const profileSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ProfileScreen.tsx'),
+      'utf8'
+    );
+    const addOnsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/AddOnsScreen.tsx'),
+      'utf8'
+    );
+    expect(moreSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
+    expect(moreSrc).not.toContain('<Text style={styles.notificationBadgeText}>20</Text>');
+    expect(profileSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
+    expect(addOnsSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
   });
 });

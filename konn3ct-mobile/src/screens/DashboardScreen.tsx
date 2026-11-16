@@ -493,9 +493,6 @@ export default function DashboardScreen({ navigation }: Props) {
           {APP_CONFIG.SHOW_NOTIFICATIONS && (
             <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
               <Bell color={COLORS.textPrimary} size={24} />
-              <View style={styles.notificationBadge}>
-                <Text style={styles.notificationBadgeText}>20</Text>
-              </View>
             </TouchableOpacity>
           )}
         </View>
