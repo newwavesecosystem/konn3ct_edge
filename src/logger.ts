@@ -16,7 +16,7 @@ const transports: winston.transport[] = [
   s3Transport
 ];
 
-if (process.env.NODE_ENV !== 'test' || process.env.LOG_FILE) {
+if ((process.env.NODE_ENV !== 'test' && process.env.NODE_ENV !== 'production') || process.env.LOG_FILE) {
   try {
     const logFilePath = process.env.LOG_FILE || path.resolve(process.cwd(), 'backend.log');
     transports.push(new winston.transports.File({ filename: logFilePath }));

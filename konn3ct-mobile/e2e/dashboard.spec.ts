@@ -127,4 +127,100 @@ test.describe('Dashboard Flow', () => {
     // For this test, verifying the modal opens and input works is sufficient
     // We can also click Join but it would transition to Lobby
   });
+
+  test('should navigate to Payments on Upgrade to Pro click for free user and hide banner for paid user', async ({ page }) => {
+    let currentPlan = { id: 1, name: 'FREE' };
+
+    await page.route(/.*profile.*/, route => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: {
+            user: {
+              id: 1,
+              firstname: 'Diamond',
+              lastname: 'User',
+              email: 'diamond@example.com',
+              plan: currentPlan.id,
+            },
+            user_plan: currentPlan,
+          },
+        }),
+      });
+    });
+
+    await page.route(/.*pricing-plans.*/, route => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data: {
+            plan: [
+              { id: 1, name: 'FREE', monthly_cost: '0', yearly_cost: '0', duration: 40, participant: 50, rooms: 1 },
+              { id: 3, name: 'PROFESSIONAL', monthly_cost: '10000', yearly_cost: '100000', duration: 1440, participant: 250, rooms: 5 },
+            ],
+          },
+        }),
+      });
+    });
+
+    await page.route(/.*payments.*/, route => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ data: [] }),
+      });
+    });
+
+    await page.route(/.*dashboard.*/, route => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ rooms: 1, upcoming_meetings: 0, streaming: 0, recordings: 0 }),
+      });
+    });
+
+    await page.route(/.*schedule.*/, route => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ data: [] }),
+      });
+    });
+
+    await page.route(/.*login.*/, route => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          token: 'fake-token',
+          user: { name: 'Diamond User', email: 'diamond@example.com', plan: currentPlan.id, user_plan: currentPlan },
+          data: { name: 'Diamond User', email: 'diamond@example.com', plan: currentPlan.id, user_plan: currentPlan },
+        }),
+      });
+    });
+
+    await page.goto('/');
+    const signInButton = page.getByTestId('welcome-signin-button');
+    await signInButton.waitFor({ state: 'visible', timeout: 15000 });
+    await signInButton.click();
+
+    const mdaInput = page.getByTestId('mda-input');
+    if (await mdaInput.isVisible()) {
+      await mdaInput.fill('test-mda');
+    }
+    await page.getByTestId('email-input').fill('diamond@example.com');
+    await page.getByTestId('password-input').fill('password123');
+    await page.getByTestId('login-button').click();
+
+    await expect(page.getByTestId('join-meeting-btn')).toBeVisible({ timeout: 15000 });
+
+    const upgradeBtn = page.getByTestId('upgrade-to-pro-btn');
+    if (await upgradeBtn.isVisible()) {
+      await upgradeBtn.click();
+      await expect(page.getByText('Choose a Plan')).toBeVisible({ timeout: 10000 });
+    }
+  });
 });

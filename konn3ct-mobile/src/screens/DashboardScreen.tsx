@@ -26,6 +26,8 @@ import { apiClient, IS_DEV } from '../api/client';
 import { fetchDashboardStats, fetchTodayMeetings, DashboardStats, TodayMeeting } from '../api/dashboard';
 import { fetchSchedules } from '../api/schedule';
 import { createRoom, fetchMyRooms, fetchMyRoomsData, startRoom, joinRoomKv4, validateMeetingKv4 } from '../api/rooms';
+import { fetchProfile } from '../api/profile';
+import { isFreePlanUser } from '../api/payments';
 import { getAttendeeToken } from '../api/edgeApi';
 import { SIGNAL_SERVER_DOMAIN as SIGNAL_DOMAIN } from '../webrtc/MediasoupService';
 import { useAuthStore } from '../store/useAuthStore';
@@ -142,6 +144,7 @@ export default function DashboardScreen({ navigation }: Props) {
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const user = useAuthStore((s) => s.user);
+  const updateUser = useAuthStore((s) => s.updateUser);
   const logout = useAuthStore((s) => s.logout);
   const { lang } = useLanguageStore();
 
@@ -200,7 +203,7 @@ export default function DashboardScreen({ navigation }: Props) {
 
   const loadData = async () => {
     try {
-      const [summariesRes, schedRes, statsRes, todayRes, roomsRes] = await Promise.all([
+      const [summariesRes, schedRes, statsRes, todayRes, roomsRes, profileRes] = await Promise.all([
         // === PRODUCTION ENDPOINTS (PRESERVED) ===
         apiClient.get('/ai/summaries').catch(() => ({ data: [] })),
         fetchSchedules().catch(() => []),
@@ -209,7 +212,20 @@ export default function DashboardScreen({ navigation }: Props) {
         fetchDashboardStats(),
         fetchTodayMeetings(),
         fetchMyRoomsData().catch(() => ({ rooms: [], total_rooms: 0, max_rooms: 0 })),
+        fetchProfile().catch(() => null),
       ]);
+      if (profileRes) {
+        const profPlan = profileRes.user_plan?.id ?? profileRes.user?.plan ?? profileRes.plan;
+        const profSub = profileRes.user?.subscription ?? profileRes.subscription;
+        const profUserPlan = profileRes.user_plan;
+        if (profPlan !== undefined || profUserPlan !== undefined || profSub !== undefined) {
+          updateUser({
+            ...(profPlan !== undefined ? { plan: profPlan } : {}),
+            ...(profSub !== undefined ? { subscription: profSub } : {}),
+            ...(profUserPlan !== undefined ? { user_plan: profUserPlan } : {}),
+          });
+        }
+      }
       setPastRooms(summariesRes.data.slice(0, 3));
       const schedulesArray = Array.isArray(schedRes) ? schedRes : schedRes?.data || [];
       const now = new Date().getTime();
@@ -493,9 +509,6 @@ export default function DashboardScreen({ navigation }: Props) {
           {APP_CONFIG.SHOW_NOTIFICATIONS && (
             <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
               <Bell color={COLORS.textPrimary} size={24} />
-              <View style={styles.notificationBadge}>
-                <Text style={styles.notificationBadgeText}>20</Text>
-              </View>
             </TouchableOpacity>
           )}
         </View>
@@ -794,7 +807,7 @@ export default function DashboardScreen({ navigation }: Props) {
 
 
         {/* ===== PREMIUM PLANS PROMO ===== */}
-        {APP_CONFIG.SHOW_PREMIUM_PROMO && (
+        {APP_CONFIG.SHOW_PREMIUM_PROMO && isFreePlanUser(user) && (
         <Animated.View
           style={[{
             opacity: sectionFade,
@@ -806,7 +819,8 @@ export default function DashboardScreen({ navigation }: Props) {
           <TouchableOpacity 
             style={styles.premiumCardContainer} 
             activeOpacity={0.9}
-            onPress={() => { /* Handle Navigation to Plans/Billing */ }}
+            onPress={() => navigation.navigate('Payments')}
+            testID="upgrade-to-pro-btn"
           >
             <LinearGradient
               colors={[COLORS.brandBlue, COLORS.brandBlueDark]}

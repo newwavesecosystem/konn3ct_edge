@@ -2845,5 +2845,83 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(eventsSrc).toContain("'https://api.konn3ct.com/api'");
+
+    // 5. NotificationsScreen has no hardcoded sample/mock notifications or fake '20' badge
+    const notificationsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/NotificationsScreen.tsx'),
+      'utf8'
+    );
+    expect(notificationsSrc).not.toContain('INITIAL_MOCK_NOTIFICATIONS');
+    expect(notificationsSrc).not.toContain('Quarterly Planning');
+    expect(notificationsSrc).toContain('useState<NotificationItem[]>([])');
+    expect(dashboardSrc).not.toContain('<Text style={styles.notificationBadgeText}>20</Text>');
+
+    // 6. Top support (Headset) icon opens https://www.konn3ct.com/support across MoreScreen, ProfileScreen, and AddOnsScreen
+    const moreSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MoreScreen.tsx'),
+      'utf8'
+    );
+    const profileSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ProfileScreen.tsx'),
+      'utf8'
+    );
+    const addOnsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/AddOnsScreen.tsx'),
+      'utf8'
+    );
+    expect(moreSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
+    expect(moreSrc).not.toContain('<Text style={styles.notificationBadgeText}>20</Text>');
+    expect(profileSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
+    expect(addOnsSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
+  });
+
+  it('navigates to Payments when Upgrade to Pro is pressed and dismisses the promo banner when user is no longer on the free plan', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const { isFreePlanUser } = await import('../../konn3ct-mobile/src/api/payments');
+    const { useAuthStore } = await import('../../konn3ct-mobile/src/store/useAuthStore');
+
+    // 1. Free user cases -> banner should be displayed (isFreePlanUser === true)
+    expect(isFreePlanUser(null)).toBe(true);
+    expect(isFreePlanUser(undefined)).toBe(true);
+    expect(isFreePlanUser({ plan: undefined, user_plan: null })).toBe(true);
+    expect(isFreePlanUser({ plan: 1, user_plan: { id: 1, name: 'FREE' } })).toBe(true);
+    expect(isFreePlanUser({ plan: '1', user_plan: { name: 'Free Plan' } })).toBe(true);
+    expect(isFreePlanUser({ user_plan: { name: 'Basic Plan' } })).toBe(true);
+
+    // 2. Paid user cases -> banner should be dismissed (isFreePlanUser === false)
+    expect(isFreePlanUser({ plan: 2, user_plan: { id: 2, name: 'STARTER' } })).toBe(false);
+    expect(isFreePlanUser({ plan: 3, user_plan: { id: 3, name: 'PROFESSIONAL' } })).toBe(false);
+    expect(isFreePlanUser({ plan: 4, user_plan: { id: 4, name: 'BUSINESS' } })).toBe(false);
+    expect(isFreePlanUser({ plan: 5, user_plan: { id: 5, name: 'ENTERPRISE' } })).toBe(false);
+    expect(isFreePlanUser({ plan: 2, user_plan: null })).toBe(false);
+    expect(isFreePlanUser({ user_plan: { name: 'Pro Plan' } })).toBe(false);
+
+    // 3. Reactive store transition from Free -> Paid dismisses banner
+    useAuthStore.getState().login(
+      { id: '1', email: 'diamond@konn3ct.com', name: 'Diamond', plan: 1, user_plan: { id: 1, name: 'FREE' } },
+      'token-123'
+    );
+    expect(isFreePlanUser(useAuthStore.getState().user)).toBe(true);
+
+    useAuthStore.getState().updateUser({
+      plan: 3,
+      user_plan: { id: 3, name: 'PROFESSIONAL' },
+    });
+    expect(isFreePlanUser(useAuthStore.getState().user)).toBe(false);
+
+    // 4. Verify DashboardScreen wires Upgrade to Pro button to navigation.navigate('Payments') and guards banner with isFreePlanUser(user)
+    const dashboardSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    expect(dashboardSrc).toContain('APP_CONFIG.SHOW_PREMIUM_PROMO && isFreePlanUser(user)');
+    expect(dashboardSrc).toContain("onPress={() => navigation.navigate('Payments')}");
+    expect(dashboardSrc).toContain('testID="upgrade-to-pro-btn"');
+    expect(dashboardSrc).not.toContain('/* Handle Navigation to Plans/Billing */');
+    expect(dashboardSrc).toContain('fetchProfile()');
   });
 });
