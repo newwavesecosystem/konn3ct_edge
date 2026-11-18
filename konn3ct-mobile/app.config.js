@@ -18,8 +18,9 @@ module.exports = {
       icon: './assets/konn3ct-icon.png',
       supportsTablet: true,
       bundleIdentifier: 'com.konn3ct',
-      buildNumber: '1',
+      buildNumber: '3',
       infoPlist: {
+        ITSAppUsesNonExemptEncryption: false,
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
         NSPhotoLibraryUsageDescription: `Allow ${APP_NAME} to access your photo library to upload event images.`,
