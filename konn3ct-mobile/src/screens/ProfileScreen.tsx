@@ -56,7 +56,7 @@ const COLORS = {
 export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { user, login } = useAuthStore();
+  const { user, login, updateUser } = useAuthStore();
   const { lang } = useLanguageStore();
   
   const [profile, setProfile] = useState<ProfileData | null>(null);
@@ -80,6 +80,17 @@ export default function ProfileScreen() {
     try {
       const data = await fetchProfile();
       setProfile(data);
+      if (data) {
+        const profPlan = data.user_plan?.id ?? data.user?.plan ?? data.plan;
+        const profSub = data.user?.subscription ?? data.subscription;
+        if (profPlan !== undefined || data.user_plan !== undefined || profSub !== undefined) {
+          updateUser({
+            ...(profPlan !== undefined ? { plan: profPlan } : {}),
+            ...(profSub !== undefined ? { subscription: profSub } : {}),
+            ...(data.user_plan !== undefined ? { user_plan: data.user_plan } : {}),
+          });
+        }
+      }
     } catch (e) {
       console.error('Failed to load profile', e);
     } finally {
@@ -101,7 +112,7 @@ export default function ProfileScreen() {
     
   const email = profile?.user?.email || user?.email || 'user@example.com';
   const phone = profile?.user?.phone || '';
-  const plan = profile?.user_plan?.name || 'Basic Plan';
+  const plan = profile?.user_plan?.name || user?.user_plan?.name || 'Basic Plan';
   const referralCode = profile?.user?.referral_code || 'KONN3CT-2026';
   const referralLink = `https://dashboard.konn3ct.com/register?ref=${referralCode}`;
   
