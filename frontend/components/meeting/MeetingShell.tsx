@@ -124,7 +124,6 @@ export function MeetingShell() {
   };
 
   const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
-  const appInitial = appName.charAt(0).toUpperCase();
 
   const isPreAdmissionConnecting = !hasBeenAdmitted && !isBot && searchParams?.get('bot') !== 'true' && ['disconnected', 'fetching-token', 'connecting', 'reconnecting'].includes(webrtcStatus);
 
@@ -133,9 +132,11 @@ export function MeetingShell() {
     return (
       <div className="flex flex-col items-center justify-center h-[100dvh]" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
         <div className="p-8 rounded-2xl max-w-md w-full text-center" style={{ backgroundColor: "var(--mt-bg-elevated)", border: "1px solid var(--mt-border)" }}>
-          <div className="w-16 h-16 rounded-full bg-brand-green/20 text-brand-green flex items-center justify-center mx-auto mb-6">
-            <span className="text-2xl font-bold">{appInitial}</span>
-          </div>
+          <img
+            src="/konn3ct-icon.png"
+            alt={appName}
+            className="w-16 h-16 rounded-2xl object-contain mx-auto mb-6"
+          />
           <h2 className="text-xl font-semibold mb-2">
             {isWaitingForHost ? "Waiting for the host to let you in" : "Connecting to meeting..."}
           </h2>
@@ -255,9 +256,11 @@ export function MeetingShell() {
       >
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg bg-brand-green/20 flex items-center justify-center">
-              <span className="text-brand-green font-bold text-xs">{appInitial}</span>
-            </div>
+            <img
+              src="/konn3ct-icon.png"
+              alt={appName}
+              className="w-7 h-7 rounded-lg object-contain shrink-0"
+            />
             <span
               className="text-sm font-semibold truncate max-w-[120px] sm:max-w-[200px] lg:max-w-none"
               style={{ color: "var(--mt-text)" }}

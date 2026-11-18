@@ -96,8 +96,11 @@ describe('MeetingShell Pre-Admission & Waiting Room Flow', () => {
 
     const { rerender } = render(<MeetingShell />);
 
-    // 1. Before session_status arrives, user sees Connecting card, NOT StageView
+    // 1. Before session_status arrives, user sees Connecting card with real logo, NOT StageView
     expect(screen.getByText('Connecting to meeting...')).toBeInTheDocument();
+    const connectingLogo = screen.getByRole('img', { name: /konn3ct/i });
+    expect(connectingLogo).toHaveAttribute('src', '/konn3ct-icon.png');
+    expect(connectingLogo).toHaveClass('w-16', 'h-16');
     expect(screen.queryByTestId('stage-view')).not.toBeInTheDocument();
 
     // 2. Room requires host admission -> transitions to waiting text
@@ -118,13 +121,16 @@ describe('MeetingShell Pre-Admission & Waiting Room Flow', () => {
     rerender(<MeetingShell />);
     expect(screen.queryByTestId('stage-view')).not.toBeInTheDocument();
 
-    // 4. Host admits participant -> StageView is rendered
+    // 4. Host admits participant -> StageView is rendered with top-bar logo at w-7 h-7
     mockUseMeeting.mockReturnValue({
       ...baseMeetingState,
       webrtcStatus: 'connected',
     });
     rerender(<MeetingShell />);
     expect(screen.getByTestId('stage-view')).toBeInTheDocument();
+    const topBarLogo = screen.getByRole('img', { name: /konn3ct/i });
+    expect(topBarLogo).toHaveAttribute('src', '/konn3ct-icon.png');
+    expect(topBarLogo).toHaveClass('w-7', 'h-7');
 
     // 5. After admission, if signaling reconnects, StageView remains visible
     mockUseMeeting.mockReturnValue({
