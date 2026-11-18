@@ -2856,7 +2856,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(notificationsSrc).toContain('useState<NotificationItem[]>([])');
     expect(dashboardSrc).not.toContain('<Text style={styles.notificationBadgeText}>20</Text>');
 
-    // 6. Top support (Headset) icon opens https://www.konn3ct.com/support across MoreScreen, ProfileScreen, and AddOnsScreen
+    // 6. Top support (Headset) icon opens https://www.konn3ct.com/support across MoreScreen, ProfileScreen, and AddonsScreen
     const moreSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MoreScreen.tsx'),
       'utf8'
@@ -2866,7 +2866,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     const addOnsSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/AddOnsScreen.tsx'),
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/AddonsScreen.tsx'),
       'utf8'
     );
     expect(moreSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
