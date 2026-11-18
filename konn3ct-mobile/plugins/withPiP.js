@@ -6,6 +6,8 @@ const PIP_MODULE_CODE = `package com.onegov.govmeeting.pip
 
 import android.content.pm.ActivityInfo
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
@@ -20,6 +22,18 @@ class PipModule(private val reactContext: ReactApplicationContext) : ReactContex
         var staticReactContext: ReactApplicationContext? = null
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val clearSuppressionRunnable = Runnable {
+        if (isSuppressingPip) {
+            isSuppressingPip = false
+            val activity = reactContext.currentActivity as? MainActivity ?: return@Runnable
+            activity.runOnUiThread {
+                activity.updatePipActions(isMuted)
+                activity.enterPipFromBackgroundIfNeeded()
+            }
+        }
+    }
+
     init {
         staticReactContext = reactContext
     }
@@ -32,7 +46,7 @@ class PipModule(private val reactContext: ReactApplicationContext) : ReactContex
     fun enterPipMode(width: Int, height: Int) {
         val activity = reactContext.currentActivity as? MainActivity ?: return
         activity.runOnUiThread {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.isInPictureInPictureMode) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.isInPictureInPictureMode && !isSuppressingPip) {
                 try {
                     activity.enterPictureInPictureMode(activity.buildPipParams(isMuted, width, height))
                 } catch (_: Exception) {}
@@ -44,6 +58,7 @@ class PipModule(private val reactContext: ReactApplicationContext) : ReactContex
     fun setMeetingActive(active: Boolean) {
         isMeetingActive = active
         if (!active) {
+            mainHandler.removeCallbacks(clearSuppressionRunnable)
             isSuppressingPip = false
         }
         val activity = reactContext.currentActivity as? MainActivity ?: return
@@ -63,10 +78,18 @@ class PipModule(private val reactContext: ReactApplicationContext) : ReactContex
 
     @ReactMethod
     fun setSuppressPip(suppress: Boolean) {
+        mainHandler.removeCallbacks(clearSuppressionRunnable)
         isSuppressingPip = suppress
+        if (suppress) {
+            // Native safety auto-reset (8s) so PiP suppression can never remain stuck if JS timers pause during MediaProjection
+            mainHandler.postDelayed(clearSuppressionRunnable, 8000L)
+        }
         val activity = reactContext.currentActivity as? MainActivity ?: return
         activity.runOnUiThread {
             activity.updatePipActions(isMuted)
+            if (!suppress) {
+                activity.enterPipFromBackgroundIfNeeded()
+            }
         }
     }
 
@@ -265,6 +288,9 @@ const withPiPMainActivity = (config) => {
     let content = config.modResults.contents;
 
     const imports = `
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.app.PictureInPictureParams
 import android.app.PendingIntent
 import android.app.RemoteAction
@@ -280,6 +306,9 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
     }
 
     const overrides = `
+  private val pipHandler = Handler(Looper.getMainLooper())
+  @Volatile private var isActivityResumed: Boolean = false
+
   fun buildPipParams(isMuted: Boolean, width: Int = 16, height: Int = 9): PictureInPictureParams {
       val muteIntent = Intent(this, PipActionsReceiver::class.java).apply {
           action = PipActionsReceiver.ACTION_TOGGLE_MUTE
@@ -346,6 +375,14 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       }
   }
 
+  fun enterPipFromBackgroundIfNeeded() {
+      if (!isActivityResumed && PipModule.isMeetingActive && !PipModule.isSuppressingPip && !isInPictureInPictureMode) {
+          if (!enterPipIfEligible()) {
+              pipHandler.postDelayed({ enterPipIfEligible() }, 80L)
+          }
+      }
+  }
+
   override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
       super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
       if (isInPictureInPictureMode) {
@@ -358,16 +395,35 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       }
   }
 
+  override fun onResume() {
+      super.onResume()
+      isActivityResumed = true
+      pipHandler.removeCallbacksAndMessages(null)
+      updatePipActions(PipModule.isMuted)
+  }
+
   override fun onUserLeaveHint() {
       super.onUserLeaveHint()
-      enterPipIfEligible()
+      if (!enterPipIfEligible()) {
+          pipHandler.postDelayed({ enterPipIfEligible() }, 80L)
+      }
   }
 
   override fun onPause() {
+      isActivityResumed = false
+      if (PipModule.isMeetingActive && !PipModule.isSuppressingPip && !isInPictureInPictureMode) {
+          if (!enterPipIfEligible()) {
+              pipHandler.postDelayed({ enterPipIfEligible() }, 80L)
+          }
+      }
+      super.onPause()
+  }
+
+  override fun onStop() {
       if (PipModule.isMeetingActive && !PipModule.isSuppressingPip && !isInPictureInPictureMode) {
           enterPipIfEligible()
       }
-      super.onPause()
+      super.onStop()
   }
 `;
     if (!content.includes('onPictureInPictureModeChanged')) {

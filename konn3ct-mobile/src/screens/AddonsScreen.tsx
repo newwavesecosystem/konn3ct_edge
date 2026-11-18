@@ -7,6 +7,7 @@ import {
   TouchableOpacity,
   Dimensions,
   ActivityIndicator,
+  Linking,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -178,15 +179,17 @@ export default function AddonsScreen() {
         </View>
 
         <View style={styles.stickyHeaderRight}>
-          <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7}>
+          <TouchableOpacity
+            testID="support-btn"
+            style={styles.iconBtn}
+            activeOpacity={0.7}
+            onPress={() => Linking.openURL('https://www.konn3ct.com/support')}
+          >
             <Headset color={COLORS.textPrimary} size={24} />
           </TouchableOpacity>
 
           <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
             <Bell color={COLORS.textPrimary} size={24} />
-            <View style={styles.notificationBadge}>
-              <Text style={styles.notificationBadgeText}>20</Text>
-            </View>
           </TouchableOpacity>
         </View>
       </View>

@@ -47,6 +47,9 @@
       }
     },
     "production": {
+      "android": {
+        "buildType": "app-bundle"
+      },
       "autoIncrement": true,
       "ios": {
         "resourceClass": "m-medium"

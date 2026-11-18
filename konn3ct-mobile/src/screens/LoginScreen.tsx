@@ -126,6 +126,9 @@ export default function LoginScreen() {
         ? `${userData.lastname || ''} ${userData.firstname}`.trim()
         : (userData?.name || email.split('@')[0]),
       role: userData?.roles?.[0]?.name || userData?.role || undefined,
+      plan: userData?.user_plan?.id ?? userData?.plan,
+      subscription: userData?.subscription ?? null,
+      user_plan: userData?.user_plan ?? null,
     };
 
     if (rememberMe) {
@@ -158,7 +161,11 @@ export default function LoginScreen() {
         : (resData?.token);
 
       if (isSuccess) {
-        const userData = IS_DEV ? (resData.data || {}) : (resData.user || {});
+        const rawUser = IS_DEV ? (resData.data || {}) : (resData.user || {});
+        const userData = {
+          ...rawUser,
+          ...(resData.user_plan && !rawUser.user_plan ? { user_plan: resData.user_plan } : {}),
+        };
         await finaliseLogin(resData.token, userData);
       } else {
         setError(resData?.message || 'Login failed. Please try again.');
@@ -286,6 +293,9 @@ export default function LoginScreen() {
             id: String(parsed?.id || 'unknown-id'),
             email: parsed?.email || '',
             name: parsed?.name || parsed?.email || 'User',
+            plan: parsed?.plan,
+            subscription: parsed?.subscription ?? null,
+            user_plan: parsed?.user_plan ?? null,
           };
           // Restore the session token so API calls work
           await SecureStore.setItemAsync('konn3ct_token', savedToken);

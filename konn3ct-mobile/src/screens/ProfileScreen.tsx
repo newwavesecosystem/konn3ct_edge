@@ -13,6 +13,7 @@ import {
   Alert,
   KeyboardAvoidingView,
   Platform,
+  Linking,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -55,7 +56,7 @@ const COLORS = {
 export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { user, login } = useAuthStore();
+  const { user, login, updateUser } = useAuthStore();
   const { lang } = useLanguageStore();
   
   const [profile, setProfile] = useState<ProfileData | null>(null);
@@ -79,6 +80,17 @@ export default function ProfileScreen() {
     try {
       const data = await fetchProfile();
       setProfile(data);
+      if (data) {
+        const profPlan = data.user_plan?.id ?? data.user?.plan ?? data.plan;
+        const profSub = data.user?.subscription ?? data.subscription;
+        if (profPlan !== undefined || data.user_plan !== undefined || profSub !== undefined) {
+          updateUser({
+            ...(profPlan !== undefined ? { plan: profPlan } : {}),
+            ...(profSub !== undefined ? { subscription: profSub } : {}),
+            ...(data.user_plan !== undefined ? { user_plan: data.user_plan } : {}),
+          });
+        }
+      }
     } catch (e) {
       console.error('Failed to load profile', e);
     } finally {
@@ -100,7 +112,7 @@ export default function ProfileScreen() {
     
   const email = profile?.user?.email || user?.email || 'user@example.com';
   const phone = profile?.user?.phone || '';
-  const plan = profile?.user_plan?.name || 'Basic Plan';
+  const plan = profile?.user_plan?.name || user?.user_plan?.name || 'Basic Plan';
   const referralCode = profile?.user?.referral_code || 'KONN3CT-2026';
   const referralLink = `https://dashboard.konn3ct.com/register?ref=${referralCode}`;
   
@@ -172,7 +184,12 @@ export default function ProfileScreen() {
 
         <View style={styles.stickyHeaderRight}>
           {APP_CONFIG.SHOW_HELP_ICON && (
-          <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7}>
+          <TouchableOpacity
+            testID="support-btn"
+            style={styles.iconBtn}
+            activeOpacity={0.7}
+            onPress={() => Linking.openURL('https://www.konn3ct.com/support')}
+          >
             <Headset color={COLORS.textPrimary} size={24} />
           </TouchableOpacity>
           )}
@@ -180,9 +197,6 @@ export default function ProfileScreen() {
           {APP_CONFIG.SHOW_NOTIFICATIONS && (
           <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
             <Bell color={COLORS.textPrimary} size={24} />
-            <View style={styles.notificationBadge}>
-              <Text style={styles.notificationBadgeText}>20</Text>
-            </View>
           </TouchableOpacity>
           )}
         </View>
