@@ -351,4 +351,82 @@ describe('External API - /meetings/create-and-join', () => {
     expect(joinOverrideRes.body.brandingImage).toBe('https://cdn.konn3ct.com/brand-v3.png');
     expect(joinOverrideRes.body.meetingMaxDuration).toBe(90);
   });
+
+  it('self-heals when database throws P2022 (missing Room.brandingImage column) by falling back to legacy select and Redis metadata persistence', async () => {
+    const { wrapRoomDelegate } = await vi.importActual<typeof import('../../src/db')>('../../src/db');
+
+    const p2022Error = Object.assign(
+      new Error('Invalid `prisma.room.findUnique()` invocation:\n\nThe column `Room.brandingImage` does not exist in the current database.'),
+      { code: 'P2022', meta: { column: 'Room.brandingImage', modelName: 'Room' } }
+    );
+
+    const mockDelegate: any = {
+      findUnique: vi.fn(async (args: any) => {
+        if (!args?.select || args.select.brandingImage) {
+          throw p2022Error;
+        }
+        return {
+          id: 'legacy-room-1',
+          slug: 'legacy-slug',
+          name: 'Legacy DB Room',
+          mode: 'meeting',
+          guestJoinAllowed: true,
+        };
+      }),
+      create: vi.fn(async (args: any) => {
+        if (!args?.select || 'brandingImage' in (args?.data || {})) {
+          throw p2022Error;
+        }
+        return {
+          id: 'legacy-room-1',
+          slug: 'legacy-slug',
+          name: args.data.name,
+          mode: 'meeting',
+          guestJoinAllowed: true,
+        };
+      }),
+      update: vi.fn(async (args: any) => {
+        if (!args?.select || 'brandingImage' in (args?.data || {})) {
+          throw p2022Error;
+        }
+        return {
+          id: 'legacy-room-1',
+          slug: 'legacy-slug',
+          name: args.data.name || 'Legacy DB Room',
+          mode: 'meeting',
+          guestJoinAllowed: true,
+        };
+      }),
+    };
+
+    wrapRoomDelegate(mockDelegate);
+
+    // 1. create with brandingImage & meetingMaxDuration succeeds despite P2022 on unmigrated DB
+    const created = await mockDelegate.create({
+      data: {
+        name: 'Legacy DB Room',
+        slug: 'legacy-slug',
+        brandingImage: 'https://cdn.konn3ct.com/fallback-logo.png',
+        meetingMaxDuration: 30,
+      },
+    });
+    expect(created.brandingImage).toBe('https://cdn.konn3ct.com/fallback-logo.png');
+    expect(created.meetingMaxDuration).toBe(30);
+
+    // 2. findUnique without select succeeds and hydrates stored brandingImage & meetingMaxDuration
+    const found = await mockDelegate.findUnique({ where: { slug: 'legacy-slug' } });
+    expect(found.brandingImage).toBe('https://cdn.konn3ct.com/fallback-logo.png');
+    expect(found.meetingMaxDuration).toBe(30);
+
+    // 3. update with only brandingImage / meetingMaxDuration updates metadata cleanly
+    const updated = await mockDelegate.update({
+      where: { id: 'legacy-room-1' },
+      data: {
+        brandingImage: 'https://cdn.konn3ct.com/fallback-logo-v2.png',
+        meetingMaxDuration: 45,
+      },
+    });
+    expect(updated.brandingImage).toBe('https://cdn.konn3ct.com/fallback-logo-v2.png');
+    expect(updated.meetingMaxDuration).toBe(45);
+  });
 });
