@@ -97,6 +97,7 @@ interface MeetingContextValue {
   activeInterpretingSpeaker: string | null;
   isDonationActive: boolean;
   totalDonations: number;
+  donationsByCurrency: Record<string, number>;
   captionSize: number;
   micExempted: boolean;
 
@@ -826,6 +827,7 @@ export function MeetingProvider({
   const [isCaptionsEnabled, setIsCaptionsEnabled] = useState(false);
   const [isDonationActive, setIsDonationActive] = useState(false);
   const [totalDonations, setTotalDonations] = useState(0);
+  const [donationsByCurrency, setDonationsByCurrency] = useState<Record<string, number>>({});
   const [captions, setCaptions] = useState<CaptionMessage[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState("en-US");
   const [translationLanguage, setTranslationLanguage] = useState("original");
@@ -1588,9 +1590,17 @@ export function MeetingProvider({
         };
 
         client.onDonationSuccessReceived = (userId, name, amount, currency) => {
-          setTotalDonations(prev => prev + amount);
+          const numericAmount = Number(amount) || 0;
+          const normCurrency = (currency || "NGN").toUpperCase();
+          if (numericAmount > 0) {
+            setTotalDonations((prev) => prev + numericAmount);
+            setDonationsByCurrency((prev) => ({
+              ...prev,
+              [normCurrency]: (prev[normCurrency] || 0) + numericAmount,
+            }));
+          }
           if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-            toast.success(`${name} just donated ${currency} ${amount}!`, {
+            toast.success(`${name} just donated ${normCurrency} ${numericAmount}!`, {
               icon: "🎁",
               duration: 5000,
             });
@@ -3922,8 +3932,17 @@ export function MeetingProvider({
     }
   }, [isDonationActive]);
 
-  const sendDonationSuccess = useCallback((amount: number, currency: string) => {
-    webrtcClient.current?.sendDonationSuccess(amount, currency);
+  const sendDonationSuccess = useCallback((amount: number, currency: string = "NGN") => {
+    const numericAmount = Number(amount) || 0;
+    const normCurrency = (currency || "NGN").toUpperCase();
+    if (numericAmount > 0) {
+      setTotalDonations((prev) => prev + numericAmount);
+      setDonationsByCurrency((prev) => ({
+        ...prev,
+        [normCurrency]: (prev[normCurrency] || 0) + numericAmount,
+      }));
+    }
+    webrtcClient.current?.sendDonationSuccess(numericAmount, normCurrency);
   }, []);
 
   const sendReaction = useCallback(
@@ -4325,6 +4344,7 @@ export function MeetingProvider({
         activeInterpretingSpeaker,
         isDonationActive,
         totalDonations,
+        donationsByCurrency,
         captionSize,
         toggleMute,
         toggleCamera,

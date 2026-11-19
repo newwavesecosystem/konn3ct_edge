@@ -17,17 +17,19 @@ export function DonationModal({ onClose }: DonationModalProps) {
 
   if (!isDonationActive) return null;
 
+  const parsedAmount = parseFloat(amount) || 0;
+
   const config = {
     reference: `donate_${new Date().getTime()}_${currentUser.id}`,
     email: (currentUser as any).email || `participant_${currentUser.id}@konn3ct.net`,
-    amount: parseInt(amount) * 100, // Amount is in the country's lowest currency. E.g Kobo
+    amount: Math.round(parsedAmount * 100), // Amount is in the country's lowest currency. E.g Kobo
     currency: currency,
     publicKey: process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY || "pk_test_placeholder_key",
   };
 
   const handlePaystackSuccessAction = (reference: any) => {
-    // Notify others via WebRTC
-    sendDonationSuccess(parseInt(amount), currency);
+    // Notify others and update local donation total via WebRTC context
+    sendDonationSuccess(parsedAmount, currency);
 
     const backendDomain = process.env.NEXT_PUBLIC_BACKEND_DOMAIN || "localhost:3000";
     const protocol = backendDomain.includes("localhost") ? "http" : "https";
@@ -113,7 +115,7 @@ export function DonationModal({ onClose }: DonationModalProps) {
             </div>
 
             <div className="pt-2">
-              {parseInt(amount) > 0 ? (
+              {parsedAmount > 0 ? (
                 <PaystackButton
                   {...componentProps}
                   className="w-full bg-brand-green hover:bg-brand-green/90 text-white font-semibold py-3 px-4 rounded-xl transition-all active:scale-[0.98] shadow-lg shadow-brand-green/20"

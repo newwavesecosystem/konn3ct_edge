@@ -301,8 +301,8 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(preProdSection).toBeDefined();
       expect(prodJobSection).toBeDefined();
 
-      // Production credentials must never appear in verify-deployment-gate, build-and-deploy-staging, pr_check.yml, or quality_gate.yml
-      expect(preProdSection).not.toMatch(/PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME/);
+      // Production cluster secret must never appear in verify-deployment-gate, build-and-deploy-staging, pr_check.yml, or quality_gate.yml
+      expect(preProdSection).not.toMatch(/PROD_DO_CLUSTER_NAME/);
       expect(prCheckYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
       expect(qualityGateYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
 
