@@ -140,26 +140,28 @@ export function MeetingControls() {
           borderTop: "1px solid var(--mt-border)",
         }}
       >
-        {/* ── Left: Meeting info + quick toggles (hidden on mobile — timer is in top bar) ── */}
+        {/* ── Left: Branding + quick toggles (hidden on mobile — branding & timer are in top bar) ── */}
         <div className="hidden sm:flex items-center gap-2.5 min-w-0 shrink">
-          <span
-            className="text-xs font-mono tabular-nums shrink-0"
-            style={{ color: "var(--mt-text-muted)" }}
-          >
-            {formatDuration(meetingDuration)}
-          </span>
           {isRecording && (
             <span className="flex items-center gap-1 text-[10px] font-semibold text-red-400 bg-red-400/15 px-2 py-0.5 rounded-full shrink-0">
               <Circle className="w-2 h-2 fill-red-400 animate-pulse" />
               REC
             </span>
           )}
-          <span
-            className="hidden lg:block text-[11px] truncate max-w-[160px]"
-            style={{ color: "var(--mt-text-faint)" }}
-          >
-            {meetingInfo.roomName}
-          </span>
+
+          {meetingInfo.brandingImage && (
+            <div
+              className="flex items-center justify-center max-h-8 max-w-[120px] sm:max-w-[140px] overflow-hidden shrink-0"
+              data-testid="meeting-branding-desktop"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={meetingInfo.brandingImage}
+                alt="Meeting Branding"
+                className="max-h-7 sm:max-h-8 max-w-[120px] sm:max-w-[140px] w-auto h-auto object-contain rounded"
+              />
+            </div>
+          )}
 
           {roomFeatureFlags.captionsEnabled && (
             <ControlBtn

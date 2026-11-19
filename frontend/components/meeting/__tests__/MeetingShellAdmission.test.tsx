@@ -140,4 +140,103 @@ describe('MeetingShell Pre-Admission & Waiting Room Flow', () => {
     rerender(<MeetingShell />);
     expect(screen.getByTestId('stage-view')).toBeInTheDocument();
   });
+
+  it('displays top-bar timer beside Connected, renders mobile brandingImage, fires 30m/15m/5m/1m warnings, and forces meeting end at meetingMaxDuration', () => {
+    const endMeetingForAll = vi.fn();
+    const leaveMeeting = vi.fn();
+
+    // 60-minute max duration (3600 seconds)
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      currentUser: { id: 'p1', userId: 'u1', name: 'Host Alice', role: 'host' },
+      meetingInfo: {
+        ...baseMeetingState.meetingInfo,
+        brandingImage: 'https://cdn.konn3ct.com/partner-logo.png',
+        meetingMaxDuration: 60,
+      },
+      meetingDuration: 1800, // 30 minutes elapsed -> 30 minutes remaining
+      endMeetingForAll,
+      leaveMeeting,
+    });
+
+    const { rerender } = render(<MeetingShell />);
+
+    // Timer is in top bar
+    expect(screen.getByTestId('top-bar-meeting-timer')).toHaveTextContent('30:00');
+    // Mobile branding container rendered in top bar
+    const mobileBranding = screen.getByTestId('meeting-branding-mobile');
+    expect(mobileBranding.querySelector('img')).toHaveAttribute('src', 'https://cdn.konn3ct.com/partner-logo.png');
+
+    // 1. 30-minute warning banner shown
+    expect(screen.getByTestId('max-duration-warning-banner')).toHaveTextContent(/30 minutes remaining/i);
+
+    // 2. 15-minute warning at 45m elapsed (2700s)
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      currentUser: { id: 'p1', userId: 'u1', name: 'Host Alice', role: 'host' },
+      meetingInfo: {
+        ...baseMeetingState.meetingInfo,
+        brandingImage: 'https://cdn.konn3ct.com/partner-logo.png',
+        meetingMaxDuration: 60,
+      },
+      meetingDuration: 2700,
+      endMeetingForAll,
+      leaveMeeting,
+    });
+    rerender(<MeetingShell />);
+    expect(screen.getByTestId('max-duration-warning-banner')).toHaveTextContent(/15 minutes remaining/i);
+
+    // 3. 5-minute warning at 55m elapsed (3300s)
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      currentUser: { id: 'p1', userId: 'u1', name: 'Host Alice', role: 'host' },
+      meetingInfo: {
+        ...baseMeetingState.meetingInfo,
+        brandingImage: 'https://cdn.konn3ct.com/partner-logo.png',
+        meetingMaxDuration: 60,
+      },
+      meetingDuration: 3300,
+      endMeetingForAll,
+      leaveMeeting,
+    });
+    rerender(<MeetingShell />);
+    expect(screen.getByTestId('max-duration-warning-banner')).toHaveTextContent(/5 minutes remaining/i);
+
+    // 4. 1-minute warning at 59m elapsed (3540s)
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      currentUser: { id: 'p1', userId: 'u1', name: 'Host Alice', role: 'host' },
+      meetingInfo: {
+        ...baseMeetingState.meetingInfo,
+        brandingImage: 'https://cdn.konn3ct.com/partner-logo.png',
+        meetingMaxDuration: 60,
+      },
+      meetingDuration: 3540,
+      endMeetingForAll,
+      leaveMeeting,
+    });
+    rerender(<MeetingShell />);
+    expect(screen.getByTestId('max-duration-warning-banner')).toHaveTextContent(/1 minute remaining/i);
+
+    // 5. Forced meeting end at 60m elapsed (3600s)
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      currentUser: { id: 'p1', userId: 'u1', name: 'Host Alice', role: 'host' },
+      meetingInfo: {
+        ...baseMeetingState.meetingInfo,
+        brandingImage: 'https://cdn.konn3ct.com/partner-logo.png',
+        meetingMaxDuration: 60,
+      },
+      meetingDuration: 3600,
+      endMeetingForAll,
+      leaveMeeting,
+    });
+    rerender(<MeetingShell />);
+    expect(endMeetingForAll).toHaveBeenCalledOnce();
+  });
 });

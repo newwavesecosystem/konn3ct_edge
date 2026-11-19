@@ -34,3 +34,12 @@ export const db = global.prisma || new PrismaClient({
 if (process.env.NODE_ENV !== 'production') {
   global.prisma = db;
 }
+
+// Idempotently ensure new Room branding/duration columns exist in Postgres on startup
+if (dbUrl && typeof (db as any).$executeRawUnsafe === 'function') {
+  (db as any)
+    .$executeRawUnsafe(
+      'ALTER TABLE "Room" ADD COLUMN IF NOT EXISTS "brandingImage" TEXT, ADD COLUMN IF NOT EXISTS "meetingMaxDuration" INTEGER;'
+    )
+    .catch(() => {});
+}

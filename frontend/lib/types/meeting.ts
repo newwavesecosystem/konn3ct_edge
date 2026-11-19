@@ -152,6 +152,8 @@ export interface MeetingInfo {
   isWaitingRoomEnabled: boolean;
   participantCount: number;
   maxParticipants: number;
+  brandingImage?: string | null;
+  meetingMaxDuration?: number | null;
 }
 
 export interface DocNote {

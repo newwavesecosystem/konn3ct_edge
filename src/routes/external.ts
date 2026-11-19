@@ -33,6 +33,20 @@ function generateRoomSlug() {
   return `${adj}-${noun}-${num}`;
 }
 
+function normalizeBrandingImage(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  return null;
+}
+
+function normalizeMeetingMaxDuration(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  const parsed = parseInt(String(value), 10);
+  if (isNaN(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
 router.use(requireApiKey);
 
 // 1. Create Meeting
@@ -50,10 +64,14 @@ router.post('/meetings', async (req, res) => {
       maxParticipants,
       maxWebinarAudience,
       maxActiveCameras,
+      brandingImage,
+      meetingMaxDuration,
     } = req.body;
 
     const finalEmail = ownerEmail || "api_guest@conn3ct.com";
     const roomName = name || "API Created Meeting";
+    const parsedBrandingImage = normalizeBrandingImage(brandingImage);
+    const parsedMaxDuration = normalizeMeetingMaxDuration(meetingMaxDuration);
 
     // Lookup or create owner
     let owner = await db.user.findUnique({ where: { email: finalEmail } });
@@ -89,6 +107,8 @@ router.post('/meetings', async (req, res) => {
         maxParticipants: maxParticipants ? parseInt(maxParticipants, 10) : 100,
         maxWebinarAudience: maxWebinarAudience ? parseInt(maxWebinarAudience, 10) : 1000,
         maxActiveCameras: maxActiveCameras ? parseInt(maxActiveCameras, 10) : 15,
+        ...(parsedBrandingImage !== undefined ? { brandingImage: parsedBrandingImage } : {}),
+        ...(parsedMaxDuration !== undefined ? { meetingMaxDuration: parsedMaxDuration } : {}),
       }
     });
 
@@ -102,6 +122,8 @@ router.post('/meetings', async (req, res) => {
       maxParticipants: room.maxParticipants,
       maxWebinarAudience: room.maxWebinarAudience,
       maxActiveCameras: room.maxActiveCameras,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
       message: "Meeting created successfully"
     });
   } catch (error) {
@@ -113,7 +135,18 @@ router.post('/meetings', async (req, res) => {
 // 2. Generate Join Token
 router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
   try {
-    const { roomId, name, email, role, isMobile, camera, mic, pin } = req.body;
+    const {
+      roomId,
+      name,
+      email,
+      role,
+      isMobile,
+      camera,
+      mic,
+      pin,
+      brandingImage,
+      meetingMaxDuration,
+    } = req.body;
 
     if (!roomId) {
       return res.status(400).json({ error: "Missing roomId" });
@@ -123,7 +156,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     }
 
     // Verify room exists in DB
-    const room = await db.room.findUnique({ where: { slug: roomId } });
+    let room = await db.room.findUnique({ where: { slug: roomId } });
     if (!room) {
       return res.status(404).json({ error: "Room not found" });
     }
@@ -139,6 +172,22 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     // Enforce guest join policy
     if (!room.guestJoinAllowed && role !== 'host') {
       return res.status(403).json({ error: "Guest join is not allowed for this room" });
+    }
+
+    const parsedBrandingImage = normalizeBrandingImage(brandingImage);
+    const parsedMaxDuration = normalizeMeetingMaxDuration(meetingMaxDuration);
+    const joinUpdateData: Record<string, any> = {};
+    if (parsedBrandingImage !== undefined && room.brandingImage !== parsedBrandingImage) {
+      joinUpdateData.brandingImage = parsedBrandingImage;
+    }
+    if (parsedMaxDuration !== undefined && room.meetingMaxDuration !== parsedMaxDuration) {
+      joinUpdateData.meetingMaxDuration = parsedMaxDuration;
+    }
+    if (Object.keys(joinUpdateData).length > 0) {
+      room = await db.room.update({
+        where: { id: room.id },
+        data: joinUpdateData
+      });
     }
 
     const trustedRole = role || "attendee";
@@ -159,6 +208,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     const sessionData = {
       userId,
       roomId: room.slug,
+      roomName: room.name,
       name: name.trim(),
       email: finalEmail,
       role: trustedRole,
@@ -166,6 +216,8 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
       camera: camera !== false,
       mic: mic !== false,
       logoutUrl: room.logoutUrl,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
     };
 
     const sessionToken = jwt.sign(sessionData, getJwtSecret(), { expiresIn: "6h" });
@@ -174,6 +226,8 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     res.json({
       sessionToken,
       joinPath,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
       message: "Join token generated successfully"
     });
   } catch (error) {
@@ -207,6 +261,8 @@ router.post('/meetings/create-and-join', async (req, res) => {
       donationsEnabled,
       persistChat,
       networkDetectionEnabled,
+      brandingImage,
+      meetingMaxDuration,
     } = req.body;
 
     if (!name || name.trim() === "") {
@@ -216,6 +272,8 @@ router.post('/meetings/create-and-join', async (req, res) => {
     const trustedRole = role || "host";
     const finalEmail = email?.trim() || "host@conn3ct.com";
     const finalRoomName = roomName || "API Created Meeting";
+    const parsedBrandingImage = normalizeBrandingImage(brandingImage);
+    const parsedMaxDuration = normalizeMeetingMaxDuration(meetingMaxDuration);
 
     // Lookup or create owner
     let owner = await db.user.findUnique({ where: { email: finalEmail } });
@@ -263,13 +321,30 @@ router.post('/meetings/create-and-join', async (req, res) => {
           donationsEnabled: donationsEnabled !== undefined ? donationsEnabled : true,
           persistChat: persistChat !== undefined ? persistChat : true,
           networkDetectionEnabled: networkDetectionEnabled !== undefined ? networkDetectionEnabled : true,
+          ...(parsedBrandingImage !== undefined ? { brandingImage: parsedBrandingImage } : {}),
+          ...(parsedMaxDuration !== undefined ? { meetingMaxDuration: parsedMaxDuration } : {}),
         }
       });
-    } else if (roomName && roomName.trim() !== "" && room.name !== roomName.trim()) {
-      room = await db.room.update({
-        where: { id: room.id },
-        data: { name: roomName.trim() }
-      });
+    } else {
+      const updateData: Record<string, any> = {};
+      if (roomName && roomName.trim() !== "" && room.name !== roomName.trim()) {
+        updateData.name = roomName.trim();
+      }
+      if (parsedBrandingImage !== undefined && room.brandingImage !== parsedBrandingImage) {
+        updateData.brandingImage = parsedBrandingImage;
+      }
+      if (parsedMaxDuration !== undefined && room.meetingMaxDuration !== parsedMaxDuration) {
+        updateData.meetingMaxDuration = parsedMaxDuration;
+      }
+      if (logoutUrl !== undefined && room.logoutUrl !== (logoutUrl || null)) {
+        updateData.logoutUrl = logoutUrl || null;
+      }
+      if (Object.keys(updateData).length > 0) {
+        room = await db.room.update({
+          where: { id: room.id },
+          data: updateData
+        });
+      }
     }
 
     const sessionData = {
@@ -283,6 +358,8 @@ router.post('/meetings/create-and-join', async (req, res) => {
       camera: camera !== false,
       mic: mic !== false,
       logoutUrl: room.logoutUrl,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
     };
 
     const sessionToken = jwt.sign(sessionData, getJwtSecret(), { expiresIn: "6h" });
@@ -298,6 +375,8 @@ router.post('/meetings/create-and-join', async (req, res) => {
       maxParticipants: room.maxParticipants,
       maxWebinarAudience: room.maxWebinarAudience,
       maxActiveCameras: room.maxActiveCameras,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
       sessionToken,
       joinPath,
       message: "Meeting created and host token generated successfully"

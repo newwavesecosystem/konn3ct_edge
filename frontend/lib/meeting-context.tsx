@@ -699,9 +699,11 @@ export function MeetingProvider({
 
   const [meetingInfo, setMeetingInfo] = useState<MeetingInfo>({
     ...mockMeetingInfo,
-    roomName: formattedTitle,
+    roomName: storedJoinInfo?.roomName || formattedTitle,
     roomSlug,
     isWaitingRoomEnabled: storedJoinInfo?.isWaitingRoomEnabled !== undefined ? storedJoinInfo.isWaitingRoomEnabled : true,
+    brandingImage: storedJoinInfo?.brandingImage ?? null,
+    meetingMaxDuration: storedJoinInfo?.meetingMaxDuration ?? null,
   });
   const [reactions, setReactions] = useState<Reaction[]>([]);
   const [activePanel, setActivePanel] = useState<SidePanel>(null);
@@ -1446,6 +1448,14 @@ export function MeetingProvider({
                 donationsEnabled: decoded.donationsEnabled ?? true,
                 virtualBackgroundEnabled: decoded.virtualBackgroundEnabled ?? true,
               });
+              if (decoded.brandingImage !== undefined || decoded.meetingMaxDuration !== undefined || decoded.roomName) {
+                setMeetingInfo((prev) => ({
+                  ...prev,
+                  ...(decoded.roomName ? { roomName: decoded.roomName } : {}),
+                  ...(decoded.brandingImage !== undefined ? { brandingImage: decoded.brandingImage } : {}),
+                  ...(decoded.meetingMaxDuration !== undefined ? { meetingMaxDuration: decoded.meetingMaxDuration } : {}),
+                }));
+              }
               client.isVirtualBackgroundEnabled = decoded.virtualBackgroundEnabled ?? true;
               if (decoded.logoutUrl) {
                 setLogoutUrl(decoded.logoutUrl);

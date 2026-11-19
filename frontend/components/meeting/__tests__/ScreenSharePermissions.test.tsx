@@ -155,4 +155,59 @@ describe('Screen Share Permissions & Selected Participant Flow', () => {
     fireEvent.click(enabledShareBtn);
     expect(toggleScreenShareMock).toHaveBeenCalledTimes(1);
   });
+
+  it('MeetingControls renders brandingImage before the captions icon and omits redundant room name and timer from bottom bar', () => {
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'p_host', userId: 'user_host', name: 'Host', role: 'host', isMobile: false },
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      effectiveScreenSharePermission: { allowed: true, reason: 'ALLOWED' },
+      isMuted: true,
+      toggleMute: vi.fn(),
+      isCameraOn: true,
+      toggleCamera: vi.fn(),
+      isHandRaised: false,
+      toggleHandRaise: vi.fn(),
+      showReactionPicker: false,
+      setShowReactionPicker: vi.fn(),
+      roomSettings: { videoLocked: false, micLocked: false },
+      roomFeatureFlags: { captionsEnabled: true, donationsEnabled: false },
+      isRecording: false,
+      recordingStatus: 'idle',
+      toggleRecording: vi.fn(),
+      activePanel: null,
+      setActivePanel: vi.fn(),
+      hasUnreadChat: false,
+      hasUnreadQA: false,
+      isMobilePanelOpen: false,
+      setIsMobilePanelOpen: vi.fn(),
+      layoutMode: 'grid',
+      setLayoutMode: vi.fn(),
+      meetingInfo: {
+        roomName: 'UniqueBottomBarTestRoom',
+        isWaitingRoomEnabled: false,
+        brandingImage: 'https://cdn.konn3ct.com/custom-brand.png',
+      },
+      meetingDuration: 414,
+      waitingUsers: [],
+      eCinemaLink: null,
+      isCaptionsEnabled: false,
+      toggleCaptions: vi.fn(),
+      isDonationActive: false,
+      toggleDonation: vi.fn(),
+      setShowDonationModal: vi.fn(),
+      webrtcStatus: 'connected',
+    });
+
+    render(<MeetingControls />);
+
+    // Branding image is rendered before the captions button
+    const brandingContainer = screen.getByTestId('meeting-branding-desktop');
+    const brandingImg = brandingContainer.querySelector('img');
+    expect(brandingImg).toHaveAttribute('src', 'https://cdn.konn3ct.com/custom-brand.png');
+
+    // Redundant room name and timer are not rendered in the bottom control bar
+    expect(screen.queryByText('UniqueBottomBarTestRoom')).not.toBeInTheDocument();
+    expect(screen.queryByText('06:54')).not.toBeInTheDocument();
+  });
 });

@@ -207,4 +207,148 @@ describe('External API - /meetings/create-and-join', () => {
     const decoded = jwt.verify(response.body.sessionToken, process.env.JWT_SECRET!) as any;
     expect(decoded.roomName).toBe('Updated Meeting Name');
   });
+
+  it('should persist brandingImage and meetingMaxDuration in DB on create-and-join and update them when called again with different values', async () => {
+    (db.user.findUnique as any).mockResolvedValue({
+      id: 'host-db-user-id',
+      email: 'host@conn3ct.com'
+    });
+    (db.room.findUnique as any).mockResolvedValueOnce(null);
+    (db.room.create as any).mockImplementation(async ({ data }: any) => ({
+      id: 'room-brand-1',
+      ...data,
+    }));
+
+    // 1. Initial create-and-join stores brandingImage and meetingMaxDuration in DB
+    const createRes = await request(app)
+      .post('/external/meetings/create-and-join')
+      .set('x-api-key', process.env.EXTERNAL_API_KEY || 'test_api_key_for_vitest')
+      .send({
+        name: 'Host User',
+        email: 'host@conn3ct.com',
+        meetingSlug: 'branded-room',
+        roomName: 'Branded Room',
+        brandingImage: 'https://cdn.konn3ct.com/brand-v1.png',
+        meetingMaxDuration: 60,
+      });
+
+    expect(createRes.status).toBe(200);
+    expect(db.room.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          brandingImage: 'https://cdn.konn3ct.com/brand-v1.png',
+          meetingMaxDuration: 60,
+        }),
+      })
+    );
+    expect(createRes.body.brandingImage).toBe('https://cdn.konn3ct.com/brand-v1.png');
+    expect(createRes.body.meetingMaxDuration).toBe(60);
+
+    const createDecoded = jwt.verify(createRes.body.sessionToken, process.env.JWT_SECRET!) as any;
+    expect(createDecoded.brandingImage).toBe('https://cdn.konn3ct.com/brand-v1.png');
+    expect(createDecoded.meetingMaxDuration).toBe(60);
+
+    // 2. Calling create-and-join again with new brandingImage & meetingMaxDuration updates the DB row
+    (db.room.findUnique as any).mockResolvedValueOnce({
+      id: 'room-brand-1',
+      slug: 'branded-room',
+      name: 'Branded Room',
+      mode: 'meeting',
+      recordingSetting: 'off',
+      guestJoinAllowed: true,
+      isWaitingRoomEnabled: true,
+      maxParticipants: 100,
+      maxWebinarAudience: 1000,
+      maxActiveCameras: 15,
+      logoutUrl: null,
+      brandingImage: 'https://cdn.konn3ct.com/brand-v1.png',
+      meetingMaxDuration: 60,
+    });
+    (db.room.update as any).mockImplementation(async ({ data }: any) => ({
+      id: 'room-brand-1',
+      slug: 'branded-room',
+      name: 'Branded Room',
+      mode: 'meeting',
+      recordingSetting: 'off',
+      guestJoinAllowed: true,
+      isWaitingRoomEnabled: true,
+      maxParticipants: 100,
+      maxWebinarAudience: 1000,
+      maxActiveCameras: 15,
+      logoutUrl: null,
+      ...data,
+    }));
+
+    const updateRes = await request(app)
+      .post('/external/meetings/create-and-join')
+      .set('x-api-key', process.env.EXTERNAL_API_KEY || 'test_api_key_for_vitest')
+      .send({
+        name: 'Host User',
+        email: 'host@conn3ct.com',
+        meetingSlug: 'branded-room',
+        roomName: 'Branded Room',
+        brandingImage: 'https://cdn.konn3ct.com/brand-v2.png',
+        meetingMaxDuration: 45,
+      });
+
+    expect(updateRes.status).toBe(200);
+    expect(db.room.update).toHaveBeenCalledWith({
+      where: { id: 'room-brand-1' },
+      data: {
+        brandingImage: 'https://cdn.konn3ct.com/brand-v2.png',
+        meetingMaxDuration: 45,
+      },
+    });
+    expect(updateRes.body.brandingImage).toBe('https://cdn.konn3ct.com/brand-v2.png');
+    expect(updateRes.body.meetingMaxDuration).toBe(45);
+
+    // 3. Subsequent /meetings/join without parameters inherits stored DB values, and updates DB when new values are supplied
+    (db.room.findUnique as any).mockResolvedValueOnce({
+      id: 'room-brand-1',
+      slug: 'branded-room',
+      name: 'Branded Room',
+      guestJoinAllowed: true,
+      accessPin: null,
+      logoutUrl: null,
+      brandingImage: 'https://cdn.konn3ct.com/brand-v2.png',
+      meetingMaxDuration: 45,
+    });
+
+    const joinRes = await request(app)
+      .post('/external/meetings/join')
+      .set('x-api-key', process.env.EXTERNAL_API_KEY || 'test_api_key_for_vitest')
+      .send({
+        roomId: 'branded-room',
+        name: 'Guest Attendee',
+      });
+
+    expect(joinRes.status).toBe(200);
+    expect(joinRes.body.brandingImage).toBe('https://cdn.konn3ct.com/brand-v2.png');
+    expect(joinRes.body.meetingMaxDuration).toBe(45);
+
+    (db.room.findUnique as any).mockResolvedValueOnce({
+      id: 'room-brand-1',
+      slug: 'branded-room',
+      name: 'Branded Room',
+      guestJoinAllowed: true,
+      accessPin: null,
+      logoutUrl: null,
+      brandingImage: 'https://cdn.konn3ct.com/brand-v2.png',
+      meetingMaxDuration: 45,
+    });
+
+    const joinOverrideRes = await request(app)
+      .post('/external/meetings/join')
+      .set('x-api-key', process.env.EXTERNAL_API_KEY || 'test_api_key_for_vitest')
+      .send({
+        roomId: 'branded-room',
+        name: 'Guest Attendee',
+        brandingImage: 'https://cdn.konn3ct.com/brand-v3.png',
+        meetingMaxDuration: 90,
+      });
+
+    expect(joinOverrideRes.status).toBe(200);
+    expect(joinOverrideRes.body.brandingImage).toBe('https://cdn.konn3ct.com/brand-v3.png');
+    expect(joinOverrideRes.body.meetingMaxDuration).toBe(90);
+  });
 });

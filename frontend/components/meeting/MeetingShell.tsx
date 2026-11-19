@@ -29,7 +29,8 @@ import dynamic from "next/dynamic";
 const DonationModal = dynamic(() => import("./DonationModal").then(mod => mod.DonationModal), { ssr: false });
 const GroupPhotoModal = dynamic(() => import("./GroupPhotoModal").then(mod => mod.GroupPhotoModal), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Circle, RefreshCw } from "lucide-react";
+import { X, Circle, RefreshCw, Clock } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useWakeLock } from "@/hooks/useWakeLock";
 
@@ -58,7 +59,9 @@ export function MeetingShell() {
     micError,
     audioPlaybackError,
     resumeAudioPlayback,
-    retryConnection
+    retryConnection,
+    endMeetingForAll,
+    leaveMeeting,
   } = useMeeting();
 
   const formatDuration = (s: number) => {
@@ -74,6 +77,72 @@ export function MeetingShell() {
   const isBot = !!searchParams?.get('botToken');
   const [isRetrying, setIsRetrying] = React.useState(false);
   const [hasBeenAdmitted, setHasBeenAdmitted] = React.useState(webrtcStatus === 'connected');
+  const firedDurationWarningsRef = React.useRef<Set<number>>(new Set());
+  const hasForcedMaxDurationEndRef = React.useRef(false);
+  const [durationWarningBanner, setDurationWarningBanner] = React.useState<string | null>(null);
+
+  const maxDurationMinutes = meetingInfo?.meetingMaxDuration ? Number(meetingInfo.meetingMaxDuration) : 0;
+  const maxDurationSeconds = maxDurationMinutes > 0 ? maxDurationMinutes * 60 : 0;
+  const remainingSeconds = maxDurationSeconds > 0 ? Math.max(0, maxDurationSeconds - meetingDuration) : null;
+
+  React.useEffect(() => {
+    if (isBot || webrtcStatus !== 'connected' || maxDurationSeconds <= 0 || meetingDuration <= 0) {
+      return;
+    }
+
+    const remaining = maxDurationSeconds - meetingDuration;
+
+    if (remaining <= 0) {
+      if (!hasForcedMaxDurationEndRef.current) {
+        hasForcedMaxDurationEndRef.current = true;
+        toast.error("Maximum meeting duration reached. This meeting has ended.");
+        const isHostUser = ['host', 'admin', 'co-host'].includes(currentUser?.role || '');
+        if (isHostUser && typeof endMeetingForAll === 'function') {
+          endMeetingForAll();
+        } else if (typeof leaveMeeting === 'function') {
+          leaveMeeting();
+        }
+        const params = new URLSearchParams();
+        if (currentUser?.role) params.set("role", currentUser.role);
+        if (logoutUrl) params.set("logoutUrl", logoutUrl);
+        router.push(`/post-meeting/${meetingInfo.roomSlug}?${params.toString()}`);
+      }
+      return;
+    }
+
+    const milestones = [
+      { mins: 30, secs: 1800, label: "30 minutes remaining before this meeting reaches its maximum duration." },
+      { mins: 15, secs: 900, label: "15 minutes remaining before this meeting ends automatically." },
+      { mins: 5, secs: 300, label: "5 minutes remaining — please wrap up your discussion." },
+      { mins: 1, secs: 60, label: "1 minute remaining! The meeting will end automatically in 60 seconds." },
+    ];
+
+    for (const m of milestones) {
+      if (maxDurationSeconds >= m.secs && remaining <= m.secs && !firedDurationWarningsRef.current.has(m.mins)) {
+        firedDurationWarningsRef.current.add(m.mins);
+        const lowerReached = milestones.some((other) => other.secs < m.secs && remaining <= other.secs);
+        if (!lowerReached) {
+          setDurationWarningBanner(m.label);
+          if (m.mins === 1) {
+            toast.error(m.label, { duration: 10000 });
+          } else {
+            toast.warning(m.label, { duration: 8000 });
+          }
+        }
+      }
+    }
+  }, [
+    isBot,
+    webrtcStatus,
+    maxDurationSeconds,
+    meetingDuration,
+    currentUser?.role,
+    endMeetingForAll,
+    leaveMeeting,
+    logoutUrl,
+    meetingInfo.roomSlug,
+    router,
+  ]);
 
   React.useEffect(() => {
     if (webrtcStatus === 'connected') {
@@ -269,17 +338,6 @@ export function MeetingShell() {
             </span>
           </div>
 
-          {/* Mobile-only timer badge — shown here to avoid overlap in bottom bar */}
-          <span
-            className="flex sm:hidden items-center gap-1.5 text-[10px] font-mono tabular-nums px-2 py-0.5 rounded-full shrink-0"
-            style={{
-              color: "var(--mt-text-muted)",
-              backgroundColor: "var(--mt-bg-control, rgba(255,255,255,0.06))",
-            }}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-brand-green animate-pulse" />
-            {formatDuration(meetingDuration)}
-          </span>
           {recordingStatus !== 'idle' && recordingStatus !== 'failed' && (
             <span className={cn(
               "flex items-center gap-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 transition-all duration-300",
@@ -312,7 +370,7 @@ export function MeetingShell() {
 
           {/* WebRTC Connection Status Badge */}
           <div className={cn(
-            "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border",
+            "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0",
             webrtcStatus === 'connected' ? "bg-brand-green/10 text-brand-green border-brand-green/20" :
               (webrtcStatus === 'connecting' || webrtcStatus === 'reconnecting') ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20" :
                 "bg-red-400/10 text-red-400 border-red-400/20"
@@ -328,9 +386,58 @@ export function MeetingShell() {
               webrtcStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
           </div>
 
+          {/* Meeting duration timer badge beside Connected status (Desktop & Mobile) */}
+          <span
+            data-testid="top-bar-meeting-timer"
+            className={cn(
+              "flex items-center gap-1.5 text-[10px] sm:text-xs font-mono tabular-nums px-2 py-0.5 rounded-full shrink-0",
+              remainingSeconds !== null && remainingSeconds <= 60
+                ? "bg-red-500/15 text-red-400 border border-red-500/30 animate-pulse font-semibold"
+                : remainingSeconds !== null && remainingSeconds <= 300
+                ? "bg-amber-500/15 text-amber-400 border border-amber-500/30 font-semibold"
+                : ""
+            )}
+            style={
+              remainingSeconds === null || remainingSeconds > 300
+                ? {
+                    color: "var(--mt-text-muted)",
+                    backgroundColor: "var(--mt-bg-control, rgba(255,255,255,0.06))",
+                  }
+                : undefined
+            }
+          >
+            <span className={cn(
+              "w-1.5 h-1.5 rounded-full sm:hidden",
+              remainingSeconds !== null && remainingSeconds <= 60
+                ? "bg-red-400"
+                : remainingSeconds !== null && remainingSeconds <= 300
+                ? "bg-amber-400"
+                : "bg-brand-green animate-pulse"
+            )} />
+            {formatDuration(meetingDuration)}
+            {remainingSeconds !== null && remainingSeconds <= 300 && (
+              <span className="text-[10px] opacity-90">
+                ({formatDuration(remainingSeconds)} left)
+              </span>
+            )}
+          </span>
+
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {meetingInfo.brandingImage && (
+            <div
+              className="flex sm:hidden items-center justify-center max-h-7 max-w-[90px] overflow-hidden shrink-0"
+              data-testid="meeting-branding-mobile"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={meetingInfo.brandingImage}
+                alt="Meeting Branding"
+                className="max-h-6 max-w-[90px] w-auto h-auto object-contain rounded"
+              />
+            </div>
+          )}
           <span
             className="text-[11px] hidden sm:block"
             style={{ color: "var(--mt-text-faint)" }}
@@ -340,6 +447,32 @@ export function MeetingShell() {
           </span>
         </div>
       </div>
+      )}
+
+      {/* Maximum Duration Warning Banner */}
+      {!isBot && durationWarningBanner && (
+        <div
+          data-testid="max-duration-warning-banner"
+          className={cn(
+            "px-4 py-1.5 text-xs flex items-center justify-between gap-2 font-medium z-30 border-b",
+            remainingSeconds !== null && remainingSeconds <= 60
+              ? "bg-red-500/20 border-red-500/30 text-red-300"
+              : "bg-amber-500/20 border-amber-500/30 text-amber-300"
+          )}
+        >
+          <div className="flex items-center gap-2">
+            <Clock className="w-3.5 h-3.5 shrink-0" />
+            <span>{durationWarningBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDurationWarningBanner(null)}
+            className="p-0.5 rounded hover:bg-white/10 transition-colors"
+            aria-label="Dismiss duration warning"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
       )}
 
       {/* Reconnecting Signaling Banner */}

@@ -157,6 +157,8 @@ export async function POST(request: NextRequest) {
           virtualBackgroundEnabled?: boolean;
           isWaitingRoomEnabled?: boolean;
           logoutUrl?: string | null;
+          brandingImage?: string | null;
+          meetingMaxDuration?: number | null;
         };
 
         if (room.ownerId && isDashboardUser && room.ownerId === finalUserId) {
@@ -173,6 +175,8 @@ export async function POST(request: NextRequest) {
           virtualBackgroundEnabled: room.virtualBackgroundEnabled ?? true,
           isWaitingRoomEnabled: room.isWaitingRoomEnabled ?? true,
           logoutUrl: room.logoutUrl ?? null,
+          brandingImage: room.brandingImage ?? null,
+          meetingMaxDuration: room.meetingMaxDuration ?? null,
         };
 
         // 1. Enforce access PIN (timing-safe comparison)
@@ -239,6 +243,8 @@ export async function POST(request: NextRequest) {
         if (sessionData.roomName) payload.roomName = sessionData.roomName;
         if (sessionData.isWaitingRoomEnabled !== undefined) payload.isWaitingRoomEnabled = sessionData.isWaitingRoomEnabled;
         if (sessionData.logoutUrl) payload.logoutUrl = sessionData.logoutUrl;
+        if (sessionData.brandingImage !== undefined && !payload.brandingImage) payload.brandingImage = sessionData.brandingImage;
+        if (sessionData.meetingMaxDuration !== undefined && !payload.meetingMaxDuration) payload.meetingMaxDuration = sessionData.meetingMaxDuration;
       } catch (e) {
         // Already verified above — ignore
       }
