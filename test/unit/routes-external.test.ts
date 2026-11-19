@@ -23,8 +23,14 @@ vi.mock('../../src/db', () => ({
 vi.mock('../../src/logger', () => ({
   logger: {
     info: vi.fn(),
+    warn: vi.fn(),
     error: vi.fn((...args) => console.error("LOGGER ERROR:", ...args)),
   },
+}));
+
+vi.mock('../../src/helpers/sessionResumption', () => ({
+  getActiveMeetingInstanceId: vi.fn().mockResolvedValue('inst-1'),
+  setMeetingInstanceWaitingRoom: vi.fn().mockResolvedValue({ settingsVersion: 2, waitingRoomEnabled: false }),
 }));
 
 import { db } from '../../src/db';
@@ -428,5 +434,46 @@ describe('External API - /meetings/create-and-join', () => {
     });
     expect(updated.brandingImage).toBe('https://cdn.konn3ct.com/fallback-logo-v2.png');
     expect(updated.meetingMaxDuration).toBe(45);
+  });
+
+  it('buildRoomSettingsUpdate updates recordingSetting, maxParticipants, maxWebinarAudience, maxActiveCameras, logoutUrl, brandingImage, meetingMaxDuration, and isWaitingRoomEnabled when changed', async () => {
+    const { buildRoomSettingsUpdate } = await import('../../src/routes/external');
+    const existingRoom = {
+      id: 'room-1',
+      slug: 'existing-room-slug',
+      name: 'Existing Room',
+      mode: 'meeting',
+      recordingSetting: 'off',
+      maxParticipants: 100,
+      maxWebinarAudience: 1000,
+      maxActiveCameras: 15,
+      logoutUrl: null,
+      brandingImage: null,
+      meetingMaxDuration: null,
+      isWaitingRoomEnabled: true,
+      guestJoinAllowed: true,
+    };
+
+    const updateData = buildRoomSettingsUpdate(existingRoom, {
+      recordingSetting: 'free',
+      maxParticipants: 250,
+      maxWebinarAudience: 2000,
+      maxActiveCameras: 25,
+      logoutUrl: 'https://client.example.com/ended',
+      brandingImage: 'https://client.example.com/brand.png',
+      meetingMaxDuration: 90,
+      isWaitingRoomEnabled: false,
+    });
+
+    expect(updateData).toEqual({
+      recordingSetting: 'free',
+      maxParticipants: 250,
+      maxWebinarAudience: 2000,
+      maxActiveCameras: 25,
+      logoutUrl: 'https://client.example.com/ended',
+      brandingImage: 'https://client.example.com/brand.png',
+      meetingMaxDuration: 90,
+      isWaitingRoomEnabled: false,
+    });
   });
 });

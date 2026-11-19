@@ -703,6 +703,7 @@ export function MeetingProvider({
     roomName: storedJoinInfo?.roomName || formattedTitle,
     roomSlug,
     isWaitingRoomEnabled: storedJoinInfo?.isWaitingRoomEnabled !== undefined ? storedJoinInfo.isWaitingRoomEnabled : true,
+    recordingSetting: storedJoinInfo?.recordingSetting ?? undefined,
     brandingImage: storedJoinInfo?.brandingImage ?? null,
     meetingMaxDuration: storedJoinInfo?.meetingMaxDuration ?? null,
   });
@@ -1450,12 +1451,20 @@ export function MeetingProvider({
                 donationsEnabled: decoded.donationsEnabled ?? true,
                 virtualBackgroundEnabled: decoded.virtualBackgroundEnabled ?? true,
               });
-              if (decoded.brandingImage !== undefined || decoded.meetingMaxDuration !== undefined || decoded.roomName) {
+              if (
+                decoded.brandingImage !== undefined ||
+                decoded.meetingMaxDuration !== undefined ||
+                decoded.recordingSetting !== undefined ||
+                decoded.isWaitingRoomEnabled !== undefined ||
+                decoded.roomName
+              ) {
                 setMeetingInfo((prev) => ({
                   ...prev,
                   ...(decoded.roomName ? { roomName: decoded.roomName } : {}),
                   ...(decoded.brandingImage !== undefined ? { brandingImage: decoded.brandingImage } : {}),
                   ...(decoded.meetingMaxDuration !== undefined ? { meetingMaxDuration: decoded.meetingMaxDuration } : {}),
+                  ...(decoded.recordingSetting !== undefined ? { recordingSetting: decoded.recordingSetting } : {}),
+                  ...(decoded.isWaitingRoomEnabled !== undefined ? { isWaitingRoomEnabled: decoded.isWaitingRoomEnabled } : {}),
                 }));
               }
               client.isVirtualBackgroundEnabled = decoded.virtualBackgroundEnabled ?? true;

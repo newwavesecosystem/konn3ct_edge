@@ -206,8 +206,86 @@ describe('Screen Share Permissions & Selected Participant Flow', () => {
     const brandingImg = brandingContainer.querySelector('img');
     expect(brandingImg).toHaveAttribute('src', 'https://cdn.konn3ct.com/custom-brand.png');
 
+    // Clicking the branding image opens the dismissible preview modal
+    expect(screen.queryByTestId('branding-image-modal')).not.toBeInTheDocument();
+    fireEvent.click(brandingContainer);
+    expect(screen.getByTestId('branding-image-modal')).toBeInTheDocument();
+
+    // Clicking the close button dismisses the modal
+    fireEvent.click(screen.getByTestId('close-branding-modal'));
+    expect(screen.queryByTestId('branding-image-modal')).not.toBeInTheDocument();
+
     // Redundant room name and timer are not rendered in the bottom control bar
     expect(screen.queryByText('UniqueBottomBarTestRoom')).not.toBeInTheDocument();
     expect(screen.queryByText('06:54')).not.toBeInTheDocument();
+  });
+
+  it('hides Record Meeting button for host and co-host when recordingSetting is off', () => {
+    const baseState = {
+      currentUser: { id: 'p_host', userId: 'user_host', name: 'Host', role: 'host', isMobile: false },
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      effectiveScreenSharePermission: { allowed: true, reason: 'ALLOWED' },
+      isMuted: true,
+      toggleMute: vi.fn(),
+      isCameraOn: true,
+      toggleCamera: vi.fn(),
+      isHandRaised: false,
+      toggleHandRaise: vi.fn(),
+      showReactionPicker: false,
+      setShowReactionPicker: vi.fn(),
+      roomSettings: { videoLocked: false, micLocked: false },
+      roomFeatureFlags: { captionsEnabled: true, donationsEnabled: false },
+      isRecording: false,
+      recordingStatus: 'idle',
+      toggleRecording: vi.fn(),
+      activePanel: null,
+      setActivePanel: vi.fn(),
+      hasUnreadChat: false,
+      hasUnreadQA: false,
+      isMobilePanelOpen: false,
+      setIsMobilePanelOpen: vi.fn(),
+      layoutMode: 'grid',
+      setLayoutMode: vi.fn(),
+      meetingInfo: {
+        roomName: 'NoRecRoom',
+        isWaitingRoomEnabled: false,
+        recordingSetting: 'off',
+      },
+      waitingUsers: [],
+      eCinemaLink: null,
+      isCaptionsEnabled: false,
+      toggleCaptions: vi.fn(),
+      isDonationActive: false,
+      toggleDonation: vi.fn(),
+      setShowDonationModal: vi.fn(),
+      webrtcStatus: 'connected',
+    };
+
+    mockUseMeeting.mockReturnValue(baseState);
+    const { rerender } = render(<MeetingControls />);
+
+    fireEvent.click(screen.getByTestId('ctrl-more'));
+    expect(screen.queryByText('Record Meeting')).not.toBeInTheDocument();
+
+    // Co-host also does not see Record Meeting when recordingSetting is 'off'
+    mockUseMeeting.mockReturnValue({
+      ...baseState,
+      currentUser: { id: 'p_cohost', userId: 'user_cohost', name: 'CoHost', role: 'co-host', isMobile: false },
+    });
+    rerender(<MeetingControls />);
+    expect(screen.queryByText('Record Meeting')).not.toBeInTheDocument();
+
+    // When recordingSetting is 'free', Record Meeting is visible
+    mockUseMeeting.mockReturnValue({
+      ...baseState,
+      meetingInfo: {
+        roomName: 'FreeRecRoom',
+        isWaitingRoomEnabled: false,
+        recordingSetting: 'free',
+      },
+    });
+    rerender(<MeetingControls />);
+    expect(screen.getByText('Record Meeting')).toBeInTheDocument();
   });
 });

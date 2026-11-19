@@ -80,6 +80,16 @@ export function MeetingShell() {
   const firedDurationWarningsRef = React.useRef<Set<number>>(new Set());
   const hasForcedMaxDurationEndRef = React.useRef(false);
   const [durationWarningBanner, setDurationWarningBanner] = React.useState<string | null>(null);
+  const [showBrandingModal, setShowBrandingModal] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!showBrandingModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowBrandingModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showBrandingModal]);
 
   const maxDurationMinutes = meetingInfo?.meetingMaxDuration ? Number(meetingInfo.meetingMaxDuration) : 0;
   const maxDurationSeconds = maxDurationMinutes > 0 ? maxDurationMinutes * 60 : 0;
@@ -392,9 +402,9 @@ export function MeetingShell() {
             className={cn(
               "flex items-center gap-1.5 text-[10px] sm:text-xs font-mono tabular-nums px-2 py-0.5 rounded-full shrink-0",
               remainingSeconds !== null && remainingSeconds <= 60
-                ? "bg-red-500/15 text-red-400 border border-red-500/30 animate-pulse font-semibold"
+                ? "bg-red-600 text-white border border-red-700 animate-pulse font-semibold shadow-sm"
                 : remainingSeconds !== null && remainingSeconds <= 300
-                ? "bg-amber-500/15 text-amber-400 border border-amber-500/30 font-semibold"
+                ? "bg-amber-500 text-slate-950 border border-amber-600 font-semibold shadow-sm"
                 : ""
             )}
             style={
@@ -409,14 +419,14 @@ export function MeetingShell() {
             <span className={cn(
               "w-1.5 h-1.5 rounded-full sm:hidden",
               remainingSeconds !== null && remainingSeconds <= 60
-                ? "bg-red-400"
+                ? "bg-white"
                 : remainingSeconds !== null && remainingSeconds <= 300
-                ? "bg-amber-400"
+                ? "bg-slate-950"
                 : "bg-brand-green animate-pulse"
             )} />
             {formatDuration(meetingDuration)}
             {remainingSeconds !== null && remainingSeconds <= 300 && (
-              <span className="text-[10px] opacity-90">
+              <span className="text-[10px]">
                 ({formatDuration(remainingSeconds)} left)
               </span>
             )}
@@ -426,17 +436,21 @@ export function MeetingShell() {
 
         <div className="flex items-center gap-2 shrink-0">
           {meetingInfo.brandingImage && (
-            <div
-              className="flex sm:hidden items-center justify-center max-h-7 max-w-[90px] overflow-hidden shrink-0"
+            <button
+              type="button"
+              onClick={() => setShowBrandingModal(true)}
+              title="Click to expand branding image"
+              aria-label="Expand branding image"
+              className="flex sm:hidden items-center justify-center h-8 max-h-8 max-w-[120px] overflow-hidden shrink-0 cursor-pointer rounded transition-transform duration-150 hover:opacity-90 active:scale-95 focus:outline-none"
               data-testid="meeting-branding-mobile"
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={meetingInfo.brandingImage}
                 alt="Meeting Branding"
-                className="max-h-6 max-w-[90px] w-auto h-auto object-contain rounded"
+                className="max-h-8 max-w-[120px] w-auto h-full object-contain rounded"
               />
-            </div>
+            </button>
           )}
           <span
             className="text-[11px] hidden sm:block"
@@ -454,23 +468,23 @@ export function MeetingShell() {
         <div
           data-testid="max-duration-warning-banner"
           className={cn(
-            "px-4 py-1.5 text-xs flex items-center justify-between gap-2 font-medium z-30 border-b",
+            "px-4 py-2 text-xs sm:text-sm flex items-center justify-between gap-2 font-semibold z-30 border-b shadow-sm",
             remainingSeconds !== null && remainingSeconds <= 60
-              ? "bg-red-500/20 border-red-500/30 text-red-300"
-              : "bg-amber-500/20 border-amber-500/30 text-amber-300"
+              ? "bg-red-600 border-red-700 text-white"
+              : "bg-amber-400 border-amber-500 text-slate-950"
           )}
         >
           <div className="flex items-center gap-2">
-            <Clock className="w-3.5 h-3.5 shrink-0" />
+            <Clock className="w-4 h-4 shrink-0" />
             <span>{durationWarningBanner}</span>
           </div>
           <button
             type="button"
             onClick={() => setDurationWarningBanner(null)}
-            className="p-0.5 rounded hover:bg-white/10 transition-colors"
+            className="p-1 rounded hover:bg-black/15 transition-colors"
             aria-label="Dismiss duration warning"
           >
-            <X className="w-3.5 h-3.5" />
+            <X className="w-4 h-4" />
           </button>
         </div>
       )}
@@ -599,6 +613,35 @@ export function MeetingShell() {
       <CamIssueDialog />
       {showDonationModal && <DonationModal onClose={() => setShowDonationModal(false)} />}
       <GroupPhotoModal />
+
+      {showBrandingModal && meetingInfo.brandingImage && (
+        <div
+          data-testid="branding-image-modal"
+          onClick={() => setShowBrandingModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-[90vw] max-h-[85vh] flex items-center justify-center"
+          >
+            <button
+              type="button"
+              data-testid="close-branding-modal"
+              onClick={() => setShowBrandingModal(false)}
+              aria-label="Close branding image preview"
+              className="absolute -top-3 -right-3 z-10 flex items-center justify-center w-8 h-8 rounded-full bg-black/80 text-white border border-white/20 shadow-lg hover:bg-black transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={meetingInfo.brandingImage}
+              alt="Meeting Branding Preview"
+              className="max-w-[90vw] max-h-[85vh] w-auto h-auto object-contain rounded-xl shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

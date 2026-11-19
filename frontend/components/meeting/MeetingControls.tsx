@@ -94,7 +94,17 @@ export function MeetingControls() {
   const { theme, toggleTheme } = useMeetingTheme();
   const [showMoreMenu, setShowMoreMenu] = useState(false);
   const [showECinemaDialog, setShowECinemaDialog] = useState(false);
+  const [showBrandingModal, setShowBrandingModal] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!showBrandingModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowBrandingModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showBrandingModal]);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -150,17 +160,21 @@ export function MeetingControls() {
           )}
 
           {meetingInfo.brandingImage && (
-            <div
-              className="flex items-center justify-center max-h-8 max-w-[120px] sm:max-w-[140px] overflow-hidden shrink-0"
+            <button
+              type="button"
+              onClick={() => setShowBrandingModal(true)}
+              title="Click to expand branding image"
+              aria-label="Expand branding image"
+              className="flex items-center justify-center h-11 sm:h-12 max-h-12 max-w-[180px] md:max-w-[220px] overflow-hidden shrink-0 cursor-pointer rounded-lg transition-transform duration-150 hover:opacity-90 active:scale-95 focus:outline-none"
               data-testid="meeting-branding-desktop"
             >
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={meetingInfo.brandingImage}
                 alt="Meeting Branding"
-                className="max-h-7 sm:max-h-8 max-w-[120px] sm:max-w-[140px] w-auto h-auto object-contain rounded"
+                className="max-h-11 sm:max-h-12 max-w-[180px] md:max-w-[220px] w-auto h-full object-contain rounded-lg"
               />
-            </div>
+            </button>
           )}
 
           {roomFeatureFlags.captionsEnabled && (
@@ -381,19 +395,21 @@ export function MeetingControls() {
                     onClick={() => { setActivePanel("streaming"); setShowMoreMenu(false); }}
                   />
                 )} */}
-                <div className="my-1" style={{ borderTop: "1px solid var(--mt-border)" }} />
-                {isHost && (
-                  <MoreMenuItem
-                    icon={<Circle className={cn("w-4 h-4", (recordingStatus === 'recording' || recordingStatus === 'starting' || recordingStatus === 'processing') && "fill-red-400 text-red-400")} />}
-                    label={
-                      recordingStatus === 'starting' ? "Starting recording..." :
-                      recordingStatus === 'recording' ? "Stop Recording" :
-                      recordingStatus === 'processing' ? "Processing recording..." :
-                      "Record Meeting"
-                    }
-                    danger={recordingStatus === 'recording'}
-                    onClick={() => { toggleRecording(); setShowMoreMenu(false); }}
-                  />
+                {isHost && meetingInfo.recordingSetting !== 'off' && (
+                  <>
+                    <div className="my-1" style={{ borderTop: "1px solid var(--mt-border)" }} />
+                    <MoreMenuItem
+                      icon={<Circle className={cn("w-4 h-4", (recordingStatus === 'recording' || recordingStatus === 'starting' || recordingStatus === 'processing') && "fill-red-400 text-red-400")} />}
+                      label={
+                        recordingStatus === 'starting' ? "Starting recording..." :
+                        recordingStatus === 'recording' ? "Stop Recording" :
+                        recordingStatus === 'processing' ? "Processing recording..." :
+                        "Record Meeting"
+                      }
+                      danger={recordingStatus === 'recording'}
+                      onClick={() => { toggleRecording(); setShowMoreMenu(false); }}
+                    />
+                  </>
                 )}
                 {/* Desktop-only: captions & donation already shown above on mobile */}
                 <div className="hidden sm:block">
@@ -507,6 +523,35 @@ export function MeetingControls() {
       </div>
 
       <ECinemaDialog isOpen={showECinemaDialog} onClose={() => setShowECinemaDialog(false)} />
+
+      {showBrandingModal && meetingInfo.brandingImage && (
+        <div
+          data-testid="branding-image-modal"
+          onClick={() => setShowBrandingModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-[90vw] max-h-[85vh] flex items-center justify-center"
+          >
+            <button
+              type="button"
+              data-testid="close-branding-modal"
+              onClick={() => setShowBrandingModal(false)}
+              aria-label="Close branding image preview"
+              className="absolute -top-3 -right-3 z-10 flex items-center justify-center w-8 h-8 rounded-full bg-black/80 text-white border border-white/20 shadow-lg hover:bg-black transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={meetingInfo.brandingImage}
+              alt="Meeting Branding Preview"
+              className="max-w-[90vw] max-h-[85vh] w-auto h-auto object-contain rounded-xl shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
     </>
   );
 }
