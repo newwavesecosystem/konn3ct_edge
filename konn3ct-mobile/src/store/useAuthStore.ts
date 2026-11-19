@@ -59,7 +59,9 @@ export const useAuthStore = create<AuthState>((set) => ({
     set((state) => {
       if (!state.user) return state;
       const updatedUser: User = { ...state.user, ...partial };
-      SecureStore.setItemAsync('konn3ct_user', JSON.stringify(updatedUser)).catch(() => {});
+      const serialized = JSON.stringify(updatedUser);
+      SecureStore.setItemAsync('konn3ct_user', serialized).catch(() => {});
+      SecureStore.setItemAsync('konn3ct_biometric_user', serialized).catch(() => {});
       return { user: updatedUser };
     });
   },

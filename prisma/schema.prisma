@@ -101,6 +101,8 @@ model Room {
   maxScreenShares Int    @default(1)
   maxViewersPerRelayRouter Int @default(500)
   relayProvisionThresholdPercent Int @default(80)
+  brandingImage      String?                       // Optional custom branding logo URL
+  meetingMaxDuration Int?                          // Optional maximum meeting duration in minutes
 
   createdAt DateTime @default(now())
 

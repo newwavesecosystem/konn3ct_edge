@@ -123,6 +123,44 @@ export const getPlanLabel = (planValue: any, fallback = 'Payment'): string => {
   return fallback;
 };
 
+export function isFreePlanUser(
+  user?: {
+    plan?: number | string | null;
+    subscription?: string | null;
+    user_plan?: { id?: number | string; name?: string; [key: string]: any } | null;
+  } | null
+): boolean {
+  if (!user) return true;
+
+  const userPlanId = Number(user.user_plan?.id);
+  const directPlanId = Number(user.plan);
+  if ((!isNaN(userPlanId) && userPlanId > 1) || (!isNaN(directPlanId) && directPlanId > 1)) {
+    return false;
+  }
+
+  const rawPlanName = String(
+    user.user_plan?.name ??
+      (typeof user.plan === 'string' && isNaN(Number(user.plan)) ? user.plan : '')
+  )
+    .trim()
+    .toLowerCase();
+
+  if (rawPlanName) {
+    const freeNames = new Set([
+      'free',
+      'free plan',
+      'basic',
+      'basic plan',
+      'none',
+      'default',
+      'plan',
+    ]);
+    return freeNames.has(rawPlanName);
+  }
+
+  return true;
+}
+
 export const toSafeText = (val: any, fallback = ''): string => {
   if (val === null || val === undefined) return fallback;
   if (typeof val === 'string') return val;

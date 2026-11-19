@@ -149,9 +149,12 @@ export interface MeetingInfo {
   meetingLink: string;
   accessCode?: string;
   isRecording: boolean;
+  recordingSetting?: 'off' | 'free' | 'paid';
   isWaitingRoomEnabled: boolean;
   participantCount: number;
   maxParticipants: number;
+  brandingImage?: string | null;
+  meetingMaxDuration?: number | null;
 }
 
 export interface DocNote {

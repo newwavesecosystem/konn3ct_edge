@@ -6,6 +6,7 @@ import {
   ScrollView,
   TouchableOpacity,
   Dimensions,
+  Linking,
 } from 'react-native';
 import {
   Film,
@@ -179,7 +180,12 @@ export default function MoreScreen() {
 
         <View style={styles.stickyHeaderRight}>
           {APP_CONFIG.SHOW_HELP_ICON && (
-            <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7}>
+            <TouchableOpacity
+              testID="support-btn"
+              style={styles.iconBtn}
+              activeOpacity={0.7}
+              onPress={() => Linking.openURL('https://www.konn3ct.com/support')}
+            >
               <Headset color={COLORS.textPrimary} size={24} />
             </TouchableOpacity>
           )}
@@ -187,9 +193,6 @@ export default function MoreScreen() {
           {APP_CONFIG.SHOW_NOTIFICATIONS && (
             <TouchableOpacity testID="notifications-btn" style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
               <Bell color={COLORS.textPrimary} size={24} />
-              <View style={styles.notificationBadge}>
-                <Text style={styles.notificationBadgeText}>20</Text>
-              </View>
             </TouchableOpacity>
           )}
         </View>

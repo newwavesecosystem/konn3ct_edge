@@ -469,7 +469,6 @@ export default function JoinPage({
   };
 
   const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
-  const appInitial = appName.charAt(0).toUpperCase();
 
   const { backgrounds } = useVirtualBackgrounds();
   return (
@@ -477,9 +476,11 @@ export default function JoinPage({
       {/* Top bar */}
       <header className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-4 border-b border-white/5">
         <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-brand-green/20 flex items-center justify-center">
-            <span className="text-brand-green font-bold text-sm">{appInitial}</span>
-          </div>
+          <img
+            src="/konn3ct-icon.png"
+            alt={appName}
+            className="w-8 h-8 rounded-lg object-contain shrink-0"
+          />
           <span className="text-sm font-semibold text-white">{appName}</span>
         </div>
         <button

@@ -72,7 +72,10 @@ if (process.env.NODE_ENV !== 'test') {
 
   const gcObserver = new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
-      logger.info(`[Telemetry] GC Pause: ${entry.duration.toFixed(2)}ms`);
+      // Only log significant GC pauses (>= 50ms) at info level to avoid GC->log->GC feedback loops
+      if (entry.duration >= 50) {
+        logger.info(`[Telemetry] GC Pause: ${entry.duration.toFixed(2)}ms`);
+      }
     }
   });
   try {

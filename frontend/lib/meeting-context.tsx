@@ -97,6 +97,7 @@ interface MeetingContextValue {
   activeInterpretingSpeaker: string | null;
   isDonationActive: boolean;
   totalDonations: number;
+  donationsByCurrency: Record<string, number>;
   captionSize: number;
   micExempted: boolean;
 
@@ -699,9 +700,12 @@ export function MeetingProvider({
 
   const [meetingInfo, setMeetingInfo] = useState<MeetingInfo>({
     ...mockMeetingInfo,
-    roomName: formattedTitle,
+    roomName: storedJoinInfo?.roomName || formattedTitle,
     roomSlug,
     isWaitingRoomEnabled: storedJoinInfo?.isWaitingRoomEnabled !== undefined ? storedJoinInfo.isWaitingRoomEnabled : true,
+    recordingSetting: storedJoinInfo?.recordingSetting ?? undefined,
+    brandingImage: storedJoinInfo?.brandingImage ?? null,
+    meetingMaxDuration: storedJoinInfo?.meetingMaxDuration ?? null,
   });
   const [reactions, setReactions] = useState<Reaction[]>([]);
   const [activePanel, setActivePanel] = useState<SidePanel>(null);
@@ -824,6 +828,7 @@ export function MeetingProvider({
   const [isCaptionsEnabled, setIsCaptionsEnabled] = useState(false);
   const [isDonationActive, setIsDonationActive] = useState(false);
   const [totalDonations, setTotalDonations] = useState(0);
+  const [donationsByCurrency, setDonationsByCurrency] = useState<Record<string, number>>({});
   const [captions, setCaptions] = useState<CaptionMessage[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState("en-US");
   const [translationLanguage, setTranslationLanguage] = useState("original");
@@ -1446,6 +1451,22 @@ export function MeetingProvider({
                 donationsEnabled: decoded.donationsEnabled ?? true,
                 virtualBackgroundEnabled: decoded.virtualBackgroundEnabled ?? true,
               });
+              if (
+                decoded.brandingImage !== undefined ||
+                decoded.meetingMaxDuration !== undefined ||
+                decoded.recordingSetting !== undefined ||
+                decoded.isWaitingRoomEnabled !== undefined ||
+                decoded.roomName
+              ) {
+                setMeetingInfo((prev) => ({
+                  ...prev,
+                  ...(decoded.roomName ? { roomName: decoded.roomName } : {}),
+                  ...(decoded.brandingImage !== undefined ? { brandingImage: decoded.brandingImage } : {}),
+                  ...(decoded.meetingMaxDuration !== undefined ? { meetingMaxDuration: decoded.meetingMaxDuration } : {}),
+                  ...(decoded.recordingSetting !== undefined ? { recordingSetting: decoded.recordingSetting } : {}),
+                  ...(decoded.isWaitingRoomEnabled !== undefined ? { isWaitingRoomEnabled: decoded.isWaitingRoomEnabled } : {}),
+                }));
+              }
               client.isVirtualBackgroundEnabled = decoded.virtualBackgroundEnabled ?? true;
               if (decoded.logoutUrl) {
                 setLogoutUrl(decoded.logoutUrl);
@@ -1578,9 +1599,17 @@ export function MeetingProvider({
         };
 
         client.onDonationSuccessReceived = (userId, name, amount, currency) => {
-          setTotalDonations(prev => prev + amount);
+          const numericAmount = Number(amount) || 0;
+          const normCurrency = (currency || "NGN").toUpperCase();
+          if (numericAmount > 0) {
+            setTotalDonations((prev) => prev + numericAmount);
+            setDonationsByCurrency((prev) => ({
+              ...prev,
+              [normCurrency]: (prev[normCurrency] || 0) + numericAmount,
+            }));
+          }
           if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-            toast.success(`${name} just donated ${currency} ${amount}!`, {
+            toast.success(`${name} just donated ${normCurrency} ${numericAmount}!`, {
               icon: "🎁",
               duration: 5000,
             });
@@ -3912,8 +3941,17 @@ export function MeetingProvider({
     }
   }, [isDonationActive]);
 
-  const sendDonationSuccess = useCallback((amount: number, currency: string) => {
-    webrtcClient.current?.sendDonationSuccess(amount, currency);
+  const sendDonationSuccess = useCallback((amount: number, currency: string = "NGN") => {
+    const numericAmount = Number(amount) || 0;
+    const normCurrency = (currency || "NGN").toUpperCase();
+    if (numericAmount > 0) {
+      setTotalDonations((prev) => prev + numericAmount);
+      setDonationsByCurrency((prev) => ({
+        ...prev,
+        [normCurrency]: (prev[normCurrency] || 0) + numericAmount,
+      }));
+    }
+    webrtcClient.current?.sendDonationSuccess(numericAmount, normCurrency);
   }, []);
 
   const sendReaction = useCallback(
@@ -4315,6 +4353,7 @@ export function MeetingProvider({
         activeInterpretingSpeaker,
         isDonationActive,
         totalDonations,
+        donationsByCurrency,
         captionSize,
         toggleMute,
         toggleCamera,

@@ -10,13 +10,14 @@ import { redis } from '../redis';
 
 const execAsync = promisify(exec);
 
+const stripQuotes = (v?: string) => (v ? v.replace(/^["']+|["']+$/g, '').trim() : '');
 // DigitalOcean Spaces / S3 Config
-const region = process.env.DO_SPACES_REGION || 'nyc3';
-const accessKeyId = process.env.DO_SPACES_KEY || '';
-const secretAccessKey = process.env.DO_SPACES_SECRET || '';
-const rawEndpoint = process.env.DO_SPACES_ENDPOINT || 'nyc3.digitaloceanspaces.com';
+const region = stripQuotes(process.env.DO_SPACES_REGION) || 'nyc3';
+const accessKeyId = stripQuotes(process.env.DO_SPACES_KEY) || '';
+const secretAccessKey = stripQuotes(process.env.DO_SPACES_SECRET) || '';
+const rawEndpoint = stripQuotes(process.env.DO_SPACES_ENDPOINT) || 'nyc3.digitaloceanspaces.com';
 const endpoint = rawEndpoint.startsWith('http') ? rawEndpoint : (rawEndpoint.includes(':') || rawEndpoint.includes('minio') ? `http://${rawEndpoint}` : `https://${rawEndpoint}`);
-const bucket = process.env.DO_SPACES_BUCKET || 'konn3ct-assets';
+const bucket = stripQuotes(process.env.DO_SPACES_BUCKET) || 'konn3ct-assets';
 const forcePathStyle = String(process.env.S3_FORCE_PATH_STYLE).trim().toLowerCase() === 'true';
 
 let s3Client: S3Client | null = null;

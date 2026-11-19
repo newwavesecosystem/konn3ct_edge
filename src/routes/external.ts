@@ -8,6 +8,7 @@ import { hashPin, verifyPin } from '../utils/security';
 import { publicMeetingLimiter } from '../middleware/rateLimiter';
 import bcrypt from 'bcryptjs';
 import { redis } from '../redis';
+import { getActiveMeetingInstanceId, setMeetingInstanceWaitingRoom } from '../helpers/sessionResumption';
 
 const router = Router();
 
@@ -33,6 +34,118 @@ function generateRoomSlug() {
   return `${adj}-${noun}-${num}`;
 }
 
+function normalizeBrandingImage(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'string' && value.trim() !== '') return value.trim();
+  return null;
+}
+
+function normalizeMeetingMaxDuration(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  const parsed = parseInt(String(value), 10);
+  if (isNaN(parsed) || parsed <= 0) return null;
+  return parsed;
+}
+
+export function buildRoomSettingsUpdate(room: any, body: Record<string, any>): Record<string, any> {
+  const updateData: Record<string, any> = {};
+
+  if (body.roomName && typeof body.roomName === 'string' && body.roomName.trim() !== '' && room.name !== body.roomName.trim()) {
+    updateData.name = body.roomName.trim();
+  }
+
+  if (body.mode !== undefined && (body.mode === 'meeting' || body.mode === 'webinar') && room.mode !== body.mode) {
+    updateData.mode = body.mode;
+  }
+
+  if (body.recordingSetting !== undefined && ['off', 'free', 'paid'].includes(body.recordingSetting) && room.recordingSetting !== body.recordingSetting) {
+    updateData.recordingSetting = body.recordingSetting;
+  }
+
+  if (body.maxParticipants !== undefined) {
+    const parsed = parseInt(String(body.maxParticipants), 10);
+    if (!isNaN(parsed) && parsed > 0 && room.maxParticipants !== parsed) {
+      updateData.maxParticipants = parsed;
+    }
+  }
+
+  if (body.maxWebinarAudience !== undefined) {
+    const parsed = parseInt(String(body.maxWebinarAudience), 10);
+    if (!isNaN(parsed) && parsed > 0 && room.maxWebinarAudience !== parsed) {
+      updateData.maxWebinarAudience = parsed;
+    }
+  }
+
+  if (body.maxActiveCameras !== undefined) {
+    const parsed = parseInt(String(body.maxActiveCameras), 10);
+    if (!isNaN(parsed) && parsed > 0 && room.maxActiveCameras !== parsed) {
+      updateData.maxActiveCameras = parsed;
+    }
+  }
+
+  if (body.logoutUrl !== undefined) {
+    const nextLogoutUrl = body.logoutUrl || null;
+    if (room.logoutUrl !== nextLogoutUrl) {
+      updateData.logoutUrl = nextLogoutUrl;
+    }
+  }
+
+  const parsedBrandingImage = normalizeBrandingImage(body.brandingImage);
+  if (parsedBrandingImage !== undefined && room.brandingImage !== parsedBrandingImage) {
+    updateData.brandingImage = parsedBrandingImage;
+  }
+
+  const parsedMaxDuration = normalizeMeetingMaxDuration(body.meetingMaxDuration);
+  if (parsedMaxDuration !== undefined && room.meetingMaxDuration !== parsedMaxDuration) {
+    updateData.meetingMaxDuration = parsedMaxDuration;
+  }
+
+  const effectiveMode = updateData.mode ?? room.mode;
+  if (effectiveMode === 'webinar') {
+    if (room.isWaitingRoomEnabled !== true) {
+      updateData.isWaitingRoomEnabled = true;
+    }
+  } else if (body.isWaitingRoomEnabled !== undefined) {
+    const nextWaitingRoom = Boolean(body.isWaitingRoomEnabled);
+    if (room.isWaitingRoomEnabled !== nextWaitingRoom) {
+      updateData.isWaitingRoomEnabled = nextWaitingRoom;
+    }
+  }
+
+  if (body.guestJoinAllowed !== undefined && room.guestJoinAllowed !== Boolean(body.guestJoinAllowed)) {
+    updateData.guestJoinAllowed = Boolean(body.guestJoinAllowed);
+  }
+  if (body.aiFeaturesEnabled !== undefined && room.aiFeaturesEnabled !== Boolean(body.aiFeaturesEnabled)) {
+    updateData.aiFeaturesEnabled = Boolean(body.aiFeaturesEnabled);
+  }
+  if (body.captionsEnabled !== undefined && room.captionsEnabled !== Boolean(body.captionsEnabled)) {
+    updateData.captionsEnabled = Boolean(body.captionsEnabled);
+  }
+  if (body.donationsEnabled !== undefined && room.donationsEnabled !== Boolean(body.donationsEnabled)) {
+    updateData.donationsEnabled = Boolean(body.donationsEnabled);
+  }
+  if (body.persistChat !== undefined && room.persistChat !== Boolean(body.persistChat)) {
+    updateData.persistChat = Boolean(body.persistChat);
+  }
+  if (body.networkDetectionEnabled !== undefined && room.networkDetectionEnabled !== Boolean(body.networkDetectionEnabled)) {
+    updateData.networkDetectionEnabled = Boolean(body.networkDetectionEnabled);
+  }
+
+  return updateData;
+}
+
+async function syncWaitingRoomToActiveMeetingInstance(roomId: string, isWaitingRoomEnabled: boolean) {
+  try {
+    const activeInstanceId = await getActiveMeetingInstanceId(roomId, false);
+    if (activeInstanceId) {
+      await setMeetingInstanceWaitingRoom(activeInstanceId, isWaitingRoomEnabled, 'external-api');
+    }
+  } catch (err) {
+    logger.warn('Failed to sync waitingRoomEnabled to Redis meeting instance', err);
+  }
+}
+
 router.use(requireApiKey);
 
 // 1. Create Meeting
@@ -50,10 +163,14 @@ router.post('/meetings', async (req, res) => {
       maxParticipants,
       maxWebinarAudience,
       maxActiveCameras,
+      brandingImage,
+      meetingMaxDuration,
     } = req.body;
 
     const finalEmail = ownerEmail || "api_guest@conn3ct.com";
     const roomName = name || "API Created Meeting";
+    const parsedBrandingImage = normalizeBrandingImage(brandingImage);
+    const parsedMaxDuration = normalizeMeetingMaxDuration(meetingMaxDuration);
 
     // Lookup or create owner
     let owner = await db.user.findUnique({ where: { email: finalEmail } });
@@ -89,6 +206,8 @@ router.post('/meetings', async (req, res) => {
         maxParticipants: maxParticipants ? parseInt(maxParticipants, 10) : 100,
         maxWebinarAudience: maxWebinarAudience ? parseInt(maxWebinarAudience, 10) : 1000,
         maxActiveCameras: maxActiveCameras ? parseInt(maxActiveCameras, 10) : 15,
+        ...(parsedBrandingImage !== undefined ? { brandingImage: parsedBrandingImage } : {}),
+        ...(parsedMaxDuration !== undefined ? { meetingMaxDuration: parsedMaxDuration } : {}),
       }
     });
 
@@ -102,6 +221,8 @@ router.post('/meetings', async (req, res) => {
       maxParticipants: room.maxParticipants,
       maxWebinarAudience: room.maxWebinarAudience,
       maxActiveCameras: room.maxActiveCameras,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
       message: "Meeting created successfully"
     });
   } catch (error) {
@@ -113,7 +234,18 @@ router.post('/meetings', async (req, res) => {
 // 2. Generate Join Token
 router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
   try {
-    const { roomId, name, email, role, isMobile, camera, mic, pin } = req.body;
+    const {
+      roomId,
+      name,
+      email,
+      role,
+      isMobile,
+      camera,
+      mic,
+      pin,
+      brandingImage,
+      meetingMaxDuration,
+    } = req.body;
 
     if (!roomId) {
       return res.status(400).json({ error: "Missing roomId" });
@@ -123,7 +255,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     }
 
     // Verify room exists in DB
-    const room = await db.room.findUnique({ where: { slug: roomId } });
+    let room = await db.room.findUnique({ where: { slug: roomId } });
     if (!room) {
       return res.status(404).json({ error: "Room not found" });
     }
@@ -139,6 +271,17 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     // Enforce guest join policy
     if (!room.guestJoinAllowed && role !== 'host') {
       return res.status(403).json({ error: "Guest join is not allowed for this room" });
+    }
+
+    const joinUpdateData = buildRoomSettingsUpdate(room, req.body);
+    if (Object.keys(joinUpdateData).length > 0) {
+      room = await db.room.update({
+        where: { id: room.id },
+        data: joinUpdateData
+      });
+      if (joinUpdateData.isWaitingRoomEnabled !== undefined) {
+        await syncWaitingRoomToActiveMeetingInstance(room.id, room.isWaitingRoomEnabled);
+      }
     }
 
     const trustedRole = role || "attendee";
@@ -159,13 +302,21 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     const sessionData = {
       userId,
       roomId: room.slug,
+      roomName: room.name,
       name: name.trim(),
       email: finalEmail,
       role: trustedRole,
       isMobile: !!isMobile,
       camera: camera !== false,
       mic: mic !== false,
+      recordingSetting: room.recordingSetting,
+      isWaitingRoomEnabled: room.isWaitingRoomEnabled,
+      maxParticipants: room.maxParticipants,
+      maxWebinarAudience: room.maxWebinarAudience,
+      maxActiveCameras: room.maxActiveCameras,
       logoutUrl: room.logoutUrl,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
     };
 
     const sessionToken = jwt.sign(sessionData, getJwtSecret(), { expiresIn: "6h" });
@@ -174,6 +325,14 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     res.json({
       sessionToken,
       joinPath,
+      recordingSetting: room.recordingSetting,
+      isWaitingRoomEnabled: room.isWaitingRoomEnabled,
+      maxParticipants: room.maxParticipants,
+      maxWebinarAudience: room.maxWebinarAudience,
+      maxActiveCameras: room.maxActiveCameras,
+      logoutUrl: room.logoutUrl,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
       message: "Join token generated successfully"
     });
   } catch (error) {
@@ -207,6 +366,8 @@ router.post('/meetings/create-and-join', async (req, res) => {
       donationsEnabled,
       persistChat,
       networkDetectionEnabled,
+      brandingImage,
+      meetingMaxDuration,
     } = req.body;
 
     if (!name || name.trim() === "") {
@@ -216,6 +377,8 @@ router.post('/meetings/create-and-join', async (req, res) => {
     const trustedRole = role || "host";
     const finalEmail = email?.trim() || "host@conn3ct.com";
     const finalRoomName = roomName || "API Created Meeting";
+    const parsedBrandingImage = normalizeBrandingImage(brandingImage);
+    const parsedMaxDuration = normalizeMeetingMaxDuration(meetingMaxDuration);
 
     // Lookup or create owner
     let owner = await db.user.findUnique({ where: { email: finalEmail } });
@@ -242,7 +405,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
 
     if (!room) {
       // Webinar mode automatically enables the waiting room
-      const isWaitingRoomEnabled = mode === 'webinar' ? true : true;
+      const isWaitingRoomEnabled = mode === 'webinar' ? true : (req.body.isWaitingRoomEnabled !== undefined ? Boolean(req.body.isWaitingRoomEnabled) : true);
 
       room = await db.room.create({
         data: {
@@ -263,13 +426,21 @@ router.post('/meetings/create-and-join', async (req, res) => {
           donationsEnabled: donationsEnabled !== undefined ? donationsEnabled : true,
           persistChat: persistChat !== undefined ? persistChat : true,
           networkDetectionEnabled: networkDetectionEnabled !== undefined ? networkDetectionEnabled : true,
+          ...(parsedBrandingImage !== undefined ? { brandingImage: parsedBrandingImage } : {}),
+          ...(parsedMaxDuration !== undefined ? { meetingMaxDuration: parsedMaxDuration } : {}),
         }
       });
-    } else if (roomName && roomName.trim() !== "" && room.name !== roomName.trim()) {
-      room = await db.room.update({
-        where: { id: room.id },
-        data: { name: roomName.trim() }
-      });
+    } else {
+      const updateData = buildRoomSettingsUpdate(room, req.body);
+      if (Object.keys(updateData).length > 0) {
+        room = await db.room.update({
+          where: { id: room.id },
+          data: updateData
+        });
+        if (updateData.isWaitingRoomEnabled !== undefined) {
+          await syncWaitingRoomToActiveMeetingInstance(room.id, room.isWaitingRoomEnabled);
+        }
+      }
     }
 
     const sessionData = {
@@ -282,7 +453,14 @@ router.post('/meetings/create-and-join', async (req, res) => {
       isMobile: !!isMobile,
       camera: camera !== false,
       mic: mic !== false,
+      recordingSetting: room.recordingSetting,
+      isWaitingRoomEnabled: room.isWaitingRoomEnabled,
+      maxParticipants: room.maxParticipants,
+      maxWebinarAudience: room.maxWebinarAudience,
+      maxActiveCameras: room.maxActiveCameras,
       logoutUrl: room.logoutUrl,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
     };
 
     const sessionToken = jwt.sign(sessionData, getJwtSecret(), { expiresIn: "6h" });
@@ -295,9 +473,12 @@ router.post('/meetings/create-and-join', async (req, res) => {
       recordingSetting: room.recordingSetting,
       guestJoinAllowed: room.guestJoinAllowed,
       isWaitingRoomEnabled: room.isWaitingRoomEnabled,
+      logoutUrl: room.logoutUrl,
       maxParticipants: room.maxParticipants,
       maxWebinarAudience: room.maxWebinarAudience,
       maxActiveCameras: room.maxActiveCameras,
+      brandingImage: room.brandingImage ?? null,
+      meetingMaxDuration: room.meetingMaxDuration ?? null,
       sessionToken,
       joinPath,
       message: "Meeting created and host token generated successfully"
