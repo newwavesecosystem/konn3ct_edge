@@ -2974,4 +2974,44 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(loginScreenSrc).toContain('This account has been permanently deleted.');
     expect(signupScreenSrc).toContain('unmarkAccountDeleted(email)');
   });
+
+  it('does not falsely report Weak Link (poor_network) on mobile when camera is off / DTX is active or multiple nominated ICE candidate pairs exist', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-mobile-net-quality');
+
+    const sentMessages: any[] = [];
+    svc.ws = {
+      readyState: 1, // WebSocket.OPEN
+      send: (raw: string) => sentMessages.push(JSON.parse(raw)),
+    };
+
+    // Baseline poll 1: initialize packet counters
+    let pollStep = 0;
+    svc.getSendTransportStats = async () => {
+      pollStep++;
+      return [
+        { type: 'transport', selectedCandidatePairId: 'pair-wifi' },
+        // Active Wi-Fi pair (32ms RTT)
+        { id: 'pair-wifi', type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.032 },
+        // Standby cellular/TURN pair appearing AFTER Wi-Fi pair in stats map (520ms RTT)
+        { id: 'pair-cell-turn', type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.52 },
+        // Outbound RTP during mute / Opus DTX silence (only 3 comfort-noise packets sent per 3s window)
+        { type: 'outbound-rtp', packetsSent: 100 + pollStep * 3 },
+        // Late RTCP RR reporting 1 packet lost + frozen 115ms jitter from paused stream
+        { type: 'remote-inbound-rtp', packetsLost: 2 + pollStep * 1, jitter: 0.115 },
+        // Inbound RTP with only 5 packets (remote camera OFF)
+        { type: 'inbound-rtp', packetsReceived: 200 + pollStep * 5, packetsLost: 1, jitter: 0.11 },
+      ] as any;
+    };
+
+    for (let i = 0; i < 4; i++) {
+      await svc._pollAndAdaptNetwork();
+    }
+
+    const qualityReports = sentMessages.filter((m) => m.type === 'network_quality');
+    expect(qualityReports.length).toBeGreaterThan(0);
+    for (const report of qualityReports) {
+      expect(report.quality).toBe('good');
+    }
+  });
 });

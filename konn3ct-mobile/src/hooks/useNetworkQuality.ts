@@ -206,10 +206,12 @@ export function useNetworkQuality(options: NetworkQualityOptions): NetworkQualit
         if (
           report.type === 'candidate-pair' &&
           report.nominated === true &&
-          typeof report.currentRoundTripTime === 'number'
+          typeof report.currentRoundTripTime === 'number' &&
+          report.currentRoundTripTime > 0
         ) {
-          // `currentRoundTripTime` is in seconds — convert to ms.
-          measuredRtt = report.currentRoundTripTime * 1000;
+          // `currentRoundTripTime` is in seconds — convert to ms and pick best active nominated pair.
+          const candidateRtt = report.currentRoundTripTime * 1000;
+          measuredRtt = measuredRtt !== null ? Math.min(measuredRtt, candidateRtt) : candidateRtt;
         }
 
         // ---- Packet loss from outbound RTP ------------------------------
@@ -242,13 +244,16 @@ export function useNetworkQuality(options: NetworkQualityOptions): NetworkQualit
         prevPacketsLost.current !== null
       ) {
         const deltaSent = totalPacketsSent - prevPacketsSent.current;
-        const deltaLost = totalPacketsLost - prevPacketsLost.current;
+        const deltaLost = Math.max(0, totalPacketsLost - prevPacketsLost.current);
 
-        if (deltaSent > 0) {
+        // Enforce minimum packet floor (>= 20 packets) so muted/camera-off/DTX windows don't false-trigger loss
+        if (deltaSent + deltaLost >= 20) {
           // Total "attempted" = sent + lost-in-delta
           lossPercent = (deltaLost / (deltaSent + deltaLost)) * 100;
           // Clamp to [0, 100] in case of RTCP reporting quirks.
           lossPercent = Math.max(0, Math.min(100, lossPercent));
+        } else {
+          lossPercent = 0;
         }
       }
 

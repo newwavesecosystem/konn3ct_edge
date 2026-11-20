@@ -352,5 +352,44 @@ describe('NETWORK-RESILIENCE-003: Adaptive Network & Media Controller', () => {
       expect(plan3.changes.length).toBe(1);
       expect(plan3.changes[0].consumerId).toBe('c2');
     });
+
+    it('keeps quality GOOD when camera is OFF (audio-only / muted / DTX low packet count) and ignoresfrozen jitter with 0% loss', () => {
+      // Warm-up
+      controller.processStatsSnapshot({
+        nowMs: startTime + 2000,
+        rttMs: 35,
+        jitterMs: 5,
+        totalBytesSent: 4000,
+        totalBytesRecv: 4000,
+        totalPacketsSent: 50,
+        totalPacketsRecv: 50,
+        inboundPacketsLost: 0,
+        outboundPacketsLost: 0,
+        framesEncoded: 0,
+        framesDropped: 0,
+      });
+
+      // Simulate 4 intervals with Camera OFF (only ~16 kbps audio / DTX silence, < 20 packets delta with 1 stray RTCP loss packet, frozen jitter 45ms)
+      let latest = controller.getCurrentQuality();
+      for (let i = 1; i <= 4; i++) {
+        latest = controller.processStatsSnapshot({
+          nowMs: startTime + 2000 + i * 3000,
+          rttMs: 35,
+          jitterMs: 45,
+          totalBytesSent: 4000 + i * 600,   // ~1.6 kbps DTX comfort noise
+          totalBytesRecv: 4000 + i * 6000,  // ~16 kbps Opus audio only (camera off)
+          totalPacketsSent: 50 + i * 4,     // 4 packets per 3s window (< 20 floor)
+          totalPacketsRecv: 50 + i * 10,    // 10 packets per 3s window (< 20 floor)
+          inboundPacketsLost: i,            // 1 stray packet per window
+          outboundPacketsLost: i,           // 1 stray packet per window
+          framesEncoded: 0,                 // Camera OFF
+          framesDropped: 0,
+        });
+      }
+
+      expect(latest.uplink).toBe('GOOD');
+      expect(latest.downlink).toBe('GOOD');
+      expect(latest.overall).toBe('GOOD');
+    });
   });
 });
