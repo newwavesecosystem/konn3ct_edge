@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useMemo } from "react";
 import { useMeeting } from "@/lib/meeting-context";
 import { X, Gift } from "lucide-react";
 import { PaystackButton } from "react-paystack";
@@ -14,15 +14,23 @@ export function DonationModal({ onClose }: DonationModalProps) {
   const { currentUser, isDonationActive, sendDonationSuccess, meetingInfo } = useMeeting();
   const [amount, setAmount] = useState("");
   const [currency, setCurrency] = useState("NGN");
+  const [attemptNonce] = useState(() => Date.now());
+
+  const parsedAmount = parseFloat(amount) || 0;
+  const amountMinorUnits = Math.round(parsedAmount * 100);
+
+  // Keep reference stable across 1s meetingDuration re-renders while the Paystack popup is open
+  const paymentReference = useMemo(
+    () => `donate_${attemptNonce}_${amountMinorUnits}_${currency}_${currentUser.id}`,
+    [attemptNonce, amountMinorUnits, currency, currentUser.id]
+  );
 
   if (!isDonationActive) return null;
 
-  const parsedAmount = parseFloat(amount) || 0;
-
   const config = {
-    reference: `donate_${new Date().getTime()}_${currentUser.id}`,
+    reference: paymentReference,
     email: (currentUser as any).email || `participant_${currentUser.id}@konn3ct.net`,
-    amount: Math.round(parsedAmount * 100), // Amount is in the country's lowest currency. E.g Kobo
+    amount: amountMinorUnits, // Amount is in the country's lowest currency. E.g Kobo
     currency: currency,
     publicKey: process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY || "pk_test_placeholder_key",
   };
@@ -31,20 +39,36 @@ export function DonationModal({ onClose }: DonationModalProps) {
     // Notify others and update local donation total via WebRTC context
     sendDonationSuccess(parsedAmount, currency);
 
-    const backendDomain = process.env.NEXT_PUBLIC_BACKEND_DOMAIN || "localhost:3000";
-    const protocol = backendDomain.includes("localhost") ? "http" : "https";
+    const verifiedRef =
+      (typeof reference === "string" ? reference : reference?.reference || reference?.trxref) ||
+      paymentReference;
 
-    // Call Backend API to verify and record in DB
-    fetch(`${protocol}://${backendDomain}/api/payments/donate/verify`, {
+    const payload = JSON.stringify({
+      reference: verifiedRef,
+      amountKobo: config.amount,
+      currency,
+      roomId: meetingInfo.roomSlug, // We use slug as roomId in context for now
+    });
+
+    // Use same-origin /api/payments/donate/verify proxy first so Staging/Production always hits its own cluster backend
+    fetch("/api/payments/donate/verify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reference: reference.reference,
-        amountKobo: config.amount,
-        currency,
-        roomId: meetingInfo.roomSlug // We use slug as roomId in context for now
+      body: payload,
+    })
+      .then((res) => {
+        if (!res.ok) {
+          const backendDomain = process.env.NEXT_PUBLIC_BACKEND_DOMAIN || "localhost:3000";
+          const protocol = backendDomain.includes("localhost") ? "http" : "https";
+          return fetch(`${protocol}://${backendDomain}/api/payments/donate/verify`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: payload,
+          });
+        }
+        return res;
       })
-    }).catch(e => console.error("Failed to record donation", e));
+      .catch((e) => console.error("Failed to record donation", e));
 
     toast.success("Thank you for your generous donation!", { duration: 5000 });
     onClose();

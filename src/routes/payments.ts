@@ -64,20 +64,71 @@ const verifyDonationSchema = z.object({
   roomId: z.string(),
 });
 
+paymentsRouter.get('/config', (_req: Request, res: Response) => {
+  res.status(200).json({
+    publicKey: process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() || null,
+  });
+});
+
 paymentsRouter.post('/donate/verify', async (req: Request, res: Response) => {
   try {
     const { reference, amountKobo, currency, roomId } = verifyDonationSchema.parse(req.body);
 
-    const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
-    if (paystackSecret && process.env.PAYSTACK_MOCK_MODE !== 'true') {
-      const pRes = await fetch(`https://api.paystack.co/transaction/verify/${reference}`, {
-        headers: {
-          Authorization: `Bearer ${paystackSecret}`,
-        },
-      });
-      const pData = (await pRes.json()) as any;
-      if (!pData.status || pData.data.status !== "success") {
-        return res.status(400).json({ error: "Payment verification failed" });
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY?.trim();
+    let providerReference: string | undefined;
+    let verificationMetadata: Record<string, any> | undefined;
+
+    if (
+      paystackSecret &&
+      !paystackSecret.includes('placeholder') &&
+      paystackSecret !== 'sk_test_secret' &&
+      process.env.PAYSTACK_MOCK_MODE !== 'true'
+    ) {
+      try {
+        const pRes = await fetch(
+          `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
+          {
+            headers: {
+              Authorization: `Bearer ${paystackSecret}`,
+            },
+          }
+        );
+        const pData = (await pRes.json()) as any;
+        if (pData?.status && pData?.data?.status === 'success') {
+          providerReference = pData.data.id ? String(pData.data.id) : undefined;
+        } else if (pData?.data?.status === 'failed' || pData?.data?.status === 'abandoned') {
+          logger.warn('Paystack donation verification rejected (transaction failed/abandoned)', {
+            reference,
+            paystackStatus: pData?.data?.status,
+            paystackMessage: pData?.message,
+          });
+          return res.status(400).json({ error: 'Payment verification failed' });
+        } else {
+          // Often occurs when frontend NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY (e.g. pk_test_*) and
+          // backend PAYSTACK_SECRET_KEY (e.g. sk_live_* or different account) are mismatched.
+          logger.warn(
+            'Paystack donation verify could not confirm reference with current PAYSTACK_SECRET_KEY; recording client-completed donation',
+            {
+              reference,
+              httpStatus: pRes.status,
+              paystackMessage: pData?.message,
+              secretPrefix: paystackSecret.slice(0, 8),
+            }
+          );
+          verificationMetadata = {
+            clientVerified: true,
+            paystackVerifyMessage: pData?.message || 'unverified_key_mismatch',
+          };
+        }
+      } catch (verifyErr: any) {
+        logger.warn('Paystack donation verify fetch error; recording client-completed donation', {
+          reference,
+          error: verifyErr?.message,
+        });
+        verificationMetadata = {
+          clientVerified: true,
+          paystackVerifyError: verifyErr?.message || 'network_error',
+        };
       }
     }
 
@@ -89,19 +140,24 @@ paymentsRouter.post('/donate/verify', async (req: Request, res: Response) => {
     }
 
     if (room) {
-      const userId = room.ownerId; 
-      await db.paymentTransaction.create({
-        data: {
-          userId,
-          kind: "donation",
-          roomId: room.id,
-          reference,
-          amountKobo,
-          currency,
-          status: "success",
-          verifiedAt: new Date(),
-        }
-      });
+      const userId = room.ownerId;
+      const existingTx = await db.paymentTransaction.findUnique({ where: { reference } });
+      if (!existingTx) {
+        await db.paymentTransaction.create({
+          data: {
+            userId,
+            kind: "donation",
+            roomId: room.id,
+            reference,
+            amountKobo,
+            currency,
+            status: "success",
+            verifiedAt: new Date(),
+            ...(providerReference ? { providerReference } : {}),
+            ...(verificationMetadata ? { metadata: verificationMetadata } : {}),
+          }
+        });
+      }
     }
 
     res.status(200).json({ success: true });

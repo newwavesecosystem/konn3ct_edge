@@ -28,10 +28,12 @@ import {
   User,
   CreditCard,
   Smartphone,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react-native';
 
 import { useNavigation } from '@react-navigation/native';
-import { fetchProfile, updateProfile, updatePassword, ProfileData } from '../api/profile';
+import { fetchProfile, updateProfile, updatePassword, deleteAccount, ProfileData } from '../api/profile';
 import { useAuthStore } from '../store/useAuthStore';
 import { APP_CONFIG } from '../config/appConfig';
 import { useLanguageStore } from '../store/useLanguageStore';
@@ -56,7 +58,7 @@ const COLORS = {
 export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { user, login, updateUser } = useAuthStore();
+  const { user, login, updateUser, logout } = useAuthStore();
   const { lang } = useLanguageStore();
   
   const [profile, setProfile] = useState<ProfileData | null>(null);
@@ -65,6 +67,9 @@ export default function ProfileScreen() {
   // Modal states
   const [isEditModalVisible, setEditModalVisible] = useState(false);
   const [isPasswordModalVisible, setPasswordModalVisible] = useState(false);
+  const [isDeleteModalVisible, setDeleteModalVisible] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   
   // Form states
   const [formFirstname, setFormFirstname] = useState('');
@@ -163,7 +168,36 @@ export default function ProfileScreen() {
   };
 
   const handleLogout = () => {
-    console.log('Logout pressed');
+    logout();
+  };
+
+  const handleOpenDeleteAccountModal = () => {
+    setDeleteConfirmText('');
+    setDeleteModalVisible(true);
+  };
+
+  const submitDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      Alert.alert('Confirmation Required', 'Please type DELETE to confirm permanent account deletion.');
+      return;
+    }
+    setIsDeletingAccount(true);
+    try {
+      await deleteAccount({ email });
+      setDeleteModalVisible(false);
+      setDeleteConfirmText('');
+      Alert.alert(
+        t(lang, 'account_deleted'),
+        t(lang, 'account_deleted_desc'),
+        [{ text: 'OK', onPress: () => logout() }],
+        { cancelable: false }
+      );
+      logout();
+    } catch (e: any) {
+      Alert.alert('Error', e?.message || 'Failed to delete account. Please try again.');
+    } finally {
+      setIsDeletingAccount(false);
+    }
   };
 
   return (
@@ -346,10 +380,49 @@ export default function ProfileScreen() {
                   <Text style={styles.actionRowSubtitle}>Lagos, Nigeria • <Text style={{ color: COLORS.brandGreen }}>{t(lang, 'thisDevice')}</Text></Text>
                 </View>
               </View>
-              <TouchableOpacity style={[styles.outlineBtnSmall, { borderColor: `${COLORS.danger}30` }]}>
+              <TouchableOpacity
+                testID="sign-out-session-btn"
+                style={[styles.outlineBtnSmall, { borderColor: `${COLORS.danger}30` }]}
+                onPress={handleLogout}
+              >
                 <Text style={[styles.outlineBtnSmallText, { color: COLORS.danger }]}>{t(lang, 'signOut')}</Text>
               </TouchableOpacity>
             </View>
+          </View>
+        </View>
+
+        {/* --- Danger Zone / Delete Account Card (Apple Guideline 5.1.1(v)) --- */}
+        <View testID="delete-account-card" style={[styles.card, { borderColor: `${COLORS.danger}30` }]}>
+          <View style={styles.cardHeader}>
+            <View style={[styles.cardIconBox, { backgroundColor: `${COLORS.danger}15` }]}>
+              <Trash2 color={COLORS.danger} size={20} />
+            </View>
+            <View style={styles.cardHeaderTextGroup}>
+              <Text style={[styles.cardTitle, { color: COLORS.danger }]}>{t(lang, 'danger_zone')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'delete_account_desc')}</Text>
+            </View>
+          </View>
+
+          <View style={styles.cardBody}>
+            <TouchableOpacity
+              testID="delete-account-btn"
+              style={[styles.actionRowBtn, { borderColor: `${COLORS.danger}40`, backgroundColor: '#fef2f2' }]}
+              activeOpacity={0.7}
+              onPress={handleOpenDeleteAccountModal}
+            >
+              <View style={[styles.actionRowLeft, { flex: 1, paddingRight: 12 }]}>
+                <View style={[styles.actionRowIconBox, { backgroundColor: `${COLORS.danger}20` }]}>
+                  <Trash2 color={COLORS.danger} size={18} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.actionRowTitle, { color: COLORS.danger }]}>{t(lang, 'delete_account')}</Text>
+                  <Text style={styles.actionRowSubtitle}>{t(lang, 'delete_account_desc')}</Text>
+                </View>
+              </View>
+              <View style={[styles.outlineBtnSmall, { borderColor: COLORS.danger, backgroundColor: COLORS.danger }]}>
+                <Text style={[styles.outlineBtnSmallText, { color: '#ffffff' }]}>{t(lang, 'delete_account')}</Text>
+              </View>
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -407,6 +480,67 @@ export default function ProfileScreen() {
               <View style={[styles.modalFooter, { paddingBottom: Math.max(insets.bottom, 24) + 16 }]}>
                 <TouchableOpacity style={styles.primaryBtn} onPress={submitUpdatePassword} disabled={isSubmitting}>
                   {isSubmitting ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Update Password</Text>}
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Delete Account Confirmation Modal (Apple Guideline 5.1.1(v)) */}
+      <Modal visible={isDeleteModalVisible} transparent animationType="fade" onRequestClose={() => setDeleteModalVisible(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
+          <View testID="delete-account-modal" style={styles.modalOverlay}>
+            <View style={[styles.modalContent, { height: 'auto', maxHeight: '80%' }]}>
+              <View style={styles.modalHeader}>
+                <Text style={[styles.modalTitle, { color: COLORS.danger }]}>{t(lang, 'delete_account')}</Text>
+                <TouchableOpacity testID="cancel-delete-account-btn" onPress={() => setDeleteModalVisible(false)} disabled={isDeletingAccount}>
+                  <Text style={styles.closeModalText}>{t(lang, 'cancel')}</Text>
+                </TouchableOpacity>
+              </View>
+              <ScrollView style={{ paddingHorizontal: 20, paddingTop: 16 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', backgroundColor: '#fef2f2', borderColor: '#fecaca', borderWidth: 1, borderRadius: 12, padding: 14, marginBottom: 16, gap: 10 }}>
+                  <AlertTriangle color={COLORS.danger} size={22} style={{ marginTop: 2 }} />
+                  <Text style={{ flex: 1, fontSize: 13, lineHeight: 19, color: '#991b1b', fontWeight: '500' }}>
+                    {t(lang, 'delete_account_warning')}
+                  </Text>
+                </View>
+
+                <Text style={styles.inputLabel}>Account to be deleted</Text>
+                <View style={[styles.textInputFull, { justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.03)' }]}>
+                  <Text style={{ fontSize: 14, fontWeight: '600', color: COLORS.textPrimary }}>{email}</Text>
+                </View>
+
+                <Text style={styles.inputLabel}>{t(lang, 'type_delete_to_confirm')}</Text>
+                <TextInput
+                  testID="delete-account-confirm-input"
+                  style={styles.textInputFull}
+                  value={deleteConfirmText}
+                  onChangeText={setDeleteConfirmText}
+                  placeholder="DELETE"
+                  placeholderTextColor={COLORS.textMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                />
+              </ScrollView>
+              <View style={[styles.modalFooter, { paddingBottom: Math.max(insets.bottom, 24) + 16 }]}>
+                <TouchableOpacity
+                  testID="confirm-delete-account-btn"
+                  style={[
+                    styles.primaryBtn,
+                    {
+                      backgroundColor: COLORS.danger,
+                      opacity: deleteConfirmText.trim().toUpperCase() === 'DELETE' && !isDeletingAccount ? 1 : 0.5,
+                    },
+                  ]}
+                  onPress={submitDeleteAccount}
+                  disabled={deleteConfirmText.trim().toUpperCase() !== 'DELETE' || isDeletingAccount}
+                >
+                  {isDeletingAccount ? (
+                    <ActivityIndicator color="#fff" />
+                  ) : (
+                    <Text style={styles.primaryBtnText}>{t(lang, 'permanently_delete_account')}</Text>
+                  )}
                 </TouchableOpacity>
               </View>
             </View>

@@ -2924,4 +2924,54 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(dashboardSrc).not.toContain('/* Handle Navigation to Plans/Billing */');
     expect(dashboardSrc).toContain('fetchProfile()');
   });
+
+  it('provides Apple Guideline 5.1.1(v) in-app account deletion flow in ProfileScreen and SettingsScreen with confirmation and credential revocation', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const profileScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ProfileScreen.tsx'),
+      'utf8'
+    );
+    const settingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/SettingsScreen.tsx'),
+      'utf8'
+    );
+    const profileApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/profile.ts'),
+      'utf8'
+    );
+    const loginScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LoginScreen.tsx'),
+      'utf8'
+    );
+    const signupScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/SignupScreen.tsx'),
+      'utf8'
+    );
+    // 1. ProfileScreen has Delete Account card, confirmation modal, DELETE text verification, and logout
+    expect(profileScreenSrc).toContain('testID="delete-account-card"');
+    expect(profileScreenSrc).toContain('testID="delete-account-btn"');
+    expect(profileScreenSrc).toContain('testID="delete-account-modal"');
+    expect(profileScreenSrc).toContain('testID="delete-account-confirm-input"');
+    expect(profileScreenSrc).toContain('testID="confirm-delete-account-btn"');
+    expect(profileScreenSrc).toContain('deleteAccount({ email })');
+
+    // 2. SettingsScreen also exposes Delete Account card and confirmation modal
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-card"');
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-btn"');
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-modal"');
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-confirm-input"');
+    expect(settingsScreenSrc).toContain('testID="settings-confirm-delete-account-btn"');
+
+    // 3. API and Login/Signup enforce permanent account deletion and biometric token cleanup
+    expect(profileApiSrc).toContain('export async function deleteAccount');
+    expect(profileApiSrc).toContain("apiClient.delete('/auth/account'");
+    expect(profileApiSrc).toContain("SecureStore.deleteItemAsync('konn3ct_biometric_token')");
+    expect(loginScreenSrc).toContain('isAccountMarkedDeleted(email)');
+    expect(loginScreenSrc).toContain('This account has been permanently deleted.');
+    expect(signupScreenSrc).toContain('unmarkAccountDeleted(email)');
+  });
 });

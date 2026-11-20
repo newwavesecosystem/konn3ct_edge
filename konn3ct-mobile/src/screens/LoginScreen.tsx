@@ -15,6 +15,7 @@ import {
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useAuthStore } from '../store/useAuthStore';
 import { apiClient, IS_DEV } from '../api/client';
+import { isAccountMarkedDeleted } from '../api/profile';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -152,6 +153,10 @@ export default function LoginScreen() {
     if (!email || !password) { setError('Please fill in all fields'); return; }
     setLoading(true); setError(''); setSuccess('');
     try {
+      if (await isAccountMarkedDeleted(email)) {
+        setError('This account has been permanently deleted.');
+        return;
+      }
       const endpoint = IS_DEV ? '/login' : '/auth/login';
       const payload = IS_DEV ? { username: email, password } : { email, password };
       const response = await apiClient.post(endpoint, payload);
