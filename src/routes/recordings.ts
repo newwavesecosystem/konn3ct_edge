@@ -87,6 +87,26 @@ const startRecordingSchema = z.object({
   durationMinutes: z.number().min(1).max(120).optional()
 });
 
+const roomRecordingStartLocks = new Map<string, Promise<any>>();
+
+async function withRoomRecordingStartLock<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = roomRecordingStartLocks.get(roomId) || Promise.resolve();
+  let release!: () => void;
+  const nextLock = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => nextLock);
+  roomRecordingStartLocks.set(roomId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (roomRecordingStartLocks.get(roomId) === chained) {
+      roomRecordingStartLocks.delete(roomId);
+    }
+  }
+}
 
 recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response) => {
   try {
@@ -96,25 +116,32 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
     const room = await db.room.findUnique({ where: { slug: roomSlug } });
     if (!room) return res.status(404).json({ error: 'Room not found' });
 
-    let recordingId: string;
-    
-    // Race-safe transaction
-    const result = await db.$transaction(async (tx: any) => {
-      const active = await tx.recording.findFirst({
-        where: { roomId: room.id, status: { in: ['starting', 'recording', 'stopping'] } }
-      });
-      if (active) return { activeRecording: active };
-
-      const newRec = await tx.recording.create({
-        data: {
-          title,
-          url: '',
-          roomId: room.id,
-          ownerId: room.ownerId,
-          status: 'starting'
+    // Serialize concurrent start attempts for the same room (in-process queue + Postgres row lock)
+    const result = await withRoomRecordingStartLock(room.id, async () => {
+      return db.$transaction(async (tx: any) => {
+        if (typeof tx.$queryRaw === 'function') {
+          try {
+            await tx.$queryRaw`SELECT id FROM "Room" WHERE id = ${room.id} FOR UPDATE`;
+          } catch {
+            // Ignore if mocked tx does not implement $queryRaw
+          }
         }
+        const active = await tx.recording.findFirst({
+          where: { roomId: room.id, status: { in: ['starting', 'recording', 'stopping'] } }
+        });
+        if (active) return { activeRecording: active };
+
+        const newRec = await tx.recording.create({
+          data: {
+            title,
+            url: '',
+            roomId: room.id,
+            ownerId: room.ownerId,
+            status: 'starting'
+          }
+        });
+        return { newRecording: newRec };
       });
-      return { newRecording: newRec };
     });
 
     if (result.activeRecording) {

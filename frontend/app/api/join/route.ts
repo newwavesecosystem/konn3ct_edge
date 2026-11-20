@@ -156,7 +156,10 @@ export async function POST(request: NextRequest) {
           donationsEnabled?: boolean;
           virtualBackgroundEnabled?: boolean;
           isWaitingRoomEnabled?: boolean;
+          recordingSetting?: 'off' | 'free' | 'paid';
           logoutUrl?: string | null;
+          brandingImage?: string | null;
+          meetingMaxDuration?: number | null;
         };
 
         if (room.ownerId && isDashboardUser && room.ownerId === finalUserId) {
@@ -172,7 +175,10 @@ export async function POST(request: NextRequest) {
           donationsEnabled: room.donationsEnabled ?? true,
           virtualBackgroundEnabled: room.virtualBackgroundEnabled ?? true,
           isWaitingRoomEnabled: room.isWaitingRoomEnabled ?? true,
+          recordingSetting: room.recordingSetting ?? 'off',
           logoutUrl: room.logoutUrl ?? null,
+          brandingImage: room.brandingImage ?? null,
+          meetingMaxDuration: room.meetingMaxDuration ?? null,
         };
 
         // 1. Enforce access PIN (timing-safe comparison)
@@ -237,8 +243,11 @@ export async function POST(request: NextRequest) {
         if (sessionData.action) payload.action = sessionData.action;
         if (sessionData.ownerEmail) payload.ownerEmail = sessionData.ownerEmail;
         if (sessionData.roomName) payload.roomName = sessionData.roomName;
-        if (sessionData.isWaitingRoomEnabled !== undefined) payload.isWaitingRoomEnabled = sessionData.isWaitingRoomEnabled;
-        if (sessionData.logoutUrl) payload.logoutUrl = sessionData.logoutUrl;
+        if (sessionData.isWaitingRoomEnabled !== undefined && payload.isWaitingRoomEnabled === undefined) payload.isWaitingRoomEnabled = sessionData.isWaitingRoomEnabled;
+        if (sessionData.recordingSetting !== undefined && !payload.recordingSetting) payload.recordingSetting = sessionData.recordingSetting;
+        if (sessionData.logoutUrl && !payload.logoutUrl) payload.logoutUrl = sessionData.logoutUrl;
+        if (sessionData.brandingImage !== undefined && !payload.brandingImage) payload.brandingImage = sessionData.brandingImage;
+        if (sessionData.meetingMaxDuration !== undefined && !payload.meetingMaxDuration) payload.meetingMaxDuration = sessionData.meetingMaxDuration;
       } catch (e) {
         // Already verified above — ignore
       }

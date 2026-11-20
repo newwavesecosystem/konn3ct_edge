@@ -363,6 +363,8 @@ export default function DashboardScreen({ navigation }: Props) {
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
       const signalUrl = typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl;
+      const resolvedRoomId =
+        (typeof tokenRes !== 'string' && tokenRes.roomId) || canonicalRoomId;
 
       // Step 3: Navigate to lobby — LobbyScreen handles the WebSocket
       // connection and waiting room UI, including error states (404, host not ready).
@@ -372,7 +374,7 @@ export default function DashboardScreen({ navigation }: Props) {
       setJoinStatus('Join Room');
       setIsJoining(false);
       navigation.navigate('Lobby', {
-        roomId: canonicalRoomId,
+        roomId: resolvedRoomId,
         meetingToken,
         signalUrl,
         micOn: joinMicOn,

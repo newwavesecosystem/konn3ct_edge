@@ -8,7 +8,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import {
   User, Mail, Lock, Bell, Globe, Camera,
   Shield, Palette, Monitor, ChevronRight,
-  Sun, Moon, Check,
+  Sun, Moon, Check, Trash2,
 } from "lucide-react";
 
 /* ─── Section metadata ─── */
@@ -105,6 +105,20 @@ function ProfileSection() {
 function SecuritySection() {
   const [twoFA, setTwoFA] = useState(false);
   const [changingPassword, setChangingPassword] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState("");
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const handleDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== "DELETE") return;
+    setIsDeleting(true);
+    try {
+      await fetch("/api/auth/account", { method: "DELETE", credentials: "include" });
+      window.location.href = "/login";
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   return (
     <Card className="rounded-2xl border-border/60 bg-surface">
@@ -206,6 +220,55 @@ function SecuritySection() {
             <Button variant="outline" size="sm" className="rounded-lg h-8 text-xs text-red-500 border-red-500/30 hover:bg-red-500/5">
               Sign Out All
             </Button>
+          </div>
+
+          {/* Delete Account (Danger Zone) */}
+          <div className="rounded-xl border border-red-500/30 bg-red-500/5 overflow-hidden">
+            <div className="flex items-center justify-between p-4">
+              <div className="flex items-center gap-3">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-red-500/10">
+                  <Trash2 className="h-4 w-4 text-red-500" />
+                </div>
+                <div>
+                  <p className="text-sm font-semibold text-red-600">Delete Account</p>
+                  <p className="text-xs text-text-muted">Permanently delete your account and all associated data</p>
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                data-testid="web-delete-account-btn"
+                className="rounded-lg h-8 text-xs text-red-600 border-red-500/40 hover:bg-red-500/10"
+                onClick={() => {
+                  setDeleteConfirmText("");
+                  setShowDeleteConfirm(!showDeleteConfirm);
+                }}
+              >
+                {showDeleteConfirm ? "Cancel" : "Delete Account"}
+              </Button>
+            </div>
+            {showDeleteConfirm && (
+              <div className="px-4 pb-4 pt-3 border-t border-red-500/20 space-y-3">
+                <p className="text-xs text-red-600 font-medium">
+                  This action is permanent and cannot be undone. Type <strong>DELETE</strong> below to confirm.
+                </p>
+                <Input
+                  value={deleteConfirmText}
+                  onChange={(e) => setDeleteConfirmText(e.target.value)}
+                  placeholder="Type DELETE to confirm"
+                />
+                <div className="flex justify-end">
+                  <Button
+                    size="sm"
+                    disabled={deleteConfirmText.trim().toUpperCase() !== "DELETE" || isDeleting}
+                    onClick={handleDeleteAccount}
+                    className="rounded-lg h-8 text-xs bg-red-600 hover:bg-red-700 text-white disabled:opacity-50"
+                  >
+                    {isDeleting ? "Deleting..." : "Permanently Delete Account"}
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </CardContent>

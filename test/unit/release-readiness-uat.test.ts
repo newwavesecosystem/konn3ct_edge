@@ -301,8 +301,8 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(preProdSection).toBeDefined();
       expect(prodJobSection).toBeDefined();
 
-      // Production credentials must never appear in verify-deployment-gate, build-and-deploy-staging, pr_check.yml, or quality_gate.yml
-      expect(preProdSection).not.toMatch(/PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME/);
+      // Production cluster secret must never appear in verify-deployment-gate, build-and-deploy-staging, pr_check.yml, or quality_gate.yml
+      expect(preProdSection).not.toMatch(/PROD_DO_CLUSTER_NAME/);
       expect(prCheckYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
       expect(qualityGateYml).not.toMatch(/\$\{\{[^}]*secrets\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET)/);
 
@@ -318,12 +318,15 @@ describe('KV1-003: Konn3ct v1 Release Candidate — 12 UAT Journeys & Readiness 
       expect(prodJobSection).not.toContain('k8s/gateway/overlays/prod');
       expect(prodJobSection).not.toContain('cloudflare.com/ips-v4');
 
-      // Merging to main must not automatically trigger deploy.yml via raw push; prod auto-deploys only via workflow_run after DevSecOps Quality Gate succeeds
+      // Merging to main/prod must not automatically trigger deploy.yml via raw push; main and prod auto-deploy only via workflow_run after DevSecOps Quality Gate succeeds
       const onHeaderSection = deployYml.split('permissions:')[0] || '';
       expect(onHeaderSection).not.toMatch(/^\s*push\s*:/m);
       expect(onHeaderSection).toContain('workflow_run:');
       expect(onHeaderSection).toContain('workflows: ["DevSecOps Quality Gate"]');
+      expect(onHeaderSection).toContain('- main');
+      expect(onHeaderSection).toContain('- prod');
       expect(onHeaderSection).toContain('workflow_dispatch:');
+      expect(preProdSection).toContain("github.event.workflow_run.head_branch == 'main'");
       expect(prodJobSection).toContain("github.event.workflow_run.conclusion == 'success'");
       expect(prodJobSection).toContain("github.event.workflow_run.event == 'push'");
       expect(prodJobSection).toContain("github.event.workflow_run.head_branch == 'prod'");

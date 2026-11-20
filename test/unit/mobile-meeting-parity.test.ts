@@ -1382,6 +1382,49 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(pipNativeSrc).toContain('fun setOrientation(landscape: Boolean)');
     expect(pipNativeSrc).toContain('SCREEN_ORIENTATION_SENSOR_LANDSCAPE');
 
+    // Fullscreen & Portrait screen-share layout integrity (Google Meet / Zoom parity):
+    // - Portrait screenShareContainer expands with flex: 1, floating top-left sharer pill, and fixed 148dp bottom filmstrip docked above bottom toolbar
+    // - Fullscreen uses edge-to-edge absoluteFillObject with marginTop: 0, compact top-left pill, hidden main bottom dock, and 3.5s auto-hide
+    expect(meetingScreenSrc).toContain('degradationStage !== "normal"');
+    expect(meetingScreenSrc).toContain('safeTop + 110');
+    expect(meetingScreenSrc).toContain('safeTop + 54');
+
+    const portraitContainerBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareContainer:'),
+      meetingScreenSrc.indexOf('screenShareContainerFullScreen:')
+    );
+    expect(portraitContainerBlock).toContain('height: 295');
+
+    const portraitTopBarBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareTopBar:'),
+      meetingScreenSrc.indexOf('screenShareTopBarFullScreen:')
+    );
+    expect(portraitTopBarBlock).toContain('position: "absolute"');
+    expect(portraitTopBarBlock).toContain('backgroundColor: "transparent"');
+
+    expect(meetingScreenSrc).toContain('videoGridShrunk: { flex: 1 }');
+    expect(meetingScreenSrc).toContain('showsVerticalScrollIndicator={true}');
+
+    const fullScreenContainerBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareContainerFullScreen:'),
+      meetingScreenSrc.indexOf('screenShareTopBar:')
+    );
+    expect(fullScreenContainerBlock).toContain('flex: 1');
+    expect(fullScreenContainerBlock).toContain('marginTop: 0');
+    expect(meetingScreenSrc).toContain('key="fullscreen-screenshare-root"');
+
+    const fullScreenTopBarBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareTopBarFullScreen:'),
+      meetingScreenSrc.indexOf('screenShareViewport:')
+    );
+    expect(fullScreenTopBarBlock).toContain('backgroundColor: "transparent"');
+    expect(fullScreenTopBarBlock).not.toContain('right: 14');
+
+    expect(meetingScreenSrc).toMatch(
+      /\{!isPipMode && !isScreenShareFullScreen && \(\s*<View\s*style=\{\[styles\.bottomToolbarContainer/
+    );
+    expect(meetingScreenSrc).toMatch(/setShowFullScreenChrome\(false\);\s*\}, 3500\);/);
+
     const mediasoupSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
       'utf8'
@@ -2228,23 +2271,32 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
   it('allows enabling and disabling live captions via useMeetingStore, Meeting Options, SettingsPanel, and CaptionsOverlay', async () => {
     const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
 
-    // Default state: captions enabled
+    // Default state: captions disabled by default on mobile
     useMeetingStore.getState().reset();
-    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
-
-    // Toggle off and back on
-    useMeetingStore.getState().toggleCaptions();
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
 
+    // Toggle on and back off
     useMeetingStore.getState().toggleCaptions();
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    useMeetingStore.getState().toggleCaptions();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
 
     // Explicit setter
-    useMeetingStore.getState().setIsCaptionsEnabled(false);
+    useMeetingStore.getState().setIsCaptionsEnabled(true);
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Reset restores default false
+    useMeetingStore.getState().reset();
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
 
-    // Reset restores default true
+    // Auto-enabled when entering transcript_only or audio_only (bad network) mode
+    useMeetingStore.getState().setDegradationStage('transcript_only', 'Severe packet loss');
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
     useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+    useMeetingStore.getState().setDegradationStage('audio_only', 'Low bandwidth');
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
 
     // Verify UI wiring in CaptionsOverlay, SettingsPanel, and MeetingScreen
@@ -2856,7 +2908,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(notificationsSrc).toContain('useState<NotificationItem[]>([])');
     expect(dashboardSrc).not.toContain('<Text style={styles.notificationBadgeText}>20</Text>');
 
-    // 6. Top support (Headset) icon opens https://www.konn3ct.com/support across MoreScreen, ProfileScreen, and AddOnsScreen
+    // 6. Top support (Headset) icon opens https://www.konn3ct.com/support across MoreScreen, ProfileScreen, and AddonsScreen
     const moreSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MoreScreen.tsx'),
       'utf8'
@@ -2866,7 +2918,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     const addOnsSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/AddOnsScreen.tsx'),
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/AddonsScreen.tsx'),
       'utf8'
     );
     expect(moreSrc).toContain("Linking.openURL('https://www.konn3ct.com/support')");
@@ -2923,5 +2975,130 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(dashboardSrc).toContain('testID="upgrade-to-pro-btn"');
     expect(dashboardSrc).not.toContain('/* Handle Navigation to Plans/Billing */');
     expect(dashboardSrc).toContain('fetchProfile()');
+  });
+
+  it('provides Apple Guideline 5.1.1(v) in-app account deletion flow in ProfileScreen and SettingsScreen with confirmation and credential revocation', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const profileScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ProfileScreen.tsx'),
+      'utf8'
+    );
+    const settingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/SettingsScreen.tsx'),
+      'utf8'
+    );
+    const profileApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/profile.ts'),
+      'utf8'
+    );
+    const loginScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LoginScreen.tsx'),
+      'utf8'
+    );
+    const signupScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/SignupScreen.tsx'),
+      'utf8'
+    );
+    // 1. ProfileScreen has Delete Account card, confirmation modal, DELETE text verification, and logout
+    expect(profileScreenSrc).toContain('testID="delete-account-card"');
+    expect(profileScreenSrc).toContain('testID="delete-account-btn"');
+    expect(profileScreenSrc).toContain('testID="delete-account-modal"');
+    expect(profileScreenSrc).toContain('testID="delete-account-confirm-input"');
+    expect(profileScreenSrc).toContain('testID="confirm-delete-account-btn"');
+    expect(profileScreenSrc).toContain('deleteAccount({ email })');
+
+    // 2. SettingsScreen also exposes Delete Account card and confirmation modal
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-card"');
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-btn"');
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-modal"');
+    expect(settingsScreenSrc).toContain('testID="settings-delete-account-confirm-input"');
+    expect(settingsScreenSrc).toContain('testID="settings-confirm-delete-account-btn"');
+
+    // 3. API and Login/Signup enforce permanent account deletion and biometric token cleanup
+    expect(profileApiSrc).toContain('export async function deleteAccount');
+    expect(profileApiSrc).toContain("apiClient.delete('/auth/account'");
+    expect(profileApiSrc).toContain("SecureStore.deleteItemAsync('konn3ct_biometric_token')");
+    expect(loginScreenSrc).toContain('isAccountMarkedDeleted(email)');
+    expect(loginScreenSrc).toContain('This account has been permanently deleted.');
+    expect(signupScreenSrc).toContain('unmarkAccountDeleted(email)');
+  });
+
+  it('does not falsely report Weak Link (poor_network) on mobile when camera is off / DTX is active or multiple nominated ICE candidate pairs exist', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-mobile-net-quality');
+
+    const sentMessages: any[] = [];
+    svc.ws = {
+      readyState: 1, // WebSocket.OPEN
+      send: (raw: string) => sentMessages.push(JSON.parse(raw)),
+    };
+
+    // Baseline poll 1: initialize packet counters
+    let pollStep = 0;
+    svc.getSendTransportStats = async () => {
+      pollStep++;
+      return [
+        { type: 'transport', selectedCandidatePairId: 'pair-wifi' },
+        // Active Wi-Fi pair (32ms RTT)
+        { id: 'pair-wifi', type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.032 },
+        // Standby cellular/TURN pair appearing AFTER Wi-Fi pair in stats map (520ms RTT)
+        { id: 'pair-cell-turn', type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.52 },
+        // Outbound RTP during mute / Opus DTX silence (only 3 comfort-noise packets sent per 3s window)
+        { type: 'outbound-rtp', packetsSent: 100 + pollStep * 3 },
+        // Late RTCP RR reporting 1 packet lost + frozen 115ms jitter from paused stream
+        { id: 'rem-in-1', type: 'remote-inbound-rtp', packetsLost: 2 + pollStep * 1, jitter: 0.115 },
+        // Paused remote camera consumer with frozen packetsReceived=216 and frozen 493ms jitter (real Android logcat scenario!)
+        { id: 'IT01V1234', type: 'inbound-rtp', kind: 'video', packetsReceived: 216, packetsLost: 200, jitter: 0.493 },
+        // Active remote audio stream receiving 32 packets per window with low 9ms jitter
+        { id: 'IT01A440355206', type: 'inbound-rtp', kind: 'audio', packetsReceived: 1200 + pollStep * 32, packetsLost: 4, jitter: 0.009 },
+        // Active remote screen share receiving 15 packets per window with low 8ms jitter
+        { id: 'IT01V211987326', type: 'inbound-rtp', kind: 'video', packetsReceived: 300 + pollStep * 15, packetsLost: 6, jitter: 0.008 },
+      ] as any;
+    };
+
+    for (let i = 0; i < 4; i++) {
+      await svc._pollAndAdaptNetwork();
+    }
+
+    const qualityReports = sentMessages.filter((m) => m.type === 'network_quality');
+    expect(qualityReports.length).toBeGreaterThan(0);
+    for (const report of qualityReports) {
+      expect(report.quality).toBe('good');
+    }
+  });
+
+  it('synchronizes WebSocket roomId query param with the authoritative JWT roomId claim to prevent 403 Room Mismatch when user types mixed-case room slug (e.g. Konn3ct vs konn3ct)', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('Konn3ct');
+
+    let capturedWsUrl = '';
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      constructor(url: string) {
+        capturedWsUrl = url;
+      }
+      send() {}
+      close() {}
+    };
+
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ userId: 'guest_a555937fb9', roomId: 'konn3ct', roomName: 'konn3ct', role: 'attendee' })
+    ).toString('base64url');
+    const mockJwt = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.${payloadB64}.sig`;
+
+    void svc.connect(mockJwt, 'wss://meetingapi.konn3ct.com').catch(() => {});
+    expect(svc.roomId).toBe('konn3ct');
+    expect(capturedWsUrl).toContain('roomId=konn3ct');
+    expect(capturedWsUrl).not.toContain('roomId=Konn3ct');
+    svc.disconnect();
   });
 });
