@@ -4476,6 +4476,9 @@ export class MediasoupService {
     if (this.degradationStage === stage) return;
     this.degradationStage = stage;
     useMeetingStore.getState().setDegradationStage(stage, reason || null);
+    if (stage === 'transcript_only' || stage === 'audio_only') {
+      useMeetingStore.getState().setIsCaptionsEnabled(true);
+    }
     this.onDegradationStageChange?.(stage, reason);
   }
 
@@ -4785,6 +4788,10 @@ export class MediasoupService {
       const uplink = this.adaptationController.getUplinkStats();
       const downlink = this.adaptationController.getDownlinkStats();
       const overallQuality = this.adaptationController.getOverallQualityIndicator();
+
+      if (overallQuality === 'poor_network') {
+        useMeetingStore.getState().setIsCaptionsEnabled(true);
+      }
 
       // Report network quality to server so remote badges update
       this.ws.send(JSON.stringify({

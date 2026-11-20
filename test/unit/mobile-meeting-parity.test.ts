@@ -2228,23 +2228,32 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
   it('allows enabling and disabling live captions via useMeetingStore, Meeting Options, SettingsPanel, and CaptionsOverlay', async () => {
     const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
 
-    // Default state: captions enabled
+    // Default state: captions disabled by default on mobile
     useMeetingStore.getState().reset();
-    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
-
-    // Toggle off and back on
-    useMeetingStore.getState().toggleCaptions();
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
 
+    // Toggle on and back off
     useMeetingStore.getState().toggleCaptions();
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    useMeetingStore.getState().toggleCaptions();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
 
     // Explicit setter
-    useMeetingStore.getState().setIsCaptionsEnabled(false);
+    useMeetingStore.getState().setIsCaptionsEnabled(true);
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
+    // Reset restores default false
+    useMeetingStore.getState().reset();
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
 
-    // Reset restores default true
+    // Auto-enabled when entering transcript_only or audio_only (bad network) mode
+    useMeetingStore.getState().setDegradationStage('transcript_only', 'Severe packet loss');
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
+
     useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+    useMeetingStore.getState().setDegradationStage('audio_only', 'Low bandwidth');
     expect(useMeetingStore.getState().isCaptionsEnabled).toBe(true);
 
     // Verify UI wiring in CaptionsOverlay, SettingsPanel, and MeetingScreen

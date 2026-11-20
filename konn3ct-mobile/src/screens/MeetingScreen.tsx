@@ -457,6 +457,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     service: serviceRef.current,
     isConnected,
     onQualityBad: () => {
+      useMeetingStore.getState().setIsCaptionsEnabled(true);
       Alert.alert(
         "Poor Connection",
         "Your network connection is unstable. Video quality may be reduced.",
