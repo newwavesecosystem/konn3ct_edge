@@ -159,7 +159,7 @@ export default function LobbyScreen({ route, navigation }: Props) {
         setStatus('active');
         setTimeout(() => {
           if (isMountedRef.current) {
-            navigation.replace(meetingRoute as any, { roomId, meetingToken: service.getSessionToken() || meetingToken, micOn, cameraOn });
+            navigation.replace(meetingRoute as any, { roomId: service.roomId || roomId, meetingToken: service.getSessionToken() || meetingToken, micOn, cameraOn });
           }
         }, 400);
       } else if (newStatus === 'denied') {
@@ -220,6 +220,8 @@ export default function LobbyScreen({ route, navigation }: Props) {
         const initialStatus = await service.connect(tokenToUse, signalUrlToUse);
         if (!isMountedRef.current) return;
 
+        const authoritativeRoomId = service.roomId || roomId;
+
         // Try to get room name from the service after connect
         if ((service as any).roomName) setRoomName((service as any).roomName);
 
@@ -227,7 +229,7 @@ export default function LobbyScreen({ route, navigation }: Props) {
           // Bypass lobby — user is host or waiting room is disabled
           handedOffRef.current = true;
           setActiveMeetingService(service);
-          navigation.replace(meetingRoute as any, { roomId, meetingToken: tokenToUse || service.getSessionToken() || meetingToken, micOn, cameraOn });
+          navigation.replace(meetingRoute as any, { roomId: authoritativeRoomId, meetingToken: tokenToUse || service.getSessionToken() || meetingToken, micOn, cameraOn });
         } else if (initialStatus === 'waiting') {
           // Show lobby — wait for host to admit
           setStatus('waiting');

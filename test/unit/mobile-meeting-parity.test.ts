@@ -1382,6 +1382,49 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(pipNativeSrc).toContain('fun setOrientation(landscape: Boolean)');
     expect(pipNativeSrc).toContain('SCREEN_ORIENTATION_SENSOR_LANDSCAPE');
 
+    // Fullscreen & Portrait screen-share layout integrity (Google Meet / Zoom parity):
+    // - Portrait screenShareContainer expands with flex: 1, floating top-left sharer pill, and fixed 148dp bottom filmstrip docked above bottom toolbar
+    // - Fullscreen uses edge-to-edge absoluteFillObject with marginTop: 0, compact top-left pill, hidden main bottom dock, and 3.5s auto-hide
+    expect(meetingScreenSrc).toContain('degradationStage !== "normal"');
+    expect(meetingScreenSrc).toContain('safeTop + 110');
+    expect(meetingScreenSrc).toContain('safeTop + 54');
+
+    const portraitContainerBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareContainer:'),
+      meetingScreenSrc.indexOf('screenShareContainerFullScreen:')
+    );
+    expect(portraitContainerBlock).toContain('height: 295');
+
+    const portraitTopBarBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareTopBar:'),
+      meetingScreenSrc.indexOf('screenShareTopBarFullScreen:')
+    );
+    expect(portraitTopBarBlock).toContain('position: "absolute"');
+    expect(portraitTopBarBlock).toContain('backgroundColor: "transparent"');
+
+    expect(meetingScreenSrc).toContain('videoGridShrunk: { flex: 1 }');
+    expect(meetingScreenSrc).toContain('showsVerticalScrollIndicator={true}');
+
+    const fullScreenContainerBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareContainerFullScreen:'),
+      meetingScreenSrc.indexOf('screenShareTopBar:')
+    );
+    expect(fullScreenContainerBlock).toContain('flex: 1');
+    expect(fullScreenContainerBlock).toContain('marginTop: 0');
+    expect(meetingScreenSrc).toContain('key="fullscreen-screenshare-root"');
+
+    const fullScreenTopBarBlock = meetingScreenSrc.slice(
+      meetingScreenSrc.indexOf('screenShareTopBarFullScreen:'),
+      meetingScreenSrc.indexOf('screenShareViewport:')
+    );
+    expect(fullScreenTopBarBlock).toContain('backgroundColor: "transparent"');
+    expect(fullScreenTopBarBlock).not.toContain('right: 14');
+
+    expect(meetingScreenSrc).toMatch(
+      /\{!isPipMode && !isScreenShareFullScreen && \(\s*<View\s*style=\{\[styles\.bottomToolbarContainer/
+    );
+    expect(meetingScreenSrc).toMatch(/setShowFullScreenChrome\(false\);\s*\}, 3500\);/);
+
     const mediasoupSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
       'utf8'
@@ -3007,9 +3050,13 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
         // Outbound RTP during mute / Opus DTX silence (only 3 comfort-noise packets sent per 3s window)
         { type: 'outbound-rtp', packetsSent: 100 + pollStep * 3 },
         // Late RTCP RR reporting 1 packet lost + frozen 115ms jitter from paused stream
-        { type: 'remote-inbound-rtp', packetsLost: 2 + pollStep * 1, jitter: 0.115 },
-        // Inbound RTP with only 5 packets (remote camera OFF)
-        { type: 'inbound-rtp', packetsReceived: 200 + pollStep * 5, packetsLost: 1, jitter: 0.11 },
+        { id: 'rem-in-1', type: 'remote-inbound-rtp', packetsLost: 2 + pollStep * 1, jitter: 0.115 },
+        // Paused remote camera consumer with frozen packetsReceived=216 and frozen 493ms jitter (real Android logcat scenario!)
+        { id: 'IT01V1234', type: 'inbound-rtp', kind: 'video', packetsReceived: 216, packetsLost: 200, jitter: 0.493 },
+        // Active remote audio stream receiving 32 packets per window with low 9ms jitter
+        { id: 'IT01A440355206', type: 'inbound-rtp', kind: 'audio', packetsReceived: 1200 + pollStep * 32, packetsLost: 4, jitter: 0.009 },
+        // Active remote screen share receiving 15 packets per window with low 8ms jitter
+        { id: 'IT01V211987326', type: 'inbound-rtp', kind: 'video', packetsReceived: 300 + pollStep * 15, packetsLost: 6, jitter: 0.008 },
       ] as any;
     };
 
@@ -3022,5 +3069,36 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     for (const report of qualityReports) {
       expect(report.quality).toBe('good');
     }
+  });
+
+  it('synchronizes WebSocket roomId query param with the authoritative JWT roomId claim to prevent 403 Room Mismatch when user types mixed-case room slug (e.g. Konn3ct vs konn3ct)', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('Konn3ct');
+
+    let capturedWsUrl = '';
+    (globalThis as any).WebSocket = class MockWS {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: any = null;
+      onmessage: any = null;
+      onerror: any = null;
+      onclose: any = null;
+      constructor(url: string) {
+        capturedWsUrl = url;
+      }
+      send() {}
+      close() {}
+    };
+
+    const payloadB64 = Buffer.from(
+      JSON.stringify({ userId: 'guest_a555937fb9', roomId: 'konn3ct', roomName: 'konn3ct', role: 'attendee' })
+    ).toString('base64url');
+    const mockJwt = `eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.${payloadB64}.sig`;
+
+    void svc.connect(mockJwt, 'wss://meetingapi.konn3ct.com').catch(() => {});
+    expect(svc.roomId).toBe('konn3ct');
+    expect(capturedWsUrl).toContain('roomId=konn3ct');
+    expect(capturedWsUrl).not.toContain('roomId=Konn3ct');
+    svc.disconnect();
   });
 });
