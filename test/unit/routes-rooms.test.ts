@@ -8,6 +8,7 @@ vi.mock('../../src/db', () => ({
   db: {
     room: {
       findUnique: vi.fn(),
+      findFirst: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
     },
@@ -17,6 +18,7 @@ vi.mock('../../src/db', () => ({
     // Mock other required parts for requireAuth, though our endpoint is before it
     user: {
       findUnique: vi.fn(),
+      findFirst: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
     }
@@ -206,5 +208,45 @@ describe('Rooms API - /rooms/:slug/feedback', () => {
     expect(patchRes.body.maxParticipants).toBe(10000);
     expect(patchRes.body.maxActiveVideoPublishers).toBe(40);
     expect(patchRes.body.largeRoomMode).toBe('large_interactive');
+  });
+
+  it('should resolve GET /rooms/:slug case-insensitively and return canonical slug', async () => {
+    const mockRoom = { id: 'room-ispon', slug: 'ISPON', name: 'ISPON Meeting' };
+    (db.room.findUnique as any).mockResolvedValueOnce(null);
+    ((db.room as any).findFirst as any).mockResolvedValueOnce(mockRoom);
+
+    const response = await request(app).get('/rooms/ispon');
+
+    expect(response.status).toBe(200);
+    expect(response.body.slug).toBe('ISPON');
+    expect((db.room as any).findFirst).toHaveBeenCalledWith({
+      where: { slug: { equals: 'ispon', mode: 'insensitive' } },
+      include: { owner: { select: { name: true, email: true } } },
+    });
+  });
+
+  it('should return 404 on GET /rooms/:slug when neither exact nor case-insensitive match exists', async () => {
+    (db.room.findUnique as any).mockResolvedValueOnce(null);
+    ((db.room as any).findFirst as any).mockResolvedValueOnce(null);
+
+    const response = await request(app).get('/rooms/does-not-exist');
+
+    expect(response.status).toBe(404);
+    expect(response.body.error).toBe('Room not found');
+  });
+
+  it('should resolve POST /rooms/:slug/feedback case-insensitively', async () => {
+    const mockRoom = { id: 'room-ispon', slug: 'ISPON' };
+    const mockFeedback = { id: 'fb-2', roomId: 'room-ispon', rating: 5, feedback: 'Smooth!' };
+    (db.room.findUnique as any).mockResolvedValueOnce(null);
+    ((db.room as any).findFirst as any).mockResolvedValueOnce(mockRoom);
+    (db.meetingFeedback.create as any).mockResolvedValueOnce(mockFeedback);
+
+    const response = await request(app)
+      .post('/rooms/ispon/feedback')
+      .send({ rating: 5, feedback: 'Smooth!' });
+
+    expect(response.status).toBe(201);
+    expect(response.body.feedback).toEqual(mockFeedback);
   });
 });

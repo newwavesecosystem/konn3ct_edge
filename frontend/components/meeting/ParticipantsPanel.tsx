@@ -43,6 +43,13 @@ const roleColor: Record<string, string> = {
   presenter: "text-purple-400 bg-purple-400/10",
 };
 
+const sortAlphabetically = <T extends { name?: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) =>
+    (a.name || "").trim().localeCompare((b.name || "").trim(), undefined, {
+      sensitivity: "base",
+    })
+  );
+
 export type ParticipantFilter = 'all' | 'muted' | 'unmuted' | 'raised-hands' | 'screen-sharing';
 
 export function ParticipantsPanel() {
@@ -99,13 +106,16 @@ export function ParticipantsPanel() {
     return true;
   });
 
-  const hosts = participants.filter(
-    (p) => p.role === "host" || p.role === "co-host"
+  const hosts = sortAlphabetically(
+    participants.filter((p) => p.role === "host" || p.role === "co-host")
   );
-  const presenters = participants.filter((p) => p.role === "presenter");
-  const attendees = participants.filter(
-    (p) => p.role === "attendee" || p.role === "guest"
+  const presenters = sortAlphabetically(
+    participants.filter((p) => p.role === "presenter")
   );
+  const attendees = sortAlphabetically(
+    participants.filter((p) => p.role === "attendee" || p.role === "guest")
+  );
+  const sortedWaitingUsers = sortAlphabetically(waitingUsers);
   
   const totalVisibleParticipants = hosts.length + presenters.length + attendees.length;
 
@@ -218,7 +228,7 @@ export function ParticipantsPanel() {
                 </button>
               </div>
             </div>
-            {waitingUsers.map((u) => (
+            {sortedWaitingUsers.map((u) => (
               <div key={u.userId} className="flex items-center gap-3 px-2 py-2 rounded-xl transition-colors group"
                 style={{ backgroundColor: "var(--mt-bg-hover)" }}
               >

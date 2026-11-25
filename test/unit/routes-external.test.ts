@@ -16,7 +16,30 @@ vi.mock('../../src/db', () => ({
       findUnique: vi.fn(),
       create: vi.fn(),
     },
+    meetingSummary: {
+      findMany: vi.fn(),
+      findUnique: vi.fn(),
+      findFirst: vi.fn(),
+      count: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
+    },
+    transcription: {
+      findFirst: vi.fn(),
+    },
   },
+}));
+
+vi.mock('../../src/redis', () => ({
+  redis: {
+    get: vi.fn(),
+    set: vi.fn().mockResolvedValue('OK'),
+    del: vi.fn().mockResolvedValue(1),
+  },
+}));
+
+vi.mock('../../src/ai/summarizer', () => ({
+  generateMeetingSummaryData: vi.fn(),
 }));
 
 // Mock logger
@@ -475,5 +498,178 @@ describe('External API - /meetings/create-and-join', () => {
       meetingMaxDuration: 90,
       isWaitingRoomEnabled: false,
     });
+  });
+});
+
+describe('External API - Meeting Insights (Minutes, Highlights, Summary & Action Points)', () => {
+  const apiKey = process.env.EXTERNAL_API_KEY || 'test_api_key_for_vitest';
+  const sampleRecord = {
+    id: 'insight-1',
+    roomId: 'room-db-1',
+    meetingInstanceId: 'meeting_room-db-1_1234',
+    externalMeetingId: 'ext-mtg-99',
+    title: 'Q4 Product Sync',
+    startedAt: new Date('2026-11-23T10:00:00.000Z'),
+    endedAt: new Date('2026-11-23T10:45:00.000Z'),
+    createdAt: new Date('2026-11-23T10:45:10.000Z'),
+    updatedAt: new Date('2026-11-23T10:45:10.000Z'),
+    minutes: '### Attendees\n- Alice\n- Bob\n### Decisions Made\n- Ship v2 on Friday.',
+    highlights: ['Approved Q4 launch date', 'Zero P0 blockers remaining'],
+    summary: '### Key Discussion Points\n- Reviewed launch readiness.',
+    actionItems: JSON.stringify(['Alice to publish release notes by Thursday', 'Bob to run load test']),
+    room: {
+      id: 'room-db-1',
+      slug: 'q4-product-sync',
+      name: 'Q4 Product Sync',
+      aiFeaturesEnabled: true,
+      owner: { email: 'host@example.com' },
+    },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('GET /insights lists past meeting insights filtered by email and externalMeetingId', async () => {
+    (db.user.findUnique as any).mockResolvedValue({ id: 'user-1', email: 'host@example.com' });
+    (db.meetingSummary.findMany as any).mockResolvedValue([sampleRecord]);
+    (db.meetingSummary.count as any).mockResolvedValue(1);
+
+    const res = await request(app)
+      .get('/external/insights?email=host@example.com&externalMeetingId=ext-mtg-99')
+      .set('x-api-key', apiKey);
+
+    expect(res.status).toBe(200);
+    expect(res.body.total).toBe(1);
+    expect(res.body.insights).toHaveLength(1);
+    expect(res.body.insights[0]).toMatchObject({
+      id: 'insight-1',
+      roomId: 'q4-product-sync',
+      externalMeetingId: 'ext-mtg-99',
+      minutes: sampleRecord.minutes,
+      highlights: ['Approved Q4 launch date', 'Zero P0 blockers remaining'],
+      summary: sampleRecord.summary,
+      actionPoints: ['Alice to publish release notes by Thursday', 'Bob to run load test'],
+    });
+  });
+
+  it('GET /insights/:insightId resolves by externalMeetingId fallback and returns full insight', async () => {
+    (db.meetingSummary.findUnique as any).mockResolvedValue(null);
+    (db.meetingSummary.findFirst as any).mockResolvedValue(sampleRecord);
+
+    const res = await request(app)
+      .get('/external/insights/ext-mtg-99')
+      .set('x-api-key', apiKey);
+
+    expect(res.status).toBe(200);
+    expect(res.body.insight.id).toBe('insight-1');
+    expect(res.body.insight.minutes).toContain('Ship v2 on Friday');
+    expect(res.body.insight.highlights).toHaveLength(2);
+    expect(res.body.insight.actionPoints).toHaveLength(2);
+  });
+
+  it('GET /insights/:insightId returns 403 when AI features are disabled for the room', async () => {
+    (db.meetingSummary.findUnique as any).mockResolvedValue({
+      ...sampleRecord,
+      room: { ...sampleRecord.room, aiFeaturesEnabled: false },
+    });
+
+    const res = await request(app)
+      .get('/external/insights/insight-1')
+      .set('x-api-key', apiKey);
+
+    expect(res.status).toBe(403);
+  });
+
+  it('GET /insights/:insightId/minutes, /highlights, and /summary return their respective sections', async () => {
+    (db.meetingSummary.findUnique as any).mockResolvedValue(sampleRecord);
+
+    const [minRes, hlRes, sumRes] = await Promise.all([
+      request(app).get('/external/insights/insight-1/minutes').set('x-api-key', apiKey),
+      request(app).get('/external/insights/insight-1/highlights').set('x-api-key', apiKey),
+      request(app).get('/external/insights/insight-1/summary').set('x-api-key', apiKey),
+    ]);
+
+    expect(minRes.status).toBe(200);
+    expect(minRes.body.minutes).toBe(sampleRecord.minutes);
+    expect(minRes.body.summary).toBeUndefined();
+
+    expect(hlRes.status).toBe(200);
+    expect(hlRes.body.highlights).toEqual(['Approved Q4 launch date', 'Zero P0 blockers remaining']);
+
+    expect(sumRes.status).toBe(200);
+    expect(sumRes.body.summary).toBe(sampleRecord.summary);
+    expect(sumRes.body.actionPoints).toEqual(['Alice to publish release notes by Thursday', 'Bob to run load test']);
+  });
+
+  it('GET /meetings/:roomId/insights?latest=true&generateIfMissing=true generates and caches insights from transcript', async () => {
+    const { generateMeetingSummaryData } = await import('../../src/ai/summarizer');
+    (db.room.findUnique as any).mockResolvedValue({
+      id: 'room-db-1',
+      slug: 'q4-product-sync',
+      name: 'Q4 Product Sync',
+      aiFeaturesEnabled: true,
+      owner: { email: 'host@example.com' },
+    });
+    (db.meetingSummary.findMany as any).mockResolvedValue([]);
+    (db.transcription.findFirst as any).mockResolvedValue({
+      id: 'tr-1',
+      roomId: 'room-db-1',
+      meetingInstanceId: 'meeting_room-db-1_1234',
+      externalMeetingId: 'ext-mtg-99',
+      content: 'Alice: Let us launch on Friday.',
+      createdAt: new Date('2026-11-23T10:45:00.000Z'),
+    });
+    (generateMeetingSummaryData as any).mockResolvedValue({
+      summary: sampleRecord.summary,
+      actionItems: sampleRecord.actionItems,
+      minutes: sampleRecord.minutes,
+      highlights: sampleRecord.highlights,
+    });
+    (db.meetingSummary.create as any).mockResolvedValue(sampleRecord);
+
+    const res = await request(app)
+      .get('/external/meetings/q4-product-sync/insights?latest=true&generateIfMissing=true')
+      .set('x-api-key', apiKey);
+
+    expect(res.status).toBe(200);
+    expect(generateMeetingSummaryData).toHaveBeenCalledWith('Alice: Let us launch on Friday.');
+    expect(db.meetingSummary.create).toHaveBeenCalled();
+    expect(res.body.insight.minutes).toBe(sampleRecord.minutes);
+    expect(res.body.insight.highlights).toEqual(sampleRecord.highlights);
+    expect(res.body.insight.actionPoints).toHaveLength(2);
+  });
+
+  it('POST /meetings/create-and-join stores externalMeetingId in Redis for meeting-to-insight linking', async () => {
+    const { redis } = await import('../../src/redis');
+    (db.user.findUnique as any).mockResolvedValue({ id: 'host-1', email: 'host@example.com' });
+    (db.room.findUnique as any).mockResolvedValue({
+      id: 'room-db-1',
+      slug: 'q4-product-sync',
+      name: 'Q4 Product Sync',
+      mode: 'meeting',
+      recordingSetting: 'off',
+      guestJoinAllowed: true,
+      isWaitingRoomEnabled: false,
+      maxParticipants: 100,
+      maxWebinarAudience: 1000,
+      maxActiveCameras: 15,
+      logoutUrl: null,
+      brandingImage: null,
+      meetingMaxDuration: null,
+    });
+
+    const res = await request(app)
+      .post('/external/meetings/create-and-join')
+      .set('x-api-key', apiKey)
+      .send({
+        name: 'Host User',
+        email: 'host@example.com',
+        meetingSlug: 'q4-product-sync',
+        externalMeetingId: 'laravel-meeting-777',
+      });
+
+    expect(res.status).toBe(200);
+    expect(redis.set).toHaveBeenCalledWith('room:room-db-1:externalMeetingId', 'laravel-meeting-777', 'EX', 86400);
   });
 });

@@ -33,6 +33,13 @@ const ROLE_LABEL: Record<string, string> = {
   guest: 'Guest',
 };
 
+const sortAlphabetically = <T extends { name?: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) =>
+    (a.name || '').trim().localeCompare((b.name || '').trim(), undefined, {
+      sensitivity: 'base',
+    })
+  );
+
 const sendWs = (service: MediasoupService | null, payload: object) => {
   const ws = (service as any)?.ws;
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -441,9 +448,10 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
     ? effectiveSource.filter(p => p.name?.toLowerCase().includes(searchQuery.trim().toLowerCase()))
     : effectiveSource;
 
-  const hosts      = filteredList.filter(p => p.role === 'host' || p.role === 'co-host');
-  const presenters = filteredList.filter(p => p.role === 'presenter');
-  const attendees  = filteredList.filter(p => p.role === 'attendee' || p.role === 'guest' || !ROLE_LABEL[p.role]);
+  const hosts      = sortAlphabetically(filteredList.filter(p => p.role === 'host' || p.role === 'co-host'));
+  const presenters = sortAlphabetically(filteredList.filter(p => p.role === 'presenter'));
+  const attendees  = sortAlphabetically(filteredList.filter(p => p.role === 'attendee' || p.role === 'guest' || !ROLE_LABEL[p.role]));
+  const sortedWaitingRoom = sortAlphabetically(waitingRoom);
 
   const botCount = participants.filter(p => isSystemParticipant(p)).length;
   const humanParticipants = getVisibleHumanParticipants(participants);
@@ -489,7 +497,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
                 </View>
               )}
             </View>
-            {waitingRoom.map(user => (
+            {sortedWaitingRoom.map(user => (
               <View key={user.userId} style={styles.userRow}>
                 <View style={styles.avatarCircle}>
                   <Text style={styles.avatarText}>

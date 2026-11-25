@@ -201,4 +201,50 @@ describe('ParticipantsPanel Filters', () => {
     expect(screen.queryByText('David Guest')).not.toBeInTheDocument();
     expect(screen.getByText('No participants found')).toBeInTheDocument();
   });
+
+  it('lists participants and waiting users in case-insensitive alphabetical order within each group', () => {
+    mockUseMeeting.mockReturnValue({
+      participants: [
+        { id: 'h2', userId: 'u_h2', name: 'Zara Host', role: 'host', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'h1', userId: 'u_h1', name: 'adam CoHost', role: 'co-host', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'pr2', userId: 'u_pr2', name: 'Victor Presenter', role: 'presenter', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'pr1', userId: 'u_pr1', name: 'Bella Presenter', role: 'presenter', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'a3', userId: 'u_a3', name: 'Tunde Guest', role: 'guest', isMuted: true, isCameraOn: false, isHandRaised: false, isScreenSharing: false },
+        { id: 'a1', userId: 'u_a1', name: 'chioma Attendee', role: 'attendee', isMuted: true, isCameraOn: false, isHandRaised: false, isScreenSharing: false },
+        { id: 'a2', userId: 'u_a2', name: 'Daniel Attendee', role: 'attendee', isMuted: false, isCameraOn: false, isHandRaised: false, isScreenSharing: false },
+      ],
+      currentUser: { id: 'h2', userId: 'u_h2', role: 'host' },
+      waitingUsers: [
+        { userId: 'w2', name: 'Yemi Waiting' },
+        { userId: 'w1', name: 'amina Waiting' },
+      ],
+      admitUser: vi.fn(),
+      denyUser: vi.fn(),
+      admitAllUsers: vi.fn(),
+      denyAllUsers: vi.fn(),
+      forceMuteUser: vi.fn(),
+      forceVideoOffUser: vi.fn(),
+      kickUser: vi.fn(),
+      changeUserRole: vi.fn(),
+      roomSettings: { micLocked: false, videoLocked: false },
+      askToUnmute: vi.fn(),
+      participantScreenSharePermissions: {},
+      setParticipantScreenSharePermission: vi.fn(),
+      stopParticipantScreenShare: vi.fn(),
+      pingParticipant: vi.fn(),
+    });
+
+    const { container } = render(<ParticipantsPanel />);
+    const fullText = container.textContent || '';
+
+    // Waiting Room: amina before Yemi
+    expect(fullText.indexOf('amina Waiting')).toBeLessThan(fullText.indexOf('Yemi Waiting'));
+    // Hosts: adam before Zara
+    expect(fullText.indexOf('adam CoHost')).toBeLessThan(fullText.indexOf('Zara Host'));
+    // Presenters: Bella before Victor
+    expect(fullText.indexOf('Bella Presenter')).toBeLessThan(fullText.indexOf('Victor Presenter'));
+    // Attendees: chioma -> Daniel -> Tunde
+    expect(fullText.indexOf('chioma Attendee')).toBeLessThan(fullText.indexOf('Daniel Attendee'));
+    expect(fullText.indexOf('Daniel Attendee')).toBeLessThan(fullText.indexOf('Tunde Guest'));
+  });
 });

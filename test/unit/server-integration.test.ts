@@ -71,7 +71,16 @@ vi.mock('ioredis', () => {
 vi.mock('../../src/db', () => ({
   db: {
     room: {
-      findUnique: vi.fn().mockImplementation(async ({ where }) => ({ id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: 'test-slug', settings: {}, isWaitingRoomEnabled: where?.slug === 'waiting-room-test' })),
+      findUnique: vi.fn().mockImplementation(async ({ where }) => {
+        if (where?.slug === 'ispon' || where?.slug === 'missing-room-404') return null;
+        return { id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: where?.slug || 'test-slug', settings: {}, isWaitingRoomEnabled: where?.slug === 'waiting-room-test' };
+      }),
+      findFirst: vi.fn().mockImplementation(async ({ where }) => {
+        if (where?.slug?.equals?.toLowerCase() === 'ispon') {
+          return { id: 'room-ispon-1', aiFeaturesEnabled: true, slug: 'ISPON', name: 'ISPON Live', settings: {}, isWaitingRoomEnabled: false };
+        }
+        return null;
+      }),
     },
     chatMessage: {
       findMany: vi.fn().mockResolvedValue([]),
@@ -586,5 +595,52 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
       });
       wsCohost.on('error', reject);
     });
+  });
+
+  it('resolves room slugs case-insensitively on WebSocket upgrade and accepts case-variant JWT roomId', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const token = jwt.sign(
+        { userId: 'ispon-user-1', email: 'ispon@conn3ct', name: 'ISPON User', role: 'attendee', roomId: 'ISPON' },
+        secret
+      );
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=ispon&token=${token}&participantId=part-ispon-1`);
+
+      ws.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          ws.close();
+          resolve();
+        }
+      });
+      ws.on('error', reject);
+    });
+  });
+
+  it('rejects missing room on WebSocket upgrade with 404 and logs a warning', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const token = jwt.sign(
+      { userId: 'missing-user-1', email: 'missing@conn3ct', name: 'Missing User', role: 'attendee', roomId: 'missing-room-404' },
+      secret
+    );
+
+    const statusCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=missing-room-404&token=${token}&participantId=part-missing-1`);
+      ws.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode || 0);
+      });
+      ws.on('open', () => {
+        ws.close();
+        reject(new Error('Expected 404 upgrade rejection, but socket opened'));
+      });
+      ws.on('error', () => {
+        // expected after unexpected-response
+      });
+    });
+
+    expect(statusCode).toBe(404);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('404 Room Not Found'));
+    warnSpy.mockRestore();
   });
 });
