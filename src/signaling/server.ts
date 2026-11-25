@@ -746,7 +746,22 @@ async function processAdminCommand(data: any) {
       } else if (data.target === 'all_except_hosts') {
         broadcastForceMute(c => c.userId !== data.sourceUserId && c.role !== 'host');
       } else if (data.target === 'all_except_presenters') {
-        broadcastForceMute(c => c.userId !== data.sourceUserId && c.role !== 'host' && c.role !== 'presenter');
+        const activeProducers = await getRoomProducers(roomId);
+        const screenSharerUserIds = new Set<string>();
+        const screenSharerParticipantIds = new Set<string>();
+        for (const p of activeProducers) {
+          const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
+          if (isScreen) {
+            if (p.userId) screenSharerUserIds.add(p.userId);
+            if (p.participantId) screenSharerParticipantIds.add(p.participantId);
+          }
+        }
+        await broadcastForceMute(c =>
+          c.role !== 'bot' &&
+          c.role !== 'recorder' &&
+          !screenSharerUserIds.has(c.userId) &&
+          !screenSharerParticipantIds.has(c.participantId)
+        );
       }
       break;
     }

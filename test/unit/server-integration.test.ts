@@ -643,4 +643,62 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('404 Room Not Found'));
     warnSpy.mockRestore();
   });
+
+  it('mutes everyone except participants with an active screen share on force_mute all_except_presenters', async () => {
+    const { redis } = await import('../../src/redis');
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'screen-presenter-mute-room';
+
+    const hostToken = jwt.sign({ userId: 'mep-host', email: 'h@conn3ct', name: 'Host', role: 'host' }, secret);
+    const presenterRoleToken = jwt.sign({ userId: 'mep-pres-no-screen', email: 'p@conn3ct', name: 'Presenter No Screen', role: 'presenter' }, secret);
+    const attendeeToken = jwt.sign({ userId: 'mep-att-no-screen', email: 'a@conn3ct', name: 'Attendee No Screen', role: 'attendee' }, secret);
+    const screenSharerToken = jwt.sign({ userId: 'mep-screen-sharer', email: 's@conn3ct', name: 'Screen Sharer', role: 'attendee' }, secret);
+
+    const connectClient = (token: string, participantId: string) =>
+      new Promise<{ ws: WebSocket; receivedForceMute: () => boolean }>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${token}&participantId=${participantId}`);
+        let gotForceMute = false;
+        ws.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            resolve({ ws, receivedForceMute: () => gotForceMute });
+          } else if (msg.type === 'force_mute') {
+            gotForceMute = true;
+          }
+        });
+        ws.on('error', reject);
+      });
+
+    const host = await connectClient(hostToken, 'part-mep-host');
+    const presenterNoScreen = await connectClient(presenterRoleToken, 'part-mep-pres');
+    const attendeeNoScreen = await connectClient(attendeeToken, 'part-mep-att');
+    const screenSharer = await connectClient(screenSharerToken, 'part-mep-screen');
+
+    // Register active screen share producer for mep-screen-sharer in Redis
+    await redis.hset(
+      `room:${roomId}:producers`,
+      'prod-screen-1',
+      JSON.stringify({
+        producerId: 'prod-screen-1',
+        userId: 'mep-screen-sharer',
+        participantId: 'part-mep-screen',
+        kind: 'video',
+        appData: { source: 'screen' },
+      })
+    );
+
+    host.ws.send(JSON.stringify({ type: 'force_mute', target: 'all_except_presenters' }));
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    expect(host.receivedForceMute()).toBe(true);
+    expect(presenterNoScreen.receivedForceMute()).toBe(true);
+    expect(attendeeNoScreen.receivedForceMute()).toBe(true);
+    expect(screenSharer.receivedForceMute()).toBe(false);
+
+    host.ws.close();
+    presenterNoScreen.ws.close();
+    attendeeNoScreen.ws.close();
+    screenSharer.ws.close();
+  });
 });
