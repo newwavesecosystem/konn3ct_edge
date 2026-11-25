@@ -1286,6 +1286,18 @@ export class WebRTCClient {
     return eventId;
   }
 
+  public sendLowerHand(targetUserId: string, targetParticipantId?: string) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'lower_hand', targetUserId, targetParticipantId }));
+    }
+  }
+
+  public sendLowerAllHands() {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'lower_all_hands' }));
+    }
+  }
+
   public admitUser(userId: string) {
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'admit_user', userId }));

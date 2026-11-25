@@ -701,4 +701,61 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
     attendeeNoScreen.ws.close();
     screenSharer.ws.close();
   });
+
+  it('tracks chronological handRaisedAt timestamps and supports host lower_hand and lower_all_hands', async () => {
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'hand-raise-order-room';
+
+    const hostToken = jwt.sign({ userId: 'hr-host', email: 'hrh@conn3ct', name: 'Host', role: 'host' }, secret);
+    const user1Token = jwt.sign({ userId: 'hr-user-1', email: 'hr1@conn3ct', name: 'Zara', role: 'attendee' }, secret);
+    const user2Token = jwt.sign({ userId: 'hr-user-2', email: 'hr2@conn3ct', name: 'Aaron', role: 'attendee' }, secret);
+
+    const handEvents: any[] = [];
+    const connectClient = (token: string, participantId: string, recordEvents = false) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${token}&participantId=${participantId}`);
+        ws.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            resolve(ws);
+          } else if (recordEvents && msg.type === 'hand_raise') {
+            handEvents.push(msg);
+          }
+        });
+        ws.on('error', reject);
+      });
+
+    const hostWs = await connectClient(hostToken, 'part-hr-host', true);
+    const u1Ws = await connectClient(user1Token, 'part-hr-1');
+    const u2Ws = await connectClient(user2Token, 'part-hr-2');
+
+    u1Ws.send(JSON.stringify({ type: 'hand_raise', isHandRaised: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    u2Ws.send(JSON.stringify({ type: 'hand_raise', isHandRaised: true }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const u1Raise = handEvents.find(e => e.userId === 'hr-user-1' && e.isHandRaised === true);
+    const u2Raise = handEvents.find(e => e.userId === 'hr-user-2' && e.isHandRaised === true);
+    expect(typeof u1Raise?.handRaisedAt).toBe('number');
+    expect(typeof u2Raise?.handRaisedAt).toBe('number');
+    expect(u1Raise.handRaisedAt).toBeLessThanOrEqual(u2Raise.handRaisedAt);
+
+    // Host lowers u1's hand individually
+    hostWs.send(JSON.stringify({ type: 'lower_hand', targetUserId: 'hr-user-1', targetParticipantId: 'part-hr-1' }));
+    await new Promise((r) => setTimeout(r, 100));
+    const u1Lower = handEvents.find(e => e.userId === 'hr-user-1' && e.isHandRaised === false);
+    expect(u1Lower).toBeDefined();
+    expect(u1Lower.handRaisedAt).toBeNull();
+
+    // Host lowers all remaining hands (u2)
+    hostWs.send(JSON.stringify({ type: 'lower_all_hands' }));
+    await new Promise((r) => setTimeout(r, 100));
+    const u2Lower = handEvents.find(e => e.userId === 'hr-user-2' && e.isHandRaised === false);
+    expect(u2Lower).toBeDefined();
+    expect(u2Lower.handRaisedAt).toBeNull();
+
+    hostWs.close();
+    u1Ws.close();
+    u2Ws.close();
+  });
 });

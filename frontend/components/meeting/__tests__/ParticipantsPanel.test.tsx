@@ -247,4 +247,60 @@ describe('ParticipantsPanel Filters', () => {
     expect(fullText.indexOf('chioma Attendee')).toBeLessThan(fullText.indexOf('Daniel Attendee'));
     expect(fullText.indexOf('Daniel Attendee')).toBeLessThan(fullText.indexOf('Tunde Guest'));
   });
+
+  it('lists raised hands chronologically at the top with numbered badges and supports host Lower / Lower All', () => {
+    const lowerHand = vi.fn();
+    const lowerAllHands = vi.fn();
+
+    mockUseMeeting.mockReturnValue({
+      participants: [
+        { id: 'p_alpha', userId: 'u_alpha', name: 'Aaron Attendee', role: 'attendee', isMuted: true, isCameraOn: false, isHandRaised: true, handRaisedAt: 3000, isScreenSharing: false },
+        { id: 'p_zara', userId: 'u_zara', name: 'Zara Attendee', role: 'attendee', isMuted: true, isCameraOn: false, isHandRaised: true, handRaisedAt: 1000, isScreenSharing: false },
+        { id: 'p_mike', userId: 'u_mike', name: 'Mike Presenter', role: 'presenter', isMuted: false, isCameraOn: true, isHandRaised: true, handRaisedAt: 2000, isScreenSharing: false },
+        { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isMuted: false, isCameraOn: true, isHandRaised: false, handRaisedAt: null, isScreenSharing: false },
+      ],
+      currentUser: { id: 'p_host', userId: 'u_host', role: 'host' },
+      waitingUsers: [],
+      admitUser: vi.fn(),
+      denyUser: vi.fn(),
+      admitAllUsers: vi.fn(),
+      denyAllUsers: vi.fn(),
+      forceMuteUser: vi.fn(),
+      forceVideoOffUser: vi.fn(),
+      kickUser: vi.fn(),
+      changeUserRole: vi.fn(),
+      roomSettings: { micLocked: false, videoLocked: false },
+      askToUnmute: vi.fn(),
+      participantScreenSharePermissions: {},
+      setParticipantScreenSharePermission: vi.fn(),
+      stopParticipantScreenShare: vi.fn(),
+      pingParticipant: vi.fn(),
+      lowerHand,
+      lowerAllHands,
+    });
+
+    const { container } = render(<ParticipantsPanel />);
+    const section = screen.getByTestId('raised-hands-section');
+    const sectionText = section.textContent || '';
+    const fullText = container.textContent || '';
+
+    // Raised Hands section appears above Hosts
+    expect(fullText.indexOf('Raised Hands (3)')).toBeLessThan(fullText.indexOf('Hosts (1)'));
+
+    // Chronological order: Zara (1000) -> Mike (2000) -> Aaron (3000)
+    expect(sectionText.indexOf('Zara Attendee')).toBeLessThan(sectionText.indexOf('Mike Presenter'));
+    expect(sectionText.indexOf('Mike Presenter')).toBeLessThan(sectionText.indexOf('Aaron Attendee'));
+
+    // Numbered queue badges
+    expect(screen.getByTestId('hand-order-p_zara')).toHaveTextContent('1');
+    expect(screen.getByTestId('hand-order-p_mike')).toHaveTextContent('2');
+    expect(screen.getByTestId('hand-order-p_alpha')).toHaveTextContent('3');
+
+    // Host lower individual hand & lower all hands
+    fireEvent.click(screen.getByRole('button', { name: /lower hand for zara attendee/i }));
+    expect(lowerHand).toHaveBeenCalledWith('u_zara', 'p_zara');
+
+    fireEvent.click(screen.getByRole('button', { name: /lower all/i }));
+    expect(lowerAllHands).toHaveBeenCalledTimes(1);
+  });
 });

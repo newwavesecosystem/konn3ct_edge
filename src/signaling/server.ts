@@ -312,6 +312,8 @@ interface Client {
   videoSuspendedReason?: 'network';
   isCameraOn?: boolean;
   isMuted: boolean;
+  isHandRaised?: boolean;
+  handRaisedAt?: number | null;
   meetingInstanceId?: string;
   resumeToken?: string;
   sessionGeneration?: number;
@@ -765,6 +767,67 @@ async function processAdminCommand(data: any) {
       }
       break;
     }
+    case 'lower_hand': {
+      let changed = false;
+      let slugToSync: string | undefined;
+      for (const [, c] of roomClients.entries()) {
+        if (
+          c.status === 'active' &&
+          c.isHandRaised &&
+          ((data.targetParticipantId && c.participantId === data.targetParticipantId) ||
+            (data.targetUserId && c.userId === data.targetUserId))
+        ) {
+          c.isHandRaised = false;
+          c.handRaisedAt = null;
+          slugToSync = c.roomSlug;
+          changed = true;
+          broadcastToRoom(roomId, {
+            type: 'hand_raise',
+            actionType: 'hand_raise',
+            roomId,
+            userId: c.userId,
+            participantId: c.participantId,
+            senderParticipantId: c.participantId,
+            isHandRaised: false,
+            handRaisedAt: null,
+            loweredByHost: true,
+            broadcastAt: new Date().toISOString()
+          });
+        }
+      }
+      if (changed && slugToSync) {
+        syncRoomStateToRedis(roomId, slugToSync);
+      }
+      break;
+    }
+    case 'lower_all_hands': {
+      let changed = false;
+      let slugToSync: string | undefined;
+      for (const [, c] of roomClients.entries()) {
+        if (c.status === 'active' && c.isHandRaised) {
+          c.isHandRaised = false;
+          c.handRaisedAt = null;
+          slugToSync = c.roomSlug;
+          changed = true;
+          broadcastToRoom(roomId, {
+            type: 'hand_raise',
+            actionType: 'hand_raise',
+            roomId,
+            userId: c.userId,
+            participantId: c.participantId,
+            senderParticipantId: c.participantId,
+            isHandRaised: false,
+            handRaisedAt: null,
+            loweredByHost: true,
+            broadcastAt: new Date().toISOString()
+          });
+        }
+      }
+      if (changed && slugToSync) {
+        syncRoomStateToRedis(roomId, slugToSync);
+      }
+      break;
+    }
     case 'ask_to_unmute': {
       for (const [id, c] of roomClients.entries()) {
         if (c.status === 'active' && c.userId === data.userId) {
@@ -1149,6 +1212,7 @@ export function buildParticipantsListPayload(roomId: string, activeParticipants:
       requestSet.has(p.userId) ||
       !p.isMuted ||
       !!p.isCameraOn ||
+      !!p.isHandRaised ||
       (includeParticipantId && pid === includeParticipantId);
 
     if (isPriority) {
@@ -1473,6 +1537,8 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
             participantId: client.participantId,
             isMuted: client.isMuted,
             isCameraOn: client.isCameraOn,
+            isHandRaised: !!client.isHandRaised,
+            handRaisedAt: client.handRaisedAt ?? null,
             podId: POD_ID,
             syncedAt: nowMs
           };
@@ -4183,6 +4249,10 @@ export function initializeSignaling(server: Server) {
       case 'hand_raise': {
         const serverEventId = crypto.randomUUID();
         if (clientEventId) emitActionAck(client, clientEventId, 'hand_raise', serverEventId, 'accepted');
+        const nextRaised = !!data.isHandRaised;
+        client.isHandRaised = nextRaised;
+        client.handRaisedAt = nextRaised ? (client.handRaisedAt || Date.now()) : null;
+        syncRoomStateToRedis(roomId, client.roomSlug);
         broadcastToRoom(roomId, {
           type: 'hand_raise',
           actionType: 'hand_raise',
@@ -4190,10 +4260,38 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
-          isHandRaised: data.isHandRaised,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
+          isHandRaised: nextRaised,
+          handRaisedAt: client.handRaisedAt,
           broadcastAt: new Date().toISOString()
         });
+        break;
+      }
+
+      case 'lower_hand': {
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'lower_hand',
+            targetUserId: data.targetUserId || data.userId,
+            targetParticipantId: data.targetParticipantId || data.participantId,
+            sourceUserId: client.userId
+          }));
+        }
+        break;
+      }
+
+      case 'lower_all_hands': {
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'lower_all_hands',
+            sourceUserId: client.userId
+          }));
+        }
         break;
       }
 

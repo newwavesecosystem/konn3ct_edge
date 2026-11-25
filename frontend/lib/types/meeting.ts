@@ -49,6 +49,7 @@ export interface Participant {
   isCameraOn: boolean;
   isScreenSharing: boolean;
   isHandRaised: boolean;
+  handRaisedAt?: number | null;
   isSpeaking: boolean;
   joinedAt: string;
   videoTrack?: MediaStreamTrack | null;
