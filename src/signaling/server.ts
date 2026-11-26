@@ -312,6 +312,8 @@ interface Client {
   videoSuspendedReason?: 'network';
   isCameraOn?: boolean;
   isMuted: boolean;
+  isHandRaised?: boolean;
+  handRaisedAt?: number | null;
   meetingInstanceId?: string;
   resumeToken?: string;
   sessionGeneration?: number;
@@ -746,7 +748,83 @@ async function processAdminCommand(data: any) {
       } else if (data.target === 'all_except_hosts') {
         broadcastForceMute(c => c.userId !== data.sourceUserId && c.role !== 'host');
       } else if (data.target === 'all_except_presenters') {
-        broadcastForceMute(c => c.userId !== data.sourceUserId && c.role !== 'host' && c.role !== 'presenter');
+        const activeProducers = await getRoomProducers(roomId);
+        const screenSharerUserIds = new Set<string>();
+        const screenSharerParticipantIds = new Set<string>();
+        for (const p of activeProducers) {
+          const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
+          if (isScreen) {
+            if (p.userId) screenSharerUserIds.add(p.userId);
+            if (p.participantId) screenSharerParticipantIds.add(p.participantId);
+          }
+        }
+        await broadcastForceMute(c =>
+          c.role !== 'bot' &&
+          c.role !== 'recorder' &&
+          !screenSharerUserIds.has(c.userId) &&
+          !screenSharerParticipantIds.has(c.participantId)
+        );
+      }
+      break;
+    }
+    case 'lower_hand': {
+      let changed = false;
+      let slugToSync: string | undefined;
+      for (const [, c] of roomClients.entries()) {
+        if (
+          c.status === 'active' &&
+          c.isHandRaised &&
+          ((data.targetParticipantId && c.participantId === data.targetParticipantId) ||
+            (data.targetUserId && c.userId === data.targetUserId))
+        ) {
+          c.isHandRaised = false;
+          c.handRaisedAt = null;
+          slugToSync = c.roomSlug;
+          changed = true;
+          broadcastToRoom(roomId, {
+            type: 'hand_raise',
+            actionType: 'hand_raise',
+            roomId,
+            userId: c.userId,
+            participantId: c.participantId,
+            senderParticipantId: c.participantId,
+            isHandRaised: false,
+            handRaisedAt: null,
+            loweredByHost: true,
+            broadcastAt: new Date().toISOString()
+          });
+        }
+      }
+      if (changed && slugToSync) {
+        syncRoomStateToRedis(roomId, slugToSync);
+      }
+      break;
+    }
+    case 'lower_all_hands': {
+      let changed = false;
+      let slugToSync: string | undefined;
+      for (const [, c] of roomClients.entries()) {
+        if (c.status === 'active' && c.isHandRaised) {
+          c.isHandRaised = false;
+          c.handRaisedAt = null;
+          slugToSync = c.roomSlug;
+          changed = true;
+          broadcastToRoom(roomId, {
+            type: 'hand_raise',
+            actionType: 'hand_raise',
+            roomId,
+            userId: c.userId,
+            participantId: c.participantId,
+            senderParticipantId: c.participantId,
+            isHandRaised: false,
+            handRaisedAt: null,
+            loweredByHost: true,
+            broadcastAt: new Date().toISOString()
+          });
+        }
+      }
+      if (changed && slugToSync) {
+        syncRoomStateToRedis(roomId, slugToSync);
       }
       break;
     }
@@ -1134,6 +1212,7 @@ export function buildParticipantsListPayload(roomId: string, activeParticipants:
       requestSet.has(p.userId) ||
       !p.isMuted ||
       !!p.isCameraOn ||
+      !!p.isHandRaised ||
       (includeParticipantId && pid === includeParticipantId);
 
     if (isPriority) {
@@ -1458,6 +1537,8 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
             participantId: client.participantId,
             isMuted: client.isMuted,
             isCameraOn: client.isCameraOn,
+            isHandRaised: !!client.isHandRaised,
+            handRaisedAt: client.handRaisedAt ?? null,
             podId: POD_ID,
             syncedAt: nowMs
           };
@@ -1522,34 +1603,93 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
   }
 }
 
-async function generateMeetingSummary(roomId: string) {
+async function generateMeetingSummary(
+  roomId: string,
+  meetingInstanceId?: string | null,
+  startedAtMs?: number | null
+) {
   try {
     const transcripts = roomTranscripts.get(roomId);
     if (!transcripts || transcripts.length === 0) return;
 
+    const sortedTranscripts = [...transcripts].sort((a, b) => a.timestamp - b.timestamp);
+
     // Combine transcripts into one big text block
-    const fullText = transcripts
-      .sort((a, b) => a.timestamp - b.timestamp)
+    const fullText = sortedTranscripts
       .map(t => `[${new Date(t.timestamp).toLocaleTimeString()}] ${t.name}: ${t.text}`)
       .join('\n');
+
+    const resolvedInstanceId = meetingInstanceId || await getActiveMeetingInstanceId(roomId, false).catch(() => null);
+    let externalMeetingId: string | null = null;
+    try {
+      externalMeetingId = await redis.get(`room:${roomId}:externalMeetingId`);
+    } catch {
+      // Ignore Redis read error
+    }
+
+    const room = await db.room.findUnique({
+      where: { id: roomId },
+      select: { name: true }
+    }).catch(() => null);
+
+    const resolvedStartedAtMs = startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+    const startedAt = resolvedStartedAtMs
+      ? new Date(resolvedStartedAtMs)
+      : sortedTranscripts[0]?.timestamp
+        ? new Date(sortedTranscripts[0].timestamp)
+        : null;
+    const endedAt = new Date();
 
     // Save full transcript to DB
     await db.transcription.create({
       data: {
         roomId,
+        meetingInstanceId: resolvedInstanceId || null,
+        externalMeetingId: externalMeetingId || null,
         content: fullText,
       }
     });
 
-    const { summary: summaryText, actionItems } = await generateMeetingSummaryData(fullText);
+    const { summary: summaryText, actionItems, minutes, highlights } = await generateMeetingSummaryData(fullText);
 
     if (summaryText !== "Summary could not be generated.") {
-      await db.meetingSummary.upsert({
-        where: { roomId },
-        update: { summary: summaryText, actionItems: actionItems },
-        create: { roomId, summary: summaryText, actionItems: actionItems },
-      });
-      logger.info(`AI Summary auto-generated for room ${roomId}`);
+      const summaryData = {
+        roomId,
+        meetingInstanceId: resolvedInstanceId || null,
+        externalMeetingId: externalMeetingId || null,
+        title: room?.name || null,
+        startedAt,
+        endedAt,
+        summary: summaryText,
+        actionItems,
+        minutes: minutes || null,
+        highlights,
+      };
+
+      if (resolvedInstanceId) {
+        await db.meetingSummary.upsert({
+          where: { meetingInstanceId: resolvedInstanceId },
+          update: {
+            summary: summaryText,
+            actionItems,
+            minutes: minutes || null,
+            highlights,
+            endedAt,
+            ...(externalMeetingId ? { externalMeetingId } : {}),
+            ...(room?.name ? { title: room.name } : {}),
+          },
+          create: summaryData,
+        });
+      } else {
+        await db.meetingSummary.create({
+          data: summaryData,
+        });
+      }
+      logger.info(`AI Summary, minutes, and highlights auto-generated for room ${roomId}${resolvedInstanceId ? ` (instance ${resolvedInstanceId})` : ''}`);
+    }
+
+    if (externalMeetingId) {
+      await redis.del(`room:${roomId}:externalMeetingId`).catch(() => {});
     }
   } catch (error) {
     logger.error(`Failed to generate summary for room ${roomId}:`, error);
@@ -1767,7 +1907,7 @@ export function initializeSignaling(server: Server) {
       const secret = getJwtSecret();
       const decoded = jwt.verify(token, secret) as { userId: string; email: string; name: string; role?: string; roomId?: string };
 
-      if (decoded.roomId && decoded.roomId !== roomSlug) {
+      if (decoded.roomId && decoded.roomId.toLowerCase() !== roomSlug.toLowerCase()) {
         logger.warn(`Token roomId (${decoded.roomId}) does not match requested room (${roomSlug})`);
         socket.write('HTTP/1.1 403 Forbidden\r\nX-Conn3ct-Error: Room Mismatch\r\n\r\n');
         socket.destroy();
@@ -1776,20 +1916,26 @@ export function initializeSignaling(server: Server) {
 
       // Verify room exists (with 10s in-memory cache to prevent 3,000-join Postgres connection pool stampedes)
       let room: any = null;
-      const cachedRoom = roomLookupCache.get(roomSlug);
+      const normalizedRoomSlug = roomSlug.toLowerCase();
+      const cachedRoom = roomLookupCache.get(normalizedRoomSlug);
       if (cachedRoom && cachedRoom.expiresAt > Date.now()) {
         room = cachedRoom.room;
       } else {
         room = await db.room.findUnique({ where: { slug: roomSlug } });
+        if (!room && typeof (db.room as any).findFirst === 'function') {
+          room = await db.room.findFirst({ where: { slug: { equals: roomSlug, mode: 'insensitive' } } });
+        }
         if (room) {
-          roomLookupCache.set(roomSlug, { room, expiresAt: Date.now() + ROOM_LOOKUP_CACHE_TTL_MS });
+          roomLookupCache.set(normalizedRoomSlug, { room, expiresAt: Date.now() + ROOM_LOOKUP_CACHE_TTL_MS });
         }
       }
       if (!room) {
+        logger.warn(`[Signaling] WebSocket upgrade rejected (404 Room Not Found) for roomSlug="${roomSlug}"`);
         socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
         socket.destroy();
         return;
       }
+      const canonicalSlug = room.slug || roomSlug;
 
       {
         const existingSettings = roomSettingsMap.get(room.id);
@@ -1865,7 +2011,7 @@ export function initializeSignaling(server: Server) {
         role = 'co-host';
       } else {
         try {
-          const redisParticipantsStr = await redis.get(`room:${roomSlug}:participants`);
+          const redisParticipantsStr = await redis.get(`room:${canonicalSlug}:participants`);
           if (redisParticipantsStr) {
             const redisParticipants = JSON.parse(redisParticipantsStr);
             const existingInRedis = redisParticipants.find((p: any) => p.userId === decoded.userId);
@@ -1927,7 +2073,7 @@ export function initializeSignaling(server: Server) {
           name: decoded.name || 'Guest',
           roomId: room.id,
           roomName: room.name,
-          roomSlug,
+          roomSlug: canonicalSlug,
           role,
           participantId: participantIdParam,
           isWaitingRoomEnabled: room.isWaitingRoomEnabled,
@@ -2529,14 +2675,16 @@ export function initializeSignaling(server: Server) {
             } catch(recErr) {
               logger.error("Error auto-stopping recording on room empty", recErr);
             }
-            await closeActiveMeetingInstance(roomId, client.meetingInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
+            const endedInstanceId = client.meetingInstanceId;
+            const endedStartedAt = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+            await closeActiveMeetingInstance(roomId, endedInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
             await redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
             await redis.del(`room:${roomSlug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
             await redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
             mediaController.cleanupAudioObserver(roomId); // Clean up talking indicator
             mediaController.closeRouter(roomId); // Prevent Mediasoup Router memory leaks
             await redis.del(`room:${roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
-            generateMeetingSummary(roomId).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
+            generateMeetingSummary(roomId, endedInstanceId, endedStartedAt).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
           } else {
             let userStillActive = false;
             if (closingMeetingInstanceId) {
@@ -3538,14 +3686,16 @@ export function initializeSignaling(server: Server) {
             } catch(recErr) {
               logger.error("Error auto-stopping recording on explicit leave empty room", recErr);
             }
-            await closeActiveMeetingInstance(roomId, client.meetingInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
+            const endedInstanceId = client.meetingInstanceId;
+            const endedStartedAt = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+            await closeActiveMeetingInstance(roomId, endedInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
             await redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
             await redis.del(`room:${client.roomSlug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
             await redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
             mediaController.cleanupAudioObserver(roomId);
             mediaController.closeRouter(roomId);
             await redis.del(`room:${client.roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
-            generateMeetingSummary(roomId).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
+            generateMeetingSummary(roomId, endedInstanceId, endedStartedAt).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
           } else {
             redis.publish('signaling:room:broadcast', JSON.stringify({
               roomId,
@@ -4099,6 +4249,10 @@ export function initializeSignaling(server: Server) {
       case 'hand_raise': {
         const serverEventId = crypto.randomUUID();
         if (clientEventId) emitActionAck(client, clientEventId, 'hand_raise', serverEventId, 'accepted');
+        const nextRaised = !!data.isHandRaised;
+        client.isHandRaised = nextRaised;
+        client.handRaisedAt = nextRaised ? (client.handRaisedAt || Date.now()) : null;
+        syncRoomStateToRedis(roomId, client.roomSlug);
         broadcastToRoom(roomId, {
           type: 'hand_raise',
           actionType: 'hand_raise',
@@ -4106,10 +4260,38 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
-          isHandRaised: data.isHandRaised,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
+          isHandRaised: nextRaised,
+          handRaisedAt: client.handRaisedAt,
           broadcastAt: new Date().toISOString()
         });
+        break;
+      }
+
+      case 'lower_hand': {
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'lower_hand',
+            targetUserId: data.targetUserId || data.userId,
+            targetParticipantId: data.targetParticipantId || data.participantId,
+            sourceUserId: client.userId
+          }));
+        }
+        break;
+      }
+
+      case 'lower_all_hands': {
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'lower_all_hands',
+            sourceUserId: client.userId
+          }));
+        }
         break;
       }
 

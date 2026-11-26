@@ -30,6 +30,7 @@ const EDGE_FRONTEND_URL =
 export interface AttendeeTokenResult {
   token: string;
   signalUrl?: string;
+  roomId?: string;
 }
 
 /**
@@ -68,10 +69,11 @@ export async function getAttendeeToken(
       joinData?.url?.match(/[?&]t=([^&]+)/)?.[1];
 
     const signalUrl = joinData?.signalUrl || joinData?.signal_url;
+    const canonicalFromUrl = joinData?.url?.match(/\/meeting\/([^?&/]+)/)?.[1];
 
     if (fallbackToken) {
       console.log('[edgeApi] Got meeting token and signalUrl via main API /kv4/join-room');
-      return { token: fallbackToken, signalUrl };
+      return { token: fallbackToken, signalUrl, roomId: canonicalFromUrl || roomId };
     }
   } catch (e: any) {
     if (e.response?.data?.message) {

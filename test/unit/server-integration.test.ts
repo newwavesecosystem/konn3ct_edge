@@ -71,7 +71,16 @@ vi.mock('ioredis', () => {
 vi.mock('../../src/db', () => ({
   db: {
     room: {
-      findUnique: vi.fn().mockImplementation(async ({ where }) => ({ id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: 'test-slug', settings: {}, isWaitingRoomEnabled: where?.slug === 'waiting-room-test' })),
+      findUnique: vi.fn().mockImplementation(async ({ where }) => {
+        if (where?.slug === 'ispon' || where?.slug === 'missing-room-404') return null;
+        return { id: where?.id || where?.slug || 'test-room-1', aiFeaturesEnabled: true, slug: where?.slug || 'test-slug', settings: {}, isWaitingRoomEnabled: where?.slug === 'waiting-room-test' };
+      }),
+      findFirst: vi.fn().mockImplementation(async ({ where }) => {
+        if (where?.slug?.equals?.toLowerCase() === 'ispon') {
+          return { id: 'room-ispon-1', aiFeaturesEnabled: true, slug: 'ISPON', name: 'ISPON Live', settings: {}, isWaitingRoomEnabled: false };
+        }
+        return null;
+      }),
     },
     chatMessage: {
       findMany: vi.fn().mockResolvedValue([]),
@@ -586,5 +595,167 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
       });
       wsCohost.on('error', reject);
     });
+  });
+
+  it('resolves room slugs case-insensitively on WebSocket upgrade and accepts case-variant JWT roomId', async () => {
+    return new Promise<void>((resolve, reject) => {
+      const secret = process.env.JWT_SECRET || 'your-secret-key';
+      const token = jwt.sign(
+        { userId: 'ispon-user-1', email: 'ispon@conn3ct', name: 'ISPON User', role: 'attendee', roomId: 'ISPON' },
+        secret
+      );
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=ispon&token=${token}&participantId=part-ispon-1`);
+
+      ws.on('message', (data: Buffer) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          ws.close();
+          resolve();
+        }
+      });
+      ws.on('error', reject);
+    });
+  });
+
+  it('rejects missing room on WebSocket upgrade with 404 and logs a warning', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const token = jwt.sign(
+      { userId: 'missing-user-1', email: 'missing@conn3ct', name: 'Missing User', role: 'attendee', roomId: 'missing-room-404' },
+      secret
+    );
+
+    const statusCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=missing-room-404&token=${token}&participantId=part-missing-1`);
+      ws.on('unexpected-response', (_req, res) => {
+        resolve(res.statusCode || 0);
+      });
+      ws.on('open', () => {
+        ws.close();
+        reject(new Error('Expected 404 upgrade rejection, but socket opened'));
+      });
+      ws.on('error', () => {
+        // expected after unexpected-response
+      });
+    });
+
+    expect(statusCode).toBe(404);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('404 Room Not Found'));
+    warnSpy.mockRestore();
+  });
+
+  it('mutes everyone except participants with an active screen share on force_mute all_except_presenters', async () => {
+    const { redis } = await import('../../src/redis');
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'screen-presenter-mute-room';
+
+    const hostToken = jwt.sign({ userId: 'mep-host', email: 'h@conn3ct', name: 'Host', role: 'host' }, secret);
+    const presenterRoleToken = jwt.sign({ userId: 'mep-pres-no-screen', email: 'p@conn3ct', name: 'Presenter No Screen', role: 'presenter' }, secret);
+    const attendeeToken = jwt.sign({ userId: 'mep-att-no-screen', email: 'a@conn3ct', name: 'Attendee No Screen', role: 'attendee' }, secret);
+    const screenSharerToken = jwt.sign({ userId: 'mep-screen-sharer', email: 's@conn3ct', name: 'Screen Sharer', role: 'attendee' }, secret);
+
+    const connectClient = (token: string, participantId: string) =>
+      new Promise<{ ws: WebSocket; receivedForceMute: () => boolean }>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${token}&participantId=${participantId}`);
+        let gotForceMute = false;
+        ws.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            resolve({ ws, receivedForceMute: () => gotForceMute });
+          } else if (msg.type === 'force_mute') {
+            gotForceMute = true;
+          }
+        });
+        ws.on('error', reject);
+      });
+
+    const host = await connectClient(hostToken, 'part-mep-host');
+    const presenterNoScreen = await connectClient(presenterRoleToken, 'part-mep-pres');
+    const attendeeNoScreen = await connectClient(attendeeToken, 'part-mep-att');
+    const screenSharer = await connectClient(screenSharerToken, 'part-mep-screen');
+
+    // Register active screen share producer for mep-screen-sharer in Redis
+    await redis.hset(
+      `room:${roomId}:producers`,
+      'prod-screen-1',
+      JSON.stringify({
+        producerId: 'prod-screen-1',
+        userId: 'mep-screen-sharer',
+        participantId: 'part-mep-screen',
+        kind: 'video',
+        appData: { source: 'screen' },
+      })
+    );
+
+    host.ws.send(JSON.stringify({ type: 'force_mute', target: 'all_except_presenters' }));
+
+    await new Promise((r) => setTimeout(r, 200));
+
+    expect(host.receivedForceMute()).toBe(true);
+    expect(presenterNoScreen.receivedForceMute()).toBe(true);
+    expect(attendeeNoScreen.receivedForceMute()).toBe(true);
+    expect(screenSharer.receivedForceMute()).toBe(false);
+
+    host.ws.close();
+    presenterNoScreen.ws.close();
+    attendeeNoScreen.ws.close();
+    screenSharer.ws.close();
+  });
+
+  it('tracks chronological handRaisedAt timestamps and supports host lower_hand and lower_all_hands', async () => {
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'hand-raise-order-room';
+
+    const hostToken = jwt.sign({ userId: 'hr-host', email: 'hrh@conn3ct', name: 'Host', role: 'host' }, secret);
+    const user1Token = jwt.sign({ userId: 'hr-user-1', email: 'hr1@conn3ct', name: 'Zara', role: 'attendee' }, secret);
+    const user2Token = jwt.sign({ userId: 'hr-user-2', email: 'hr2@conn3ct', name: 'Aaron', role: 'attendee' }, secret);
+
+    const handEvents: any[] = [];
+    const connectClient = (token: string, participantId: string, recordEvents = false) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${token}&participantId=${participantId}`);
+        ws.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            resolve(ws);
+          } else if (recordEvents && msg.type === 'hand_raise') {
+            handEvents.push(msg);
+          }
+        });
+        ws.on('error', reject);
+      });
+
+    const hostWs = await connectClient(hostToken, 'part-hr-host', true);
+    const u1Ws = await connectClient(user1Token, 'part-hr-1');
+    const u2Ws = await connectClient(user2Token, 'part-hr-2');
+
+    u1Ws.send(JSON.stringify({ type: 'hand_raise', isHandRaised: true }));
+    await new Promise((r) => setTimeout(r, 30));
+    u2Ws.send(JSON.stringify({ type: 'hand_raise', isHandRaised: true }));
+    await new Promise((r) => setTimeout(r, 100));
+
+    const u1Raise = handEvents.find(e => e.userId === 'hr-user-1' && e.isHandRaised === true);
+    const u2Raise = handEvents.find(e => e.userId === 'hr-user-2' && e.isHandRaised === true);
+    expect(typeof u1Raise?.handRaisedAt).toBe('number');
+    expect(typeof u2Raise?.handRaisedAt).toBe('number');
+    expect(u1Raise.handRaisedAt).toBeLessThanOrEqual(u2Raise.handRaisedAt);
+
+    // Host lowers u1's hand individually
+    hostWs.send(JSON.stringify({ type: 'lower_hand', targetUserId: 'hr-user-1', targetParticipantId: 'part-hr-1' }));
+    await new Promise((r) => setTimeout(r, 100));
+    const u1Lower = handEvents.find(e => e.userId === 'hr-user-1' && e.isHandRaised === false);
+    expect(u1Lower).toBeDefined();
+    expect(u1Lower.handRaisedAt).toBeNull();
+
+    // Host lowers all remaining hands (u2)
+    hostWs.send(JSON.stringify({ type: 'lower_all_hands' }));
+    await new Promise((r) => setTimeout(r, 100));
+    const u2Lower = handEvents.find(e => e.userId === 'hr-user-2' && e.isHandRaised === false);
+    expect(u2Lower).toBeDefined();
+    expect(u2Lower.handRaisedAt).toBeNull();
+
+    hostWs.close();
+    u1Ws.close();
+    u2Ws.close();
   });
 });

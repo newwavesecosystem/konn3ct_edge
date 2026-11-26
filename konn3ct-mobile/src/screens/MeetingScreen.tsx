@@ -355,6 +355,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
     };
   }, [isScreenShareFullScreen]);
 
+  // Auto-hide Full Screen overlay controls after 3.5s so the shared screen is completely unobstructed
+  useEffect(() => {
+    if (!isScreenShareFullScreen || !showFullScreenChrome) return;
+    const hideTimer = setTimeout(() => {
+      setShowFullScreenChrome(false);
+    }, 3500);
+    return () => clearTimeout(hideTimer);
+  }, [isScreenShareFullScreen, showFullScreenChrome]);
+
   const applyScreenShareZoom = useCallback((nextZoom: number) => {
     const clamped = Math.max(1, Math.min(4, Math.round(nextZoom * 100) / 100));
     screenShareZoomRef.current = clamped;
@@ -457,6 +466,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     service: serviceRef.current,
     isConnected,
     onQualityBad: () => {
+      useMeetingStore.getState().setIsCaptionsEnabled(true);
       Alert.alert(
         "Poor Connection",
         "Your network connection is unstable. Video quality may be reduced.",
@@ -2228,11 +2238,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
     getVisibleHumanParticipants(participants).length,
     totalItems,
   );
-  const isHorizontalLayout = !!activeScreenShare;
-
   const getCardStyle = () => {
-    if (isHorizontalLayout) {
-      return styles.remoteVideoWrapperHorizontal;
+    if (activeScreenShare) {
+      return styles.cardGrid;
     }
     switch (totalItems) {
       case 1:
@@ -2597,8 +2605,194 @@ export default function MeetingScreen({ route, navigation }: Props) {
     );
   }
 
+  if (isScreenShareFullScreen && activeScreenShare && activeScreenShare.screenStream) {
+    return (
+      <View
+        key="fullscreen-screenshare-root"
+        style={{
+          flex: 1,
+          width: "100%",
+          height: "100%",
+          backgroundColor: "#000000",
+        }}
+        testID="remote-screenshare-container"
+      >
+        <StatusBar hidden={true} translucent backgroundColor="#000000" />
+
+        {showFullScreenChrome && (
+          <View
+            style={styles.screenShareTopBarFullScreen}
+            testID="screenshare-tabs-bar"
+          >
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.screenShareTabsPill}
+            >
+              {activeScreenShares.map((sharer) => {
+                const isSelected = sharer.id === activeScreenShare.id;
+                return (
+                  <TouchableOpacity
+                    key={sharer.id}
+                    style={[
+                      styles.screenShareTabBtn,
+                      isSelected && styles.screenShareTabBtnActive,
+                    ]}
+                    activeOpacity={0.85}
+                    onPress={() => setSelectedScreenShareUserId(sharer.id)}
+                    testID={`screenshare-tab-${sharer.id}`}
+                  >
+                    <Text
+                      style={[
+                        styles.screenShareTabText,
+                        isSelected && styles.screenShareTabTextActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {sharer.name}'s Screen
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+
+            {activeScreenShares.length > 1 && (
+              <TouchableOpacity
+                style={styles.screenShareSwitchCompactBtn}
+                activeOpacity={0.8}
+                onPress={() => {
+                  const currentIdx = activeScreenShares.findIndex(
+                    (s) => s.id === activeScreenShare.id,
+                  );
+                  const nextIdx =
+                    (currentIdx + 1) % activeScreenShares.length;
+                  setSelectedScreenShareUserId(
+                    activeScreenShares[nextIdx].id,
+                  );
+                }}
+                testID="cycle-screenshare-btn"
+              >
+                <ArrowLeftRight size={13} color="#ffffff" strokeWidth={2.3} />
+              </TouchableOpacity>
+            )}
+          </View>
+        )}
+
+        <View
+          style={styles.screenShareViewport}
+          {...screenSharePanResponder.panHandlers}
+        >
+          <View
+            style={[
+              styles.screenShareView,
+              {
+                transform: [
+                  { scale: screenShareZoom },
+                  { translateX: screenSharePan.x / screenShareZoom },
+                  { translateY: screenSharePan.y / screenShareZoom },
+                ],
+              },
+            ]}
+          >
+            <RTCView
+              key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-fullscreen`}
+              streamURL={
+                activeScreenShare.screenStream.toURL
+                  ? activeScreenShare.screenStream.toURL()
+                  : ""
+              }
+              style={{ flex: 1, width: "100%", height: "100%", backgroundColor: "#000000" }}
+              objectFit={screenShareFitMode}
+              zOrder={0}
+            />
+          </View>
+        </View>
+
+        {showFullScreenChrome && (
+          <View style={styles.screenShareControlsRow}>
+            <View style={styles.screenShareZoomPill}>
+              <TouchableOpacity
+                style={[
+                  styles.screenShareZoomBtn,
+                  screenShareZoom <= 1.01 && { opacity: 0.45 },
+                ]}
+                disabled={screenShareZoom <= 1.01}
+                onPress={handleScreenShareZoomOut}
+                testID="screenshare-zoom-out"
+              >
+                <ZoomOut size={13} color="#ffffff" strokeWidth={2.3} />
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.screenShareZoomResetBtn}
+                onPress={handleScreenShareZoomReset}
+                testID="screenshare-zoom-reset"
+              >
+                <Text style={styles.screenShareZoomText}>
+                  {Math.round(screenShareZoom * 100)}%
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[
+                  styles.screenShareZoomBtn,
+                  screenShareZoom >= 3.99 && { opacity: 0.45 },
+                ]}
+                disabled={screenShareZoom >= 3.99}
+                onPress={handleScreenShareZoomIn}
+                testID="screenshare-zoom-in"
+              >
+                <ZoomIn size={13} color="#ffffff" strokeWidth={2.3} />
+              </TouchableOpacity>
+            </View>
+
+            <TouchableOpacity
+              style={styles.screenShareActionBtn}
+              activeOpacity={0.8}
+              onPress={() =>
+                setScreenShareFitMode((prev) =>
+                  prev === "contain" ? "cover" : "contain",
+                )
+              }
+              testID="toggle-screenshare-fit"
+            >
+              <Text style={styles.screenShareActionBtnText}>
+                {screenShareFitMode === "contain" ? "Fill" : "Fit"}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.screenShareActionBtn,
+                styles.screenShareExitFullBtn,
+              ]}
+              activeOpacity={0.8}
+              onPress={() => {
+                setIsScreenShareFullScreen(false);
+                setShowFullScreenChrome(true);
+              }}
+              testID="toggle-screenshare-fullscreen"
+            >
+              <Minimize2 size={14} color="#ffffff" strokeWidth={2.3} />
+              <Text style={styles.screenShareActionBtnText}>
+                Exit Full Screen
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <CaptionsOverlay />
+      </View>
+    );
+  }
+
   return (
-    <SafeAreaView style={styles.container} edges={["left", "right"]}>
+    <View
+      style={[
+        styles.container,
+        isScreenShareFullScreen && { backgroundColor: "#000000" },
+      ]}
+    >
       <StatusBar hidden={isScreenShareFullScreen} />
       {!isPipMode && <ReactionsLayer />}
 
@@ -2819,9 +3013,16 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
       {activeScreenShare && activeScreenShare.screenStream && (
         <View
+          key={isScreenShareFullScreen ? "screenshare-fullscreen" : "screenshare-portrait"}
           style={[
             styles.screenShareContainer,
-            !isScreenShareFullScreen && { marginTop: safeTop + 54 },
+            {
+              marginTop: isScreenShareFullScreen
+                ? 0
+                : degradationStage !== "normal"
+                  ? safeTop + 110
+                  : safeTop + 54,
+            },
             isScreenShareFullScreen && styles.screenShareContainerFullScreen,
           ]}
           testID="remote-screenshare-container"
@@ -2908,7 +3109,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               ]}
             >
               <RTCView
-                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}`}
+                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-${isScreenShareFullScreen ? "full" : "portrait"}`}
                 streamURL={
                   activeScreenShare.screenStream.toURL
                     ? activeScreenShare.screenStream.toURL()
@@ -3034,7 +3235,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
       {!isScreenShareFullScreen && (
         <View
-          style={[styles.videoGrid, activeScreenShare && styles.videoGridShrunk]}
+          style={[
+            styles.videoGrid,
+            activeScreenShare && styles.videoGridShrunk,
+          ]}
         >
           {totalItems <= 4 && !activeScreenShare ? (
             <View
@@ -3055,19 +3259,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
               style={styles.remoteGrid}
               contentContainerStyle={[
                 styles.gridInnerScroll,
-                !activeScreenShare &&
-                  !isPipMode && {
-                    paddingBottom: safeBottom + 120,
-                  },
+                !isPipMode && {
+                  paddingBottom: safeBottom + 120,
+                },
               ]}
-              horizontal={!!activeScreenShare}
+              showsVerticalScrollIndicator={true}
             >
-              <View
-                style={[
-                  styles.gridInner,
-                  activeScreenShare && styles.gridInnerHorizontal,
-                ]}
-              >
+              <View style={styles.gridInner}>
                 {renderCards()}
               </View>
             </ScrollView>
@@ -3075,7 +3273,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      {!isPipMode && (!isScreenShareFullScreen || showFullScreenChrome) && (
+      {!isPipMode && !isScreenShareFullScreen && (
         <View
           style={[styles.bottomToolbarContainer, { bottom: safeBottom + 16 }]}
         >
@@ -3912,7 +4110,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           </View>
         </View>
       </Modal>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -4025,38 +4223,42 @@ const getStyles = (t: any) =>
 
     // Screen Share
     screenShareContainer: {
-      height: 310,
+      height: 295,
       backgroundColor: "#000",
       width: "100%",
       position: "relative",
     },
     screenShareContainerFullScreen: {
       flex: 1,
+      marginTop: 0,
       height: "100%",
       width: "100%",
-      zIndex: 15,
+      backgroundColor: "#000",
+      zIndex: 30,
     },
     screenShareTopBar: {
+      position: "absolute",
+      top: 10,
+      left: 12,
       flexDirection: "row",
       alignItems: "center",
-      justifyContent: "space-between",
-      paddingHorizontal: 10,
-      paddingVertical: 6,
-      backgroundColor: t.bgElevated,
-      borderBottomWidth: 1,
-      borderBottomColor: t.border,
+      backgroundColor: "transparent",
+      borderBottomWidth: 0,
+      borderWidth: 0,
+      paddingHorizontal: 0,
+      paddingVertical: 0,
       zIndex: 18,
     },
     screenShareTopBarFullScreen: {
       position: "absolute",
-      top: 10,
-      left: 14,
-      right: 14,
-      backgroundColor: "rgba(15, 23, 42, 0.78)",
-      borderRadius: 20,
+      top: 12,
+      left: 16,
+      backgroundColor: "transparent",
       borderBottomWidth: 0,
-      borderWidth: 1,
-      borderColor: "rgba(255, 255, 255, 0.14)",
+      borderWidth: 0,
+      paddingHorizontal: 0,
+      paddingVertical: 0,
+      zIndex: 35,
     },
     screenShareViewport: {
       flex: 1,
@@ -4076,12 +4278,12 @@ const getStyles = (t: any) =>
     },
     screenShareControlsRow: {
       position: "absolute",
-      bottom: 10,
-      right: 12,
+      bottom: 14,
+      right: 16,
       flexDirection: "row",
       alignItems: "center",
       gap: 6,
-      zIndex: 16,
+      zIndex: 35,
     },
     screenShareZoomPill: {
       flexDirection: "row",
@@ -4166,7 +4368,7 @@ const getStyles = (t: any) =>
 
     // Grid
     videoGrid: { flex: 1, backgroundColor: t.bg },
-    videoGridShrunk: { flex: 1, maxHeight: 180 },
+    videoGridShrunk: { flex: 1 },
     remoteGrid: { flex: 1, padding: 4 },
     gridInnerScroll: { flexGrow: 1 },
     gridInner: {

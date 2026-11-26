@@ -162,25 +162,41 @@ aiRouter.post('/summary/:roomId', async (req: Request, res: Response) => {
     const fullText = transcriptions.map((t: { content: string }) => t.content).join('\n');
 
     const { generateMeetingSummaryData } = require('../ai/summarizer');
-    const { summary: summaryText, actionItems } = await generateMeetingSummaryData(fullText);
+    const { summary: summaryText, actionItems, minutes, highlights } = await generateMeetingSummaryData(fullText);
 
     if (summaryText === "Summary could not be generated.") {
       return res.status(502).json({ error: 'AI processing failed' });
     }
 
-    // Upsert the summary
-    const summary = await db.meetingSummary.upsert({
-      where: { roomId },
-      update: {
-        actionItems,
-        summary: summaryText
-      },
-      create: {
-        roomId,
-        actionItems,
-        summary: summaryText
-      }
-    });
+    const latestTranscription = transcriptions[transcriptions.length - 1];
+    const existingSummary = latestTranscription?.meetingInstanceId
+      ? await db.meetingSummary.findUnique({ where: { meetingInstanceId: latestTranscription.meetingInstanceId } })
+      : await db.meetingSummary.findFirst({ where: { roomId }, orderBy: { createdAt: 'desc' } });
+
+    const summary = existingSummary
+      ? await db.meetingSummary.update({
+          where: { id: existingSummary.id },
+          data: {
+            actionItems,
+            summary: summaryText,
+            minutes: minutes || null,
+            highlights,
+            title: existingSummary.title || room.name,
+          }
+        })
+      : await db.meetingSummary.create({
+          data: {
+            roomId,
+            meetingInstanceId: latestTranscription?.meetingInstanceId || null,
+            externalMeetingId: latestTranscription?.externalMeetingId || null,
+            title: room.name,
+            actionItems,
+            summary: summaryText,
+            minutes: minutes || null,
+            highlights,
+            endedAt: new Date(),
+          }
+        });
 
     logger.info(`AI Summary generated for room ${roomId}`);
     res.status(200).json(summary);
@@ -394,8 +410,9 @@ aiRouter.get('/summary/:roomId', async (req: Request, res: Response) => {
     }
     if (!hasAccess) return res.status(403).json({ error: 'Forbidden' });
 
-    const summary = await db.meetingSummary.findUnique({
-      where: { roomId }
+    const summary = await db.meetingSummary.findFirst({
+      where: { roomId },
+      orderBy: { createdAt: 'desc' }
     });
 
     if (!summary) {

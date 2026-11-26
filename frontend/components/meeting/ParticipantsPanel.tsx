@@ -43,6 +43,23 @@ const roleColor: Record<string, string> = {
   presenter: "text-purple-400 bg-purple-400/10",
 };
 
+const sortAlphabetically = <T extends { name?: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) =>
+    (a.name || "").trim().localeCompare((b.name || "").trim(), undefined, {
+      sensitivity: "base",
+    })
+  );
+
+const sortRaisedHandsChronologically = (list: Participant[]): Participant[] =>
+  [...list].sort((a, b) => {
+    const aTime = typeof a.handRaisedAt === "number" ? a.handRaisedAt : Number.MAX_SAFE_INTEGER;
+    const bTime = typeof b.handRaisedAt === "number" ? b.handRaisedAt : Number.MAX_SAFE_INTEGER;
+    if (aTime !== bTime) return aTime - bTime;
+    return (a.name || "").trim().localeCompare((b.name || "").trim(), undefined, {
+      sensitivity: "base",
+    });
+  });
+
 export type ParticipantFilter = 'all' | 'muted' | 'unmuted' | 'raised-hands' | 'screen-sharing';
 
 export function ParticipantsPanel() {
@@ -58,6 +75,8 @@ export function ParticipantsPanel() {
     isLargeRoomRosterTruncated,
     queriedParticipants,
     queryParticipants,
+    lowerHand,
+    lowerAllHands,
   } = useMeeting();
   const [searchQuery, setSearchQuery] = React.useState("");
   const [activeFilter, setActiveFilter] = React.useState<ParticipantFilter>("all");
@@ -99,15 +118,26 @@ export function ParticipantsPanel() {
     return true;
   });
 
-  const hosts = participants.filter(
-    (p) => p.role === "host" || p.role === "co-host"
+  const raisedHands = sortRaisedHandsChronologically(
+    participants.filter((p) => p.isHandRaised)
   );
-  const presenters = participants.filter((p) => p.role === "presenter");
-  const attendees = participants.filter(
-    (p) => p.role === "attendee" || p.role === "guest"
+  const handOrderMap = new Map<string, number>();
+  raisedHands.forEach((p, idx) => handOrderMap.set(p.id, idx + 1));
+
+  const nonRaisedParticipants = participants.filter((p) => !p.isHandRaised);
+  const hosts = sortAlphabetically(
+    nonRaisedParticipants.filter((p) => p.role === "host" || p.role === "co-host")
   );
+  const presenters = sortAlphabetically(
+    nonRaisedParticipants.filter((p) => p.role === "presenter")
+  );
+  const attendees = sortAlphabetically(
+    nonRaisedParticipants.filter((p) => p.role === "attendee" || p.role === "guest")
+  );
+  const sortedWaitingUsers = sortAlphabetically(waitingUsers);
+  const canLowerHands = currentUser.role === 'host' || currentUser.role === 'co-host';
   
-  const totalVisibleParticipants = hosts.length + presenters.length + attendees.length;
+  const totalVisibleParticipants = raisedHands.length + hosts.length + presenters.length + attendees.length;
 
   const filterOptions: { id: ParticipantFilter; label: string; icon?: React.ReactNode }[] = [
     { id: 'all', label: 'All' },
@@ -218,7 +248,7 @@ export function ParticipantsPanel() {
                 </button>
               </div>
             </div>
-            {waitingUsers.map((u) => (
+            {sortedWaitingUsers.map((u) => (
               <div key={u.userId} className="flex items-center gap-3 px-2 py-2 rounded-xl transition-colors group"
                 style={{ backgroundColor: "var(--mt-bg-hover)" }}
               >
@@ -273,6 +303,37 @@ export function ParticipantsPanel() {
           </div>
         ) : (
           <>
+            {raisedHands.length > 0 && (
+              <div className="px-3 py-2" data-testid="raised-hands-section">
+                <div className="flex items-center justify-between px-1 mb-1">
+                  <p
+                    className="text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5"
+                    style={{ color: "var(--mt-text-faint)" }}
+                  >
+                    <Hand className="w-3 h-3 text-yellow-400" />
+                    Raised Hands ({raisedHands.length})
+                  </p>
+                  {canLowerHands && lowerAllHands && (
+                    <button
+                      type="button"
+                      onClick={() => lowerAllHands()}
+                      className="text-[10px] px-2 py-0.5 rounded bg-yellow-400/10 text-yellow-500 hover:bg-yellow-400/20 transition-colors font-medium"
+                    >
+                      Lower All
+                    </button>
+                  )}
+                </div>
+                {raisedHands.map((p) => (
+                  <ParticipantRow
+                    key={p.id}
+                    participant={p}
+                    isMe={p.id === currentUser.id}
+                    handOrder={handOrderMap.get(p.id)}
+                    onLowerHand={canLowerHands && lowerHand ? () => lowerHand(p.userId, p.id) : undefined}
+                  />
+                ))}
+              </div>
+            )}
             {hosts.length > 0 && (
               <ParticipantGroup
                 label="Hosts"
@@ -332,9 +393,13 @@ function ParticipantGroup({
 function ParticipantRow({
   participant,
   isMe,
+  handOrder,
+  onLowerHand,
 }: {
   participant: Participant;
   isMe: boolean;
+  handOrder?: number;
+  onLowerHand?: () => void;
 }) {
   const initials = participant.name
     .split(" ")
@@ -423,7 +488,24 @@ function ParticipantRow({
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
         {participant.isHandRaised && (
-          <Hand className="w-3.5 h-3.5 text-yellow-400" />
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-yellow-400/15 text-yellow-500 text-[10px] font-semibold"
+            title={handOrder ? `Raised hand #${handOrder}` : "Hand raised"}
+          >
+            <Hand className="w-3 h-3 text-yellow-400" />
+            {handOrder !== undefined && <span data-testid={`hand-order-${participant.id}`}>{handOrder}</span>}
+          </span>
+        )}
+        {participant.isHandRaised && onLowerHand && (
+          <button
+            type="button"
+            onClick={onLowerHand}
+            title="Lower hand"
+            aria-label={`Lower hand for ${participant.name}`}
+            className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 hover:bg-yellow-400/20 text-yellow-500 transition-colors"
+          >
+            Lower
+          </button>
         )}
         {participant.isMuted ? (
           <MicOff className="w-3.5 h-3.5 text-red-400/60" />

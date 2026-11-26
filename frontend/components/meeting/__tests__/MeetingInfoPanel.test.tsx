@@ -1,9 +1,26 @@
 import React from "react";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import "@testing-library/jest-dom";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { MeetingInfoPanel } from "../MeetingInfoPanel";
+import { DonationModal } from "../DonationModal";
 import * as meetingContext from "@/lib/meeting-context";
+
+let lastPaystackProps: any = null;
+vi.mock("react-paystack", () => ({
+  PaystackButton: (props: any) => {
+    lastPaystackProps = props;
+    return (
+      <button
+        type="button"
+        data-testid="mock-paystack-btn"
+        onClick={() => props.onSuccess({ reference: props.reference, status: "success" })}
+      >
+        {props.text}
+      </button>
+    );
+  },
+}));
 
 vi.mock("@/lib/meeting-context", () => ({
   useMeeting: vi.fn(),
@@ -73,5 +90,51 @@ describe("MeetingInfoPanel Donations Display", () => {
     rerender(<MeetingInfoPanel />);
     expect(screen.getByTestId("total-donations-display")).toHaveTextContent("₦7,500.00");
     expect(screen.getByTestId("total-donations-display")).toHaveTextContent("$50.00");
+  });
+
+  it("DonationModal keeps a stable reference across timer re-renders and posts to /api/payments/donate/verify", async () => {
+    const sendDonationSuccess = vi.fn();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    mockUseMeeting.mockReturnValue({
+      ...baseState,
+      isDonationActive: true,
+      sendDonationSuccess,
+    });
+
+    const onClose = vi.fn();
+    const { rerender } = render(<DonationModal onClose={onClose} />);
+
+    const amountInput = screen.getByPlaceholderText("0.00");
+    fireEvent.change(amountInput, { target: { value: "100" } });
+
+    const firstReference = lastPaystackProps?.reference;
+    expect(firstReference).toMatch(/^donate_\d+_10000_NGN_u1$/);
+
+    // Simulate 1-second meetingDuration re-render while Paystack popup is open
+    mockUseMeeting.mockReturnValue({
+      ...baseState,
+      meetingDuration: 121,
+      isDonationActive: true,
+      sendDonationSuccess,
+    });
+    rerender(<DonationModal onClose={onClose} />);
+    expect(lastPaystackProps?.reference).toBe(firstReference);
+
+    fireEvent.click(screen.getByTestId("mock-paystack-btn"));
+    expect(sendDonationSuccess).toHaveBeenCalledWith(100, "NGN");
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/payments/donate/verify",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          reference: firstReference,
+          amountKobo: 10000,
+          currency: "NGN",
+          roomId: "konn3ct",
+        }),
+      })
+    );
   });
 });

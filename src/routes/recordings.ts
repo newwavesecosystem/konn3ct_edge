@@ -589,8 +589,9 @@ recordingsRouter.get('/:id/details', optionalAuth, async (req: Request, res: Res
         orderBy: { createdAt: 'asc' }
       });
 
-      summary = await db.meetingSummary.findUnique({
-        where: { roomId: recording.roomId }
+      summary = await db.meetingSummary.findFirst({
+        where: { roomId: recording.roomId },
+        orderBy: { createdAt: 'desc' }
       });
     }
 

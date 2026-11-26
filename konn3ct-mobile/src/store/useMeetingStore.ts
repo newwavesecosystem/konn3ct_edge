@@ -392,7 +392,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   isLargeRoomRosterTruncated: false,
   queriedParticipants: null,
   queriedParticipantsTotal: 0,
-  isCaptionsEnabled: true,
+  isCaptionsEnabled: false,
   captionLanguage: 'en-US',
   translationLanguage: 'original',
   spokenLanguage: 'auto',
@@ -707,7 +707,14 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   setChatLocked: (chatLocked) => set({ chatLocked }),
   setRoomSettings: (settings) => set((state) => ({ ...state, ...settings })),
   setMeetingStartedAt: (meetingStartedAt) => set({ meetingStartedAt }),
-  setDegradationStage: (degradationStage, degradationReason = null) => set({ degradationStage, degradationReason }),
+  setDegradationStage: (degradationStage, degradationReason = null) =>
+    set((state) => ({
+      degradationStage,
+      degradationReason,
+      ...(degradationStage === 'transcript_only' || degradationStage === 'audio_only'
+        ? { isCaptionsEnabled: true }
+        : {}),
+    })),
   setCatchUpSummary: (catchUpSummary) => set({ catchUpSummary }),
   setSleepDisconnectReason: (sleepDisconnectReason) => set({ sleepDisconnectReason }),
   setScreenSharePolicyMode: (screenSharePolicyMode) => set({ screenSharePolicyMode }),
@@ -805,7 +812,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isLargeRoomRosterTruncated: false,
       queriedParticipants: null,
       queriedParticipantsTotal: 0,
-      isCaptionsEnabled: true,
+      isCaptionsEnabled: false,
       captionLanguage: 'en-US',
       translationLanguage: 'original',
       spokenLanguage: 'auto',

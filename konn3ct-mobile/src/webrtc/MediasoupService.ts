@@ -913,6 +913,38 @@ export class MediasoupService {
     this._lastMeetingToken = meetingToken;
     this._lastSignalUrl = customSignalUrl;
 
+    // Synchronize roomId with the authoritative roomId claim inside the signed meeting JWT
+    // so case differences (e.g. user typed "Konn3ct" while canonical slug is "konn3ct")
+    // never trigger a 403 Forbidden (X-Conn3ct-Error: Room Mismatch) on the signaling server.
+    try {
+      const parts = token.split('.');
+      if (parts.length === 3) {
+        const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+        let jsonStr = '';
+        if (typeof globalThis.atob === 'function') {
+          jsonStr = globalThis.atob(padded);
+        } else {
+          const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+          let output = '';
+          for (let bc = 0, bs = 0, buffer: any, idx = 0; (buffer = padded.charAt(idx++)); ) {
+            buffer = chars.indexOf(buffer);
+            if (~buffer) {
+              bs = bc % 4 ? bs * 64 + buffer : buffer;
+              if (bc++ % 4) output += String.fromCharCode(255 & (bs >> ((-2 * bc) & 6)));
+            }
+          }
+          jsonStr = output;
+        }
+        const payload = JSON.parse(jsonStr);
+        if (payload?.roomId && typeof payload.roomId === 'string' && payload.roomId.trim()) {
+          this.roomId = payload.roomId.trim();
+        }
+      }
+    } catch (_) {
+      // Ignore if token is opaque/non-JWT in unit tests
+    }
+
     let wsUrl = '';
     const encodedName = encodeURIComponent(useAuthStore.getState().user?.name || 'Mobile User');
 
@@ -4476,6 +4508,9 @@ export class MediasoupService {
     if (this.degradationStage === stage) return;
     this.degradationStage = stage;
     useMeetingStore.getState().setDegradationStage(stage, reason || null);
+    if (stage === 'transcript_only' || stage === 'audio_only') {
+      useMeetingStore.getState().setIsCaptionsEnabled(true);
+    }
     this.onDegradationStageChange?.(stage, reason);
   }
 
@@ -4665,20 +4700,41 @@ export class MediasoupService {
       } catch (_) {}
 
       let rttMs = 0;
+      let selectedRttFound = false;
       let nominatedRttFound = false;
       let jitterMs = 0;
+      let activeStreamJitterFound = false;
+      let fallbackJitterMs = 0;
       let totalPacketsSent = 0;
       let totalPacketsLostSent = 0;
       let totalPacketsReceived = 0;
       let totalPacketsLostRecv = 0;
-      let fallbackFractionLost = 0;
+
+      // Identify active selectedCandidatePairId from transport stats if present
+      const selectedPairIds = new Set<string>();
+      for (const report of entries) {
+        if (report.type === 'transport' && typeof report.selectedCandidatePairId === 'string') {
+          selectedPairIds.add(report.selectedCandidatePairId);
+        }
+      }
 
       for (const report of entries) {
         if (report.type === 'candidate-pair' && (report.state === 'succeeded' || report.nominated)) {
-          if (typeof report.currentRoundTripTime === 'number') {
+          if (typeof report.currentRoundTripTime === 'number' && report.currentRoundTripTime > 0) {
             const candidateRtt = report.currentRoundTripTime * 1000;
-            if (report.nominated === true) {
-              rttMs = candidateRtt;
+            const isExplicitlySelected =
+              (report.id && selectedPairIds.has(report.id)) ||
+              report.selected === true ||
+              report.googActiveConnection === true ||
+              report.googActiveConnection === 'true';
+
+            if (isExplicitlySelected) {
+              rttMs = selectedRttFound ? Math.min(rttMs, candidateRtt) : candidateRtt;
+              selectedRttFound = true;
+              nominatedRttFound = true;
+            } else if (!selectedRttFound && report.nominated === true) {
+              // On mobile dual-interface (Wi-Fi + Cellular / TURN), pick the best active nominated pair rather than overwriting with the last map entry
+              rttMs = nominatedRttFound ? Math.min(rttMs, candidateRtt) : candidateRtt;
               nominatedRttFound = true;
             } else if (!nominatedRttFound) {
               rttMs = rttMs > 0 ? Math.min(rttMs, candidateRtt) : candidateRtt;
@@ -4691,51 +4747,103 @@ export class MediasoupService {
           }
         }
         if (report.type === 'remote-inbound-rtp') {
+          const streamKey = `remote-in:${report.id || report.ssrc || report.kind || 'default'}`;
+          const prevStream = this._prevConsumerStats.get(streamKey);
+          const currLost = typeof report.packetsLost === 'number' ? Math.max(0, report.packetsLost) : 0;
           if (typeof report.jitter === 'number') {
-            jitterMs = Math.max(jitterMs, report.jitter * 1000);
+            const streamJitterMs = report.jitter * 1000;
+            // Only include remote-inbound jitter if outbound packets were actually sent in this window
+            if (this._prevPacketsSent > 0 && totalPacketsSent - this._prevPacketsSent >= 10) {
+              jitterMs = Math.max(jitterMs, streamJitterMs);
+              activeStreamJitterFound = true;
+            } else {
+              fallbackJitterMs = Math.max(fallbackJitterMs, Math.min(streamJitterMs, 15));
+            }
           }
-          if (typeof report.packetsLost === 'number') {
-            totalPacketsLostSent += Math.max(0, report.packetsLost);
-          } else if (typeof report.fractionLost === 'number') {
-            fallbackFractionLost = Math.max(fallbackFractionLost, report.fractionLost * 100);
-          }
+          this._prevConsumerStats.set(streamKey, {
+            packetsReceived: 0,
+            packetsLost: currLost,
+            concealedSamples: 0,
+            totalSamplesReceived: 0,
+            jitterBufferDelay: 0,
+            jitterBufferEmittedCount: 0,
+          });
+          totalPacketsLostSent += currLost;
         }
         if (report.type === 'inbound-rtp') {
+          const streamKey = `in:${report.id || report.ssrc || report.trackIdentifier || 'default'}`;
+          const prevStream = this._prevConsumerStats.get(streamKey);
+          const currRecv = typeof report.packetsReceived === 'number' ? report.packetsReceived : 0;
+          const currLost = typeof report.packetsLost === 'number' ? Math.max(0, report.packetsLost) : 0;
+          const streamDeltaRecv = prevStream && currRecv >= prevStream.packetsReceived
+            ? currRecv - prevStream.packetsReceived
+            : 0;
+
           if (typeof report.jitter === 'number') {
-            jitterMs = Math.max(jitterMs, report.jitter * 1000);
+            const streamJitterMs = report.jitter * 1000;
+            // CRITICAL FIX: Only include a stream's jitter if that specific stream actively received packets (>= 5) in this 3s poll window!
+            // Paused or stopped remote video consumers (e.g. packetsReceived frozen at 216 with frozen jitter=0.493s = 493ms)
+            // must NEVER poison the active audio/screen-share jitter reading!
+            if (prevStream && streamDeltaRecv >= 5) {
+              jitterMs = Math.max(jitterMs, streamJitterMs);
+              activeStreamJitterFound = true;
+            } else if (!prevStream && currRecv > 0) {
+              fallbackJitterMs = Math.max(fallbackJitterMs, Math.min(streamJitterMs, 25));
+            }
           }
-          if (typeof report.packetsReceived === 'number') {
-            totalPacketsReceived += report.packetsReceived;
-          }
-          if (typeof report.packetsLost === 'number') {
-            totalPacketsLostRecv += Math.max(0, report.packetsLost);
-          } else if (typeof report.fractionLost === 'number') {
-            fallbackFractionLost = Math.max(fallbackFractionLost, report.fractionLost * 100);
-          }
+
+          this._prevConsumerStats.set(streamKey, {
+            packetsReceived: currRecv,
+            packetsLost: currLost,
+            concealedSamples: 0,
+            totalSamplesReceived: 0,
+            jitterBufferDelay: 0,
+            jitterBufferEmittedCount: 0,
+          });
+          totalPacketsReceived += currRecv;
+          totalPacketsLostRecv += currLost;
         }
       }
 
-      // Compute interval delta packet loss % so stale cumulative/snapshot fractionLost on paused tracks never sticks
-      let uplinkLossPercent = 0;
-      if (this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent) {
-        const dSent = totalPacketsSent - this._prevPacketsSent;
-        const dLost = Math.max(0, totalPacketsLostSent - this._prevPacketsLostSent);
-        if (dSent + dLost > 0) {
-          uplinkLossPercent = Math.min(100, (dLost / (dSent + dLost)) * 100);
-        }
-      } else if (totalPacketsSent === 0 && totalPacketsReceived === 0) {
-        uplinkLossPercent = fallbackFractionLost;
+      if (!activeStreamJitterFound) {
+        jitterMs = fallbackJitterMs;
       }
+
+      // Google Meet / Zoom / LiveKit minimum packet sample floor (>= 20 packets in window):
+      // During mute, camera-off, or Opus DTX silence, fewer than 20 packets are sent in 3s.
+      // Never divide 1-2 late RTCP loss packets by a tiny DTX packet count (which falsely yields 50%-100% loss).
+      const MIN_PACKETS_SAMPLE_THRESHOLD = 20;
+      const dSent =
+        this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent
+          ? totalPacketsSent - this._prevPacketsSent
+          : 0;
+      const dLostSent =
+        this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent
+          ? Math.max(0, totalPacketsLostSent - this._prevPacketsLostSent)
+          : 0;
+
+      let uplinkLossPercent = 0;
+      if (dSent + dLostSent >= MIN_PACKETS_SAMPLE_THRESHOLD) {
+        uplinkLossPercent = Math.min(100, (dLostSent / (dSent + dLostSent)) * 100);
+      }
+
+      const dRecv =
+        this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived
+          ? totalPacketsReceived - this._prevPacketsReceived
+          : 0;
+      const dLostRecv =
+        this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived
+          ? Math.max(0, totalPacketsLostRecv - this._prevPacketsLostRecv)
+          : 0;
 
       let downlinkLossPercent = 0;
-      if (this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived) {
-        const dRecv = totalPacketsReceived - this._prevPacketsReceived;
-        const dLost = Math.max(0, totalPacketsLostRecv - this._prevPacketsLostRecv);
-        if (dRecv + dLost > 0) {
-          downlinkLossPercent = Math.min(100, (dLost / (dRecv + dLost)) * 100);
-        }
-      } else if (totalPacketsReceived === 0 && totalPacketsSent === 0) {
-        downlinkLossPercent = fallbackFractionLost;
+      if (dRecv + dLostRecv >= MIN_PACKETS_SAMPLE_THRESHOLD) {
+        downlinkLossPercent = Math.min(100, (dLostRecv / (dRecv + dLostRecv)) * 100);
+      }
+
+      // Ignore frozen jitter readings on paused / DTX-silent tracks when packet volume is below the active sample floor
+      if (dSent < MIN_PACKETS_SAMPLE_THRESHOLD && dRecv < MIN_PACKETS_SAMPLE_THRESHOLD) {
+        jitterMs = Math.min(jitterMs, 15);
       }
 
       this._prevPacketsSent = totalPacketsSent;
@@ -4756,6 +4864,10 @@ export class MediasoupService {
       const uplink = this.adaptationController.getUplinkStats();
       const downlink = this.adaptationController.getDownlinkStats();
       const overallQuality = this.adaptationController.getOverallQualityIndicator();
+
+      if (overallQuality === 'poor_network') {
+        useMeetingStore.getState().setIsCaptionsEnabled(true);
+      }
 
       // Report network quality to server so remote badges update
       this.ws.send(JSON.stringify({

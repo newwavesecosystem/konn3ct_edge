@@ -127,6 +127,7 @@ export async function POST(request: NextRequest) {
     // Fetch the room record to check accessPin and guestJoinAllowed.
     // We call the backend REST API instead of Prisma directly (Next.js is a separate process).
     let fetchedRoomLimits: any = {};
+    let canonicalRoomId = roomId;
     try {
       const backendUrl = process.env.BACKEND_URL || "http://localhost:3000";
       // Use the internal rooms slug endpoint — requires a service-level auth header
@@ -142,8 +143,16 @@ export async function POST(request: NextRequest) {
         },
       });
 
+      if (roomRes.status === 404) {
+        return NextResponse.json(
+          { error: "Meeting room not found" },
+          { status: 404 }
+        );
+      }
+
       if (roomRes.ok) {
         const room = await roomRes.json() as {
+          slug?: string;
           ownerId?: string;
           accessPin?: string | null;
           guestJoinAllowed?: boolean;
@@ -161,6 +170,10 @@ export async function POST(request: NextRequest) {
           brandingImage?: string | null;
           meetingMaxDuration?: number | null;
         };
+
+        if (room.slug) {
+          canonicalRoomId = room.slug;
+        }
 
         if (room.ownerId && isDashboardUser && room.ownerId === finalUserId) {
           finalRole = "host";
@@ -208,7 +221,7 @@ export async function POST(request: NextRequest) {
 
     // ── Redis capacity pre-flight check ────────────────────────────────────────
     try {
-      const mappedPod = await redis.get(`room:${roomId}:pod`);
+      const mappedPod = await redis.get(`room:${canonicalRoomId}:pod`);
       if (mappedPod) {
         const cpuStr = await redis.get(`pod:${mappedPod}:cpu`);
         if (cpuStr) {
@@ -230,7 +243,7 @@ export async function POST(request: NextRequest) {
       email: finalEmail,
       name: finalName,
       role: finalRole,
-      roomId: roomId,
+      roomId: canonicalRoomId,
       isBot: !!isBot,
       isMobile: finalIsMobile,
       ...fetchedRoomLimits
@@ -258,7 +271,7 @@ export async function POST(request: NextRequest) {
     const refreshedSessionToken = jwt.sign(
       {
         userId: finalUserId,
-        roomId,
+        roomId: canonicalRoomId,
         name: finalName,
         email: finalEmail,
         role: finalRole,

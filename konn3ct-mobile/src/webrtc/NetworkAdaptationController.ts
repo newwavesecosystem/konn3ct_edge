@@ -295,8 +295,8 @@ export class NetworkAdaptationController {
       lossPercent >= this.config.poorLossPercent ||
       rttMs >= this.config.poorRttMs ||
       (rttMs >= 320 && lossPercent >= 2.0 && activeLoss > 0) ||
-      jitterMs >= 100 ||
-      (jitterMs >= 65 && lossPercent >= 2.0 && activeLoss > 0) ||
+      (jitterMs >= 100 && lossPercent >= 2.0 && activeLoss > 0) ||
+      (jitterMs >= 65 && lossPercent >= 3.0 && activeLoss > 0) ||
       (availableBitrateBps !== undefined && availableBitrateBps > 0 && availableBitrateBps < requiredAudioReserveBps + 180_000)
     ) {
       return 'POOR';
@@ -305,7 +305,7 @@ export class NetworkAdaptationController {
     if (
       lossPercent >= this.config.fairLossPercent ||
       rttMs >= this.config.fairRttMs ||
-      jitterMs >= 55 ||
+      (jitterMs >= 55 && (lossPercent >= 0.5 || rttMs >= 180)) ||
       (availableBitrateBps !== undefined && availableBitrateBps > 0 && availableBitrateBps < requiredAudioReserveBps + 500_000)
     ) {
       return 'FAIR';

@@ -80,10 +80,12 @@ describe('AI Summarizer & While-You-Were-Out Catch-Up Summary', () => {
   });
 
   describe('generateMeetingSummaryData', () => {
-    it('returns graceful fallback summary and empty actionItems array when API keys are unconfigured', async () => {
+    it('returns graceful fallback summary, empty actionItems, minutes, and highlights when API keys are unconfigured', async () => {
       const res = await generateMeetingSummaryData('Alice: Hello everyone.\nBob: Let us begin.');
       expect(res.summary).toBe('Summary could not be generated.');
       expect(res.actionItems).toBe('[]');
+      expect(res.minutes).toBe('');
+      expect(res.highlights).toEqual([]);
     });
 
     it('handles transcripts exceeding 30,000 characters without throwing', async () => {
@@ -93,6 +95,8 @@ describe('AI Summarizer & While-You-Were-Out Catch-Up Summary', () => {
       const res = await generateMeetingSummaryData(hugeTranscript);
       expect(res).toHaveProperty('summary');
       expect(res).toHaveProperty('actionItems');
+      expect(res).toHaveProperty('minutes');
+      expect(res).toHaveProperty('highlights');
     });
   });
 });

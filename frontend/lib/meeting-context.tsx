@@ -111,6 +111,8 @@ interface MeetingContextValue {
   stopAllParticipantScreenShares: () => void;
   toggleRecording: () => void;
   toggleHandRaise: () => void;
+  lowerHand?: (userId: string, participantId?: string) => void;
+  lowerAllHands?: () => void;
   toggleCaptions: () => void;
   toggleDonation: () => void;
   sendDonationSuccess: (amount: number, currency: string) => void;
@@ -2276,16 +2278,23 @@ export function MeetingProvider({
         client.onHandRaise = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          const nextRaised = !!msg.isHandRaised;
+          if (isLocal) {
+            setIsHandRaised(nextRaised);
+          }
           
           setParticipants((prev) => {
             const updated = prev.map(p => {
+              const nextHandRaisedAt = nextRaised
+                ? (typeof msg.handRaisedAt === 'number' ? msg.handRaisedAt : (p.handRaisedAt ?? Date.now()))
+                : null;
               if (isLocal) {
                 return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
-                  ? { ...p, isHandRaised: msg.isHandRaised }
+                  ? { ...p, isHandRaised: nextRaised, handRaisedAt: nextHandRaisedAt }
                   : p;
               }
               return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
-                ? { ...p, isHandRaised: msg.isHandRaised }
+                ? { ...p, isHandRaised: nextRaised, handRaisedAt: nextHandRaisedAt }
                 : p;
             });
             
@@ -3010,7 +3019,9 @@ export function MeetingProvider({
                   isMuted: (p as any).isMuted !== undefined ? (p as any).isMuted : existing.isMuted,
                   audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode,
                   videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
-                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus
+                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus,
+                  isHandRaised: (p as any).isHandRaised !== undefined ? !!(p as any).isHandRaised : existing.isHandRaised,
+                  handRaisedAt: (p as any).handRaisedAt !== undefined ? (p as any).handRaisedAt : existing.handRaisedAt,
                 });
               } else {
                 remoteParticipants.push({
@@ -3023,7 +3034,8 @@ export function MeetingProvider({
                   audioOnlyMode: p.audioOnlyMode,
                   videoSuspendedReason: p.videoSuspendedReason,
                   isScreenSharing: false,
-                  isHandRaised: false,
+                  isHandRaised: !!(p as any).isHandRaised,
+                  handRaisedAt: (p as any).handRaisedAt ?? null,
                   isSpeaking: false,
                   networkQuality: 'good',
                   joinedAt: new Date().toISOString(),
@@ -3807,14 +3819,32 @@ export function MeetingProvider({
   }, [recordingStatus]);
   const toggleHandRaise = useCallback(() => {
     const newState = !isHandRaised;
+    const optimisticTs = newState ? Date.now() : null;
     setIsHandRaised(newState);
     webrtcClient.current?.sendHandRaise(newState);
     setParticipants(prev => prev.map(p =>
       (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-        ? { ...p, isHandRaised: newState }
+        ? { ...p, isHandRaised: newState, handRaisedAt: optimisticTs }
         : p
     ));
   }, [isHandRaised, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
+
+  const lowerHand = useCallback((userId: string, participantId?: string) => {
+    webrtcClient.current?.sendLowerHand(userId, participantId);
+    setParticipants(prev => prev.map(p =>
+      ((participantId && p.id === participantId) || p.userId === userId)
+        ? { ...p, isHandRaised: false, handRaisedAt: null }
+        : p
+    ));
+  }, []);
+
+  const lowerAllHands = useCallback(() => {
+    webrtcClient.current?.sendLowerAllHands();
+    setIsHandRaised(false);
+    setParticipants(prev => prev.map(p =>
+      p.isHandRaised ? { ...p, isHandRaised: false, handRaisedAt: null } : p
+    ));
+  }, []);
 
   const sendMessage = useCallback(
     (content: string, targetUserId?: string, fileUrl?: string) => {
@@ -4360,6 +4390,8 @@ export function MeetingProvider({
         toggleScreenShare,
         toggleRecording,
         toggleHandRaise,
+        lowerHand,
+        lowerAllHands,
         toggleCaptions,
         toggleDonation,
         sendDonationSuccess,

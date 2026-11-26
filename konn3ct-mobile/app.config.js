@@ -5,7 +5,7 @@ module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
-    version: '2.0.0',
+    version: '2.0.1',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
@@ -28,7 +28,7 @@ module.exports = {
     },
     android: {
       package: 'com.konn3ct',
-      versionCode: 20,
+      versionCode: 21,
       googleServicesFile: './google-services.json',
       adaptiveIcon: {
         backgroundColor: '#ffffff',

@@ -89,11 +89,18 @@ export default function GuestJoinScreen() {
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
       const signalUrl = typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl;
+      const canonicalRoom =
+        (typeof tokenRes !== 'string' && tokenRes.roomId) ||
+        validation?.room?.url ||
+        validation?.room?.slug ||
+        validation?.data?.url ||
+        validation?.data?.slug ||
+        room;
 
       // 3. Navigate to the lobby, which handles waiting-room admission
       //    before forwarding to the meeting screen.
       navigation.navigate('GuestLobby', {
-        roomId: room,
+        roomId: canonicalRoom,
         meetingToken,
         signalUrl,
         micOn,
