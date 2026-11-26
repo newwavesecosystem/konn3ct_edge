@@ -495,6 +495,24 @@ export function MeetingProvider({
   const localScreenTrackRef = useRef<MediaStreamTrack | null>(null);
   const localCaptureRegistryRef = useRef<Set<string>>(new Set());
   const notifiedWaitingUsersRef = useRef<Set<string>>(new Set());
+  const waitingToastIdsRef = useRef<Map<string, string | number>>(new Map());
+
+  const dismissWaitingToast = useCallback((userId: string) => {
+    const toastId = waitingToastIdsRef.current.get(userId);
+    if (toastId !== undefined) {
+      toast.dismiss(toastId);
+      waitingToastIdsRef.current.delete(userId);
+    }
+    notifiedWaitingUsersRef.current.delete(userId);
+  }, []);
+
+  const dismissAllWaitingToasts = useCallback(() => {
+    for (const toastId of waitingToastIdsRef.current.values()) {
+      toast.dismiss(toastId);
+    }
+    waitingToastIdsRef.current.clear();
+    notifiedWaitingUsersRef.current.clear();
+  }, []);
   const localIsSpeakingRef = useRef<boolean>(false);
   const hasLeftMeetingRef = useRef<boolean>(false);
   const pingDedupeRef = useRef<Set<string>>(new Set());
@@ -2426,7 +2444,7 @@ export function MeetingProvider({
                             activeTheme === 'slate' ? 'rgba(255,255,255,0.06)' :
                             activeTheme === 'soft' ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.07)';
 
-          toast.custom((t) => (
+          const waitingToastId = toast.custom((t) => (
             <div 
               className="p-4 rounded-xl shadow-2xl border w-full flex flex-col gap-3 backdrop-blur-2xl" 
               style={{ 
@@ -2441,7 +2459,8 @@ export function MeetingProvider({
                 <button 
                   onClick={() => { 
                     webrtcClient.current?.sendAdmitUser(msg.userId); 
-                    notifiedWaitingUsersRef.current.delete(msg.userId);
+                    setWaitingUsers(prev => prev.filter(u => u.userId !== msg.userId));
+                    dismissWaitingToast(msg.userId);
                     toast.dismiss(t);
                   }}
                   className="px-4 py-2 text-xs font-medium rounded-md transition-colors border"
@@ -2456,7 +2475,8 @@ export function MeetingProvider({
                 <button 
                   onClick={() => {
                     webrtcClient.current?.sendAdmitAll();
-                    notifiedWaitingUsersRef.current.clear();
+                    setWaitingUsers([]);
+                    dismissAllWaitingToasts();
                     toast.dismiss(t);
                   }}
                   className="px-4 py-2 text-xs font-medium rounded-md transition-colors bg-brand-green hover:bg-brand-green/90 text-white"
@@ -2466,6 +2486,7 @@ export function MeetingProvider({
               </div>
             </div>
           ), { duration: 10000 });
+          waitingToastIdsRef.current.set(msg.userId, waitingToastId);
 
           setWaitingUsers(prev => {
             if (prev.find(u => u.userId === msg.userId)) return prev;
@@ -2475,12 +2496,17 @@ export function MeetingProvider({
 
         client.onWaitingRoomDenied = (msg) => {
           setWaitingUsers(prev => prev.filter(u => u.userId !== msg.userId));
-          notifiedWaitingUsersRef.current.delete(msg.userId);
+          dismissWaitingToast(msg.userId);
         };
 
         client.onWaitingRoomDeniedAll = () => {
           setWaitingUsers([]);
-          notifiedWaitingUsersRef.current.clear();
+          dismissAllWaitingToasts();
+        };
+
+        client.onWaitingRoomAdmittedAll = () => {
+          setWaitingUsers([]);
+          dismissAllWaitingToasts();
         };
 
         client.onConnectionStateChange = (state) => {
@@ -4078,12 +4104,26 @@ export function MeetingProvider({
   const admitUser = useCallback((userId: string) => {
     webrtcClient.current?.sendAdmitUser(userId);
     setWaitingUsers(prev => prev.filter(u => u.userId !== userId));
-  }, []);
+    dismissWaitingToast(userId);
+  }, [dismissWaitingToast]);
 
   const denyUser = useCallback((userId: string) => {
     webrtcClient.current?.sendDenyUser(userId);
     setWaitingUsers(prev => prev.filter(u => u.userId !== userId));
-  }, []);
+    dismissWaitingToast(userId);
+  }, [dismissWaitingToast]);
+
+  const admitAllUsers = useCallback(() => {
+    webrtcClient.current?.admitAllUsers();
+    setWaitingUsers([]);
+    dismissAllWaitingToasts();
+  }, [dismissAllWaitingToasts]);
+
+  const denyAllUsers = useCallback(() => {
+    webrtcClient.current?.denyAllUsers();
+    setWaitingUsers([]);
+    dismissAllWaitingToasts();
+  }, [dismissAllWaitingToasts]);
 
   const kickUser = useCallback((userId: string) => {
     webrtcClient.current?.sendKickUser(userId);
@@ -4419,8 +4459,8 @@ export function MeetingProvider({
         setIsMobilePanelOpen,
         admitUser,
         denyUser,
-        admitAllUsers: () => webrtcClient.current?.admitAllUsers(),
-        denyAllUsers: () => webrtcClient.current?.denyAllUsers(),
+        admitAllUsers,
+        denyAllUsers,
         kickUser,
         setScreenSharePolicy,
         setParticipantScreenSharePermission,

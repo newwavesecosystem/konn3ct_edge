@@ -243,6 +243,7 @@ export class WebRTCClient {
   public onServerReject?: (msg: string) => void;
   public onWaitingRoomDenied?: (msg: any) => void;
   public onWaitingRoomDeniedAll?: () => void;
+  public onWaitingRoomAdmittedAll?: () => void;
   public onRoomSettingsUpdated?: (settings: any, updatedBy?: string) => void;
   public onQAHistory?: (messages: any[]) => void;
   public onQAUpdated?: (msg: any) => void;
@@ -875,6 +876,9 @@ export class WebRTCClient {
           break;
         case 'waiting_room_denied_all':
           this.onWaitingRoomDeniedAll?.();
+          break;
+        case 'waiting_room_admitted_all':
+          this.onWaitingRoomAdmittedAll?.();
           break;
         case 'chat_history':
           this.onChatHistory?.(msg.messages);

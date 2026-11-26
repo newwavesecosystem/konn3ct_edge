@@ -758,4 +758,72 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
     u1Ws.close();
     u2Ws.close();
   });
+
+  it('auto-admits all subsequent guests and notifies hosts with waiting_room_admitted_all after Admit All', async () => {
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'waiting-room-test';
+
+    const hostToken = jwt.sign({ userId: 'aa-host', email: 'aah@conn3ct', name: 'Host', role: 'host' }, secret);
+    const guest1Token = jwt.sign({ userId: 'aa-guest-1', email: 'g1@conn3ct', name: 'Guest 1', role: 'attendee' }, secret);
+    const guest2Token = jwt.sign({ userId: 'aa-guest-2', email: 'g2@conn3ct', name: 'Guest 2', role: 'attendee' }, secret);
+
+    let gotAdmittedAllEvent = false;
+    let gotBypassSetting = false;
+
+    const hostWs = await new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${hostToken}&participantId=part-aa-host`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          resolve(ws);
+        } else if (msg.type === 'waiting_room_admitted_all') {
+          gotAdmittedAllEvent = true;
+        } else if (msg.type === 'room_settings_updated' && msg.settings?.bypassWaitingRoom === true) {
+          gotBypassSetting = true;
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Guest 1 joins while waiting room is enabled -> placed in waiting room
+    let guest1BecameActive = false;
+    const guest1Ws = await new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${guest1Token}&participantId=part-aa-g1`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'session_status' && msg.status === 'waiting') {
+          resolve(ws);
+        } else if (msg.type === 'session_status' && msg.status === 'active') {
+          guest1BecameActive = true;
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Host clicks Admit All
+    hostWs.send(JSON.stringify({ type: 'admit_all' }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(guest1BecameActive).toBe(true);
+    expect(gotAdmittedAllEvent).toBe(true);
+    expect(gotBypassSetting).toBe(true);
+
+    // Subsequent Guest 2 joins -> automatically admitted as active without waiting
+    const guest2Status = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${guest2Token}&participantId=part-aa-g2`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'session_status') {
+          ws.close();
+          resolve(msg.status);
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    expect(guest2Status).toBe('active');
+
+    hostWs.terminate();
+    guest1Ws.terminate();
+  });
 });

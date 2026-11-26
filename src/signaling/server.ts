@@ -891,6 +891,10 @@ async function processAdminCommand(data: any) {
       break;
     }
     case 'admit_all': {
+      const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+      if (!currentSettings.bypassWaitingRoom) {
+        roomSettingsMap.set(roomId, { ...currentSettings, bypassWaitingRoom: true });
+      }
       const meetingInstanceId = await getActiveMeetingInstanceId(roomId, true);
       for (const [id, c] of roomClients.entries()) {
         if (c.status === 'waiting') {
@@ -954,6 +958,7 @@ async function processAdminCommand(data: any) {
         }
       }
       if (slug) await executeSyncRoomStateToRedis(roomId, slug);
+      broadcastToHosts(roomId, { type: 'waiting_room_admitted_all' });
       broadcastRoomState(roomId);
       break;
     }
@@ -2153,7 +2158,9 @@ export function initializeSignaling(server: Server) {
       ? await getMeetingInstanceSettings(meetingInstanceId, isWaitingRoomEnabled ?? true)
       : { waitingRoomEnabled: isWaitingRoomEnabled ?? true, settingsVersion: 1 };
 
-    const isWaitingRoomActive = instanceSettings.waitingRoomEnabled;
+    const isWaitingRoomActive =
+      instanceSettings.waitingRoomEnabled &&
+      roomSettingsMap.get(roomId)?.bypassWaitingRoom !== true;
     const isHostOrBot = role === 'host' || role === 'bot' || role === 'recorder';
 
     let admission = meetingInstanceId ? await getMeetingAdmission(meetingInstanceId, identityKey) : null;
@@ -2875,7 +2882,9 @@ export function initializeSignaling(server: Server) {
         const instanceSettings = meetingInstanceId 
           ? await getMeetingInstanceSettings(meetingInstanceId, true)
           : { waitingRoomEnabled: true, settingsVersion: 1 };
-        const isWaitingRoomActive = instanceSettings.waitingRoomEnabled;
+        const isWaitingRoomActive =
+      instanceSettings.waitingRoomEnabled &&
+      roomSettingsMap.get(roomId)?.bypassWaitingRoom !== true;
         const isHostOrBot = client.role === 'host' || client.role === 'bot' || client.role === 'recorder';
 
         if (!meetingInstanceId || !resumeToken) {
@@ -4413,11 +4422,25 @@ export function initializeSignaling(server: Server) {
 
       case 'admit_all':
         if (client.role === 'host' || client.role === 'co-host') {
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const newSettings: any = { ...currentSettings, bypassWaitingRoom: true };
+          const activeInstanceId = await getActiveMeetingInstanceId(roomId, true);
+          if (activeInstanceId) {
+            const updated = await setMeetingInstanceWaitingRoom(activeInstanceId, false, client.userId);
+            newSettings.settingsVersion = updated.settingsVersion;
+            newSettings.waitingRoomEnabled = updated.waitingRoomEnabled;
+          }
+          roomSettingsMap.set(roomId, newSettings);
+          broadcastToRoom(roomId, {
+            type: 'room_settings_updated',
+            settings: newSettings
+          });
           redis.publish('signaling:room:broadcast', JSON.stringify({
             roomId,
             command: true,
             action: 'admit_all',
-            slug: client.roomSlug
+            slug: client.roomSlug,
+            sourceUserId: client.userId
           }));
         }
         break;
