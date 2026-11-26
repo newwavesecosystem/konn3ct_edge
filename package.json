@@ -93,6 +93,7 @@
     "puppeteer-core": "$puppeteer-core",
     "@vitest/mocker": "^4.1.12",
     "deepmerge-ts": "^8.0.0",
+    "effect": "^3.22.1",
     "esbuild": "^0.28.1",
     "minimatch": "^11.0.1"
   }
