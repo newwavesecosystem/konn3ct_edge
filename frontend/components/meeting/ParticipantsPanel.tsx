@@ -304,20 +304,24 @@ export function ParticipantsPanel() {
         ) : (
           <>
             {raisedHands.length > 0 && (
-              <div className="px-3 py-2" data-testid="raised-hands-section">
-                <div className="flex items-center justify-between px-1 mb-1">
+              <div
+                className="px-3 py-2.5"
+                style={{ borderBottom: "1px solid var(--mt-border)" }}
+                data-testid="raised-hands-section"
+              >
+                <div className="flex items-center justify-between px-1 mb-1.5">
                   <p
                     className="text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5"
                     style={{ color: "var(--mt-text-faint)" }}
                   >
-                    <Hand className="w-3 h-3 text-yellow-400" />
+                    <Hand className="w-3.5 h-3.5 text-amber-500" />
                     Raised Hands ({raisedHands.length})
                   </p>
                   {canLowerHands && lowerAllHands && (
                     <button
                       type="button"
                       onClick={() => lowerAllHands()}
-                      className="text-[10px] px-2 py-0.5 rounded bg-yellow-400/10 text-yellow-500 hover:bg-yellow-400/20 transition-colors font-medium"
+                      className="text-[11px] px-2.5 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors font-medium"
                     >
                       Lower All
                     </button>
@@ -424,7 +428,7 @@ function ParticipantRow({
       onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "var(--mt-bg-hover)"}
       onMouseLeave={(e) => e.currentTarget.style.backgroundColor = "transparent"}
     >
-      <div className="relative">
+      <div className="relative shrink-0">
         <Avatar
           fallback={initials}
           alt={participant.name}
@@ -433,18 +437,27 @@ function ParticipantRow({
             isSpeaking && "ring-2 ring-brand-green ring-offset-2 ring-offset-transparent"
           )}
         />
+        {participant.isHandRaised && handOrder !== undefined && (
+          <span
+            data-testid={`hand-order-${participant.id}`}
+            title={`Raised hand #${handOrder}`}
+            className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-amber-400 text-amber-950 text-[10px] font-bold flex items-center justify-center shadow-sm"
+          >
+            {handOrder}
+          </span>
+        )}
       </div>
 
       <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-sm truncate font-medium" style={{ color: "var(--mt-text-secondary)" }}>
             {participant.name}
           </span>
           {isMe && (
-            <span className="text-[10px]" style={{ color: "var(--mt-text-faint)" }}>(You)</span>
+            <span className="text-[10px] shrink-0" style={{ color: "var(--mt-text-faint)" }}>(You)</span>
           )}
         </div>
-        <div className="flex items-center gap-1.5 mt-0.5">
+        <div className="flex items-center flex-wrap gap-1.5 mt-0.5">
           {roleColor[participant.role] && (
             <span
               className={cn(
@@ -454,6 +467,26 @@ function ParticipantRow({
             >
               {roleLabel[participant.role]}
             </span>
+          )}
+          {participant.isHandRaised && (
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium"
+              title={handOrder ? `Raised hand #${handOrder}` : "Hand raised"}
+            >
+              <Hand className="w-2.5 h-2.5 text-amber-500" />
+              <span>{handOrder !== undefined ? `#${handOrder}` : "Raised"}</span>
+            </span>
+          )}
+          {participant.isHandRaised && onLowerHand && (
+            <button
+              type="button"
+              onClick={onLowerHand}
+              title="Lower hand"
+              aria-label={`Lower hand for ${participant.name}`}
+              className="text-[10px] px-2 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 font-medium transition-colors"
+            >
+              Lower
+            </button>
           )}
           {participant.isMobile && (
             <span className="text-[10px] flex items-center gap-0.5" style={{ color: "var(--mt-text-faint)" }} title="Joined from Mobile">
@@ -469,44 +502,29 @@ function ParticipantRow({
       </div>
 
       {/* Status icons */}
+      {(participant.networkQuality === 'reconnecting' ||
+        participant.degradationMode === 'reconnecting' ||
+        participant.degradationMode === 'transcript_only' ||
+        participant.networkQuality === 'poor_network') && (
+        <div className="flex items-center gap-1.5 shrink-0">
+          {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
+            <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
+              Reconnecting
+            </span>
+          )}
+          {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
+              Transcript Only
+            </span>
+          )}
+          {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
+            <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
+              Weak Link
+            </span>
+          )}
+        </div>
+      )}
       <div className="flex items-center gap-1.5 shrink-0">
-        {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
-          <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
-            Reconnecting
-          </span>
-        )}
-        {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
-          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
-            Transcript Only
-          </span>
-        )}
-        {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
-          <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
-            Weak Link
-          </span>
-        )}
-      </div>
-      <div className="flex items-center gap-1.5 shrink-0">
-        {participant.isHandRaised && (
-          <span
-            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-yellow-400/15 text-yellow-500 text-[10px] font-semibold"
-            title={handOrder ? `Raised hand #${handOrder}` : "Hand raised"}
-          >
-            <Hand className="w-3 h-3 text-yellow-400" />
-            {handOrder !== undefined && <span data-testid={`hand-order-${participant.id}`}>{handOrder}</span>}
-          </span>
-        )}
-        {participant.isHandRaised && onLowerHand && (
-          <button
-            type="button"
-            onClick={onLowerHand}
-            title="Lower hand"
-            aria-label={`Lower hand for ${participant.name}`}
-            className="text-[10px] px-1.5 py-0.5 rounded bg-white/5 hover:bg-yellow-400/20 text-yellow-500 transition-colors"
-          >
-            Lower
-          </button>
-        )}
         {participant.isMuted ? (
           <MicOff className="w-3.5 h-3.5 text-red-400/60" />
         ) : (
@@ -519,72 +537,13 @@ function ParticipantRow({
         )}
         
         {canManage && (
-          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-all">
-            {canMakeCoHost && participant.role !== 'co-host' && (
-              <button 
-                onClick={() => changeUserRole(participant.userId, 'co-host')}
-                title="Make Co-host"
-                className="p-1 rounded-lg hover:bg-blue-500/20 text-blue-400"
-              >
-                <Shield className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {canMakeCoHost && participant.role === 'co-host' && (
-              <button 
-                onClick={() => changeUserRole(participant.userId, 'attendee')}
-                title="Remove Co-host"
-                className="p-1 rounded-lg hover:bg-red-500/20 text-red-400"
-              >
-                <ShieldOff className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {!participant.isMuted && (
-              <button 
-                onClick={() => forceMuteUser(participant.userId)}
-                title="Mute User"
-                className="p-1 rounded-lg hover:bg-white/10"
-                style={{ color: "var(--mt-text-faint)" }}
-              >
-                <MicOff className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {participant.isMuted && roomSettings.micLocked && (
-              <button 
-                onClick={() => {
-                  askToUnmute(participant.userId);
-                  toast.success(`Requested ${participant.name} to unmute`);
-                }}
-                title="Ask to Unmute"
-                className="p-1 rounded-lg hover:bg-brand-green/20 text-brand-green"
-              >
-                <Mic className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {participant.isCameraOn && (
-              <button 
-                onClick={() => forceVideoOffUser(participant.userId)}
-                title="Turn off video"
-                className="p-1 rounded-lg hover:bg-white/10"
-                style={{ color: "var(--mt-text-faint)" }}
-              >
-                <VideoOffIcon className="w-3.5 h-3.5" />
-              </button>
-            )}
-            <button 
-              onClick={() => kickUser(participant.userId)}
-              title="Remove from meeting"
-              className="p-1 rounded-lg hover:bg-red-500/20 text-red-400"
-            >
-              <UserMinus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-        
-        {isHost && !isMe && participant.role !== 'host' && (
           <div className="relative">
-            <button 
-              onClick={() => setShowMenu(!showMenu)} 
-              className="p-1 rounded-lg hover:bg-white/10 opacity-0 group-hover:opacity-100 transition-all focus:opacity-100" 
+            <button
+              type="button"
+              onClick={() => setShowMenu(!showMenu)}
+              aria-label={`More actions for ${participant.name}`}
+              title="More actions"
+              className="p-1 rounded-lg hover:bg-white/10 opacity-60 group-hover:opacity-100 transition-all focus:opacity-100"
               style={{ color: "var(--mt-text-faint)" }}
             >
               <MoreHorizontal className="w-4 h-4" />
@@ -592,14 +551,70 @@ function ParticipantRow({
             {showMenu && (
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setShowMenu(false)} />
-                <div className="absolute right-0 top-full mt-1 w-48 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
+                <div className="absolute right-0 top-full mt-1 w-52 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
+                  {canMakeCoHost && participant.role !== 'co-host' && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={() => { changeUserRole(participant.userId, 'co-host'); setShowMenu(false); }}
+                    >
+                      <Shield className="w-3.5 h-3.5 text-blue-400" />
+                      Make Co-host
+                    </button>
+                  )}
+                  {canMakeCoHost && participant.role === 'co-host' && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 flex items-center gap-2"
+                      onClick={() => { changeUserRole(participant.userId, 'attendee'); setShowMenu(false); }}
+                    >
+                      <ShieldOff className="w-3.5 h-3.5" />
+                      Remove Co-host
+                    </button>
+                  )}
+                  {!participant.isMuted && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={() => { forceMuteUser(participant.userId); setShowMenu(false); }}
+                    >
+                      <MicOff className="w-3.5 h-3.5 text-[var(--mt-text-muted)]" />
+                      Mute User
+                    </button>
+                  )}
+                  {participant.isMuted && roomSettings.micLocked && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-brand-green hover:bg-brand-green/10 flex items-center gap-2"
+                      onClick={() => {
+                        askToUnmute(participant.userId);
+                        toast.success(`Requested ${participant.name} to unmute`);
+                        setShowMenu(false);
+                      }}
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      Ask to Unmute
+                    </button>
+                  )}
+                  {participant.isCameraOn && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={() => { forceVideoOffUser(participant.userId); setShowMenu(false); }}
+                    >
+                      <VideoOffIcon className="w-3.5 h-3.5 text-[var(--mt-text-muted)]" />
+                      Turn off video
+                    </button>
+                  )}
                   <button
+                    type="button"
                     className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
                     onClick={() => { pingParticipant(participant.userId); setShowMenu(false); }}
                   >
                     Ping participant
                   </button>
-                  <div className="px-3 py-1.5 text-xs font-semibold text-[var(--mt-text-muted)]">Screen sharing</div>
+                  <div className="h-px bg-[var(--mt-border)] my-1" />
+                  <div className="px-3 py-1 text-xs font-semibold text-[var(--mt-text-muted)]">Screen sharing</div>
                   {(() => {
                     const isAllowed = (participant.userId && participantScreenSharePermissions[participant.userId] === 'ALLOW') ||
                                       (participant.id && participantScreenSharePermissions[participant.id] === 'ALLOW');
@@ -610,6 +625,7 @@ function ParticipantRow({
                     return (
                       <>
                         <button
+                          type="button"
                           className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center justify-between"
                           onClick={() => {
                             const newPerm = isAllowed ? 'DEFAULT' : 'ALLOW';
@@ -625,7 +641,8 @@ function ParticipantRow({
                           Allow {isAllowed && <Check className="w-4 h-4 text-brand-green" />}
                         </button>
                         <button
-                          className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] text-red-400 hover:text-red-500 flex items-center justify-between"
+                          type="button"
+                          className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-[var(--mt-bg-hover)] hover:text-red-500 flex items-center justify-between"
                           onClick={() => {
                             const newPerm = isBlocked ? 'DEFAULT' : 'BLOCK';
                             setParticipantScreenSharePermission(targetId, newPerm);
@@ -646,6 +663,7 @@ function ParticipantRow({
                     <>
                       <div className="h-px bg-[var(--mt-border)] my-1" />
                       <button
+                        type="button"
                         className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 hover:text-red-500"
                         onClick={() => { stopParticipantScreenShare(participant.id || participant.userId); setShowMenu(false); }}
                       >
@@ -653,6 +671,15 @@ function ParticipantRow({
                       </button>
                     </>
                   )}
+                  <div className="h-px bg-[var(--mt-border)] my-1" />
+                  <button
+                    type="button"
+                    className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 hover:text-red-500 flex items-center gap-2"
+                    onClick={() => { kickUser(participant.userId); setShowMenu(false); }}
+                  >
+                    <UserMinus className="w-3.5 h-3.5" />
+                    Remove from meeting
+                  </button>
                 </div>
               </>
             )}
