@@ -180,6 +180,7 @@ export async function POST(request: NextRequest) {
         }
 
         fetchedRoomLimits = {
+          mode: room.mode ?? 'meeting',
           maxParticipants: room.maxParticipants ?? 100,
           maxWebinarAudience: room.maxWebinarAudience ?? 1000,
           maxActiveCameras: room.maxActiveCameras ?? 15,
@@ -256,6 +257,7 @@ export async function POST(request: NextRequest) {
         if (sessionData.action) payload.action = sessionData.action;
         if (sessionData.ownerEmail) payload.ownerEmail = sessionData.ownerEmail;
         if (sessionData.roomName) payload.roomName = sessionData.roomName;
+        if (sessionData.mode && !payload.mode) payload.mode = sessionData.mode;
         if (sessionData.isWaitingRoomEnabled !== undefined && payload.isWaitingRoomEnabled === undefined) payload.isWaitingRoomEnabled = sessionData.isWaitingRoomEnabled;
         if (sessionData.recordingSetting !== undefined && !payload.recordingSetting) payload.recordingSetting = sessionData.recordingSetting;
         if (sessionData.logoutUrl && !payload.logoutUrl) payload.logoutUrl = sessionData.logoutUrl;

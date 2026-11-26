@@ -1458,11 +1458,14 @@ export function MeetingProvider({
                 decoded.meetingMaxDuration !== undefined ||
                 decoded.recordingSetting !== undefined ||
                 decoded.isWaitingRoomEnabled !== undefined ||
+                decoded.mode === 'webinar' ||
+                decoded.mode === 'meeting' ||
                 decoded.roomName
               ) {
                 setMeetingInfo((prev) => ({
                   ...prev,
                   ...(decoded.roomName ? { roomName: decoded.roomName } : {}),
+                  ...(decoded.mode === 'webinar' || decoded.mode === 'meeting' ? { roomType: decoded.mode } : {}),
                   ...(decoded.brandingImage !== undefined ? { brandingImage: decoded.brandingImage } : {}),
                   ...(decoded.meetingMaxDuration !== undefined ? { meetingMaxDuration: decoded.meetingMaxDuration } : {}),
                   ...(decoded.recordingSetting !== undefined ? { recordingSetting: decoded.recordingSetting } : {}),

@@ -86,4 +86,31 @@ describe('POST /api/join', () => {
     expect(decoded.roomId).toBe('ISPON');
     expect(mockRedisGet).toHaveBeenCalledWith('room:ISPON:pod');
   });
+
+  it('forwards webinar mode from backend room into the minted JWT', async () => {
+    const sessionToken = jwt.sign(
+      { userId: 'guest_webinar', roomId: 'webinar-1', name: 'Viewer', email: 'v@test.com', role: 'attendee', mode: 'webinar' },
+      process.env.JWT_SECRET!
+    );
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        slug: 'webinar-1',
+        mode: 'webinar',
+        maxWebinarAudience: 1000,
+        guestJoinAllowed: true,
+        isWaitingRoomEnabled: true,
+      }),
+    } as any);
+
+    const res = await POST(makeRequest({ roomId: 'webinar-1', sessionToken }));
+    const data = await res.json();
+
+    expect(res.status).toBe(200);
+    const decoded = jwt.verify(data.token, process.env.JWT_SECRET!) as any;
+    expect(decoded.mode).toBe('webinar');
+    expect(decoded.maxWebinarAudience).toBe(1000);
+    expect(decoded.isWaitingRoomEnabled).toBe(true);
+  });
 });
