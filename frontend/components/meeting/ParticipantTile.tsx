@@ -32,6 +32,8 @@ interface ParticipantTileProps {
   isLarge?: boolean;
   /** When true, the tile constrains itself to 16:9 (used in filmstrips). */
   fixedAspect?: boolean;
+  /** Compact density for narrow 2-column sidebars (smaller avatar, tighter badges, hover-only menu). */
+  compact?: boolean;
   className?: string;
 }
 
@@ -62,6 +64,7 @@ export function ParticipantTile({
   participant,
   isLarge = false,
   fixedAspect = false,
+  compact = false,
   className,
 }: ParticipantTileProps) {
   const {
@@ -423,12 +426,12 @@ export function ParticipantTile({
             <div
               className={cn(
                 "rounded-full flex items-center justify-center font-bold shadow-lg",
-                isLarge ? "w-32 h-32 text-5xl" : "w-28 h-28 text-3xl",
+                isLarge ? "w-32 h-32 text-5xl" : compact ? "w-10 h-10 text-sm" : "w-28 h-28 text-3xl",
               )}
               style={{
                 backgroundColor: "var(--mt-avatar-bg, var(--mt-bg-tile-alt))",
                 color: "var(--mt-avatar-text, var(--mt-text))",
-                border: "3px solid rgba(255,255,255,0.18)",
+                border: compact ? "2px solid rgba(255,255,255,0.18)" : "3px solid rgba(255,255,255,0.18)",
               }}
             >
               {initials}
@@ -454,21 +457,21 @@ export function ParticipantTile({
 
       {/* ── Hand raised ── */}
       {participant.isHandRaised && (
-        <div className="absolute top-3 right-3 z-10">
-          <div className="bg-yellow-500/90 backdrop-blur-sm rounded-full p-1.5 animate-bounce shadow-lg">
-            <Hand className="w-4 h-4 text-white" />
+        <div className={cn("absolute z-10", compact ? "top-1.5 right-1.5" : "top-3 right-3")}>
+          <div className={cn("bg-yellow-500/90 backdrop-blur-sm rounded-full animate-bounce shadow-lg", compact ? "p-1" : "p-1.5")}>
+            <Hand className={cn("text-white", compact ? "w-3 h-3" : "w-4 h-4")} />
           </div>
         </div>
       )}
 
       {/* ── Top-Left Overlays ── */}
-      <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-2 pointer-events-none">
+      <div className={cn("absolute z-20 flex flex-col items-start pointer-events-none", compact ? "top-1.5 left-1.5 gap-1" : "top-3 left-3 gap-2")}>
         {isGloballyPinned && (
           <div
             data-testid={`tile-pinned-badge-${participant.id}`}
-            className="bg-brand-green/90 backdrop-blur-sm rounded-full px-2.5 py-1 flex items-center gap-1 text-xs text-white font-medium shadow-md"
+            className={cn("bg-brand-green/90 backdrop-blur-sm rounded-full flex items-center gap-1 text-white font-medium shadow-md", compact ? "px-1.5 py-0.5 text-[10px]" : "px-2.5 py-1 text-xs")}
           >
-            <Pin className="w-3 h-3" />
+            <Pin className={compact ? "w-2.5 h-2.5" : "w-3 h-3"} />
             <span>Pinned</span>
           </div>
         )}
@@ -492,11 +495,15 @@ export function ParticipantTile({
         {((['host', 'admin', 'co-host'].includes(currentUser.role) && participant.id !== currentUser.id) || (isHostOrCoHost && !!(pinParticipantForEveryone || unpinParticipantForEveryone))) && (
           <div className="pointer-events-auto relative">
             <button
-              className="p-1.5 bg-black/40 hover:bg-black/60 rounded-full text-white backdrop-blur-sm transition-colors"
+              className={cn(
+                "bg-black/40 hover:bg-black/60 rounded-full text-white backdrop-blur-sm transition-all",
+                compact ? "p-1" : "p-1.5",
+                compact && !showMenu && "opacity-0 group-hover:opacity-100 focus:opacity-100"
+              )}
               onClick={(e) => { e.stopPropagation(); setShowMenu(!showMenu); }}
               title="More options"
             >
-              <MoreVertical className="w-4 h-4" />
+              <MoreVertical className={compact ? "w-3 h-3" : "w-4 h-4"} />
             </button>
             
             {showMenu && (
@@ -573,24 +580,25 @@ export function ParticipantTile({
 
         let icon = null;
         let tooltip = '';
-        let wrapperClass = "bg-black/55 backdrop-blur-md rounded-full p-1.5 shadow-md";
+        let wrapperClass = cn("bg-black/55 backdrop-blur-md rounded-full shadow-md", compact ? "p-1" : "p-1.5");
+        const iconSize = compact ? "w-3 h-3" : "w-3.5 h-3.5";
 
         if (status === 'muted' || (status === 'connected' && participant.isMuted)) {
-          icon = <MicOff className="w-3.5 h-3.5 text-red-500" />;
+          icon = <MicOff className={cn(iconSize, "text-red-500")} />;
           tooltip = 'Muted';
         } else if (status === 'failed') {
-          icon = <AlertTriangle className="w-3.5 h-3.5 text-red-500" />;
+          icon = <AlertTriangle className={cn(iconSize, "text-red-500")} />;
           tooltip = isSelf ? 'Audio connection failed' : 'Audio unavailable';
-          wrapperClass = "bg-red-950/80 backdrop-blur-md rounded-full p-1.5 shadow-md border border-red-500/50";
+          wrapperClass = cn("bg-red-950/80 backdrop-blur-md rounded-full shadow-md border border-red-500/50", compact ? "p-1" : "p-1.5");
         } else if (status === 'connecting' || status === 'reconnecting') {
-          icon = <Mic className="w-3.5 h-3.5 text-amber-400 animate-pulse" />;
+          icon = <Mic className={cn(iconSize, "text-amber-400 animate-pulse")} />;
           tooltip = status === 'connecting' ? 'Connecting audio...' : 'Reconnecting audio...';
         }
 
         if (!icon) return null;
 
         return (
-          <div className="absolute top-3 right-3 z-10" title={tooltip}>
+          <div className={cn("absolute z-10", compact ? "top-1.5 right-1.5" : "top-3 right-3")} title={tooltip}>
             <div className={wrapperClass}>
               {icon}
             </div>
@@ -604,25 +612,25 @@ export function ParticipantTile({
       })()}
 
       {/* ── Name pill (bottom-left, no full-width gradient strip) ── */}
-      <div className="absolute bottom-3 left-3 right-3 z-10 flex items-end justify-between gap-2 pointer-events-none">
+      <div className={cn("absolute z-10 flex items-end justify-between pointer-events-none", compact ? "bottom-1.5 left-1.5 right-1.5 gap-1" : "bottom-3 left-3 right-3 gap-2")}>
         <div
-          className="flex items-center gap-1.5 min-w-0 max-w-full px-2.5 py-1 rounded-lg backdrop-blur-md"
+          className={cn("flex items-center min-w-0 max-w-full backdrop-blur-md", compact ? "gap-1 px-1.5 py-0.5 rounded-md" : "gap-1.5 px-2.5 py-1 rounded-lg")}
           style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
         >
           {roleIcon[participant.role] && (
             <span className="shrink-0">{roleIcon[participant.role]}</span>
           )}
-          <span className="text-white text-xs font-medium truncate">
+          <span className={cn("text-white font-medium truncate", compact ? "text-[10px]" : "text-xs")}>
             {participant.name || 'Guest'}
           </span>
           {isSelf && (
-            <span className="text-white/60 text-[10px] shrink-0">(You)</span>
+            <span className={cn("text-white/60 shrink-0", compact ? "text-[9px]" : "text-[10px]")}>(You)</span>
           )}
         </div>
         {/* Network quality + camera off indicators */}
         <div className="flex items-center gap-1 shrink-0">
           {!isCameraEffectivelyOn && (
-            <VideoOff className="w-3.5 h-3.5 text-red-400 drop-shadow-md" />
+            <VideoOff className={cn("text-red-400 drop-shadow-md", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
           )}
           {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting' || participant.degradationMode === 'disconnected') && (
             <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600/90 text-white text-[10px] font-semibold shadow-md animate-pulse" title="Participant connection dropped — reconnecting">

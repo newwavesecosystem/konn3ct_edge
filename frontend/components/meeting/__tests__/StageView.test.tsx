@@ -35,7 +35,11 @@ vi.mock('@/lib/meeting-context', () => ({ useMeeting: () => mocks.meetingState }
 
 // Mock children components to avoid rendering deep tree
 vi.mock('../ParticipantTile', () => ({
-  ParticipantTile: ({ participant }: any) => <div data-testid={`participant-tile-${participant.id}`}>{participant.name}</div>
+  ParticipantTile: ({ participant, compact }: any) => (
+    <div data-testid={`participant-tile-${participant.id}`} data-compact={String(Boolean(compact))}>
+      {participant.name}
+    </div>
+  )
 }));
 vi.mock('../GridLayout', () => ({
   GridLayout: () => <div data-testid="grid-layout" />
@@ -351,5 +355,60 @@ describe('StageView - Mobile Rotation & Multi Screen Share', () => {
     rerender(<StageView />);
     expect(screen.getByTestId('global-pinned-layout')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Unpin All/i })).not.toBeInTheDocument();
+  });
+
+  it('switches screen-share sidebar to compact 2-column grid when > 5 participants and falls back to 1-col on < 2xl when a drawer is open', () => {
+    const makeParticipants = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `p_${idx + 1}`,
+        userId: `u_${idx + 1}`,
+        name: `User ${idx + 1}`,
+        role: idx === 0 ? 'host' : 'attendee',
+        isScreenSharing: idx === 0,
+        screenTrack: idx === 0 ? ({} as any) : undefined,
+      }));
+
+    // 1. 5 participants -> single column, non-compact
+    mocks.meetingState = {
+      participants: makeParticipants(5),
+      activePanel: null,
+      layoutMode: 'grid',
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      currentUser: { id: 'p_2', userId: 'u_2', role: 'attendee' },
+    };
+
+    const { rerender } = render(<StageView />);
+    let sidebar = screen.getByTestId('screenshare-sidebar');
+    expect(sidebar.className).toContain('lg:w-44');
+    expect(sidebar.className).not.toContain('lg:grid-cols-2');
+    expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'false');
+
+    // 2. 6 participants, no drawer open -> 2-column compact sidebar at lg
+    mocks.meetingState = {
+      ...mocks.meetingState,
+      participants: makeParticipants(6),
+      activePanel: null,
+    };
+
+    rerender(<StageView />);
+    sidebar = screen.getByTestId('screenshare-sidebar');
+    expect(sidebar.className).toContain('lg:grid-cols-2');
+    expect(sidebar.className).toContain('lg:w-64');
+    expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'true');
+
+    // 3. 6 participants, Chat drawer open -> 1-column fallback on lg/xl, 2-column only on 2xl
+    mocks.meetingState = {
+      ...mocks.meetingState,
+      participants: makeParticipants(6),
+      activePanel: 'chat',
+    };
+
+    rerender(<StageView />);
+    sidebar = screen.getByTestId('screenshare-sidebar');
+    expect(sidebar.className).toContain('lg:w-44');
+    expect(sidebar.className).not.toContain('lg:grid-cols-2');
+    expect(sidebar.className).toContain('2xl:grid-cols-2');
+    expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'true');
   });
 });
