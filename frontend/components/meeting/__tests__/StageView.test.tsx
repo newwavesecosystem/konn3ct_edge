@@ -20,6 +20,8 @@ vi.mock('lucide-react', () => ({
   ZoomIn: () => <div data-testid="zoom-in-icon" />,
   ZoomOut: () => <div data-testid="zoom-out-icon" />,
   ArrowLeftRight: () => <div data-testid="swap-icon" />,
+  Pin: () => <div data-testid="pin-icon" />,
+  PinOff: () => <div data-testid="pinoff-icon" />,
 }));
 
 const mockUseVideoHealth = vi.fn().mockReturnValue({ health: 'good', remountKey: 0 });
@@ -301,5 +303,53 @@ describe('StageView - Mobile Rotation & Multi Screen Share', () => {
 
     // Alice tile is visible in grid layout
     expect(screen.getByText('Alice')).toBeInTheDocument();
+  });
+
+  it('renders GlobalPinnedLayout with pinned tiles and shows Unpin All only to Host & Co-Host', () => {
+    const clearAllPinnedParticipants = vi.fn();
+    const baseParticipants = [
+      { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isScreenSharing: false },
+      { id: 'p_p1', userId: 'u_p1', name: 'Pinned One', role: 'attendee', isScreenSharing: false },
+      { id: 'p_p2', userId: 'u_p2', name: 'Pinned Two', role: 'attendee', isScreenSharing: false },
+      { id: 'p_other', userId: 'u_other', name: 'Other Attendee', role: 'attendee', isScreenSharing: false },
+    ];
+    const pinnedParticipants = [
+      { userId: 'u_p1', participantId: 'p_p1', pinnedAt: 1000, pinnedBy: 'u_host' },
+      { userId: 'u_p2', participantId: 'p_p2', pinnedAt: 2000, pinnedBy: 'u_host' },
+    ];
+
+    // As Host: sees pinned stage header and Unpin All button
+    mocks.meetingState = {
+      participants: baseParticipants,
+      pinnedParticipants,
+      maxPinnedParticipants: 6,
+      clearAllPinnedParticipants,
+      layoutMode: 'grid',
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      currentUser: { id: 'p_host', userId: 'u_host', role: 'host' },
+      clientParticipantId: 'p_host',
+    };
+
+    const { rerender } = render(<StageView />);
+    expect(screen.getByTestId('global-pinned-layout')).toBeInTheDocument();
+    expect(screen.getByText('Pinned for everyone (2/6)')).toBeInTheDocument();
+    expect(screen.getByTestId('participant-tile-p_p1')).toBeInTheDocument();
+    expect(screen.getByTestId('participant-tile-p_p2')).toBeInTheDocument();
+
+    const unpinAllBtn = screen.getByRole('button', { name: /Unpin All/i });
+    fireEvent.click(unpinAllBtn);
+    expect(clearAllPinnedParticipants).toHaveBeenCalledTimes(1);
+
+    // As Attendee: sees pinned stage header, but NO Unpin All button
+    mocks.meetingState = {
+      ...mocks.meetingState,
+      currentUser: { id: 'p_other', userId: 'u_other', role: 'attendee' },
+      clientParticipantId: 'p_other',
+    };
+
+    rerender(<StageView />);
+    expect(screen.getByTestId('global-pinned-layout')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unpin All/i })).not.toBeInTheDocument();
   });
 });

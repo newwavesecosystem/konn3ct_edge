@@ -244,6 +244,13 @@ export class WebRTCClient {
   public onWaitingRoomDenied?: (msg: any) => void;
   public onWaitingRoomDeniedAll?: () => void;
   public onWaitingRoomAdmittedAll?: () => void;
+  public onPinnedParticipantsUpdated?: (msg: {
+    pinnedParticipants: Array<{ userId: string; participantId: string; pinnedAt?: number; pinnedBy?: string }>;
+    action?: string;
+    targetUserId?: string;
+    targetParticipantId?: string;
+    actorName?: string;
+  }) => void;
   public onRoomSettingsUpdated?: (settings: any, updatedBy?: string) => void;
   public onQAHistory?: (messages: any[]) => void;
   public onQAUpdated?: (msg: any) => void;
@@ -880,6 +887,9 @@ export class WebRTCClient {
         case 'waiting_room_admitted_all':
           this.onWaitingRoomAdmittedAll?.();
           break;
+        case 'pinned_participants_updated':
+          this.onPinnedParticipantsUpdated?.(msg);
+          break;
         case 'chat_history':
           this.onChatHistory?.(msg.messages);
           break;
@@ -1299,6 +1309,24 @@ export class WebRTCClient {
   public sendLowerAllHands() {
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'lower_all_hands' }));
+    }
+  }
+
+  public sendPinParticipant(targetUserId: string, targetParticipantId?: string) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'pin_participant', targetUserId, targetParticipantId }));
+    }
+  }
+
+  public sendUnpinParticipant(targetUserId: string, targetParticipantId?: string) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'unpin_participant', targetUserId, targetParticipantId }));
+    }
+  }
+
+  public sendClearPinnedParticipants() {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'clear_pinned_participants' }));
     }
   }
 

@@ -25,7 +25,9 @@ import {
   Unlock,
   MessageSquareOff,
   VideoOff as VideoOffIcon,
-  Search
+  Search,
+  Pin,
+  PinOff
 } from "lucide-react";
 import type { Participant } from "@/lib/types/meeting";
 
@@ -414,11 +416,19 @@ function ParticipantRow({
 
   const { 
     currentUser, forceMuteUser, forceVideoOffUser, kickUser, changeUserRole, roomSettings, askToUnmute,
-    participantScreenSharePermissions, setParticipantScreenSharePermission, stopParticipantScreenShare, pingParticipant
+    participantScreenSharePermissions, setParticipantScreenSharePermission, stopParticipantScreenShare, pingParticipant,
+    pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone
   } = useMeeting();
   const isSpeaking = participant.isSpeaking;
   const isHost = currentUser.role === 'host' || currentUser.role === 'co-host';
   const canManage = isHost && !isMe && participant.role !== 'host';
+  const canPin = isHost && !!(pinParticipantForEveryone || unpinParticipantForEveryone);
+  const isPinned = pinnedParticipants.some(
+    (entry) =>
+      (participant.id && entry.participantId === participant.id) ||
+      (participant.userId && entry.userId === participant.userId)
+  );
+  const isPinLimitReached = !isPinned && pinnedParticipants.length >= maxPinnedParticipants;
   const canMakeCoHost = currentUser.role === 'host' && !isMe && participant.role !== 'host';
   const [showMenu, setShowMenu] = React.useState(false);
 
@@ -466,6 +476,15 @@ function ParticipantRow({
               )}
             >
               {roleLabel[participant.role]}
+            </span>
+          )}
+          {isPinned && (
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-brand-green/15 text-brand-green text-[10px] font-medium"
+              title="Pinned for everyone"
+            >
+              <Pin className="w-2.5 h-2.5" />
+              <span>Pinned</span>
             </span>
           )}
           {participant.isHandRaised && (
@@ -536,7 +555,7 @@ function ParticipantRow({
           <VideoOff className="w-3.5 h-3.5 text-red-400/60" />
         )}
         
-        {canManage && (
+        {(canManage || canPin) && (
           <div className="relative">
             <button
               type="button"
@@ -552,7 +571,40 @@ function ParticipantRow({
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setShowMenu(false)} />
                 <div className="absolute right-0 top-full mt-1 w-52 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
-                  {canMakeCoHost && participant.role !== 'co-host' && (
+                  {canPin && (
+                    isPinned ? (
+                      <button
+                        type="button"
+                        className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                        onClick={() => {
+                          unpinParticipantForEveryone?.(participant.userId, participant.id);
+                          setShowMenu(false);
+                        }}
+                      >
+                        <PinOff className="w-3.5 h-3.5 text-amber-500" />
+                        Unpin for Everyone
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isPinLimitReached}
+                        className={cn(
+                          "w-full text-left px-3 py-1.5 flex items-center gap-2",
+                          isPinLimitReached
+                            ? "text-[var(--mt-text-faint)] opacity-50 cursor-not-allowed"
+                            : "text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
+                        )}
+                        onClick={() => {
+                          pinParticipantForEveryone?.(participant.userId, participant.id);
+                          setShowMenu(false);
+                        }}
+                      >
+                        <Pin className="w-3.5 h-3.5 text-brand-green" />
+                        {isPinLimitReached ? `Pin for Everyone (Max ${maxPinnedParticipants})` : "Pin for Everyone"}
+                      </button>
+                    )
+                  )}
+                  {canManage && canMakeCoHost && participant.role !== 'co-host' && (
                     <button
                       type="button"
                       className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
@@ -572,7 +624,7 @@ function ParticipantRow({
                       Remove Co-host
                     </button>
                   )}
-                  {!participant.isMuted && (
+                  {canManage && !participant.isMuted && (
                     <button
                       type="button"
                       className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
@@ -582,7 +634,7 @@ function ParticipantRow({
                       Mute User
                     </button>
                   )}
-                  {participant.isMuted && roomSettings.micLocked && (
+                  {canManage && participant.isMuted && roomSettings.micLocked && (
                     <button
                       type="button"
                       className="w-full text-left px-3 py-1.5 text-brand-green hover:bg-brand-green/10 flex items-center gap-2"
@@ -596,7 +648,7 @@ function ParticipantRow({
                       Ask to Unmute
                     </button>
                   )}
-                  {participant.isCameraOn && (
+                  {canManage && participant.isCameraOn && (
                     <button
                       type="button"
                       className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
@@ -606,6 +658,8 @@ function ParticipantRow({
                       Turn off video
                     </button>
                   )}
+                  {canManage && (
+                    <>
                   <button
                     type="button"
                     className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
@@ -680,6 +734,8 @@ function ParticipantRow({
                     <UserMinus className="w-3.5 h-3.5" />
                     Remove from meeting
                   </button>
+                    </>
+                  )}
                 </div>
               </>
             )}

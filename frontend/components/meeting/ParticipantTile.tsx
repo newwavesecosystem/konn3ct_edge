@@ -19,7 +19,9 @@ import {
   AlertTriangle,
   Maximize,
   MoreVertical,
-  BellRing
+  BellRing,
+  Pin,
+  PinOff
 } from "lucide-react";
 import type { Participant } from "@/lib/types/meeting";
 import { useMeeting } from "@/lib/meeting-context";
@@ -62,7 +64,18 @@ export function ParticipantTile({
   fixedAspect = false,
   className,
 }: ParticipantTileProps) {
-  const { roomSettings, currentUser, selectedDevices, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo, isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId } = useMeeting();
+  const {
+    roomSettings, currentUser, selectedDevices, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
+    isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId,
+    pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone
+  } = useMeeting();
+  const isHostOrCoHost = currentUser.role === 'host' || currentUser.role === 'co-host';
+  const isGloballyPinned = pinnedParticipants.some(
+    (entry) =>
+      (participant.id && entry.participantId === participant.id) ||
+      (participant.userId && entry.userId === participant.userId)
+  );
+  const isPinLimitReached = !isGloballyPinned && pinnedParticipants.length >= maxPinnedParticipants;
   const [showMenu, setShowMenu] = useState(false);
 
   const containerRef = React.useRef<HTMLDivElement>(null);
@@ -450,6 +463,15 @@ export function ParticipantTile({
 
       {/* ── Top-Left Overlays ── */}
       <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-2 pointer-events-none">
+        {isGloballyPinned && (
+          <div
+            data-testid={`tile-pinned-badge-${participant.id}`}
+            className="bg-brand-green/90 backdrop-blur-sm rounded-full px-2.5 py-1 flex items-center gap-1 text-xs text-white font-medium shadow-md"
+          >
+            <Pin className="w-3 h-3" />
+            <span>Pinned</span>
+          </div>
+        )}
         {participant.isScreenSharing && (
           <div className="flex items-center gap-2 pointer-events-auto">
             <div className="bg-blue-500/90 backdrop-blur-sm rounded-full px-2 py-1 flex items-center gap-1 text-xs text-white font-medium">
@@ -467,7 +489,7 @@ export function ParticipantTile({
           </div>
         )}
         
-        {['host', 'admin', 'co-host'].includes(currentUser.role) && participant.id !== currentUser.id && (
+        {((['host', 'admin', 'co-host'].includes(currentUser.role) && participant.id !== currentUser.id) || (isHostOrCoHost && !!(pinParticipantForEveryone || unpinParticipantForEveryone))) && (
           <div className="pointer-events-auto relative">
             <button
               className="p-1.5 bg-black/40 hover:bg-black/60 rounded-full text-white backdrop-blur-sm transition-colors"
@@ -480,14 +502,52 @@ export function ParticipantTile({
             {showMenu && (
               <>
                 <div className="fixed inset-0 z-40" onClick={(e) => { e.stopPropagation(); setShowMenu(false); }} />
-                <div className="absolute left-0 top-full mt-1 w-40 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
-                  <button
-                    className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
-                    onClick={(e) => { e.stopPropagation(); pingParticipant(participant.userId); setShowMenu(false); }}
-                  >
-                    <BellRing className="w-4 h-4 text-[var(--mt-text-muted)]" />
-                    Ping participant
-                  </button>
+                <div className="absolute left-0 top-full mt-1 w-48 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
+                  {isHostOrCoHost && (pinParticipantForEveryone || unpinParticipantForEveryone) && (
+                    isGloballyPinned ? (
+                      <button
+                        type="button"
+                        className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          unpinParticipantForEveryone?.(participant.userId, participant.id);
+                          setShowMenu(false);
+                        }}
+                      >
+                        <PinOff className="w-4 h-4 text-amber-500" />
+                        Unpin for Everyone
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isPinLimitReached}
+                        className={cn(
+                          "w-full text-left px-3 py-1.5 flex items-center gap-2",
+                          isPinLimitReached
+                            ? "text-[var(--mt-text-faint)] opacity-50 cursor-not-allowed"
+                            : "text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
+                        )}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          pinParticipantForEveryone?.(participant.userId, participant.id);
+                          setShowMenu(false);
+                        }}
+                      >
+                        <Pin className="w-4 h-4 text-brand-green" />
+                        {isPinLimitReached ? `Pin (Max ${maxPinnedParticipants})` : "Pin for Everyone"}
+                      </button>
+                    )
+                  )}
+                  {participant.id !== currentUser.id && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={(e) => { e.stopPropagation(); pingParticipant(participant.userId); setShowMenu(false); }}
+                    >
+                      <BellRing className="w-4 h-4 text-[var(--mt-text-muted)]" />
+                      Ping participant
+                    </button>
+                  )}
                 </div>
               </>
             )}

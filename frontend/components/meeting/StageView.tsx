@@ -21,7 +21,9 @@ import {
   RotateCw,
   ZoomIn,
   ZoomOut,
-  ArrowLeftRight
+  ArrowLeftRight,
+  Pin,
+  PinOff
 } from "lucide-react";
 import { useVideoHealth } from "@/hooks/useVideoHealth";
 
@@ -29,8 +31,10 @@ import YouTube from "react-youtube";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 export function StageView() {
-  const { participants, layoutMode, isScreenSharing, toggleScreenShare, currentUser, eCinemaLink, webrtcClientRef, clientParticipantId } =
-    useMeeting();
+  const {
+    participants, layoutMode, isScreenSharing, toggleScreenShare, currentUser, eCinemaLink, webrtcClientRef, clientParticipantId,
+    pinnedParticipants = [], maxPinnedParticipants = 6, clearAllPinnedParticipants
+  } = useMeeting();
 
   const screenSharers = participants.filter((p) => p.isScreenSharing);
   const [activeScreenSharerId, setActiveScreenSharerId] = useState<string | null>(null);
@@ -61,14 +65,42 @@ export function StageView() {
     });
   }, [participants]);
 
+  // Resolve globally pinned participants (preserving exact host pin order, capped at 6)
+  const { globalPinnedList, unpinnedGridList } = useMemo(() => {
+    const pinned: Participant[] = [];
+    const pinnedIds = new Set<string>();
+    for (const entry of pinnedParticipants) {
+      const match = gridSorted.find(
+        (p) =>
+          !pinnedIds.has(p.id) &&
+          ((entry.participantId && p.id === entry.participantId) ||
+            (entry.userId && p.userId === entry.userId))
+      );
+      if (match) {
+        pinned.push(match);
+        pinnedIds.add(match.id);
+      }
+      if (pinned.length >= maxPinnedParticipants) break;
+    }
+    const unpinned = gridSorted.filter((p) => !pinnedIds.has(p.id));
+    return { globalPinnedList: pinned, unpinnedGridList: unpinned };
+  }, [gridSorted, pinnedParticipants, maxPinnedParticipants]);
+
+  const participantsWithPinnedFirst = useMemo(
+    () => (globalPinnedList.length > 0 ? [...globalPinnedList, ...unpinnedGridList] : gridSorted),
+    [globalPinnedList, unpinnedGridList, gridSorted]
+  );
+
+  const canManagePins = currentUser.role === "host" || currentUser.role === "co-host";
+
   const activeSpeakerForStage = speakerSorted[0] || gridSorted[0];
   let stageContent: React.ReactNode;
   if (eCinemaLink) {
-    stageContent = <ECinemaLayout eCinemaLink={eCinemaLink} participants={gridSorted} />;
+    stageContent = <ECinemaLayout eCinemaLink={eCinemaLink} participants={participantsWithPinnedFirst} />;
   } else if (isSomeoneSharing) {
     stageContent = (
       <ScreenShareLayout
-        participants={gridSorted}
+        participants={participantsWithPinnedFirst}
         screenSharer={screenSharer}
         screenSharers={screenSharers}
         activeScreenSharerId={activeScreenSharerId || screenSharer?.id}
@@ -77,6 +109,16 @@ export function StageView() {
         onStopSharing={toggleScreenShare}
         currentUserId={currentUser.id}
         clientParticipantId={clientParticipantId}
+      />
+    );
+  } else if (globalPinnedList.length > 0) {
+    stageContent = (
+      <GlobalPinnedLayout
+        pinned={globalPinnedList}
+        others={unpinnedGridList}
+        canManage={canManagePins}
+        maxPins={maxPinnedParticipants}
+        onClearAll={clearAllPinnedParticipants}
       />
     );
   } else if (layoutMode === "grid") {
@@ -1716,6 +1758,73 @@ function ECinemaLayout({ eCinemaLink, participants }: { eCinemaLink: string; par
             <ParticipantTile participant={p} fixedAspect />
           </div>
         ))}
+      </div>
+    </div>
+  );
+}
+
+// ── GLOBAL PINNED STAGE LAYOUT (Host / Co-Host, up to 6) ─────────────────────
+
+function GlobalPinnedLayout({
+  pinned,
+  others,
+  canManage,
+  maxPins,
+  onClearAll,
+}: {
+  pinned: Participant[];
+  others: Participant[];
+  canManage: boolean;
+  maxPins: number;
+  onClearAll?: () => void;
+}) {
+  const count = pinned.length;
+  const gridColsClass =
+    count === 1
+      ? "grid-cols-1"
+      : count === 2
+        ? "grid-cols-1 md:grid-cols-2"
+        : count <= 4
+          ? "grid-cols-1 sm:grid-cols-2"
+          : "grid-cols-2 lg:grid-cols-3";
+
+  return (
+    <div className="flex-1 flex flex-col min-h-0 p-2 sm:p-3 gap-2 overflow-hidden" data-testid="global-pinned-layout">
+      <div className="flex items-center justify-between px-2 py-1 rounded-lg bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] shrink-0">
+        <div className="flex items-center gap-2 text-xs font-medium" style={{ color: "var(--mt-text-secondary)" }}>
+          <Pin className="w-3.5 h-3.5 text-brand-green" />
+          <span>Pinned for everyone ({count}/{maxPins})</span>
+        </div>
+        {canManage && onClearAll && (
+          <button
+            type="button"
+            onClick={onClearAll}
+            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-300 font-medium transition-colors"
+          >
+            <PinOff className="w-3 h-3" />
+            Unpin All
+          </button>
+        )}
+      </div>
+
+      <div className="flex-1 flex flex-col lg:flex-row gap-2 min-h-0 overflow-hidden">
+        <div className={cn("flex-1 grid gap-2 min-h-0 auto-rows-fr", gridColsClass)}>
+          {pinned.map((p) => (
+            <div key={p.id} className="min-h-0 min-w-0 h-full">
+              <ParticipantTile participant={p} isLarge={count === 1} />
+            </div>
+          ))}
+        </div>
+
+        {others.length > 0 && (
+          <div className="shrink-0 overflow-auto no-scrollbar flex lg:flex-col gap-1.5 sm:gap-2 w-full lg:w-44 xl:w-52 py-1 lg:py-0 h-auto lg:h-full">
+            {others.map((p) => (
+              <div key={p.id} className="w-28 sm:w-36 lg:w-full shrink-0">
+                <ParticipantTile participant={p} fixedAspect />
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -113,6 +113,11 @@ interface MeetingContextValue {
   toggleHandRaise: () => void;
   lowerHand?: (userId: string, participantId?: string) => void;
   lowerAllHands?: () => void;
+  pinnedParticipants?: Array<{ userId: string; participantId: string }>;
+  maxPinnedParticipants?: number;
+  pinParticipantForEveryone?: (userId: string, participantId?: string) => void;
+  unpinParticipantForEveryone?: (userId: string, participantId?: string) => void;
+  clearAllPinnedParticipants?: () => void;
   toggleCaptions: () => void;
   toggleDonation: () => void;
   sendDonationSuccess: (amount: number, currency: string) => void;
@@ -822,6 +827,8 @@ export function MeetingProvider({
     });
   }, [participants]);
   const [isHandRaised, setIsHandRaised] = useState(false);
+  const [pinnedParticipants, setPinnedParticipants] = useState<Array<{ userId: string; participantId: string }>>([]);
+  const MAX_PINNED_PARTICIPANTS = 6;
   const [showLeaveDialog, setShowLeaveDialog] = useState(false);
   const [aiMessages, setAiMessages] = useState<{ role: 'user' | 'ai'; content: string }[]>([
     { role: "ai", content: "Hi! I am Konn3ct AI. I am actively reading the live meeting transcript. Ask me anything about what has been discussed!" }
@@ -2509,6 +2516,17 @@ export function MeetingProvider({
           dismissAllWaitingToasts();
         };
 
+        client.onPinnedParticipantsUpdated = (msg) => {
+          const nextList = Array.isArray(msg?.pinnedParticipants) ? msg.pinnedParticipants : [];
+          setPinnedParticipants(nextList);
+          if (msg?.action === 'pin') {
+            const pinnedSelf = isLocalIdentifier(msg.targetUserId) || isLocalIdentifier(msg.targetParticipantId);
+            if (pinnedSelf) {
+              toast.info(`${msg.actorName || 'The host'} pinned you for everyone`, { id: 'global-pin-self', duration: 4000 });
+            }
+          }
+        };
+
         client.onConnectionStateChange = (state) => {
           if (webrtcClient.current === client) {
             const effectiveState = ((state === 'reconnecting' || state === 'connecting') && client?.sessionStatus === 'waiting') ? 'waiting' : state;
@@ -3875,6 +3893,40 @@ export function MeetingProvider({
     ));
   }, []);
 
+  const pinParticipantForEveryone = useCallback((userId: string, participantId?: string) => {
+    const targetPid = participantId || userId;
+    const alreadyPinned = pinnedParticipants.some(
+      (p) => (targetPid && p.participantId === targetPid) || (userId && p.userId === userId)
+    );
+    if (alreadyPinned) return;
+    if (pinnedParticipants.length >= MAX_PINNED_PARTICIPANTS) {
+      toast.warning(`You can pin up to ${MAX_PINNED_PARTICIPANTS} participants at once.`);
+      return;
+    }
+    webrtcClient.current?.sendPinParticipant(userId, targetPid);
+    setPinnedParticipants((prev) =>
+      prev.length >= MAX_PINNED_PARTICIPANTS ? prev : [...prev, { userId, participantId: targetPid }]
+    );
+  }, [pinnedParticipants]);
+
+  const unpinParticipantForEveryone = useCallback((userId: string, participantId?: string) => {
+    webrtcClient.current?.sendUnpinParticipant(userId, participantId);
+    setPinnedParticipants((prev) =>
+      prev.filter(
+        (p) =>
+          !(
+            (participantId && p.participantId === participantId) ||
+            (userId && p.userId === userId)
+          )
+      )
+    );
+  }, []);
+
+  const clearAllPinnedParticipants = useCallback(() => {
+    webrtcClient.current?.sendClearPinnedParticipants();
+    setPinnedParticipants([]);
+  }, []);
+
   const sendMessage = useCallback(
     (content: string, targetUserId?: string, fileUrl?: string) => {
       const clientEventId = crypto.randomUUID();
@@ -4435,6 +4487,11 @@ export function MeetingProvider({
         toggleHandRaise,
         lowerHand,
         lowerAllHands,
+        pinnedParticipants,
+        maxPinnedParticipants: MAX_PINNED_PARTICIPANTS,
+        pinParticipantForEveryone,
+        unpinParticipantForEveryone,
+        clearAllPinnedParticipants,
         toggleCaptions,
         toggleDonation,
         sendDonationSuccess,
