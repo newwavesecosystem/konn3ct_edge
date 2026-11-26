@@ -1829,9 +1829,9 @@ function GlobalPinnedLayout({
           <button
             type="button"
             onClick={onClearAll}
-            className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-amber-600 dark:text-amber-300 font-medium transition-colors"
+            className="inline-flex items-center gap-1.5 text-xs px-3 py-1 rounded-md bg-red-600 hover:bg-red-700 text-white font-semibold shadow-sm transition-colors"
           >
-            <PinOff className="w-3 h-3" />
+            <PinOff className="w-3.5 h-3.5" />
             Unpin All
           </button>
         )}

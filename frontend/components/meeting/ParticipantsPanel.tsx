@@ -316,14 +316,14 @@ export function ParticipantsPanel() {
                     className="text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5"
                     style={{ color: "var(--mt-text-faint)" }}
                   >
-                    <Hand className="w-3.5 h-3.5 text-amber-500" />
+                    <Hand className="w-3.5 h-3.5 text-amber-600" />
                     Raised Hands ({raisedHands.length})
                   </p>
                   {canLowerHands && lowerAllHands && (
                     <button
                       type="button"
                       onClick={() => lowerAllHands()}
-                      className="text-[11px] px-2.5 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition-colors font-medium"
+                      className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-600 hover:bg-amber-700 text-white shadow-xs transition-colors font-semibold"
                     >
                       Lower All
                     </button>
@@ -489,10 +489,10 @@ function ParticipantRow({
           )}
           {participant.isHandRaised && (
             <span
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold shadow-xs"
               title={handOrder ? `Raised hand #${handOrder}` : "Hand raised"}
             >
-              <Hand className="w-2.5 h-2.5 text-amber-500" />
+              <Hand className="w-2.5 h-2.5 text-slate-950" />
               <span>{handOrder !== undefined ? `#${handOrder}` : "Raised"}</span>
             </span>
           )}
@@ -502,7 +502,7 @@ function ParticipantRow({
               onClick={onLowerHand}
               title="Lower hand"
               aria-label={`Lower hand for ${participant.name}`}
-              className="text-[10px] px-2 py-0.5 rounded-full border border-amber-500/30 bg-amber-500/10 hover:bg-amber-500/20 text-amber-700 dark:text-amber-300 font-medium transition-colors"
+              className="text-[10px] px-2 py-0.5 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-semibold shadow-xs transition-colors"
             >
               Lower
             </button>

@@ -70,8 +70,23 @@ export function ParticipantTile({
   const {
     roomSettings, currentUser, selectedDevices, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
     isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId,
-    pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone
+    pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone,
+    participants = [],
   } = useMeeting();
+  const isTightTile = compact || fixedAspect;
+  const handOrder = React.useMemo(() => {
+    if (!participant.isHandRaised) return undefined;
+    const raised = participants
+      .filter((item) => item.isHandRaised)
+      .sort((a, b) => {
+        const tA = a.handRaisedAt ?? Number.MAX_SAFE_INTEGER;
+        const tB = b.handRaisedAt ?? Number.MAX_SAFE_INTEGER;
+        if (tA !== tB) return tA - tB;
+        return (a.name || '').localeCompare(b.name || '');
+      });
+    const idx = raised.findIndex((item) => item.id === participant.id);
+    return idx >= 0 ? idx + 1 : undefined;
+  }, [participant.isHandRaised, participant.id, participants]);
   const isHostOrCoHost = currentUser.role === 'host' || currentUser.role === 'co-host';
   const isGloballyPinned = pinnedParticipants.some(
     (entry) =>
@@ -455,57 +470,45 @@ export function ParticipantTile({
         </div>
       )}
 
-      {/* ── Hand raised ── */}
+      {/* ── Hand raised (with chronological queue number) ── */}
       {participant.isHandRaised && (
-        <div className={cn("absolute z-10", compact ? "top-1.5 right-1.5" : "top-3 right-3")}>
-          <div className={cn("bg-yellow-500/90 backdrop-blur-sm rounded-full animate-bounce shadow-lg", compact ? "p-1" : "p-1.5")}>
-            <Hand className={cn("text-white", compact ? "w-3 h-3" : "w-4 h-4")} />
+        <div className={cn("absolute z-20", isTightTile ? "top-1.5 right-1.5" : "top-3 right-3")}>
+          <div
+            data-testid={`tile-hand-raised-${participant.id}`}
+            title={handOrder !== undefined ? `Raised hand #${handOrder}` : "Hand raised"}
+            className={cn(
+              "bg-amber-500 text-slate-950 rounded-full flex items-center gap-1 font-bold shadow-lg ring-1 ring-black/15",
+              isTightTile ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-1 text-xs"
+            )}
+          >
+            <Hand className={isTightTile ? "w-3 h-3" : "w-3.5 h-3.5"} />
+            {handOrder !== undefined && <span>#{handOrder}</span>}
           </div>
         </div>
       )}
 
-      {/* ── Top-Left Overlays ── */}
-      <div className={cn("absolute z-20 flex flex-col items-start pointer-events-none", compact ? "top-1.5 left-1.5 gap-1" : "top-3 left-3 gap-2")}>
-        {isGloballyPinned && (
-          <div
-            data-testid={`tile-pinned-badge-${participant.id}`}
-            className={cn("bg-brand-green/90 backdrop-blur-sm rounded-full flex items-center gap-1 text-white font-medium shadow-md", compact ? "px-1.5 py-0.5 text-[10px]" : "px-2.5 py-1 text-xs")}
-          >
-            <Pin className={compact ? "w-2.5 h-2.5" : "w-3 h-3"} />
-            <span>Pinned</span>
-          </div>
+      {/* ── Top-Left Overlays (single horizontal row so badges never cover the bottom name pill) ── */}
+      <div
+        data-testid={`tile-top-left-overlays-${participant.id}`}
+        className={cn(
+          "absolute z-20 flex flex-row items-center pointer-events-none max-w-[calc(100%-4.25rem)]",
+          isTightTile ? "top-1.5 left-1.5 gap-1" : "top-3 left-3 gap-1.5"
         )}
-        {participant.isScreenSharing && (
-          <div className="flex items-center gap-2 pointer-events-auto">
-            <div className="bg-blue-500/90 backdrop-blur-sm rounded-full px-2 py-1 flex items-center gap-1 text-xs text-white font-medium">
-              <MonitorUp className="w-3 h-3" />
-              Sharing
-            </div>
-            {['host', 'admin', 'co-host'].includes(currentUser.role) && participant.id !== currentUser.id && (
-              <button 
-                onClick={(e) => { e.stopPropagation(); stopParticipantScreenShare(participant.userId); }}
-                className="bg-red-500 hover:bg-red-600 transition-colors backdrop-blur-sm rounded-full px-3 py-1 flex items-center gap-1 text-xs text-white font-medium shadow-sm"
-              >
-                Stop Share
-              </button>
-            )}
-          </div>
-        )}
-        
+      >
         {((['host', 'admin', 'co-host'].includes(currentUser.role) && participant.id !== currentUser.id) || (isHostOrCoHost && !!(pinParticipantForEveryone || unpinParticipantForEveryone))) && (
-          <div className="pointer-events-auto relative">
+          <div className="pointer-events-auto relative shrink-0">
             <button
               className={cn(
-                "bg-black/40 hover:bg-black/60 rounded-full text-white backdrop-blur-sm transition-all",
-                compact ? "p-1" : "p-1.5",
+                "bg-black/55 hover:bg-black/75 rounded-full text-white backdrop-blur-sm transition-all shadow-sm",
+                isTightTile ? "p-1" : "p-1.5",
                 compact && !showMenu && "opacity-0 group-hover:opacity-100 focus:opacity-100"
               )}
               onClick={(e) => { e.stopPropagation(); setShowMenu(!showMenu); }}
               title="More options"
             >
-              <MoreVertical className={compact ? "w-3 h-3" : "w-4 h-4"} />
+              <MoreVertical className={isTightTile ? "w-3 h-3" : "w-4 h-4"} />
             </button>
-            
+
             {showMenu && (
               <>
                 <div className="fixed inset-0 z-40" onClick={(e) => { e.stopPropagation(); setShowMenu(false); }} />
@@ -521,7 +524,7 @@ export function ParticipantTile({
                           setShowMenu(false);
                         }}
                       >
-                        <PinOff className="w-4 h-4 text-amber-500" />
+                        <PinOff className="w-4 h-4 text-red-600" />
                         Unpin for Everyone
                       </button>
                     ) : (
@@ -545,6 +548,20 @@ export function ParticipantTile({
                       </button>
                     )
                   )}
+                  {participant.isScreenSharing && ['host', 'admin', 'co-host'].includes(currentUser.role) && participant.id !== currentUser.id && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-red-600 hover:bg-red-500/10 flex items-center gap-2 font-medium"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        stopParticipantScreenShare(participant.userId);
+                        setShowMenu(false);
+                      }}
+                    >
+                      <MonitorUp className="w-4 h-4 text-red-600" />
+                      Stop Share
+                    </button>
+                  )}
                   {participant.id !== currentUser.id && (
                     <button
                       type="button"
@@ -560,13 +577,41 @@ export function ParticipantTile({
             )}
           </div>
         )}
+        {isGloballyPinned && (
+          <div
+            data-testid={`tile-pinned-badge-${participant.id}`}
+            title="Pinned for everyone"
+            className={cn(
+              "bg-brand-green/95 backdrop-blur-sm rounded-full flex items-center gap-1 text-white font-medium shadow-md shrink-0",
+              compact ? "p-1" : isTightTile ? "px-1.5 py-0.5 text-[10px]" : "px-2.5 py-1 text-xs"
+            )}
+          >
+            <Pin className={isTightTile ? "w-2.5 h-2.5" : "w-3 h-3"} />
+            {!compact && <span>Pinned</span>}
+          </div>
+        )}
+        {participant.isScreenSharing && (
+          <div
+            title="Sharing screen"
+            className={cn(
+              "bg-blue-600/95 backdrop-blur-sm rounded-full flex items-center gap-1 text-white font-medium shadow-md shrink-0",
+              compact ? "p-1" : isTightTile ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-1 text-xs"
+            )}
+          >
+            <MonitorUp className={isTightTile ? "w-2.5 h-2.5" : "w-3 h-3"} />
+            {!compact && <span>Sharing</span>}
+          </div>
+        )}
         {isCameraEffectivelyOn && (
           <button
             onClick={toggleFullscreen}
             title="Full Screen"
-            className="pointer-events-auto bg-black/40 hover:bg-black/60 transition-colors backdrop-blur-md rounded-full p-1.5 text-white/90 shadow-md"
+            className={cn(
+              "pointer-events-auto bg-black/55 hover:bg-black/75 transition-all backdrop-blur-md rounded-full text-white/90 shadow-md shrink-0",
+              isTightTile ? "p-1 opacity-0 group-hover:opacity-100 focus:opacity-100" : "p-1.5"
+            )}
           >
-            <Maximize className="w-3.5 h-3.5" />
+            <Maximize className={isTightTile ? "w-3 h-3" : "w-3.5 h-3.5"} />
           </button>
         )}
       </div>
