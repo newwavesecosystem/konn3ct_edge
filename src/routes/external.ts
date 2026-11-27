@@ -645,6 +645,18 @@ router.get('/meetings/:roomId/status', async (req, res) => {
   }
 });
 
+function buildRecordingPlaybackLinks(recordingId: string) {
+  const rawDomain = (process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || process.env.FRONTEND_URL || 'meet.konn3ct.com').trim();
+  const baseUrl = /^https?:\/\//i.test(rawDomain)
+    ? rawDomain.replace(/\/+$/, '')
+    : `${rawDomain.includes('localhost') || rawDomain.startsWith('127.0.0.1') ? 'http' : 'https'}://${rawDomain.replace(/\/+$/, '')}`;
+  const playbackPath = `/recordings/${recordingId}`;
+  return {
+    playbackPath,
+    playbackUrl: `${baseUrl}${playbackPath}`,
+  };
+}
+
 // 5. Room Recordings
 router.get('/meetings/:roomId/recordings', async (req, res) => {
   try {
@@ -672,7 +684,10 @@ router.get('/meetings/:roomId/recordings', async (req, res) => {
 
     res.json({
       roomId: room.slug,
-      recordings
+      recordings: recordings.map((rec: any) => ({
+        ...rec,
+        ...buildRecordingPlaybackLinks(rec.id),
+      }))
     });
   } catch (error) {
     logger.error("External API /recordings error:", error);
@@ -761,7 +776,10 @@ router.get('/recordings', async (req, res) => {
     });
 
     res.json({
-      recordings
+      recordings: recordings.map((rec: any) => ({
+        ...rec,
+        ...buildRecordingPlaybackLinks(rec.id),
+      }))
     });
   } catch (error) {
     logger.error("External API /recordings error:", error);

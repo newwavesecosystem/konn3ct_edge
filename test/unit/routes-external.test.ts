@@ -27,6 +27,9 @@ vi.mock('../../src/db', () => ({
     transcription: {
       findFirst: vi.fn(),
     },
+    recording: {
+      findMany: vi.fn(),
+    },
   },
 }));
 
@@ -671,5 +674,83 @@ describe('External API - Meeting Insights (Minutes, Highlights, Summary & Action
 
     expect(res.status).toBe(200);
     expect(redis.set).toHaveBeenCalledWith('room:room-db-1:externalMeetingId', 'laravel-meeting-777', 'EX', 86400);
+  });
+});
+
+describe('External API - Recordings Playback Links', () => {
+  const apiKey = process.env.EXTERNAL_API_KEY || 'test_api_key_for_vitest';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('GET /meetings/:roomId/recordings includes playbackPath and playbackUrl for each recording', async () => {
+    const prevDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN;
+    process.env.NEXT_PUBLIC_FRONTEND_DOMAIN = 'meet.konn3ct.com';
+    try {
+      (db.room.findUnique as any).mockResolvedValue({ id: 'room-1', slug: 'weekly-sync' });
+      (db.recording.findMany as any).mockResolvedValue([
+        {
+          id: 'rec-abc-1',
+          title: 'Weekly Sync Recording',
+          url: 'https://spaces.example.com/rec-abc-1.mp4',
+          duration: 320,
+          createdAt: new Date('2026-11-26T10:00:00.000Z'),
+        },
+      ]);
+
+      const res = await request(app)
+        .get('/external/meetings/weekly-sync/recordings')
+        .set('x-api-key', apiKey);
+
+      expect(res.status).toBe(200);
+      expect(res.body.roomId).toBe('weekly-sync');
+      expect(res.body.recordings).toHaveLength(1);
+      expect(res.body.recordings[0]).toMatchObject({
+        id: 'rec-abc-1',
+        playbackPath: '/recordings/rec-abc-1',
+        playbackUrl: 'https://meet.konn3ct.com/recordings/rec-abc-1',
+      });
+    } finally {
+      if (prevDomain === undefined) delete process.env.NEXT_PUBLIC_FRONTEND_DOMAIN;
+      else process.env.NEXT_PUBLIC_FRONTEND_DOMAIN = prevDomain;
+    }
+  });
+
+  it('GET /recordings includes playbackPath and playbackUrl for each recording', async () => {
+    const prevDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN;
+    process.env.NEXT_PUBLIC_FRONTEND_DOMAIN = 'meet.konn3ct.net';
+    try {
+      (db.recording.findMany as any).mockResolvedValue([
+        {
+          id: 'rec-xyz-2',
+          title: 'Town Hall',
+          url: 'https://spaces.example.com/rec-xyz-2.mp4',
+          duration: 1800,
+          status: 'completed',
+          isPaid: false,
+          isPublished: true,
+          accessType: 'public',
+          createdAt: new Date('2026-11-26T12:00:00.000Z'),
+          room: { slug: 'town-hall', name: 'Town Hall' },
+          owner: { email: 'host@example.com' },
+        },
+      ]);
+
+      const res = await request(app)
+        .get('/external/recordings')
+        .set('x-api-key', apiKey);
+
+      expect(res.status).toBe(200);
+      expect(res.body.recordings).toHaveLength(1);
+      expect(res.body.recordings[0]).toMatchObject({
+        id: 'rec-xyz-2',
+        playbackPath: '/recordings/rec-xyz-2',
+        playbackUrl: 'https://meet.konn3ct.net/recordings/rec-xyz-2',
+      });
+    } finally {
+      if (prevDomain === undefined) delete process.env.NEXT_PUBLIC_FRONTEND_DOMAIN;
+      else process.env.NEXT_PUBLIC_FRONTEND_DOMAIN = prevDomain;
+    }
   });
 });
