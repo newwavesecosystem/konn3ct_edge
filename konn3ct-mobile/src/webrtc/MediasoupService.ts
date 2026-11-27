@@ -288,6 +288,54 @@ export class MediasoupService {
     }
   }
 
+  public lowerHand(targetUserId: string, targetParticipantId?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: 'lower_hand',
+        targetUserId,
+        userId: targetUserId,
+        targetParticipantId: targetParticipantId || targetUserId,
+        participantId: targetParticipantId || targetUserId,
+      }));
+    }
+  }
+
+  public lowerAllHands() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'lower_all_hands' }));
+    }
+  }
+
+  public pinParticipantForEveryone(targetUserId: string, targetParticipantId?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: 'pin_participant',
+        targetUserId,
+        userId: targetUserId,
+        targetParticipantId: targetParticipantId || targetUserId,
+        participantId: targetParticipantId || targetUserId,
+      }));
+    }
+  }
+
+  public unpinParticipantForEveryone(targetUserId: string, targetParticipantId?: string) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({
+        type: 'unpin_participant',
+        targetUserId,
+        userId: targetUserId,
+        targetParticipantId: targetParticipantId || targetUserId,
+        participantId: targetParticipantId || targetUserId,
+      }));
+    }
+  }
+
+  public clearAllPinnedParticipants() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'clear_pinned_participants' }));
+    }
+  }
+
   public sendStartRecording() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'start_recording' }));
@@ -1457,7 +1505,20 @@ export class MediasoupService {
             break;
 
           case 'hand_raise':
+            if (msg.userId || msg.participantId) {
+              useMeetingStore.getState().updateParticipantHandRaise(
+                msg.userId || msg.participantId,
+                !!msg.isHandRaised,
+                msg.participantId,
+                msg.handRaisedAt ?? null
+              );
+            }
             if (this.onHandRaise) this.onHandRaise(msg);
+            break;
+          case 'pinned_participants_updated':
+            if (Array.isArray(msg.pinnedParticipants)) {
+              useMeetingStore.getState().setPinnedParticipants(msg.pinnedParticipants);
+            }
             break;
           case 'active_speaker': {
             const userIds = msg.userIds || [];

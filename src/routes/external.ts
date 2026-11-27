@@ -9,6 +9,7 @@ import { publicMeetingLimiter } from '../middleware/rateLimiter';
 import bcrypt from 'bcryptjs';
 import { redis } from '../redis';
 import { getActiveMeetingInstanceId, setMeetingInstanceWaitingRoom } from '../helpers/sessionResumption';
+import { generateMeetingSummaryData } from '../ai/summarizer';
 
 const router = Router();
 
@@ -146,6 +147,109 @@ async function syncWaitingRoomToActiveMeetingInstance(roomId: string, isWaitingR
   }
 }
 
+async function storeExternalMeetingId(roomId: string, externalMeetingId: unknown) {
+  if (typeof externalMeetingId !== 'string' && typeof externalMeetingId !== 'number') return;
+  const trimmed = String(externalMeetingId).trim();
+  if (!trimmed) return;
+  try {
+    await redis.set(`room:${roomId}:externalMeetingId`, trimmed, 'EX', 86400);
+  } catch (err) {
+    logger.warn('Failed to store externalMeetingId in Redis', err);
+  }
+}
+
+function parseActionPoints(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item).trim()).filter(Boolean);
+      }
+    } catch {
+      return [raw.trim()];
+    }
+  }
+  return [];
+}
+
+function parseHighlights(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item).trim()).filter(Boolean);
+      }
+    } catch {
+      return [raw.trim()];
+    }
+  }
+  return [];
+}
+
+export function formatMeetingInsight(record: any) {
+  return {
+    id: record.id,
+    roomId: record.room?.slug ?? null,
+    roomName: record.room?.name ?? null,
+    title: record.title || record.room?.name || null,
+    ownerEmail: record.room?.owner?.email ?? null,
+    meetingInstanceId: record.meetingInstanceId ?? null,
+    externalMeetingId: record.externalMeetingId ?? null,
+    startedAt: record.startedAt ?? null,
+    endedAt: record.endedAt ?? null,
+    generatedAt: record.updatedAt ?? record.createdAt ?? null,
+    createdAt: record.createdAt ?? null,
+    minutes: record.minutes ?? null,
+    highlights: parseHighlights(record.highlights),
+    summary: record.summary,
+    actionPoints: parseActionPoints(record.actionItems),
+  };
+}
+
+const INSIGHT_INCLUDE = {
+  room: {
+    select: {
+      id: true,
+      slug: true,
+      name: true,
+      aiFeaturesEnabled: true,
+      owner: {
+        select: {
+          email: true,
+        },
+      },
+    },
+  },
+};
+
+async function findInsightByIdentifier(identifier: string) {
+  let record = await db.meetingSummary.findUnique({
+    where: { id: identifier },
+    include: INSIGHT_INCLUDE,
+  });
+
+  if (!record) {
+    record = await db.meetingSummary.findFirst({
+      where: {
+        OR: [
+          { meetingInstanceId: identifier },
+          { externalMeetingId: identifier },
+        ],
+      },
+      include: INSIGHT_INCLUDE,
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  return record;
+}
+
 router.use(requireApiKey);
 
 // 1. Create Meeting
@@ -165,6 +269,7 @@ router.post('/meetings', async (req, res) => {
       maxActiveCameras,
       brandingImage,
       meetingMaxDuration,
+      externalMeetingId,
     } = req.body;
 
     const finalEmail = ownerEmail || "api_guest@conn3ct.com";
@@ -211,6 +316,10 @@ router.post('/meetings', async (req, res) => {
       }
     });
 
+    if (externalMeetingId) {
+      await storeExternalMeetingId(room.id, externalMeetingId);
+    }
+
     res.json({
       roomId: room.slug,
       mode: room.mode,
@@ -245,6 +354,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
       pin,
       brandingImage,
       meetingMaxDuration,
+      externalMeetingId,
     } = req.body;
 
     if (!roomId) {
@@ -303,6 +413,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
       userId,
       roomId: room.slug,
       roomName: room.name,
+      mode: room.mode,
       name: name.trim(),
       email: finalEmail,
       role: trustedRole,
@@ -325,6 +436,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     res.json({
       sessionToken,
       joinPath,
+      mode: room.mode,
       recordingSetting: room.recordingSetting,
       isWaitingRoomEnabled: room.isWaitingRoomEnabled,
       maxParticipants: room.maxParticipants,
@@ -368,6 +480,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
       networkDetectionEnabled,
       brandingImage,
       meetingMaxDuration,
+      externalMeetingId,
     } = req.body;
 
     if (!name || name.trim() === "") {
@@ -443,10 +556,15 @@ router.post('/meetings/create-and-join', async (req, res) => {
       }
     }
 
+    if (externalMeetingId) {
+      await storeExternalMeetingId(room.id, externalMeetingId);
+    }
+
     const sessionData = {
       userId: owner.id,
       roomId: room.slug,
       roomName: room.name,
+      mode: room.mode,
       name: name.trim(),
       email: finalEmail,
       role: trustedRole,
@@ -527,6 +645,18 @@ router.get('/meetings/:roomId/status', async (req, res) => {
   }
 });
 
+function buildRecordingPlaybackLinks(recordingId: string) {
+  const rawDomain = (process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || process.env.FRONTEND_URL || 'meet.konn3ct.com').trim();
+  const baseUrl = /^https?:\/\//i.test(rawDomain)
+    ? rawDomain.replace(/\/+$/, '')
+    : `${rawDomain.includes('localhost') || rawDomain.startsWith('127.0.0.1') ? 'http' : 'https'}://${rawDomain.replace(/\/+$/, '')}`;
+  const playbackPath = `/recordings/${recordingId}`;
+  return {
+    playbackPath,
+    playbackUrl: `${baseUrl}${playbackPath}`,
+  };
+}
+
 // 5. Room Recordings
 router.get('/meetings/:roomId/recordings', async (req, res) => {
   try {
@@ -554,7 +684,10 @@ router.get('/meetings/:roomId/recordings', async (req, res) => {
 
     res.json({
       roomId: room.slug,
-      recordings
+      recordings: recordings.map((rec: any) => ({
+        ...rec,
+        ...buildRecordingPlaybackLinks(rec.id),
+      }))
     });
   } catch (error) {
     logger.error("External API /recordings error:", error);
@@ -643,11 +776,301 @@ router.get('/recordings', async (req, res) => {
     });
 
     res.json({
-      recordings
+      recordings: recordings.map((rec: any) => ({
+        ...rec,
+        ...buildRecordingPlaybackLinks(rec.id),
+      }))
     });
   } catch (error) {
     logger.error("External API /recordings error:", error);
     res.status(500).json({ error: "Internal Server Error" });
+  }
+});
+
+// 7. Global Meeting Insights (List past meetings' minutes, highlights, summary & action points)
+router.get('/insights', async (req, res) => {
+  try {
+    const {
+      email,
+      roomSlug,
+      externalMeetingId,
+      meetingInstanceId,
+      limit = '50',
+      offset = '0',
+    } = req.query;
+
+    const parsedLimit = Math.min(Math.max(parseInt(String(limit), 10) || 50, 1), 100);
+    const parsedOffset = Math.max(parseInt(String(offset), 10) || 0, 0);
+
+    const whereClause: any = {
+      room: {
+        aiFeaturesEnabled: { not: false },
+      },
+    };
+
+    if (email) {
+      const user = await db.user.findUnique({ where: { email: String(email) } });
+      if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+      whereClause.room.ownerId = user.id;
+    }
+
+    if (roomSlug) {
+      const room = await db.room.findUnique({ where: { slug: String(roomSlug) } });
+      if (!room) {
+        return res.status(404).json({ error: 'Room not found' });
+      }
+      if (room.aiFeaturesEnabled === false) {
+        return res.status(403).json({ error: 'AI features are disabled for this room.' });
+      }
+      whereClause.roomId = room.id;
+    }
+
+    if (externalMeetingId) {
+      whereClause.externalMeetingId = String(externalMeetingId);
+    }
+
+    if (meetingInstanceId) {
+      whereClause.meetingInstanceId = String(meetingInstanceId);
+    }
+
+    const [records, total] = await Promise.all([
+      db.meetingSummary.findMany({
+        where: whereClause,
+        include: INSIGHT_INCLUDE,
+        orderBy: { createdAt: 'desc' },
+        take: parsedLimit,
+        skip: parsedOffset,
+      }),
+      db.meetingSummary.count({ where: whereClause }),
+    ]);
+
+    res.json({
+      insights: records.map(formatMeetingInsight),
+      total,
+      limit: parsedLimit,
+      offset: parsedOffset,
+    });
+  } catch (error) {
+    logger.error('External API /insights error:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 8. Fetch Specific Meeting Insights by insight ID, meetingInstanceId, or externalMeetingId
+router.get('/insights/:insightId', async (req, res) => {
+  try {
+    const insightId = req.params.insightId;
+    if (!insightId) {
+      return res.status(400).json({ error: 'Missing insightId parameter' });
+    }
+
+    const record = await findInsightByIdentifier(insightId);
+    if (!record) {
+      return res.status(404).json({ error: 'Meeting insights not found' });
+    }
+
+    if (record.room?.aiFeaturesEnabled === false) {
+      return res.status(403).json({ error: 'AI features are disabled for this room.' });
+    }
+
+    res.json({
+      insight: formatMeetingInsight(record),
+    });
+  } catch (error) {
+    logger.error('External API /insights/:insightId error:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 9. Fetch Minutes of Meeting for a Specific Meeting
+router.get('/insights/:insightId/minutes', async (req, res) => {
+  try {
+    const record = await findInsightByIdentifier(req.params.insightId);
+    if (!record) {
+      return res.status(404).json({ error: 'Meeting insights not found' });
+    }
+    if (record.room?.aiFeaturesEnabled === false) {
+      return res.status(403).json({ error: 'AI features are disabled for this room.' });
+    }
+
+    const formatted = formatMeetingInsight(record);
+    res.json({
+      id: formatted.id,
+      roomId: formatted.roomId,
+      roomName: formatted.roomName,
+      title: formatted.title,
+      meetingInstanceId: formatted.meetingInstanceId,
+      externalMeetingId: formatted.externalMeetingId,
+      startedAt: formatted.startedAt,
+      endedAt: formatted.endedAt,
+      generatedAt: formatted.generatedAt,
+      minutes: formatted.minutes,
+    });
+  } catch (error) {
+    logger.error('External API /insights/:insightId/minutes error:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 10. Fetch Meeting Highlights for a Specific Meeting
+router.get('/insights/:insightId/highlights', async (req, res) => {
+  try {
+    const record = await findInsightByIdentifier(req.params.insightId);
+    if (!record) {
+      return res.status(404).json({ error: 'Meeting insights not found' });
+    }
+    if (record.room?.aiFeaturesEnabled === false) {
+      return res.status(403).json({ error: 'AI features are disabled for this room.' });
+    }
+
+    const formatted = formatMeetingInsight(record);
+    res.json({
+      id: formatted.id,
+      roomId: formatted.roomId,
+      roomName: formatted.roomName,
+      title: formatted.title,
+      meetingInstanceId: formatted.meetingInstanceId,
+      externalMeetingId: formatted.externalMeetingId,
+      startedAt: formatted.startedAt,
+      endedAt: formatted.endedAt,
+      generatedAt: formatted.generatedAt,
+      highlights: formatted.highlights,
+    });
+  } catch (error) {
+    logger.error('External API /insights/:insightId/highlights error:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 11. Fetch Meeting Summary & Action Points for a Specific Meeting
+router.get('/insights/:insightId/summary', async (req, res) => {
+  try {
+    const record = await findInsightByIdentifier(req.params.insightId);
+    if (!record) {
+      return res.status(404).json({ error: 'Meeting insights not found' });
+    }
+    if (record.room?.aiFeaturesEnabled === false) {
+      return res.status(403).json({ error: 'AI features are disabled for this room.' });
+    }
+
+    const formatted = formatMeetingInsight(record);
+    res.json({
+      id: formatted.id,
+      roomId: formatted.roomId,
+      roomName: formatted.roomName,
+      title: formatted.title,
+      meetingInstanceId: formatted.meetingInstanceId,
+      externalMeetingId: formatted.externalMeetingId,
+      startedAt: formatted.startedAt,
+      endedAt: formatted.endedAt,
+      generatedAt: formatted.generatedAt,
+      summary: formatted.summary,
+      actionPoints: formatted.actionPoints,
+    });
+  } catch (error) {
+    logger.error('External API /insights/:insightId/summary error:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 12. Room-scoped Meeting Insights (all sessions for a room, or latest session with optional on-demand generation)
+router.get('/meetings/:roomId/insights', async (req, res) => {
+  try {
+    const roomId = req.params.roomId;
+    if (!roomId) {
+      return res.status(400).json({ error: 'Missing roomId parameter' });
+    }
+
+    const { latest, generateIfMissing, limit = '50', offset = '0' } = req.query;
+    const wantLatest = latest === 'true';
+    const shouldGenerate = generateIfMissing === 'true';
+    const parsedLimit = Math.min(Math.max(parseInt(String(limit), 10) || 50, 1), 100);
+    const parsedOffset = Math.max(parseInt(String(offset), 10) || 0, 0);
+
+    const room = await db.room.findUnique({
+      where: { slug: roomId },
+      include: { owner: { select: { email: true } } },
+    });
+    if (!room) {
+      return res.status(404).json({ error: 'Room not found' });
+    }
+
+    if (room.aiFeaturesEnabled === false) {
+      return res.status(403).json({ error: 'AI features are disabled for this room.' });
+    }
+
+    let records = await db.meetingSummary.findMany({
+      where: { roomId: room.id },
+      include: INSIGHT_INCLUDE,
+      orderBy: { createdAt: 'desc' },
+      take: wantLatest ? 1 : parsedLimit,
+      skip: wantLatest ? 0 : parsedOffset,
+    });
+
+    if (shouldGenerate && (records.length === 0 || !records[0].minutes)) {
+      const latestTranscription = await db.transcription.findFirst({
+        where: { roomId: room.id },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (latestTranscription) {
+        const generated = await generateMeetingSummaryData(latestTranscription.content);
+        if (generated.summary !== 'Summary could not be generated.') {
+          const saved = records[0]
+            ? await db.meetingSummary.update({
+                where: { id: records[0].id },
+                data: {
+                  summary: generated.summary,
+                  actionItems: generated.actionItems,
+                  minutes: generated.minutes || null,
+                  highlights: generated.highlights,
+                },
+                include: INSIGHT_INCLUDE,
+              })
+            : await db.meetingSummary.create({
+                data: {
+                  roomId: room.id,
+                  meetingInstanceId: latestTranscription.meetingInstanceId || null,
+                  externalMeetingId: latestTranscription.externalMeetingId || null,
+                  title: room.name,
+                  summary: generated.summary,
+                  actionItems: generated.actionItems,
+                  minutes: generated.minutes || null,
+                  highlights: generated.highlights,
+                  endedAt: latestTranscription.createdAt,
+                },
+                include: INSIGHT_INCLUDE,
+              });
+          records = [saved, ...records.slice(1)];
+        }
+      }
+    }
+
+    if (wantLatest) {
+      if (records.length === 0) {
+        return res.status(404).json({ error: 'No meeting insights found for this room' });
+      }
+      return res.json({
+        roomId: room.slug,
+        roomName: room.name,
+        insight: formatMeetingInsight(records[0]),
+      });
+    }
+
+    const total = await db.meetingSummary.count({ where: { roomId: room.id } });
+    res.json({
+      roomId: room.slug,
+      roomName: room.name,
+      insights: records.map(formatMeetingInsight),
+      total,
+      limit: parsedLimit,
+      offset: parsedOffset,
+    });
+  } catch (error) {
+    logger.error('External API /meetings/:roomId/insights error:', error);
+    res.status(500).json({ error: 'Internal Server Error' });
   }
 });
 

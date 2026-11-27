@@ -6,7 +6,33 @@ const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY || 'dummy_key',
 });
 
-export async function generateMeetingSummaryData(fullText: string): Promise<{ summary: string, actionItems: string }> {
+export interface MeetingSummaryData {
+  summary: string;
+  actionItems: string;
+  minutes: string;
+  highlights: string[];
+}
+
+function parseInsightsPayload(rawText: string): {
+  summary?: string;
+  actionItems: string[];
+  minutes: string;
+  highlights: string[];
+} {
+  const cleanedText = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
+  const parsed = JSON.parse(cleanedText);
+  const summary = typeof parsed.summary === 'string' && parsed.summary.trim() ? parsed.summary.trim() : undefined;
+  const actionItems = Array.isArray(parsed.actionItems)
+    ? parsed.actionItems.map((item: unknown) => String(item).trim()).filter(Boolean)
+    : [];
+  const minutes = typeof parsed.minutes === 'string' && parsed.minutes.trim() ? parsed.minutes.trim() : '';
+  const highlights = Array.isArray(parsed.highlights)
+    ? parsed.highlights.map((item: unknown) => String(item).trim()).filter(Boolean)
+    : [];
+  return { summary, actionItems, minutes, highlights };
+}
+
+export async function generateMeetingSummaryData(fullText: string): Promise<MeetingSummaryData> {
   const MAX_TRANSCRIPT_CHARS = 30000;
   const truncatedText = fullText.length > MAX_TRANSCRIPT_CHARS
     ? fullText.substring(0, MAX_TRANSCRIPT_CHARS) + '\n[Transcript truncated for summarisation]'
@@ -14,6 +40,31 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
 
   let summary = "Summary could not be generated.";
   let actionItems = "[]";
+  let minutes = "";
+  let highlights: string[] = [];
+
+  const systemInstruction = `You are an AI Meeting Assistant. Read the following meeting transcript and produce:
+1. "minutes": Formal Minutes of Meeting formatted in markdown with headings:
+   ### Attendees
+   ### Agenda & Discussion Notes
+   ### Decisions Made
+   ### Next Steps
+2. "highlights": A JSON array of 3 to 7 concise, high-signal takeaway strings capturing the most notable moments, outcomes, or announcements.
+3. "summary": An executive meeting summary formatted in markdown using these headings:
+   ### Key Discussion Points
+   ### Decisions Made
+   ### Action Items (with Owners)
+4. "actionItems": A JSON array of string action points, each clearly stating the task, owner (if mentioned), and deadline (if mentioned).
+
+Please format your response STRICTLY as a valid JSON object with exactly four fields:
+{
+  "minutes": "string",
+  "highlights": ["string"],
+  "summary": "string",
+  "actionItems": ["string"]
+}
+
+Ensure all sections are detailed, accurate to the transcript, and capture specific names, owners, and decisions.`;
 
   // Try OpenAI first
   if (process.env.OPENAI_API_KEY) {
@@ -23,16 +74,7 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
         messages: [
           {
             role: "system",
-            content: `You are an AI Meeting Assistant. Read the following meeting transcript and provide a structured summary and a JSON array of string action items.
-      
-      Please format your response STRICTLY as a JSON object with two fields: "summary" (string) and "actionItems" (array of strings).
-      
-      IMPORTANT: For the "summary" string, you MUST structure it using the following markdown headings:
-      ### Key Discussion Points
-      ### Decisions Made
-      ### Action Items (with Owners)
-
-      Ensure the summary is highly detailed and captures specific names, owners, and decisions.`,
+            content: systemInstruction,
           },
           {
             role: "user",
@@ -44,12 +86,13 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
 
       const aiResponse = response.choices[0]?.message?.content?.trim();
       if (aiResponse) {
-        const cleanedText = aiResponse.replace(/```json/g, '').replace(/```/g, '').trim();
-        const parsed = JSON.parse(cleanedText);
+        const parsed = parseInsightsPayload(aiResponse);
         summary = parsed.summary || summary;
-        actionItems = JSON.stringify(Array.isArray(parsed.actionItems) ? parsed.actionItems : []);
-        logger.info("Summary generated successfully via OpenAI.");
-        return { summary, actionItems };
+        actionItems = JSON.stringify(parsed.actionItems);
+        minutes = parsed.minutes;
+        highlights = parsed.highlights;
+        logger.info("Summary, minutes, and highlights generated successfully via OpenAI.");
+        return { summary, actionItems, minutes, highlights };
       }
     } catch (e) {
       logger.error('OpenAI summarization failed, falling back to Gemini', e);
@@ -60,16 +103,7 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
   if (process.env.GEMINI_API_KEY) {
     try {
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-      const prompt = `Analyze the following meeting transcript and provide a structured summary and a JSON array of string action items.
-      
-      Please format your response STRICTLY as a JSON object with two fields: "summary" (string) and "actionItems" (array of strings).
-      
-      IMPORTANT: For the "summary" string, you MUST structure it using the following markdown headings:
-      ### Key Discussion Points
-      ### Decisions Made
-      ### Action Items (with Owners)
-
-      Ensure the summary is highly detailed and captures specific names, owners, and decisions.
+      const prompt = `${systemInstruction}
 
       Transcript:
       ${truncatedText}`;
@@ -80,12 +114,13 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
       });
 
       if (response.text) {
-        const cleanedText = response.text.replace(/```json/g, '').replace(/```/g, '').trim();
-        const parsed = JSON.parse(cleanedText);
+        const parsed = parseInsightsPayload(response.text);
         summary = parsed.summary || summary;
-        actionItems = JSON.stringify(Array.isArray(parsed.actionItems) ? parsed.actionItems : []);
-        logger.info("Summary generated successfully via Gemini.");
-        return { summary, actionItems };
+        actionItems = JSON.stringify(parsed.actionItems);
+        minutes = parsed.minutes;
+        highlights = parsed.highlights;
+        logger.info("Summary, minutes, and highlights generated successfully via Gemini.");
+        return { summary, actionItems, minutes, highlights };
       }
     } catch (e) {
       logger.error('Gemini summarization failed', e);
@@ -93,7 +128,7 @@ export async function generateMeetingSummaryData(fullText: string): Promise<{ su
   }
 
   // If both fail or are unconfigured, return the default failure state.
-  return { summary, actionItems };
+  return { summary, actionItems, minutes, highlights };
 }
 
 export interface CatchUpTranscriptEntry {

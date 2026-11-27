@@ -18,6 +18,15 @@ export interface Poll {
   isActive: boolean;
 }
 
+export interface PinnedParticipantEntry {
+  userId: string;
+  participantId: string;
+  pinnedAt: number;
+  pinnedBy: string;
+}
+
+export const MAX_GLOBAL_PINNED_PARTICIPANTS = 6;
+
 export interface Participant {
   userId: string;
   participantId?: string;  // session-level routing ID used by signal server for private messages
@@ -26,6 +35,7 @@ export interface Participant {
   isMobile?: boolean;
   status?: 'active' | 'waiting';
   isHandRaised?: boolean;
+  handRaisedAt?: number | null;
   isSpeaking?: boolean;
   isMuted?: boolean;
   isCameraOn?: boolean;
@@ -243,6 +253,9 @@ interface MeetingState {
     timestamp: number;
   } | null;
 
+  /** Globally pinned participants (up to 6, controlled by Host & Co-Host) */
+  pinnedParticipants: PinnedParticipantEntry[];
+
   // Active UI Panes
   activePane: ActivePane;
   theme: 'sage' | 'midnight';
@@ -266,7 +279,8 @@ interface MeetingState {
   ) => void;
   addParticipant: (participant: Participant) => void;
   removeParticipant: (userId: string) => void;
-  updateParticipantHandRaise: (userId: string, isRaised: boolean, participantId?: string) => void;
+  updateParticipantHandRaise: (userId: string, isRaised: boolean, participantId?: string, handRaisedAt?: number | null) => void;
+  setPinnedParticipants: (pinned: PinnedParticipantEntry[]) => void;
   updateParticipantSpeaking: (userIds: string[], participantIds?: string[]) => void;
   updateParticipantMuteState: (userId: string, isMuted: boolean, participantId?: string) => void;
   updateParticipantCameraState: (
@@ -406,6 +420,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   totalDonations: 0,
   groupPhotoCountdown: null,
   sharedGroupPhoto: null,
+  pinnedParticipants: [],
 
   setCurrentUser: (userId, role) => set({ 
     currentUserId: userId, 
@@ -502,6 +517,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
           isCameraOn: p.isCameraOn !== undefined ? p.isCameraOn : existing.isCameraOn,
           isMuted: p.isMuted !== undefined ? p.isMuted : existing.isMuted,
           isHandRaised: p.isHandRaised !== undefined ? p.isHandRaised : existing.isHandRaised,
+          handRaisedAt: p.handRaisedAt !== undefined ? p.handRaisedAt : existing.handRaisedAt,
           isScreenSharing: p.isScreenSharing !== undefined ? p.isScreenSharing : existing.isScreenSharing,
           audioOnlyMode: p.audioOnlyMode !== undefined ? p.audioOnlyMode : existing.audioOnlyMode,
           videoSuspendedReason: p.videoSuspendedReason !== undefined ? p.videoSuspendedReason : existing.videoSuspendedReason,
@@ -593,13 +609,22 @@ export const useMeetingStore = create<MeetingState>((set) => ({
     };
   }),
 
-  updateParticipantHandRaise: (userId, isRaised, participantId) => set((state) => ({
-    participants: state.participants.map(p => 
-      (p.userId === userId || (participantId && (p.participantId === participantId || p.userId === participantId)))
-        ? { ...p, isHandRaised: isRaised }
-        : p
-    )
-  })),
+  updateParticipantHandRaise: (userId, isRaised, participantId, handRaisedAt) => set((state) => {
+    const isLocalMatch =
+      (state.currentUserId && userId === state.currentUserId) ||
+      (state.currentParticipantId && (participantId === state.currentParticipantId || userId === state.currentParticipantId));
+    const resolvedTs = isRaised ? (handRaisedAt || Date.now()) : null;
+    return {
+      ...(isLocalMatch ? { isHandRaisedLocally: isRaised } : {}),
+      participants: state.participants.map(p => 
+        (p.userId === userId || (participantId && (p.participantId === participantId || p.userId === participantId)))
+          ? { ...p, isHandRaised: isRaised, handRaisedAt: isRaised ? (handRaisedAt || p.handRaisedAt || resolvedTs) : null }
+          : p
+      )
+    };
+  }),
+
+  setPinnedParticipants: (pinnedParticipants) => set({ pinnedParticipants }),
 
   updateParticipantMuteState: (userId, isMuted, participantId) => set((state) => ({
     participants: state.participants.map(p =>
@@ -824,6 +849,9 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       ecinemaAction: null,
       isDonationActive: false,
       totalDonations: 0,
+      groupPhotoCountdown: null,
+      sharedGroupPhoto: null,
+      pinnedParticipants: [],
     });
   }
 }));

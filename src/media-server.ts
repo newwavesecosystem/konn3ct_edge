@@ -110,15 +110,18 @@ async function startMediaServer() {
 
   // 4. Relay Events (Producer Close, Active Speaker) back to Signaling
   localMediaController.on('producerClose', (data) => {
-    redis.publish(`media:events:producerClose`, JSON.stringify({ podId: MEDIA_POD_ID, ...data }));
+    redis.publish(`media:events:producerClose`, JSON.stringify({ podId: MEDIA_POD_ID, ...data }))
+      ?.catch?.((err: any) => logger.error('Failed to publish producerClose event to Redis', err));
   });
   
   localMediaController.on('activeSpeaker', (data) => {
-    redis.publish(`media:events:activeSpeaker`, JSON.stringify({ podId: MEDIA_POD_ID, ...data }));
+    redis.publish(`media:events:activeSpeaker`, JSON.stringify({ podId: MEDIA_POD_ID, ...data }))
+      ?.catch?.((err: any) => logger.error('Failed to publish activeSpeaker event to Redis', err));
   });
 
   transcriberEvents.on('caption', (data) => {
-    redis.publish(`media:events:caption`, JSON.stringify({ podId: MEDIA_POD_ID, ...data }));
+    redis.publish(`media:events:caption`, JSON.stringify({ podId: MEDIA_POD_ID, ...data }))
+      ?.catch?.((err: any) => logger.error('Failed to publish caption event to Redis', err));
   });
 
   logger.info(`Media Server ${MEDIA_POD_ID} listening for RPC...`);

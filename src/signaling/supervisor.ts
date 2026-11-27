@@ -19,12 +19,13 @@ export function startRecordingSupervisor() {
         where: { 
           status: { in: ['starting', 'recording'] }
         },
-        take: 10
+        orderBy: { createdAt: 'desc' },
+        take: 50
       });
       
       for (const rec of activeRecordings) {
         // Startup grace period: newly created recordings get 45 seconds to spin up browser & claim initial lease
-        const ageMs = Date.now() - new Date(rec.createdAt).getTime();
+        const ageMs = rec.createdAt ? (Date.now() - new Date(rec.createdAt).getTime()) : Number.POSITIVE_INFINITY;
         if (rec.status === 'starting' && ageMs < 45000) {
           continue;
         }
@@ -34,6 +35,19 @@ export function startRecordingSupervisor() {
         
         if (!hasLease) {
           const controlState = await redis.get(`recording:${rec.id}:control`);
+          if (!controlState && ageMs > 2 * 60 * 60 * 1000) {
+            // Orphaned DB row whose Redis control state expired (>2h old, no worker lease).
+            // Move to 'stopping' so the stitcher finalizes any uploaded segments or marks it failed,
+            // preventing stale rows from crowding out active recordings.
+            if (typeof (db.recording as any).update === 'function') {
+              await db.recording.update({
+                where: { id: rec.id },
+                data: { status: 'stopping' },
+              }).catch(() => {});
+              logger.warn(`[Supervisor] Marked orphaned recording ${rec.id} (no lease/control, age=${Math.round(ageMs / 60000)}m) as stopping.`);
+            }
+            continue;
+          }
           if (controlState === 'STARTING' || controlState === 'RECORDING' || controlState === 'RECOVERING') {
              
              // Atomic recovery lock

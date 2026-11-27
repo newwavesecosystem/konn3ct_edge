@@ -185,3 +185,144 @@ paths:
       responses:
         '200':
           description: Transcriptions retrieved
+
+  /external/v1/insights:
+    get:
+      summary: List meeting insights (minutes, highlights, summary & action points)
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: query
+          name: email
+          schema:
+            type: string
+        - in: query
+          name: roomSlug
+          schema:
+            type: string
+        - in: query
+          name: externalMeetingId
+          schema:
+            type: string
+        - in: query
+          name: meetingInstanceId
+          schema:
+            type: string
+        - in: query
+          name: limit
+          schema:
+            type: integer
+        - in: query
+          name: offset
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Paginated meeting insights list
+
+  /external/v1/insights/{insightId}:
+    get:
+      summary: Get full meeting insights by insight ID, meetingInstanceId, or externalMeetingId
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: insightId
+          schema:
+            type: string
+          required: true
+      responses:
+        '200':
+          description: Full meeting insights retrieved
+
+  /external/v1/insights/{insightId}/minutes:
+    get:
+      summary: Get Minutes of Meeting for a specific meeting
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: insightId
+          schema:
+            type: string
+          required: true
+      responses:
+        '200':
+          description: Minutes of meeting retrieved
+
+  /external/v1/insights/{insightId}/highlights:
+    get:
+      summary: Get Meeting Highlights for a specific meeting
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: insightId
+          schema:
+            type: string
+          required: true
+      responses:
+        '200':
+          description: Meeting highlights retrieved
+
+  /external/v1/insights/{insightId}/summary:
+    get:
+      summary: Get Meeting Summary and Action Points for a specific meeting
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: insightId
+          schema:
+            type: string
+          required: true
+      responses:
+        '200':
+          description: Meeting summary and action points retrieved
+
+  /external/v1/meetings/{roomId}/insights:
+    get:
+      summary: Get all meeting insights for a room slug (or latest session)
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: roomId
+          schema:
+            type: string
+          required: true
+        - in: query
+          name: latest
+          schema:
+            type: boolean
+        - in: query
+          name: generateIfMissing
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Room meeting insights retrieved

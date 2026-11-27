@@ -25,7 +25,9 @@ import {
   Unlock,
   MessageSquareOff,
   VideoOff as VideoOffIcon,
-  Search
+  Search,
+  Pin,
+  PinOff
 } from "lucide-react";
 import type { Participant } from "@/lib/types/meeting";
 
@@ -43,6 +45,23 @@ const roleColor: Record<string, string> = {
   presenter: "text-purple-400 bg-purple-400/10",
 };
 
+const sortAlphabetically = <T extends { name?: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) =>
+    (a.name || "").trim().localeCompare((b.name || "").trim(), undefined, {
+      sensitivity: "base",
+    })
+  );
+
+const sortRaisedHandsChronologically = (list: Participant[]): Participant[] =>
+  [...list].sort((a, b) => {
+    const aTime = typeof a.handRaisedAt === "number" ? a.handRaisedAt : Number.MAX_SAFE_INTEGER;
+    const bTime = typeof b.handRaisedAt === "number" ? b.handRaisedAt : Number.MAX_SAFE_INTEGER;
+    if (aTime !== bTime) return aTime - bTime;
+    return (a.name || "").trim().localeCompare((b.name || "").trim(), undefined, {
+      sensitivity: "base",
+    });
+  });
+
 export type ParticipantFilter = 'all' | 'muted' | 'unmuted' | 'raised-hands' | 'screen-sharing';
 
 export function ParticipantsPanel() {
@@ -58,6 +77,8 @@ export function ParticipantsPanel() {
     isLargeRoomRosterTruncated,
     queriedParticipants,
     queryParticipants,
+    lowerHand,
+    lowerAllHands,
   } = useMeeting();
   const [searchQuery, setSearchQuery] = React.useState("");
   const [activeFilter, setActiveFilter] = React.useState<ParticipantFilter>("all");
@@ -99,15 +120,26 @@ export function ParticipantsPanel() {
     return true;
   });
 
-  const hosts = participants.filter(
-    (p) => p.role === "host" || p.role === "co-host"
+  const raisedHands = sortRaisedHandsChronologically(
+    participants.filter((p) => p.isHandRaised)
   );
-  const presenters = participants.filter((p) => p.role === "presenter");
-  const attendees = participants.filter(
-    (p) => p.role === "attendee" || p.role === "guest"
+  const handOrderMap = new Map<string, number>();
+  raisedHands.forEach((p, idx) => handOrderMap.set(p.id, idx + 1));
+
+  const nonRaisedParticipants = participants.filter((p) => !p.isHandRaised);
+  const hosts = sortAlphabetically(
+    nonRaisedParticipants.filter((p) => p.role === "host" || p.role === "co-host")
   );
+  const presenters = sortAlphabetically(
+    nonRaisedParticipants.filter((p) => p.role === "presenter")
+  );
+  const attendees = sortAlphabetically(
+    nonRaisedParticipants.filter((p) => p.role === "attendee" || p.role === "guest")
+  );
+  const sortedWaitingUsers = sortAlphabetically(waitingUsers);
+  const canLowerHands = currentUser.role === 'host' || currentUser.role === 'co-host';
   
-  const totalVisibleParticipants = hosts.length + presenters.length + attendees.length;
+  const totalVisibleParticipants = raisedHands.length + hosts.length + presenters.length + attendees.length;
 
   const filterOptions: { id: ParticipantFilter; label: string; icon?: React.ReactNode }[] = [
     { id: 'all', label: 'All' },
@@ -218,7 +250,7 @@ export function ParticipantsPanel() {
                 </button>
               </div>
             </div>
-            {waitingUsers.map((u) => (
+            {sortedWaitingUsers.map((u) => (
               <div key={u.userId} className="flex items-center gap-3 px-2 py-2 rounded-xl transition-colors group"
                 style={{ backgroundColor: "var(--mt-bg-hover)" }}
               >
@@ -273,6 +305,41 @@ export function ParticipantsPanel() {
           </div>
         ) : (
           <>
+            {raisedHands.length > 0 && (
+              <div
+                className="px-3 py-2.5"
+                style={{ borderBottom: "1px solid var(--mt-border)" }}
+                data-testid="raised-hands-section"
+              >
+                <div className="flex items-center justify-between px-1 mb-1.5">
+                  <p
+                    className="text-[11px] uppercase tracking-wider font-semibold flex items-center gap-1.5"
+                    style={{ color: "var(--mt-text-faint)" }}
+                  >
+                    <Hand className="w-3.5 h-3.5 text-amber-600" />
+                    Raised Hands ({raisedHands.length})
+                  </p>
+                  {canLowerHands && lowerAllHands && (
+                    <button
+                      type="button"
+                      onClick={() => lowerAllHands()}
+                      className="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-600 hover:bg-amber-700 text-white shadow-xs transition-colors font-semibold"
+                    >
+                      Lower All
+                    </button>
+                  )}
+                </div>
+                {raisedHands.map((p) => (
+                  <ParticipantRow
+                    key={p.id}
+                    participant={p}
+                    isMe={p.id === currentUser.id}
+                    handOrder={handOrderMap.get(p.id)}
+                    onLowerHand={canLowerHands && lowerHand ? () => lowerHand(p.userId, p.id) : undefined}
+                  />
+                ))}
+              </div>
+            )}
             {hosts.length > 0 && (
               <ParticipantGroup
                 label="Hosts"
@@ -332,9 +399,13 @@ function ParticipantGroup({
 function ParticipantRow({
   participant,
   isMe,
+  handOrder,
+  onLowerHand,
 }: {
   participant: Participant;
   isMe: boolean;
+  handOrder?: number;
+  onLowerHand?: () => void;
 }) {
   const initials = participant.name
     .split(" ")
@@ -345,11 +416,19 @@ function ParticipantRow({
 
   const { 
     currentUser, forceMuteUser, forceVideoOffUser, kickUser, changeUserRole, roomSettings, askToUnmute,
-    participantScreenSharePermissions, setParticipantScreenSharePermission, stopParticipantScreenShare, pingParticipant
+    participantScreenSharePermissions, setParticipantScreenSharePermission, stopParticipantScreenShare, pingParticipant,
+    pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone
   } = useMeeting();
   const isSpeaking = participant.isSpeaking;
   const isHost = currentUser.role === 'host' || currentUser.role === 'co-host';
   const canManage = isHost && !isMe && participant.role !== 'host';
+  const canPin = isHost && !!(pinParticipantForEveryone || unpinParticipantForEveryone);
+  const isPinned = pinnedParticipants.some(
+    (entry) =>
+      (participant.id && entry.participantId === participant.id) ||
+      (participant.userId && entry.userId === participant.userId)
+  );
+  const isPinLimitReached = !isPinned && pinnedParticipants.length >= maxPinnedParticipants;
   const canMakeCoHost = currentUser.role === 'host' && !isMe && participant.role !== 'host';
   const [showMenu, setShowMenu] = React.useState(false);
 
@@ -359,7 +438,7 @@ function ParticipantRow({
       onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "var(--mt-bg-hover)"}
       onMouseLeave={(e) => e.currentTarget.style.backgroundColor = "transparent"}
     >
-      <div className="relative">
+      <div className="relative shrink-0">
         <Avatar
           fallback={initials}
           alt={participant.name}
@@ -368,18 +447,27 @@ function ParticipantRow({
             isSpeaking && "ring-2 ring-brand-green ring-offset-2 ring-offset-transparent"
           )}
         />
+        {participant.isHandRaised && handOrder !== undefined && (
+          <span
+            data-testid={`hand-order-${participant.id}`}
+            title={`Raised hand #${handOrder}`}
+            className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-amber-400 text-amber-950 text-[10px] font-bold flex items-center justify-center shadow-sm"
+          >
+            {handOrder}
+          </span>
+        )}
       </div>
 
       <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-sm truncate font-medium" style={{ color: "var(--mt-text-secondary)" }}>
             {participant.name}
           </span>
           {isMe && (
-            <span className="text-[10px]" style={{ color: "var(--mt-text-faint)" }}>(You)</span>
+            <span className="text-[10px] shrink-0" style={{ color: "var(--mt-text-faint)" }}>(You)</span>
           )}
         </div>
-        <div className="flex items-center gap-1.5 mt-0.5">
+        <div className="flex items-center flex-wrap gap-1.5 mt-0.5">
           {roleColor[participant.role] && (
             <span
               className={cn(
@@ -389,6 +477,35 @@ function ParticipantRow({
             >
               {roleLabel[participant.role]}
             </span>
+          )}
+          {isPinned && (
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-brand-green/15 text-brand-green text-[10px] font-medium"
+              title="Pinned for everyone"
+            >
+              <Pin className="w-2.5 h-2.5" />
+              <span>Pinned</span>
+            </span>
+          )}
+          {participant.isHandRaised && (
+            <span
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold shadow-xs"
+              title={handOrder ? `Raised hand ${handOrder}` : "Hand raised"}
+            >
+              <Hand className="w-2.5 h-2.5 text-white" />
+              <span>{handOrder !== undefined ? `${handOrder}` : "Raised"}</span>
+            </span>
+          )}
+          {participant.isHandRaised && onLowerHand && (
+            <button
+              type="button"
+              onClick={onLowerHand}
+              title="Lower hand"
+              aria-label={`Lower hand for ${participant.name}`}
+              className="text-[10px] px-2 py-0.5 rounded-full bg-amber-600 hover:bg-amber-700 text-white font-semibold shadow-xs transition-colors"
+            >
+              Lower
+            </button>
           )}
           {participant.isMobile && (
             <span className="text-[10px] flex items-center gap-0.5" style={{ color: "var(--mt-text-faint)" }} title="Joined from Mobile">
@@ -404,27 +521,29 @@ function ParticipantRow({
       </div>
 
       {/* Status icons */}
+      {(participant.networkQuality === 'reconnecting' ||
+        participant.degradationMode === 'reconnecting' ||
+        participant.degradationMode === 'transcript_only' ||
+        participant.networkQuality === 'poor_network') && (
+        <div className="flex items-center gap-1.5 shrink-0">
+          {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
+            <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
+              Reconnecting
+            </span>
+          )}
+          {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
+              Transcript Only
+            </span>
+          )}
+          {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
+            <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
+              Weak Link
+            </span>
+          )}
+        </div>
+      )}
       <div className="flex items-center gap-1.5 shrink-0">
-        {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
-          <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
-            Reconnecting
-          </span>
-        )}
-        {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
-          <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
-            Transcript Only
-          </span>
-        )}
-        {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
-          <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
-            Weak Link
-          </span>
-        )}
-      </div>
-      <div className="flex items-center gap-1.5 shrink-0">
-        {participant.isHandRaised && (
-          <Hand className="w-3.5 h-3.5 text-yellow-400" />
-        )}
         {participant.isMuted ? (
           <MicOff className="w-3.5 h-3.5 text-red-400/60" />
         ) : (
@@ -436,73 +555,14 @@ function ParticipantRow({
           <VideoOff className="w-3.5 h-3.5 text-red-400/60" />
         )}
         
-        {canManage && (
-          <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-all">
-            {canMakeCoHost && participant.role !== 'co-host' && (
-              <button 
-                onClick={() => changeUserRole(participant.userId, 'co-host')}
-                title="Make Co-host"
-                className="p-1 rounded-lg hover:bg-blue-500/20 text-blue-400"
-              >
-                <Shield className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {canMakeCoHost && participant.role === 'co-host' && (
-              <button 
-                onClick={() => changeUserRole(participant.userId, 'attendee')}
-                title="Remove Co-host"
-                className="p-1 rounded-lg hover:bg-red-500/20 text-red-400"
-              >
-                <ShieldOff className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {!participant.isMuted && (
-              <button 
-                onClick={() => forceMuteUser(participant.userId)}
-                title="Mute User"
-                className="p-1 rounded-lg hover:bg-white/10"
-                style={{ color: "var(--mt-text-faint)" }}
-              >
-                <MicOff className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {participant.isMuted && roomSettings.micLocked && (
-              <button 
-                onClick={() => {
-                  askToUnmute(participant.userId);
-                  toast.success(`Requested ${participant.name} to unmute`);
-                }}
-                title="Ask to Unmute"
-                className="p-1 rounded-lg hover:bg-brand-green/20 text-brand-green"
-              >
-                <Mic className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {participant.isCameraOn && (
-              <button 
-                onClick={() => forceVideoOffUser(participant.userId)}
-                title="Turn off video"
-                className="p-1 rounded-lg hover:bg-white/10"
-                style={{ color: "var(--mt-text-faint)" }}
-              >
-                <VideoOffIcon className="w-3.5 h-3.5" />
-              </button>
-            )}
-            <button 
-              onClick={() => kickUser(participant.userId)}
-              title="Remove from meeting"
-              className="p-1 rounded-lg hover:bg-red-500/20 text-red-400"
-            >
-              <UserMinus className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-        
-        {isHost && !isMe && participant.role !== 'host' && (
+        {(canManage || canPin) && (
           <div className="relative">
-            <button 
-              onClick={() => setShowMenu(!showMenu)} 
-              className="p-1 rounded-lg hover:bg-white/10 opacity-0 group-hover:opacity-100 transition-all focus:opacity-100" 
+            <button
+              type="button"
+              onClick={() => setShowMenu(!showMenu)}
+              aria-label={`More actions for ${participant.name}`}
+              title="More actions"
+              className="p-1 rounded-lg hover:bg-white/10 opacity-60 group-hover:opacity-100 transition-all focus:opacity-100"
               style={{ color: "var(--mt-text-faint)" }}
             >
               <MoreHorizontal className="w-4 h-4" />
@@ -510,14 +570,105 @@ function ParticipantRow({
             {showMenu && (
               <>
                 <div className="fixed inset-0 z-40" onClick={() => setShowMenu(false)} />
-                <div className="absolute right-0 top-full mt-1 w-48 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
+                <div className="absolute right-0 top-full mt-1 w-52 bg-[var(--mt-bg-elevated)] border border-[var(--mt-border)] rounded-md shadow-lg z-50 py-1 flex flex-col text-sm">
+                  {canPin && (
+                    isPinned ? (
+                      <button
+                        type="button"
+                        className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                        onClick={() => {
+                          unpinParticipantForEveryone?.(participant.userId, participant.id);
+                          setShowMenu(false);
+                        }}
+                      >
+                        <PinOff className="w-3.5 h-3.5 text-amber-500" />
+                        Unpin for Everyone
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isPinLimitReached}
+                        className={cn(
+                          "w-full text-left px-3 py-1.5 flex items-center gap-2",
+                          isPinLimitReached
+                            ? "text-[var(--mt-text-faint)] opacity-50 cursor-not-allowed"
+                            : "text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
+                        )}
+                        onClick={() => {
+                          pinParticipantForEveryone?.(participant.userId, participant.id);
+                          setShowMenu(false);
+                        }}
+                      >
+                        <Pin className="w-3.5 h-3.5 text-brand-green" />
+                        {isPinLimitReached ? `Pin for Everyone (Max ${maxPinnedParticipants})` : "Pin for Everyone"}
+                      </button>
+                    )
+                  )}
+                  {canManage && canMakeCoHost && participant.role !== 'co-host' && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={() => { changeUserRole(participant.userId, 'co-host'); setShowMenu(false); }}
+                    >
+                      <Shield className="w-3.5 h-3.5 text-blue-400" />
+                      Make Co-host
+                    </button>
+                  )}
+                  {canMakeCoHost && participant.role === 'co-host' && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 flex items-center gap-2"
+                      onClick={() => { changeUserRole(participant.userId, 'attendee'); setShowMenu(false); }}
+                    >
+                      <ShieldOff className="w-3.5 h-3.5" />
+                      Remove Co-host
+                    </button>
+                  )}
+                  {canManage && !participant.isMuted && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={() => { forceMuteUser(participant.userId); setShowMenu(false); }}
+                    >
+                      <MicOff className="w-3.5 h-3.5 text-[var(--mt-text-muted)]" />
+                      Mute User
+                    </button>
+                  )}
+                  {canManage && participant.isMuted && roomSettings.micLocked && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-brand-green hover:bg-brand-green/10 flex items-center gap-2"
+                      onClick={() => {
+                        askToUnmute(participant.userId);
+                        toast.success(`Requested ${participant.name} to unmute`);
+                        setShowMenu(false);
+                      }}
+                    >
+                      <Mic className="w-3.5 h-3.5" />
+                      Ask to Unmute
+                    </button>
+                  )}
+                  {canManage && participant.isCameraOn && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={() => { forceVideoOffUser(participant.userId); setShowMenu(false); }}
+                    >
+                      <VideoOffIcon className="w-3.5 h-3.5 text-[var(--mt-text-muted)]" />
+                      Turn off video
+                    </button>
+                  )}
+                  {canManage && (
+                    <>
                   <button
+                    type="button"
                     className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)]"
                     onClick={() => { pingParticipant(participant.userId); setShowMenu(false); }}
                   >
                     Ping participant
                   </button>
-                  <div className="px-3 py-1.5 text-xs font-semibold text-[var(--mt-text-muted)]">Screen sharing</div>
+                  <div className="h-px bg-[var(--mt-border)] my-1" />
+                  <div className="px-3 py-1 text-xs font-semibold text-[var(--mt-text-muted)]">Screen sharing</div>
                   {(() => {
                     const isAllowed = (participant.userId && participantScreenSharePermissions[participant.userId] === 'ALLOW') ||
                                       (participant.id && participantScreenSharePermissions[participant.id] === 'ALLOW');
@@ -528,6 +679,7 @@ function ParticipantRow({
                     return (
                       <>
                         <button
+                          type="button"
                           className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center justify-between"
                           onClick={() => {
                             const newPerm = isAllowed ? 'DEFAULT' : 'ALLOW';
@@ -543,7 +695,8 @@ function ParticipantRow({
                           Allow {isAllowed && <Check className="w-4 h-4 text-brand-green" />}
                         </button>
                         <button
-                          className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] text-red-400 hover:text-red-500 flex items-center justify-between"
+                          type="button"
+                          className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-[var(--mt-bg-hover)] hover:text-red-500 flex items-center justify-between"
                           onClick={() => {
                             const newPerm = isBlocked ? 'DEFAULT' : 'BLOCK';
                             setParticipantScreenSharePermission(targetId, newPerm);
@@ -564,11 +717,23 @@ function ParticipantRow({
                     <>
                       <div className="h-px bg-[var(--mt-border)] my-1" />
                       <button
+                        type="button"
                         className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 hover:text-red-500"
                         onClick={() => { stopParticipantScreenShare(participant.id || participant.userId); setShowMenu(false); }}
                       >
                         Stop current screen share
                       </button>
+                    </>
+                  )}
+                  <div className="h-px bg-[var(--mt-border)] my-1" />
+                  <button
+                    type="button"
+                    className="w-full text-left px-3 py-1.5 text-red-400 hover:bg-red-500/10 hover:text-red-500 flex items-center gap-2"
+                    onClick={() => { kickUser(participant.userId); setShowMenu(false); }}
+                  >
+                    <UserMinus className="w-3.5 h-3.5" />
+                    Remove from meeting
+                  </button>
                     </>
                   )}
                 </div>

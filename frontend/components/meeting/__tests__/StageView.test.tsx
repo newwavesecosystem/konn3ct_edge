@@ -2,7 +2,7 @@ import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { StageView } from '../StageView';
+import { StageView, sortStageParticipants } from '../StageView';
 
 vi.mock('@/lib/utils', () => ({ cn: (...args: any[]) => args.join(' ') }));
 vi.mock('lucide-react', () => ({
@@ -20,6 +20,8 @@ vi.mock('lucide-react', () => ({
   ZoomIn: () => <div data-testid="zoom-in-icon" />,
   ZoomOut: () => <div data-testid="zoom-out-icon" />,
   ArrowLeftRight: () => <div data-testid="swap-icon" />,
+  Pin: () => <div data-testid="pin-icon" />,
+  PinOff: () => <div data-testid="pinoff-icon" />,
 }));
 
 const mockUseVideoHealth = vi.fn().mockReturnValue({ health: 'good', remountKey: 0 });
@@ -33,7 +35,11 @@ vi.mock('@/lib/meeting-context', () => ({ useMeeting: () => mocks.meetingState }
 
 // Mock children components to avoid rendering deep tree
 vi.mock('../ParticipantTile', () => ({
-  ParticipantTile: ({ participant }: any) => <div data-testid={`participant-tile-${participant.id}`}>{participant.name}</div>
+  ParticipantTile: ({ participant, compact }: any) => (
+    <div data-testid={`participant-tile-${participant.id}`} data-compact={String(Boolean(compact))}>
+      {participant.name}
+    </div>
+  )
 }));
 vi.mock('../GridLayout', () => ({
   GridLayout: () => <div data-testid="grid-layout" />
@@ -301,5 +307,134 @@ describe('StageView - Mobile Rotation & Multi Screen Share', () => {
 
     // Alice tile is visible in grid layout
     expect(screen.getByText('Alice')).toBeInTheDocument();
+  });
+
+  it('renders GlobalPinnedLayout with pinned tiles and shows Unpin All only to Host & Co-Host', () => {
+    const clearAllPinnedParticipants = vi.fn();
+    const baseParticipants = [
+      { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isScreenSharing: false },
+      { id: 'p_p1', userId: 'u_p1', name: 'Pinned One', role: 'attendee', isScreenSharing: false },
+      { id: 'p_p2', userId: 'u_p2', name: 'Pinned Two', role: 'attendee', isScreenSharing: false },
+      { id: 'p_other', userId: 'u_other', name: 'Other Attendee', role: 'attendee', isScreenSharing: false },
+    ];
+    const pinnedParticipants = [
+      { userId: 'u_p1', participantId: 'p_p1', pinnedAt: 1000, pinnedBy: 'u_host' },
+      { userId: 'u_p2', participantId: 'p_p2', pinnedAt: 2000, pinnedBy: 'u_host' },
+    ];
+
+    // As Host: sees pinned stage header and Unpin All button
+    mocks.meetingState = {
+      participants: baseParticipants,
+      pinnedParticipants,
+      maxPinnedParticipants: 6,
+      clearAllPinnedParticipants,
+      layoutMode: 'grid',
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      currentUser: { id: 'p_host', userId: 'u_host', role: 'host' },
+      clientParticipantId: 'p_host',
+    };
+
+    const { rerender } = render(<StageView />);
+    expect(screen.getByTestId('global-pinned-layout')).toBeInTheDocument();
+    expect(screen.getByText('Pinned for everyone (2/6)')).toBeInTheDocument();
+    expect(screen.getByTestId('participant-tile-p_p1')).toBeInTheDocument();
+    expect(screen.getByTestId('participant-tile-p_p2')).toBeInTheDocument();
+
+    const unpinAllBtn = screen.getByRole('button', { name: /Unpin All/i });
+    fireEvent.click(unpinAllBtn);
+    expect(clearAllPinnedParticipants).toHaveBeenCalledTimes(1);
+
+    // As Attendee: sees pinned stage header, but NO Unpin All button
+    mocks.meetingState = {
+      ...mocks.meetingState,
+      currentUser: { id: 'p_other', userId: 'u_other', role: 'attendee' },
+      clientParticipantId: 'p_other',
+    };
+
+    rerender(<StageView />);
+    expect(screen.getByTestId('global-pinned-layout')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Unpin All/i })).not.toBeInTheDocument();
+  });
+
+  it('switches screen-share sidebar to compact 2-column grid when > 5 participants and falls back to 1-col on < 2xl when a drawer is open', () => {
+    const makeParticipants = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `p_${idx + 1}`,
+        userId: `u_${idx + 1}`,
+        name: `User ${idx + 1}`,
+        role: idx === 0 ? 'host' : 'attendee',
+        isScreenSharing: idx === 0,
+        screenTrack: idx === 0 ? ({} as any) : undefined,
+      }));
+
+    // 1. 5 participants -> single column, non-compact
+    mocks.meetingState = {
+      participants: makeParticipants(5),
+      activePanel: null,
+      layoutMode: 'grid',
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      currentUser: { id: 'p_2', userId: 'u_2', role: 'attendee' },
+    };
+
+    const { rerender } = render(<StageView />);
+    let sidebar = screen.getByTestId('screenshare-sidebar');
+    expect(sidebar.className).toContain('lg:w-44');
+    expect(sidebar.className).not.toContain('lg:grid-cols-2');
+    expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'false');
+
+    // 2. 6 participants, no drawer open -> 2-column compact sidebar at lg
+    mocks.meetingState = {
+      ...mocks.meetingState,
+      participants: makeParticipants(6),
+      activePanel: null,
+    };
+
+    rerender(<StageView />);
+    sidebar = screen.getByTestId('screenshare-sidebar');
+    expect(sidebar.className).toContain('lg:grid-cols-2');
+    expect(sidebar.className).toContain('lg:w-64');
+    expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'true');
+
+    // 3. 6 participants, Chat drawer open -> 1-column fallback on lg/xl, 2-column only on 2xl
+    mocks.meetingState = {
+      ...mocks.meetingState,
+      participants: makeParticipants(6),
+      activePanel: 'chat',
+    };
+
+    rerender(<StageView />);
+    sidebar = screen.getByTestId('screenshare-sidebar');
+    expect(sidebar.className).toContain('lg:w-44');
+    expect(sidebar.className).not.toContain('lg:grid-cols-2');
+    expect(sidebar.className).toContain('2xl:grid-cols-2');
+    expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'true');
+  });
+
+  it('orders participants as Pinned -> Host -> Co-Host -> Attendees and never rearranges on camera toggle', () => {
+    const base: any[] = [
+      { id: 'p_att_z', userId: 'u_att_z', name: 'Zara', role: 'attendee', isCameraOn: true },
+      { id: 'p_cohost', userId: 'u_cohost', name: 'Chidi', role: 'co-host', isCameraOn: false },
+      { id: 'p_att_a', userId: 'u_att_a', name: 'Ada', role: 'attendee', isCameraOn: false },
+      { id: 'p_host', userId: 'u_host', name: 'Samuel', role: 'host', isCameraOn: false },
+      { id: 'p_pinned_att', userId: 'u_pinned_att', name: 'Tunde', role: 'attendee', isCameraOn: false },
+      { id: 'p_bot', userId: 'u_bot', name: 'Recorder', role: 'recorder', isCameraOn: false },
+    ];
+    const pins = [{ userId: 'u_pinned_att', participantId: 'p_pinned_att' }];
+
+    const orderedBefore = sortStageParticipants(base, pins, 6);
+    expect(orderedBefore.map((p) => p.id)).toEqual([
+      'p_pinned_att', // 1. Pinned
+      'p_host',       // 2. Host
+      'p_cohost',     // 3. Co-Host
+      'p_att_a',      // 4. Attendees (alphabetical: Ada before Zara, even though Zara has camera ON)
+      'p_att_z',
+    ]);
+
+    // Toggle cameras on multiple participants -> exact same order preserved!
+    const toggled = base.map((p) => ({ ...p, isCameraOn: !p.isCameraOn }));
+    const orderedAfter = sortStageParticipants(toggled, pins, 6);
+    expect(orderedAfter.map((p) => p.id)).toEqual(orderedBefore.map((p) => p.id));
   });
 });

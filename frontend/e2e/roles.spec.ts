@@ -66,11 +66,11 @@ test.describe('Co-Host Role Persistence', () => {
     // 3. Host makes Participant B a co-host
     await hostPage.locator('button[title="People"]').click();
     
-    // Find Participant B in the People panel and click "Make Co-host"
-    // The panel has "group" class on hover which shows the buttons.
+    // Find Participant B in the People panel, open the More actions menu, and click "Make Co-host"
     const participantRow = hostPage.locator('.group:has-text("Participant B")');
     await participantRow.hover();
-    await participantRow.locator('button[title="Make Co-host"]').click();
+    await participantRow.locator('button[title="More actions"]').click();
+    await hostPage.getByRole('button', { name: 'Make Co-host' }).click();
 
     // 4. Confirm Participant B has co-host controls
     // A Co-host should see the Security panel or similar controls.

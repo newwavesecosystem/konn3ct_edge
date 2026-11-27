@@ -111,6 +111,13 @@ interface MeetingContextValue {
   stopAllParticipantScreenShares: () => void;
   toggleRecording: () => void;
   toggleHandRaise: () => void;
+  lowerHand?: (userId: string, participantId?: string) => void;
+  lowerAllHands?: () => void;
+  pinnedParticipants?: Array<{ userId: string; participantId: string }>;
+  maxPinnedParticipants?: number;
+  pinParticipantForEveryone?: (userId: string, participantId?: string) => void;
+  unpinParticipantForEveryone?: (userId: string, participantId?: string) => void;
+  clearAllPinnedParticipants?: () => void;
   toggleCaptions: () => void;
   toggleDonation: () => void;
   sendDonationSuccess: (amount: number, currency: string) => void;
@@ -493,6 +500,24 @@ export function MeetingProvider({
   const localScreenTrackRef = useRef<MediaStreamTrack | null>(null);
   const localCaptureRegistryRef = useRef<Set<string>>(new Set());
   const notifiedWaitingUsersRef = useRef<Set<string>>(new Set());
+  const waitingToastIdsRef = useRef<Map<string, string | number>>(new Map());
+
+  const dismissWaitingToast = useCallback((userId: string) => {
+    const toastId = waitingToastIdsRef.current.get(userId);
+    if (toastId !== undefined) {
+      toast.dismiss(toastId);
+      waitingToastIdsRef.current.delete(userId);
+    }
+    notifiedWaitingUsersRef.current.delete(userId);
+  }, []);
+
+  const dismissAllWaitingToasts = useCallback(() => {
+    for (const toastId of waitingToastIdsRef.current.values()) {
+      toast.dismiss(toastId);
+    }
+    waitingToastIdsRef.current.clear();
+    notifiedWaitingUsersRef.current.clear();
+  }, []);
   const localIsSpeakingRef = useRef<boolean>(false);
   const hasLeftMeetingRef = useRef<boolean>(false);
   const pingDedupeRef = useRef<Set<string>>(new Set());
@@ -802,6 +827,8 @@ export function MeetingProvider({
     });
   }, [participants]);
   const [isHandRaised, setIsHandRaised] = useState(false);
+  const [pinnedParticipants, setPinnedParticipants] = useState<Array<{ userId: string; participantId: string }>>([]);
+  const MAX_PINNED_PARTICIPANTS = 6;
   const [showLeaveDialog, setShowLeaveDialog] = useState(false);
   const [aiMessages, setAiMessages] = useState<{ role: 'user' | 'ai'; content: string }[]>([
     { role: "ai", content: "Hi! I am Konn3ct AI. I am actively reading the live meeting transcript. Ask me anything about what has been discussed!" }
@@ -1456,11 +1483,14 @@ export function MeetingProvider({
                 decoded.meetingMaxDuration !== undefined ||
                 decoded.recordingSetting !== undefined ||
                 decoded.isWaitingRoomEnabled !== undefined ||
+                decoded.mode === 'webinar' ||
+                decoded.mode === 'meeting' ||
                 decoded.roomName
               ) {
                 setMeetingInfo((prev) => ({
                   ...prev,
                   ...(decoded.roomName ? { roomName: decoded.roomName } : {}),
+                  ...(decoded.mode === 'webinar' || decoded.mode === 'meeting' ? { roomType: decoded.mode } : {}),
                   ...(decoded.brandingImage !== undefined ? { brandingImage: decoded.brandingImage } : {}),
                   ...(decoded.meetingMaxDuration !== undefined ? { meetingMaxDuration: decoded.meetingMaxDuration } : {}),
                   ...(decoded.recordingSetting !== undefined ? { recordingSetting: decoded.recordingSetting } : {}),
@@ -2276,16 +2306,23 @@ export function MeetingProvider({
         client.onHandRaise = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          const nextRaised = !!msg.isHandRaised;
+          if (isLocal) {
+            setIsHandRaised(nextRaised);
+          }
           
           setParticipants((prev) => {
             const updated = prev.map(p => {
+              const nextHandRaisedAt = nextRaised
+                ? (typeof msg.handRaisedAt === 'number' ? msg.handRaisedAt : (p.handRaisedAt ?? Date.now()))
+                : null;
               if (isLocal) {
                 return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
-                  ? { ...p, isHandRaised: msg.isHandRaised }
+                  ? { ...p, isHandRaised: nextRaised, handRaisedAt: nextHandRaisedAt }
                   : p;
               }
               return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
-                ? { ...p, isHandRaised: msg.isHandRaised }
+                ? { ...p, isHandRaised: nextRaised, handRaisedAt: nextHandRaisedAt }
                 : p;
             });
             
@@ -2414,7 +2451,7 @@ export function MeetingProvider({
                             activeTheme === 'slate' ? 'rgba(255,255,255,0.06)' :
                             activeTheme === 'soft' ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.07)';
 
-          toast.custom((t) => (
+          const waitingToastId = toast.custom((t) => (
             <div 
               className="p-4 rounded-xl shadow-2xl border w-full flex flex-col gap-3 backdrop-blur-2xl" 
               style={{ 
@@ -2429,7 +2466,8 @@ export function MeetingProvider({
                 <button 
                   onClick={() => { 
                     webrtcClient.current?.sendAdmitUser(msg.userId); 
-                    notifiedWaitingUsersRef.current.delete(msg.userId);
+                    setWaitingUsers(prev => prev.filter(u => u.userId !== msg.userId));
+                    dismissWaitingToast(msg.userId);
                     toast.dismiss(t);
                   }}
                   className="px-4 py-2 text-xs font-medium rounded-md transition-colors border"
@@ -2444,7 +2482,8 @@ export function MeetingProvider({
                 <button 
                   onClick={() => {
                     webrtcClient.current?.sendAdmitAll();
-                    notifiedWaitingUsersRef.current.clear();
+                    setWaitingUsers([]);
+                    dismissAllWaitingToasts();
                     toast.dismiss(t);
                   }}
                   className="px-4 py-2 text-xs font-medium rounded-md transition-colors bg-brand-green hover:bg-brand-green/90 text-white"
@@ -2454,6 +2493,7 @@ export function MeetingProvider({
               </div>
             </div>
           ), { duration: 10000 });
+          waitingToastIdsRef.current.set(msg.userId, waitingToastId);
 
           setWaitingUsers(prev => {
             if (prev.find(u => u.userId === msg.userId)) return prev;
@@ -2463,12 +2503,56 @@ export function MeetingProvider({
 
         client.onWaitingRoomDenied = (msg) => {
           setWaitingUsers(prev => prev.filter(u => u.userId !== msg.userId));
-          notifiedWaitingUsersRef.current.delete(msg.userId);
+          dismissWaitingToast(msg.userId);
         };
 
         client.onWaitingRoomDeniedAll = () => {
           setWaitingUsers([]);
-          notifiedWaitingUsersRef.current.clear();
+          dismissAllWaitingToasts();
+        };
+
+        client.onWaitingRoomAdmittedAll = () => {
+          setWaitingUsers([]);
+          dismissAllWaitingToasts();
+        };
+
+        client.onPinnedParticipantsUpdated = (msg) => {
+          const nextList = Array.isArray(msg?.pinnedParticipants) ? msg.pinnedParticipants : [];
+          setPinnedParticipants(nextList);
+          if (msg?.action === 'pin') {
+            const pinnedSelf = isLocalIdentifier(msg.targetUserId) || isLocalIdentifier(msg.targetParticipantId);
+            if (pinnedSelf) {
+              toast.info(`${msg.actorName || 'The host'} pinned you for everyone`, { id: 'global-pin-self', duration: 4000 });
+            }
+          }
+        };
+
+        client.onCameraBackgroundStateChange = (state, newTrack) => {
+          if (state === 'paused') {
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: false }
+                : p
+            ));
+          } else if (state === 'recovered') {
+            if (newTrack) {
+              localCameraTrackRef.current = newTrack;
+            }
+            setIsCameraOn(true);
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: true, ...(newTrack ? { videoTrack: newTrack } : {}) }
+                : p
+            ));
+          } else if (state === 'failed') {
+            localCameraTrackRef.current = null;
+            setIsCameraOn(false);
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: false, videoTrack: undefined }
+                : p
+            ));
+          }
         };
 
         client.onConnectionStateChange = (state) => {
@@ -3010,7 +3094,9 @@ export function MeetingProvider({
                   isMuted: (p as any).isMuted !== undefined ? (p as any).isMuted : existing.isMuted,
                   audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode,
                   videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
-                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus
+                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus,
+                  isHandRaised: (p as any).isHandRaised !== undefined ? !!(p as any).isHandRaised : existing.isHandRaised,
+                  handRaisedAt: (p as any).handRaisedAt !== undefined ? (p as any).handRaisedAt : existing.handRaisedAt,
                 });
               } else {
                 remoteParticipants.push({
@@ -3023,7 +3109,8 @@ export function MeetingProvider({
                   audioOnlyMode: p.audioOnlyMode,
                   videoSuspendedReason: p.videoSuspendedReason,
                   isScreenSharing: false,
-                  isHandRaised: false,
+                  isHandRaised: !!(p as any).isHandRaised,
+                  handRaisedAt: (p as any).handRaisedAt ?? null,
                   isSpeaking: false,
                   networkQuality: 'good',
                   joinedAt: new Date().toISOString(),
@@ -3807,14 +3894,66 @@ export function MeetingProvider({
   }, [recordingStatus]);
   const toggleHandRaise = useCallback(() => {
     const newState = !isHandRaised;
+    const optimisticTs = newState ? Date.now() : null;
     setIsHandRaised(newState);
     webrtcClient.current?.sendHandRaise(newState);
     setParticipants(prev => prev.map(p =>
       (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-        ? { ...p, isHandRaised: newState }
+        ? { ...p, isHandRaised: newState, handRaisedAt: optimisticTs }
         : p
     ));
   }, [isHandRaised, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
+
+  const lowerHand = useCallback((userId: string, participantId?: string) => {
+    webrtcClient.current?.sendLowerHand(userId, participantId);
+    setParticipants(prev => prev.map(p =>
+      ((participantId && p.id === participantId) || p.userId === userId)
+        ? { ...p, isHandRaised: false, handRaisedAt: null }
+        : p
+    ));
+  }, []);
+
+  const lowerAllHands = useCallback(() => {
+    webrtcClient.current?.sendLowerAllHands();
+    setIsHandRaised(false);
+    setParticipants(prev => prev.map(p =>
+      p.isHandRaised ? { ...p, isHandRaised: false, handRaisedAt: null } : p
+    ));
+  }, []);
+
+  const pinParticipantForEveryone = useCallback((userId: string, participantId?: string) => {
+    const targetPid = participantId || userId;
+    const alreadyPinned = pinnedParticipants.some(
+      (p) => (targetPid && p.participantId === targetPid) || (userId && p.userId === userId)
+    );
+    if (alreadyPinned) return;
+    if (pinnedParticipants.length >= MAX_PINNED_PARTICIPANTS) {
+      toast.warning(`You can pin up to ${MAX_PINNED_PARTICIPANTS} participants at once.`);
+      return;
+    }
+    webrtcClient.current?.sendPinParticipant(userId, targetPid);
+    setPinnedParticipants((prev) =>
+      prev.length >= MAX_PINNED_PARTICIPANTS ? prev : [...prev, { userId, participantId: targetPid }]
+    );
+  }, [pinnedParticipants]);
+
+  const unpinParticipantForEveryone = useCallback((userId: string, participantId?: string) => {
+    webrtcClient.current?.sendUnpinParticipant(userId, participantId);
+    setPinnedParticipants((prev) =>
+      prev.filter(
+        (p) =>
+          !(
+            (participantId && p.participantId === participantId) ||
+            (userId && p.userId === userId)
+          )
+      )
+    );
+  }, []);
+
+  const clearAllPinnedParticipants = useCallback(() => {
+    webrtcClient.current?.sendClearPinnedParticipants();
+    setPinnedParticipants([]);
+  }, []);
 
   const sendMessage = useCallback(
     (content: string, targetUserId?: string, fileUrl?: string) => {
@@ -4045,12 +4184,26 @@ export function MeetingProvider({
   const admitUser = useCallback((userId: string) => {
     webrtcClient.current?.sendAdmitUser(userId);
     setWaitingUsers(prev => prev.filter(u => u.userId !== userId));
-  }, []);
+    dismissWaitingToast(userId);
+  }, [dismissWaitingToast]);
 
   const denyUser = useCallback((userId: string) => {
     webrtcClient.current?.sendDenyUser(userId);
     setWaitingUsers(prev => prev.filter(u => u.userId !== userId));
-  }, []);
+    dismissWaitingToast(userId);
+  }, [dismissWaitingToast]);
+
+  const admitAllUsers = useCallback(() => {
+    webrtcClient.current?.admitAllUsers();
+    setWaitingUsers([]);
+    dismissAllWaitingToasts();
+  }, [dismissAllWaitingToasts]);
+
+  const denyAllUsers = useCallback(() => {
+    webrtcClient.current?.denyAllUsers();
+    setWaitingUsers([]);
+    dismissAllWaitingToasts();
+  }, [dismissAllWaitingToasts]);
 
   const kickUser = useCallback((userId: string) => {
     webrtcClient.current?.sendKickUser(userId);
@@ -4360,6 +4513,13 @@ export function MeetingProvider({
         toggleScreenShare,
         toggleRecording,
         toggleHandRaise,
+        lowerHand,
+        lowerAllHands,
+        pinnedParticipants,
+        maxPinnedParticipants: MAX_PINNED_PARTICIPANTS,
+        pinParticipantForEveryone,
+        unpinParticipantForEveryone,
+        clearAllPinnedParticipants,
         toggleCaptions,
         toggleDonation,
         sendDonationSuccess,
@@ -4384,8 +4544,8 @@ export function MeetingProvider({
         setIsMobilePanelOpen,
         admitUser,
         denyUser,
-        admitAllUsers: () => webrtcClient.current?.admitAllUsers(),
-        denyAllUsers: () => webrtcClient.current?.denyAllUsers(),
+        admitAllUsers,
+        denyAllUsers,
         kickUser,
         setScreenSharePolicy,
         setParticipantScreenSharePermission,

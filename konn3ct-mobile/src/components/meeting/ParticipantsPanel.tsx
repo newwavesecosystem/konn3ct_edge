@@ -3,13 +3,16 @@ import {
   View, Text, TouchableOpacity, ScrollView, TextInput,
   StyleSheet, Platform, Modal, TouchableWithoutFeedback, Alert
 } from 'react-native';
-import { useMeetingStore, getVisibleHumanParticipants, isSystemParticipant } from '../../store/useMeetingStore';
+import {
+   useMeetingStore, getVisibleHumanParticipants, isSystemParticipant, MAX_GLOBAL_PINNED_PARTICIPANTS
+} from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Mic, MicOff, Video, VideoOff, Shield, ShieldOff, UserMinus,
-  ChevronRight, Search, Bell, Monitor, MonitorOff, AlertTriangle, WifiOff
+  ChevronRight, Search, Bell, Monitor, MonitorOff, AlertTriangle, WifiOff,
+  Hand, Pin, PinOff
 } from 'lucide-react-native';
 
 interface ParticipantsPanelProps {
@@ -23,6 +26,7 @@ interface ActionTarget {
   role: string;
   isMuted?: boolean;
   isCameraOn?: boolean;
+  isHandRaised?: boolean;
 }
 
 const ROLE_LABEL: Record<string, string> = {
@@ -32,6 +36,13 @@ const ROLE_LABEL: Record<string, string> = {
   attendee: 'Attendee',
   guest: 'Guest',
 };
+
+const sortAlphabetically = <T extends { name?: string }>(list: T[]): T[] =>
+  [...list].sort((a, b) =>
+    (a.name || '').trim().localeCompare((b.name || '').trim(), undefined, {
+      sensitivity: 'base',
+    })
+  );
 
 const sendWs = (service: MediasoupService | null, payload: object) => {
   const ws = (service as any)?.ws;
@@ -51,6 +62,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   const currentUserId = useMeetingStore(state => state.currentUserId);
   const currentUserRole = useMeetingStore(state => state.currentUserRole);
   const participantScreenSharePermissions = useMeetingStore(state => state.participantScreenSharePermissions);
+  const pinnedParticipants = useMeetingStore(state => state.pinnedParticipants);
 
   const theme  = useMeetingStore(state => state.theme);
   const tokens = meetingThemeTokens[theme];
@@ -186,6 +198,79 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
     setActionTarget(null);
   };
 
+  const isParticipantPinned = (user: { userId?: string; participantId?: string }): boolean => {
+    if (!user) return false;
+    return pinnedParticipants.some(
+      (p) =>
+        (user.participantId && p.participantId === user.participantId) ||
+        (user.userId && p.userId === user.userId)
+    );
+  };
+
+  const handleLowerHand = (userId: string, participantId?: string) => {
+    useMeetingStore.getState().updateParticipantHandRaise(userId, false, participantId, null);
+    if (service?.lowerHand) {
+      service.lowerHand(userId, participantId);
+    } else {
+      sendWs(service, {
+        type: 'lower_hand',
+        targetUserId: userId,
+        userId,
+        targetParticipantId: participantId || userId,
+        participantId: participantId || userId,
+      });
+    }
+    setActionTarget(null);
+  };
+
+  const handleLowerAllHands = () => {
+    const currentList = useMeetingStore.getState().participants;
+    for (const p of currentList) {
+      if (p.isHandRaised) {
+        useMeetingStore.getState().updateParticipantHandRaise(p.userId, false, p.participantId, null);
+      }
+    }
+    useMeetingStore.getState().setIsHandRaisedLocally(false);
+    if (service?.lowerAllHands) {
+      service.lowerAllHands();
+    } else {
+      sendWs(service, { type: 'lower_all_hands' });
+    }
+  };
+
+  const handleTogglePinForEveryone = (user: ActionTarget) => {
+    const pinned = isParticipantPinned(user);
+    if (pinned) {
+      if (service?.unpinParticipantForEveryone) {
+        service.unpinParticipantForEveryone(user.userId, user.participantId);
+      } else {
+        sendWs(service, {
+          type: 'unpin_participant',
+          targetUserId: user.userId,
+          targetParticipantId: user.participantId || user.userId,
+        });
+      }
+    } else {
+      if (pinnedParticipants.length >= MAX_GLOBAL_PINNED_PARTICIPANTS) {
+        Alert.alert(
+          'Pin Limit Reached',
+          `You can pin up to ${MAX_GLOBAL_PINNED_PARTICIPANTS} participants for everyone at once.`
+        );
+        return;
+      }
+      if (service?.pinParticipantForEveryone) {
+        service.pinParticipantForEveryone(user.userId, user.participantId);
+      } else {
+        sendWs(service, {
+          type: 'pin_participant',
+          targetUserId: user.userId,
+          targetParticipantId: user.participantId || user.userId,
+        });
+      }
+    }
+    setActionTarget(null);
+  };
+
   /* ── role badge ────────────────────────────────────────────────────────── */
   const getRoleBadgeStyle = (role: string) => {
     if (role === 'host')     return { bg: 'rgba(234,179,8,0.15)',  text: '#eab308' };
@@ -195,10 +280,11 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   };
 
   /* ── participant row ────────────────────────────────────────────────────── */
-  const renderParticipant = (user: any) => {
+  const renderParticipant = (user: any, handOrder?: number) => {
     const isMe = user.userId === currentUserId;
     const badge = getRoleBadgeStyle(user.role);
-    const canAct = canManage && !isMe && user.role !== 'host';
+    const isPinned = isParticipantPinned(user);
+    const canAct = canManage && (!isMe ? user.role !== 'host' || isActualHost : true);
 
     return (
       <TouchableOpacity
@@ -232,6 +318,20 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
               <Video size={12} color={tokens.success} style={{ marginLeft: 4 }} />
             ) : (
               <VideoOff size={12} color={tokens.textMuted} style={{ marginLeft: 4 }} />
+            )}
+            {isPinned && (
+              <View style={[styles.roleBadge, styles.statusBadgePinned]} testID={`participant-row-pinned-${user.userId}`}>
+                <Pin size={10} color="#60a5fa" style={{ marginRight: 3 }} />
+                <Text style={styles.statusBadgeTextPinned}>Pinned</Text>
+              </View>
+            )}
+            {user.isHandRaised && (
+              <View style={[styles.roleBadge, styles.statusBadgeHandRaised]} testID={`participant-row-hand-${user.userId}`}>
+                <Hand size={10} color="#f59e0b" fill="#f59e0b" style={{ marginRight: 3 }} />
+                <Text style={styles.statusBadgeTextWarning}>
+                  {typeof handOrder === 'number' ? `#${handOrder}` : 'Raised'}
+                </Text>
+              </View>
             )}
           </View>
           <View style={styles.roleRow}>
@@ -290,9 +390,18 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
           </View>
         </View>
 
-        {/* Chevron for manageable participants */}
+        {/* Quick Lower Hand button for hosts in Raised Hands section or chevron */}
+        {canManage && user.isHandRaised && typeof handOrder === 'number' && (
+          <TouchableOpacity
+            onPress={() => handleLowerHand(user.userId, user.participantId)}
+            style={[styles.actionBtn, styles.lowerHandInlineBtn]}
+            testID={`lower-hand-btn-${user.userId}`}
+          >
+            <Text style={styles.lowerHandInlineText}>Lower</Text>
+          </TouchableOpacity>
+        )}
         {canAct && (
-          <ChevronRight size={16} color={tokens.textMuted} />
+          <ChevronRight size={16} color={tokens.textMuted} style={{ marginLeft: 4 }} />
         )}
       </TouchableOpacity>
     );
@@ -353,6 +462,52 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
                 <VideoOff size={18} color={tokens.danger} />
               </View>
               <Text style={styles.sheetActionText}>Turn Off Camera</Text>
+            </TouchableOpacity>
+          )}
+
+          {/* Pin / Unpin for Everyone (Host & Co-Host, max 6) */}
+          {canManage && (
+            <TouchableOpacity
+              style={[
+                styles.sheetAction,
+                !isParticipantPinned(actionTarget) &&
+                  pinnedParticipants.length >= MAX_GLOBAL_PINNED_PARTICIPANTS && { opacity: 0.45 },
+              ]}
+              disabled={
+                !isParticipantPinned(actionTarget) &&
+                pinnedParticipants.length >= MAX_GLOBAL_PINNED_PARTICIPANTS
+              }
+              onPress={() => handleTogglePinForEveryone(actionTarget)}
+              testID="action-toggle-pin-for-everyone"
+            >
+              <View style={[styles.sheetActionIcon, { backgroundColor: 'rgba(59,130,246,0.12)' }]}>
+                {isParticipantPinned(actionTarget) ? (
+                  <PinOff size={18} color="#60a5fa" />
+                ) : (
+                  <Pin size={18} color="#60a5fa" />
+                )}
+              </View>
+              <Text style={styles.sheetActionText}>
+                {isParticipantPinned(actionTarget)
+                  ? 'Unpin for Everyone'
+                  : pinnedParticipants.length >= MAX_GLOBAL_PINNED_PARTICIPANTS
+                    ? `Pin for Everyone (Max ${MAX_GLOBAL_PINNED_PARTICIPANTS})`
+                    : 'Pin for Everyone'}
+              </Text>
+            </TouchableOpacity>
+          )}
+
+          {/* Lower Hand (Host & Co-Host when participant has hand raised) */}
+          {canManage && actionTarget.isHandRaised && (
+            <TouchableOpacity
+              style={styles.sheetAction}
+              onPress={() => handleLowerHand(actionTarget.userId, actionTarget.participantId)}
+              testID="action-lower-participant-hand"
+            >
+              <View style={[styles.sheetActionIcon, { backgroundColor: 'rgba(245,158,11,0.12)' }]}>
+                <Hand size={18} color="#f59e0b" />
+              </View>
+              <Text style={styles.sheetActionText}>Lower Hand</Text>
             </TouchableOpacity>
           )}
 
@@ -441,9 +596,18 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
     ? effectiveSource.filter(p => p.name?.toLowerCase().includes(searchQuery.trim().toLowerCase()))
     : effectiveSource;
 
-  const hosts      = filteredList.filter(p => p.role === 'host' || p.role === 'co-host');
-  const presenters = filteredList.filter(p => p.role === 'presenter');
-  const attendees  = filteredList.filter(p => p.role === 'attendee' || p.role === 'guest' || !ROLE_LABEL[p.role]);
+  const raisedHands = [...filteredList]
+    .filter((p) => p.isHandRaised)
+    .sort((a, b) => {
+      const tsA = typeof a.handRaisedAt === 'number' && a.handRaisedAt > 0 ? a.handRaisedAt : Number.MAX_SAFE_INTEGER;
+      const tsB = typeof b.handRaisedAt === 'number' && b.handRaisedAt > 0 ? b.handRaisedAt : Number.MAX_SAFE_INTEGER;
+      if (tsA !== tsB) return tsA - tsB;
+      return (a.name || '').localeCompare(b.name || '');
+    });
+  const hosts      = sortAlphabetically(filteredList.filter(p => p.role === 'host' || p.role === 'co-host'));
+  const presenters = sortAlphabetically(filteredList.filter(p => p.role === 'presenter'));
+  const attendees  = sortAlphabetically(filteredList.filter(p => p.role === 'attendee' || p.role === 'guest' || !ROLE_LABEL[p.role]));
+  const sortedWaitingRoom = sortAlphabetically(waitingRoom);
 
   const botCount = participants.filter(p => isSystemParticipant(p)).length;
   const humanParticipants = getVisibleHumanParticipants(participants);
@@ -489,7 +653,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
                 </View>
               )}
             </View>
-            {waitingRoom.map(user => (
+            {sortedWaitingRoom.map(user => (
               <View key={user.userId} style={styles.userRow}>
                 <View style={styles.avatarCircle}>
                   <Text style={styles.avatarText}>
@@ -509,6 +673,25 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
                 </View>
               </View>
             ))}
+          </View>
+        )}
+
+        {/* Raised Hands Queue (Chronological, with numbered badges and Host Lower / Lower All) */}
+        {raisedHands.length > 0 && (
+          <View style={styles.section} testID="raised-hands-section">
+            <View style={styles.waitingHeaderRow}>
+              <Text style={styles.sectionTitle}>Raised Hands ({raisedHands.length})</Text>
+              {canManage && (
+                <TouchableOpacity
+                  onPress={handleLowerAllHands}
+                  style={[styles.actionBtn, styles.lowerHandInlineBtn]}
+                  testID="lower-all-hands-btn"
+                >
+                  <Text style={styles.lowerHandInlineText}>Lower All</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            {raisedHands.map((user, idx) => renderParticipant(user, idx + 1))}
           </View>
         )}
 
@@ -643,6 +826,34 @@ const getStyles = (t: any) => StyleSheet.create({
     backgroundColor: 'rgba(245,158,11,0.16)',
     borderWidth: 1,
     borderColor: 'rgba(245,158,11,0.35)',
+  },
+  statusBadgeHandRaised: {
+    backgroundColor: 'rgba(245,158,11,0.18)',
+    borderWidth: 1,
+    borderColor: 'rgba(245,158,11,0.4)',
+    marginLeft: 6,
+  },
+  statusBadgePinned: {
+    backgroundColor: 'rgba(59,130,246,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(59,130,246,0.35)',
+    marginLeft: 6,
+  },
+  statusBadgeTextPinned: {
+    color: '#60a5fa',
+    fontSize: 10,
+    fontWeight: '700',
+    fontFamily: 'Inter',
+  },
+  lowerHandInlineBtn: {
+    backgroundColor: 'rgba(245,158,11,0.16)',
+    borderWidth: 1,
+    borderColor: 'rgba(245,158,11,0.4)',
+  },
+  lowerHandInlineText: {
+    color: '#f59e0b',
+    fontWeight: '700',
+    fontSize: 11,
   },
   statusBadgeTextDanger: {
     color: '#f87171',

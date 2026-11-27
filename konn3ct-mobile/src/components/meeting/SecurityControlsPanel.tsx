@@ -85,7 +85,7 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
   const handleMuteExceptPresenters = () => {
     Alert.alert(
       "Mute Except Presenters",
-      "Mute all participants except hosts and presenters?",
+      "Mute everyone except participants currently sharing their screen?",
       [
         { text: "Cancel", style: "cancel" },
         {

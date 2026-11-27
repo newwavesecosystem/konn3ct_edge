@@ -18,7 +18,7 @@ spec:
         - name: redis
           image: redis:7-alpine
           command: ["redis-server"]
-          args: ["--maxmemory", "1gb", "--maxmemory-policy", "allkeys-lru"]
+          args: ["--maxmemory", "1gb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
           ports:
             - containerPort: 6379
           resources:
@@ -26,8 +26,8 @@ spec:
               memory: "256Mi"
               cpu: "100m"
             limits:
-              memory: "1Gi"
-              cpu: "500m"
+              memory: "1536Mi"
+              cpu: "1000m"
 ---
 apiVersion: v1
 kind: Service
