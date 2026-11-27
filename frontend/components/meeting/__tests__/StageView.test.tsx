@@ -2,7 +2,7 @@ import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { StageView } from '../StageView';
+import { StageView, sortStageParticipants } from '../StageView';
 
 vi.mock('@/lib/utils', () => ({ cn: (...args: any[]) => args.join(' ') }));
 vi.mock('lucide-react', () => ({
@@ -410,5 +410,31 @@ describe('StageView - Mobile Rotation & Multi Screen Share', () => {
     expect(sidebar.className).not.toContain('lg:grid-cols-2');
     expect(sidebar.className).toContain('2xl:grid-cols-2');
     expect(screen.getByTestId('participant-tile-p_1')).toHaveAttribute('data-compact', 'true');
+  });
+
+  it('orders participants as Pinned -> Host -> Co-Host -> Attendees and never rearranges on camera toggle', () => {
+    const base: any[] = [
+      { id: 'p_att_z', userId: 'u_att_z', name: 'Zara', role: 'attendee', isCameraOn: true },
+      { id: 'p_cohost', userId: 'u_cohost', name: 'Chidi', role: 'co-host', isCameraOn: false },
+      { id: 'p_att_a', userId: 'u_att_a', name: 'Ada', role: 'attendee', isCameraOn: false },
+      { id: 'p_host', userId: 'u_host', name: 'Samuel', role: 'host', isCameraOn: false },
+      { id: 'p_pinned_att', userId: 'u_pinned_att', name: 'Tunde', role: 'attendee', isCameraOn: false },
+      { id: 'p_bot', userId: 'u_bot', name: 'Recorder', role: 'recorder', isCameraOn: false },
+    ];
+    const pins = [{ userId: 'u_pinned_att', participantId: 'p_pinned_att' }];
+
+    const orderedBefore = sortStageParticipants(base, pins, 6);
+    expect(orderedBefore.map((p) => p.id)).toEqual([
+      'p_pinned_att', // 1. Pinned
+      'p_host',       // 2. Host
+      'p_cohost',     // 3. Co-Host
+      'p_att_a',      // 4. Attendees (alphabetical: Ada before Zara, even though Zara has camera ON)
+      'p_att_z',
+    ]);
+
+    // Toggle cameras on multiple participants -> exact same order preserved!
+    const toggled = base.map((p) => ({ ...p, isCameraOn: !p.isCameraOn }));
+    const orderedAfter = sortStageParticipants(toggled, pins, 6);
+    expect(orderedAfter.map((p) => p.id)).toEqual(orderedBefore.map((p) => p.id));
   });
 });

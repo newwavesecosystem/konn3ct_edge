@@ -475,14 +475,14 @@ export function ParticipantTile({
         <div className={cn("absolute z-20", isTightTile ? "top-1.5 right-1.5" : "top-3 right-3")}>
           <div
             data-testid={`tile-hand-raised-${participant.id}`}
-            title={handOrder !== undefined ? `Raised hand #${handOrder}` : "Hand raised"}
+            title={handOrder !== undefined ? `Raised hand ${handOrder}` : "Hand raised"}
             className={cn(
-              "bg-amber-500 text-slate-950 rounded-full flex items-center gap-1 font-bold shadow-lg ring-1 ring-black/15",
+              "bg-amber-500 text-white rounded-full flex items-center gap-1 font-bold shadow-lg ring-1 ring-black/15",
               isTightTile ? "px-1.5 py-0.5 text-[10px]" : "px-2 py-1 text-xs"
             )}
           >
             <Hand className={isTightTile ? "w-3 h-3" : "w-3.5 h-3.5"} />
-            {handOrder !== undefined && <span>#{handOrder}</span>}
+            {handOrder !== undefined && <span>{handOrder}</span>}
           </div>
         </div>
       )}

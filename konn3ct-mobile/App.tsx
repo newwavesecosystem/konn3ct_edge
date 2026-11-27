@@ -5,14 +5,108 @@ if (Platform.OS !== 'web') {
   registerGlobals();
 }
 
-import React, { useEffect, useRef } from 'react';
-import { View, Text, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar } from 'react-native';
+import React, { useEffect, useRef, useCallback, useState } from 'react';
+import { View, Text, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar, Linking } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
+
+export const SPLASH_DELAY_MS = 5000;
+
+// Keep the native splash screen visible while we transition to the 5-second branded splash screen
+try {
+  SplashScreen.preventAutoHideAsync().catch(() => {});
+} catch {
+  // Ignore in test environments where native SplashScreen is stubbed
+}
 import { SafeAreaProvider, initialWindowMetrics, type Metrics } from 'react-native-safe-area-context';
 import { NavigationContainer, NavigationContainerRef } from '@react-navigation/native';
 import { useAlertStore } from './src/store/useAlertStore';
 import { CustomAlert } from './src/components/CustomAlert';
 import FirebaseService from './src/services/FirebaseService';
+
+/**
+ * Parse a Konn3ct meeting deep link URL into a target roomId (and optional sessionToken / signalUrl).
+ * Supports:
+ *   - https://meet.konn3ct.com/join/<roomId>
+ *   - https://meet.konn3ct.net/join/<roomId>
+ *   - https://meet.konn3ct.com/meeting/<roomId>?t=<token>
+ *   - https://meet.konn3ct.net/meeting/<roomId>?t=<token>
+ *   - konn3ct://join/<roomId>
+ *   - konn3ct://meeting/<roomId>?t=<token>
+ */
+export function parseMeetingDeepLink(rawUrl?: string | null): {
+  roomId: string;
+  meetingToken?: string;
+  signalUrl?: string;
+} | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  try {
+    // Normalize custom scheme konn3ct://join/xyz -> https://meet.konn3ct.com/join/xyz for URL parsing
+    let normalized = trimmed;
+    let isStagingHost = false;
+    if (/^konn3ct:\/\//i.test(normalized)) {
+      normalized = normalized.replace(/^konn3ct:\/\//i, 'https://meet.konn3ct.com/');
+    }
+
+    const parsed = new URL(normalized);
+    const host = (parsed.hostname || '').toLowerCase();
+    isStagingHost = host.endsWith('.konn3ct.net');
+
+    const isAllowedHost =
+      host === 'meet.konn3ct.com' ||
+      host === 'meet.konn3ct.net' ||
+      host === 'join' ||
+      host === 'meeting';
+    if (!isAllowedHost) return null;
+
+    const segments = parsed.pathname
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    let roomId = '';
+    if ((host === 'join' || host === 'meeting') && segments.length >= 1) {
+      roomId = decodeURIComponent(segments[0]);
+    } else if (segments.length >= 2 && (segments[0] === 'join' || segments[0] === 'meeting')) {
+      roomId = decodeURIComponent(segments[1]);
+    }
+
+    if (!roomId) return null;
+
+    const meetingToken =
+      parsed.searchParams.get('t') ||
+      parsed.searchParams.get('token') ||
+      undefined;
+    const explicitSignalUrl =
+      parsed.searchParams.get('signalUrl') ||
+      parsed.searchParams.get('signal_url') ||
+      undefined;
+    const signalUrl =
+      explicitSignalUrl ||
+      (isStagingHost ? 'wss://meetingapi.konn3ct.net' : undefined);
+
+    return {
+      roomId,
+      ...(meetingToken ? { meetingToken } : {}),
+      ...(signalUrl ? { signalUrl } : {}),
+    };
+  } catch {
+    // Fallback regex parser if URL constructor fails on custom scheme
+    const match = trimmed.match(/(?:meet\.konn3ct\.(?:com|net)\/|konn3ct:\/\/)(?:join|meeting)\/([^?&/#]+)/i);
+    if (!match || !match[1]) return null;
+    const roomId = decodeURIComponent(match[1].trim());
+    if (!roomId) return null;
+    const tokenMatch = trimmed.match(/[?&](?:t|token)=([^&#]+)/i);
+    const isStaging = /meet\.konn3ct\.net/i.test(trimmed);
+    return {
+      roomId,
+      ...(tokenMatch?.[1] ? { meetingToken: decodeURIComponent(tokenMatch[1]) } : {}),
+      ...(isStaging ? { signalUrl: 'wss://meetingapi.konn3ct.net' } : {}),
+    };
+  }
+}
 
 const windowDims = Dimensions.get('window');
 const SAFE_INITIAL_METRICS: Metrics = initialWindowMetrics ?? {
@@ -107,8 +201,78 @@ export default function App() {
   const token       = useAuthStore((state) => state.token);
   const isHydrated  = useAuthStore((state) => state.isHydrated);
   const hydrate     = useAuthStore((state) => state.hydrate);
+  const [isSplashDelayComplete, setIsSplashDelayComplete] = useState(false);
   const navigationRef = useRef<NavigationContainerRef<RootStackParamList>>(null);
   const routeNameRef  = useRef<string | undefined>(undefined);
+  const pendingDeepLinkRef = useRef<string | null>(null);
+  const isNavigationReadyRef = useRef(false);
+
+  const handleIncomingDeepLinkUrl = useCallback((rawUrl?: string | null) => {
+    const parsed = parseMeetingDeepLink(rawUrl);
+    if (!parsed) return;
+
+    if (!useAuthStore.getState().isHydrated || !isNavigationReadyRef.current || !navigationRef.current) {
+      pendingDeepLinkRef.current = rawUrl || null;
+      return;
+    }
+
+    pendingDeepLinkRef.current = null;
+    const hasAuthToken = Boolean(useAuthStore.getState().token);
+
+    if (hasAuthToken) {
+      // Authenticated user: navigate directly into Lobby -> Meeting
+      (navigationRef.current as any).navigate('Lobby', {
+        roomId: parsed.roomId,
+        ...(parsed.meetingToken ? { meetingToken: parsed.meetingToken } : {}),
+        ...(parsed.signalUrl ? { signalUrl: parsed.signalUrl } : {}),
+        micOn: true,
+        cameraOn: true,
+      });
+    } else if (parsed.meetingToken) {
+      // Guest with pre-signed sessionToken in URL (?t=...): navigate directly to GuestLobby
+      (navigationRef.current as any).navigate('GuestLobby', {
+        roomId: parsed.roomId,
+        meetingToken: parsed.meetingToken,
+        ...(parsed.signalUrl ? { signalUrl: parsed.signalUrl } : {}),
+        micOn: false,
+        cameraOn: false,
+      });
+    } else {
+      // Guest clicking https://meet.konn3ct.com/join/<roomId>: open GuestJoin with roomId pre-filled
+      (navigationRef.current as any).navigate('GuestJoin', {
+        roomId: parsed.roomId,
+        ...(parsed.signalUrl ? { signalUrl: parsed.signalUrl } : {}),
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    // 1. Handle cold-start initial deep link URL
+    Linking.getInitialURL()
+      .then((initialUrl) => {
+        if (initialUrl) {
+          handleIncomingDeepLinkUrl(initialUrl);
+        }
+      })
+      .catch(() => {});
+
+    // 2. Listen for warm/foreground deep link URL events
+    const sub = Linking.addEventListener('url', (event) => {
+      if (event?.url) {
+        handleIncomingDeepLinkUrl(event.url);
+      }
+    });
+
+    return () => {
+      sub.remove();
+    };
+  }, [handleIncomingDeepLinkUrl]);
+
+  useEffect(() => {
+    if (isHydrated && isNavigationReadyRef.current && pendingDeepLinkRef.current) {
+      handleIncomingDeepLinkUrl(pendingDeepLinkRef.current);
+    }
+  }, [isHydrated, token, handleIncomingDeepLinkUrl]);
 
   useEffect(() => {
     FirebaseService.initialize();
@@ -131,15 +295,20 @@ export default function App() {
       // Ignore if expo-notifications native module is unavailable
     }
 
+    // Hold the splash screen for 5 seconds (SPLASH_DELAY_MS) before entering the app
+    const splashDelayTimer = setTimeout(() => {
+      setIsSplashDelayComplete(true);
+      SplashScreen.hideAsync().catch(() => {});
+    }, SPLASH_DELAY_MS);
+
     // Safety fallback so a hanging native module during JS reload can never leave the screen blank
     const fallbackTimer = setTimeout(() => {
       if (!useAuthStore.getState().isHydrated) {
         useAuthStore.setState({ isHydrated: true });
       }
-      SplashScreen.hideAsync().catch(() => {});
     }, 1500);
 
-    // Restore saved session from SecureStore, then hide the splash screen
+    // Restore saved session from SecureStore, then hide the native splash screen so the full-screen branded splash shows for the full 5s
     Promise.allSettled([
       hydrate(),
       useSettingsStore.getState().hydrate(),
@@ -153,7 +322,10 @@ export default function App() {
       SplashScreen.hideAsync().catch(() => {});
     });
 
-    return () => clearTimeout(fallbackTimer);
+    return () => {
+      clearTimeout(fallbackTimer);
+      clearTimeout(splashDelayTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -165,23 +337,31 @@ export default function App() {
   return (
     <ErrorBoundary>
       <SafeAreaProvider initialMetrics={SAFE_INITIAL_METRICS}>
-        {!isHydrated ? (
-          <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center' }}>
+        {!isHydrated || !isSplashDelayComplete ? (
+          <View
+            style={{ flex: 1, backgroundColor: '#ffffff' }}
+            testID="mobile-splash-screen"
+          >
+            <StatusBar translucent backgroundColor="transparent" barStyle="dark-content" />
             <Image
               source={require('./assets/konn3ct-splash.jpeg')}
-              style={{ width: 240, height: 240 }}
-              resizeMode="contain"
+              style={{ width: '100%', height: '100%' }}
+              resizeMode="cover"
+              testID="mobile-splash-image"
             />
-            <ActivityIndicator size="small" color="#10b981" style={{ marginTop: 16 }} />
           </View>
         ) : (
         <NavigationContainer
           ref={navigationRef}
           onReady={() => {
+            isNavigationReadyRef.current = true;
             const currentRouteName = navigationRef.current?.getCurrentRoute()?.name;
             routeNameRef.current = currentRouteName;
             if (currentRouteName) {
               FirebaseService.logScreenView(currentRouteName);
+            }
+            if (pendingDeepLinkRef.current) {
+              handleIncomingDeepLinkUrl(pendingDeepLinkRef.current);
             }
           }}
           onStateChange={() => {

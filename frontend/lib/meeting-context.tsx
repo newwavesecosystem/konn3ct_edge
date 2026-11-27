@@ -2527,6 +2527,34 @@ export function MeetingProvider({
           }
         };
 
+        client.onCameraBackgroundStateChange = (state, newTrack) => {
+          if (state === 'paused') {
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: false }
+                : p
+            ));
+          } else if (state === 'recovered') {
+            if (newTrack) {
+              localCameraTrackRef.current = newTrack;
+            }
+            setIsCameraOn(true);
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: true, ...(newTrack ? { videoTrack: newTrack } : {}) }
+                : p
+            ));
+          } else if (state === 'failed') {
+            localCameraTrackRef.current = null;
+            setIsCameraOn(false);
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: false, videoTrack: undefined }
+                : p
+            ));
+          }
+        };
+
         client.onConnectionStateChange = (state) => {
           if (webrtcClient.current === client) {
             const effectiveState = ((state === 'reconnecting' || state === 'connecting') && client?.sessionStatus === 'waiting') ? 'waiting' : state;

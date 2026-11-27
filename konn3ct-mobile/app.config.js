@@ -5,13 +5,14 @@ module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
+    scheme: 'konn3ct',
     version: '2.0.1',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
     splash: {
       image: './assets/konn3ct-splash.jpeg',
-      resizeMode: 'contain',
+      resizeMode: 'cover',
       backgroundColor: '#ffffff',
     },
     ios: {
@@ -19,6 +20,10 @@ module.exports = {
       supportsTablet: true,
       bundleIdentifier: 'com.konn3ct',
       buildNumber: '3',
+      associatedDomains: [
+        'applinks:meet.konn3ct.com',
+        'applinks:meet.konn3ct.net',
+      ],
       infoPlist: {
         ITSAppUsesNonExemptEncryption: false,
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
@@ -46,6 +51,19 @@ module.exports = {
         'FOREGROUND_SERVICE',
         'FOREGROUND_SERVICE_MEDIA_PROJECTION',
         'FOREGROUND_SERVICE_MICROPHONE',
+      ],
+      intentFilters: [
+        {
+          action: 'VIEW',
+          autoVerify: true,
+          data: [
+            { scheme: 'https', host: 'meet.konn3ct.com', pathPrefix: '/join' },
+            { scheme: 'https', host: 'meet.konn3ct.com', pathPrefix: '/meeting' },
+            { scheme: 'https', host: 'meet.konn3ct.net', pathPrefix: '/join' },
+            { scheme: 'https', host: 'meet.konn3ct.net', pathPrefix: '/meeting' },
+          ],
+          category: ['BROWSABLE', 'DEFAULT'],
+        },
       ],
       predictiveBackGestureEnabled: false,
     },
@@ -75,6 +93,7 @@ module.exports = {
         },
       ],
       './plugins/withPiP',
+      './plugins/withDeepLinks',
       './plugins/withScreenShare',
       './plugins/withMeetingService',
       './plugins/withNotificationSound',

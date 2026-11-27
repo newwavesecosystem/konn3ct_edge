@@ -1104,22 +1104,33 @@ async function asyncWithRetry<T>(
   }
 }
 const activeRoomParticipantsCache = new Map<string, { participants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>; expiresAt: number }>();
+const inFlightActiveRoomParticipants = new Map<string, Promise<Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>>>();
 const ACTIVE_PARTICIPANTS_CACHE_TTL_MS = 1500;
 
 export function invalidateActiveRoomParticipantsCache(roomId: string) {
   activeRoomParticipantsCache.delete(roomId);
 }
 
-export async function getActiveRoomParticipants(roomId: string) {
+export async function getActiveRoomParticipants(roomId: string, options?: { throwOnError?: boolean }) {
   const nowCheck = Date.now();
   const cachedRoster = activeRoomParticipantsCache.get(roomId);
   if (cachedRoster && cachedRoster.expiresAt > nowCheck && cachedRoster.participants.length > 50) {
     return cachedRoster.participants;
   }
 
-  const activeParticipants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }> = [];
-  
-  try {
+  // Coalesce concurrent Redis fetches for the same room to prevent cache-stampede HGETALL storms
+  const existingFlight = inFlightActiveRoomParticipants.get(roomId);
+  if (existingFlight) {
+    try {
+      return await existingFlight;
+    } catch (e) {
+      if (options?.throwOnError) throw e;
+      return [];
+    }
+  }
+
+  const fetchPromise = (async () => {
+    const activeParticipants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }> = [];
     const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
     const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
 
@@ -1178,8 +1189,8 @@ export async function getActiveRoomParticipants(roomId: string) {
     const seenParticipantIds = new Set<string>();
 
     // Sort or prioritize local active clients first so most recent active connection wins
-    const entries = Object.entries(globalParticipantsHash);
-    entries.sort(([pIdA, pStrA], [pIdB, pStrB]) => {
+    const entries = Object.entries(globalParticipantsHash || {});
+    entries.sort(([pIdA], [pIdB]) => {
       const lcA = localClients?.get(pIdA);
       const isLocalA = (lcA?.status === 'active' && lcA?.ws.readyState === WebSocket.OPEN) ? 1 : 0;
       const lcB = localClients?.get(pIdB);
@@ -1219,11 +1230,66 @@ export async function getActiveRoomParticipants(roomId: string) {
       participants: activeParticipants,
       expiresAt: Date.now() + ACTIVE_PARTICIPANTS_CACHE_TTL_MS,
     });
+
+    return activeParticipants;
+  })();
+
+  inFlightActiveRoomParticipants.set(roomId, fetchPromise);
+  try {
+    return await fetchPromise;
   } catch (e) {
     logger.error('Failed to get active room participants from Redis', e);
+    if (options?.throwOnError) throw e;
+    return [];
+  } finally {
+    inFlightActiveRoomParticipants.delete(roomId);
   }
-  
-  return activeParticipants;
+}
+
+/**
+ * O(1)-first check for whether a room has zero active human participants globally.
+ * Avoids full Redis HGETALL scans on every leave/disconnect and NEVER returns true
+ * on a transient Redis error (preventing false room wipes during Redis restarts).
+ */
+export async function isRoomGloballyEmpty(roomId: string): Promise<boolean> {
+  const localClients = rooms.get(roomId);
+  if (localClients && localClients.size > 0) {
+    for (const c of localClients.values()) {
+      if (
+        c.status === 'active' &&
+        c.ws.readyState === WebSocket.OPEN &&
+        c.role !== 'recorder' &&
+        !c.role?.includes('recorder') &&
+        c.role !== 'bot' &&
+        !c.name?.toLowerCase().includes('recorder')
+      ) {
+        return false;
+      }
+    }
+  }
+
+  try {
+    if (typeof (redis as any).hlen === 'function') {
+      const totalCount = await (redis as any).hlen(`room:${roomId}:participants`);
+      if (typeof totalCount === 'number' && totalCount > 5) {
+        return false;
+      }
+    }
+  } catch (e) {
+    logger.warn(`[PRESENCE] Redis hlen failed while checking if room ${roomId} is empty; assuming non-empty.`, e);
+    return false;
+  }
+
+  try {
+    const activeParticipants = await getActiveRoomParticipants(roomId, { throwOnError: true });
+    const activeHumans = activeParticipants.filter(
+      p => p.role !== 'recorder' && !p.role?.includes('recorder') && p.role !== 'bot' && !(p as any).isBot && !(p as any).isRecorder && !p.name?.toLowerCase().includes('recorder')
+    );
+    return activeHumans.length === 0;
+  } catch (e) {
+    logger.warn(`[PRESENCE] Redis error while checking if room ${roomId} is empty; assuming non-empty.`, e);
+    return false;
+  }
 }
 
 
@@ -1329,12 +1395,15 @@ export function broadcastRoomState(roomId: string) {
 }
 
 export function broadcastToRoom(roomId: string, message: any, excludeParticipantId?: string) {
-  redis.publish('signaling:room:broadcast', JSON.stringify({
+  const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
     roomId,
     message,
     excludeParticipantId,
     isHostOnly: false
   }));
+  if (pub && typeof (pub as any).catch === 'function') {
+    (pub as any).catch((e: any) => logger.error(`Failed to broadcastToRoom for ${roomId}`, e));
+  }
 }
 
 export function internalBroadcastToRoom(roomId: string, message: any, excludeParticipantId?: string) {
@@ -1366,11 +1435,14 @@ export function internalBroadcastToRoom(roomId: string, message: any, excludePar
 }
 
 export function broadcastToHosts(roomId: string, message: any) {
-  redis.publish('signaling:room:broadcast', JSON.stringify({
+  const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
     roomId,
     message,
     isHostOnly: true
   }));
+  if (pub && typeof (pub as any).catch === 'function') {
+    (pub as any).catch((e: any) => logger.error(`Failed to broadcastToHosts for ${roomId}`, e));
+  }
 }
 
 export function internalBroadcastToHosts(roomId: string, message: any) {
@@ -1546,30 +1618,46 @@ export async function sendRoomHistoryAndState(client: Client) {
 }
 
 const syncRoomTimeouts = new Map<string, NodeJS.Timeout>();
+const syncRoomInFlight = new Set<string>();
+const syncRoomPendingSlug = new Map<string, string>();
+const lastRoomStalePruneAt = new Map<string, number>();
+const ROOM_STALE_PRUNE_INTERVAL_MS = 30000;
 
 export function syncRoomStateToRedis(roomId: string, roomSlug: string) {
   const existingTimeout = syncRoomTimeouts.get(roomId);
   if (existingTimeout) clearTimeout(existingTimeout);
   
   const timeout = setTimeout(async () => {
-    executeSyncRoomStateToRedis(roomId, roomSlug);
     syncRoomTimeouts.delete(roomId);
+    executeSyncRoomStateToRedis(roomId, roomSlug);
   }, 1000); // 1 second debounce
   
-syncRoomTimeouts.set(roomId, timeout);
+  syncRoomTimeouts.set(roomId, timeout);
 }
 
 async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
+  if (syncRoomInFlight.has(roomId)) {
+    syncRoomPendingSlug.set(roomId, roomSlug);
+    return;
+  }
+  syncRoomInFlight.add(roomId);
   try {
     const pendingSyncTimeout = syncRoomTimeouts.get(roomId);
     if (pendingSyncTimeout) {
       clearTimeout(pendingSyncTimeout);
       syncRoomTimeouts.delete(roomId);
     }
-    invalidateActiveRoomParticipantsCache(roomId);
     const clients = rooms.get(roomId);
+    const localCount = clients?.size || 0;
+    const isLargeLocalRoom = localCount > 50;
+    if (!isLargeLocalRoom) {
+      invalidateActiveRoomParticipantsCache(roomId);
+    }
     const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
     const nowMs = Date.now();
+    const lastPrune = lastRoomStalePruneAt.get(roomId) || 0;
+    const shouldRunFullPrune = !isLargeLocalRoom || (nowMs - lastPrune >= ROOM_STALE_PRUNE_INTERVAL_MS);
+    let globalParticipantsHash: Record<string, string> | null = null;
     
     // First, sync local clients to the global hash without destructively wiping active remote pods' entries
     if (clients && clients.size > 0) {
@@ -1583,28 +1671,6 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
           .filter(c => c.status === 'active' && c.ws.readyState === WebSocket.OPEN)
           .map(c => c.participantId)
       );
-
-      let activeIdentityKeys: Set<string> | null = null;
-      if (meetingInstanceId) {
-        const activeSessions = await redis.hgetall(`meeting:${meetingInstanceId}:sessions`);
-        const admissionsHash = await redis.hgetall(`meeting:${meetingInstanceId}:admissions`);
-        activeIdentityKeys = new Set<string>();
-        for (const [idKey] of Object.entries(activeSessions || {})) {
-          let isValid = true;
-          const admStr = admissionsHash?.[idKey];
-          if (admStr) {
-            try {
-              const adm = JSON.parse(admStr as string);
-              if (adm.status === 'LEFT' || adm.status === 'REMOVED' || adm.status === 'WAITING' || adm.status === 'DENIED') {
-                isValid = false;
-              } else if (adm.disconnectedAt && (nowMs - adm.disconnectedAt > 30000)) {
-                isValid = false;
-              }
-            } catch (e) {}
-          }
-          if (isValid) activeIdentityKeys.add(idKey);
-        }
-      }
 
       // Write all pod-local active participants FIRST (pipelined/parallel) so remote pods never read an empty hash
       const hsetEntries: Record<string, string> = {};
@@ -1646,42 +1712,91 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
         }
       }
 
-      // Prune only stale entries that belong to THIS pod (and are no longer active locally)
-      // or remote entries whose session lease is gone AND whose syncedAt is older than 90s grace.
-      const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
-      const staleToDelete: string[] = [];
-      for (const [pId, pJson] of Object.entries(globalParticipantsHash || {})) {
-        try {
-          const parsed = JSON.parse(pJson as string);
-          const idKey = getParticipantIdentityKey(parsed.userId);
-          const isLocalActive = activeParticipantIds.has(pId);
-          const hasActiveSession = activeIdentityKeys ? activeIdentityKeys.has(idKey) : false;
-          const isOwnedByThisPod = !parsed.podId || parsed.podId === POD_ID;
-          const isStaleRemote = typeof parsed.syncedAt === 'number' ? (nowMs - parsed.syncedAt > 90000) : true;
+      // Throttle full HGETALL stale pruning on large rooms to once every 30s to prevent O(N^2) Redis/V8 memory spikes
+      if (shouldRunFullPrune) {
+        lastRoomStalePruneAt.set(roomId, nowMs);
+        let activeIdentityKeys: Set<string> | null = null;
+        if (meetingInstanceId) {
+          const activeSessions = await redis.hgetall(`meeting:${meetingInstanceId}:sessions`);
+          const admissionsHash = await redis.hgetall(`meeting:${meetingInstanceId}:admissions`);
+          activeIdentityKeys = new Set<string>();
+          for (const [idKey] of Object.entries(activeSessions || {})) {
+            let isValid = true;
+            const admStr = admissionsHash?.[idKey];
+            if (admStr) {
+              try {
+                const adm = JSON.parse(admStr as string);
+                if (adm.status === 'LEFT' || adm.status === 'REMOVED' || adm.status === 'WAITING' || adm.status === 'DENIED') {
+                  isValid = false;
+                } else if (adm.disconnectedAt && (nowMs - adm.disconnectedAt > 30000)) {
+                  isValid = false;
+                }
+              } catch (e) {}
+            }
+            if (isValid) activeIdentityKeys.add(idKey);
+          }
+        }
 
-          if (!isLocalActive && !hasActiveSession && (isOwnedByThisPod || isStaleRemote)) {
+        // Prune only stale entries that belong to THIS pod (and are no longer active locally)
+        // or remote entries whose session lease is gone AND whose syncedAt is older than 90s grace.
+        const fetchedParticipantsHash: Record<string, string> = (await redis.hgetall(`room:${roomId}:participants`)) || {};
+        globalParticipantsHash = fetchedParticipantsHash;
+        const staleToDelete: string[] = [];
+        for (const [pId, pJson] of Object.entries(fetchedParticipantsHash)) {
+          try {
+            const parsed = JSON.parse(pJson as string);
+            const idKey = getParticipantIdentityKey(parsed.userId);
+            const isLocalActive = activeParticipantIds.has(pId);
+            const hasActiveSession = activeIdentityKeys ? activeIdentityKeys.has(idKey) : false;
+            const isOwnedByThisPod = !parsed.podId || parsed.podId === POD_ID;
+            const isStaleRemote = typeof parsed.syncedAt === 'number' ? (nowMs - parsed.syncedAt > 90000) : true;
+
+            if (!isLocalActive && !hasActiveSession && (isOwnedByThisPod || isStaleRemote)) {
+              staleToDelete.push(pId);
+            }
+          } catch (e) {
             staleToDelete.push(pId);
           }
-        } catch (e) {
-          staleToDelete.push(pId);
         }
-      }
-      if (staleToDelete.length > 0) {
-        await redis.hdel(`room:${roomId}:participants`, ...staleToDelete);
+        if (staleToDelete.length > 0) {
+          await redis.hdel(`room:${roomId}:participants`, ...staleToDelete);
+          for (const staleId of staleToDelete) {
+            delete fetchedParticipantsHash[staleId];
+          }
+        }
       }
     }
 
-    // Now re-build the legacy slug-based list for backward compatibility just in case
-    const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
-    const allParticipants = Object.values(globalParticipantsHash || {}).map((v: any) => JSON.parse(v as string));
-    
-    if (allParticipants.length > 0) {
-      await redis.set(`room:${roomSlug}:participants`, JSON.stringify(allParticipants), "EX", 86400);
-    } else {
-      await redis.del(`room:${roomSlug}:participants`);
+    // Re-build the legacy slug-based list only for small/medium rooms (<= 500 participants)
+    // to avoid serializing multi-megabyte JSON blobs on every sync in large rooms.
+    if (shouldRunFullPrune) {
+      if (!globalParticipantsHash) {
+        const hlenCount = typeof (redis as any).hlen === 'function'
+          ? await (redis as any).hlen(`room:${roomId}:participants`)
+          : 0;
+        if (typeof hlenCount !== 'number' || hlenCount <= LARGE_ROSTER_BROADCAST_THRESHOLD) {
+          globalParticipantsHash = (await redis.hgetall(`room:${roomId}:participants`)) || {};
+        }
+      }
+      if (globalParticipantsHash) {
+        const values = Object.values(globalParticipantsHash);
+        if (values.length > 0 && values.length <= LARGE_ROSTER_BROADCAST_THRESHOLD) {
+          const allParticipants = values.map((v: any) => JSON.parse(v as string));
+          await redis.set(`room:${roomSlug}:participants`, JSON.stringify(allParticipants), "EX", 86400);
+        } else if (values.length === 0) {
+          await redis.del(`room:${roomSlug}:participants`);
+        }
+      }
     }
   } catch (e) {
     logger.error('Failed to sync room state to Redis', e);
+  } finally {
+    syncRoomInFlight.delete(roomId);
+    const nextSlug = syncRoomPendingSlug.get(roomId);
+    if (nextSlug !== undefined) {
+      syncRoomPendingSlug.delete(roomId);
+      syncRoomStateToRedis(roomId, nextSlug);
+    }
   }
 }
 
@@ -2706,18 +2821,8 @@ export function initializeSignaling(server: Server) {
           // 1. Remove their producers globally
           await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === closingParticipantId);
           
-          // 2. Remove them and any stale sessions for this user from global participants
-          const allRedisParticipants = await redis.hgetall(`room:${roomId}:participants`);
-          const toRemove: string[] = [closingParticipantId];
-          for (const [pId, pJson] of Object.entries(allRedisParticipants || {})) {
-            try {
-              const p = JSON.parse(pJson as string);
-              if (p.userId === userId || p.participantId === closingParticipantId) {
-                toRemove.push(pId);
-              }
-            } catch(e) {}
-          }
-          await redis.hdel(`room:${roomId}:participants`, ...toRemove);
+          // 2. O(1) removal of leaving participant from global participants hash (avoids O(N^2) HGETALL storms)
+          await redis.hdel(`room:${roomId}:participants`, closingParticipantId).catch((e: any) => logger.warn('Redis hdel error on disconnect', e));
 
           // 3. Clean up local maps if local room is empty
           if (roomClients.size === 0) {
@@ -2725,15 +2830,11 @@ export function initializeSignaling(server: Server) {
             cleanupRoomData(roomId);
           }
 
-          // 4. Immediately sync state to redis
-          await executeSyncRoomStateToRedis(roomId, roomSlug);
+          // 4. Schedule debounced sync to Redis instead of synchronous full-room HGETALL per disconnect
+          syncRoomStateToRedis(roomId, roomSlug);
 
-          // 5. Check if GLOBAL room is empty of human participants
-          const activeParticipants = await getActiveRoomParticipants(roomId);
-          const activeHumans = activeParticipants.filter(
-            p => p.role !== 'recorder' && !p.role?.includes('recorder') && p.role !== 'bot' && !(p as any).isBot && !(p as any).isRecorder && !p.name?.toLowerCase().includes('recorder')
-          );
-          const isGloballyEmpty = activeHumans.length === 0;
+          // 5. O(1)-first check if GLOBAL room is empty of human participants (never true on Redis error)
+          const isGloballyEmpty = await isRoomGloballyEmpty(roomId);
 
           if (isGloballyEmpty) {
             logger.info(`Room ${roomId} is globally empty after disconnect timeout. Closing meeting instance and wiping room state.`);
@@ -2785,10 +2886,13 @@ export function initializeSignaling(server: Server) {
             }
 
             if (!userStillActive) {
-              redis.publish('signaling:room:broadcast', JSON.stringify({
+              const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
                 roomId,
                 message: { type: 'user_left', userId, participantId }
               }));
+              if (pub && typeof (pub as any).catch === 'function') {
+                (pub as any).catch((e: any) => logger.warn('Failed to publish user_left on disconnect', e));
+              }
               broadcastRoomState(roomId);
             }
           }
@@ -3718,18 +3822,8 @@ export function initializeSignaling(server: Server) {
           client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', requestId: data.requestId }));
         }
 
-          // 2. Remove them and any stale sessions for this user from global participants
-          const allRedisParticipants = await redis.hgetall(`room:${roomId}:participants`);
-          const toRemove: string[] = [client.participantId];
-          for (const [pId, pJson] of Object.entries(allRedisParticipants || {})) {
-            try {
-              const p = JSON.parse(pJson as string);
-              if (p.userId === client.userId || p.participantId === client.participantId) {
-                toRemove.push(pId);
-              }
-            } catch(e) {}
-          }
-          await redis.hdel(`room:${roomId}:participants`, ...toRemove);
+          // 2. O(1) removal of leaving participant from global participants hash (avoids O(N^2) HGETALL storms)
+          await redis.hdel(`room:${roomId}:participants`, client.participantId).catch((e: any) => logger.warn('Redis hdel error on explicit leave', e));
 
           // 3. Clean up local maps if local room is empty
           if (rc.size === 0) {
@@ -3738,15 +3832,11 @@ export function initializeSignaling(server: Server) {
             roomAdmissions.delete(roomId);
           }
 
-          // 4. Immediately sync state to redis
-          await executeSyncRoomStateToRedis(roomId, client.roomSlug);
+          // 4. Schedule debounced sync to Redis instead of synchronous full-room HGETALL per leave
+          syncRoomStateToRedis(roomId, client.roomSlug);
 
-          // 5. Check if GLOBAL room is empty of human participants
-          const activeParticipants = await getActiveRoomParticipants(roomId);
-          const activeHumans = activeParticipants.filter(
-            p => p.role !== 'recorder' && !p.role?.includes('recorder') && p.role !== 'bot' && !(p as any).isBot && !(p as any).isRecorder && !p.name?.toLowerCase().includes('recorder')
-          );
-          const isGloballyEmpty = activeHumans.length === 0;
+          // 5. O(1)-first check if GLOBAL room is empty of human participants (never true on Redis error)
+          const isGloballyEmpty = await isRoomGloballyEmpty(roomId);
 
           if (isGloballyEmpty) {
             logger.info(`Room ${roomId} is globally empty after explicit leave. Closing meeting instance and wiping room state.`);
@@ -3784,10 +3874,13 @@ export function initializeSignaling(server: Server) {
             await redis.del(`room:${client.roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
             generateMeetingSummary(roomId, endedInstanceId, endedStartedAt).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
           } else {
-            redis.publish('signaling:room:broadcast', JSON.stringify({
+            const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
               roomId,
               message: { type: 'user_left', userId, participantId: client.participantId }
             }));
+            if (pub && typeof (pub as any).catch === 'function') {
+              (pub as any).catch((e: any) => logger.warn('Failed to publish user_left on explicit leave', e));
+            }
           }
         }
         // If there's an existing disconnect timeout, clear it so it doesn't fire later

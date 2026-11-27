@@ -582,6 +582,7 @@ recordingsRouter.get('/:id/details', optionalAuth, async (req: Request, res: Res
     // Fetch related data
     let chatMessages: any[] = [];
     let summary = null;
+    let transcriptions: any[] = [];
 
     if (recording.roomId) {
       chatMessages = await db.chatMessage.findMany({
@@ -593,22 +594,30 @@ recordingsRouter.get('/:id/details', optionalAuth, async (req: Request, res: Res
         where: { roomId: recording.roomId },
         orderBy: { createdAt: 'desc' }
       });
+
+      if (db.transcription?.findMany) {
+        transcriptions = await db.transcription.findMany({
+          where: { roomId: recording.roomId },
+          orderBy: { createdAt: 'asc' },
+          take: 200
+        });
+      }
     }
 
     const ttl = parseInt(process.env.SIGNED_RECORDING_URL_TTL_SECONDS || '3600', 10);
+    let signedUrlExpiresAt: string | null = null;
     if (recording.storageKey) {
-      console.log('storageKey', recording.storageKey);
       const playbackUrl = await generateSignedPlaybackUrl(recording.storageKey, ttl);
-      console.log('storageKey generateSignedPlaybackUrl', playbackUrl);
       (recording as any).url = playbackUrl;
-    }else{
-      console.log('storageKey not found', recording.storageKey);
+      signedUrlExpiresAt = new Date(Date.now() + ttl * 1000).toISOString();
     }
 
     res.status(200).json({
       recording,
       chatMessages,
-      summary
+      summary,
+      transcriptions,
+      signedUrlExpiresAt
     });
   } catch (error) {
     logger.error('Error fetching recording details', error);

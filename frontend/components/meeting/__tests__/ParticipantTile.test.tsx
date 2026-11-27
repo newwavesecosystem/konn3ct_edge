@@ -134,9 +134,11 @@ describe('ParticipantTile Network Detection', () => {
 
     render(<ParticipantTile participant={secondRaised} fixedAspect />);
 
-    // Raised hand pill displays #2 beside the hand icon
+    // Raised hand pill displays 2 (without hash) in white beside the hand icon
     const handBadge = screen.getByTestId('tile-hand-raised-user-1');
-    expect(handBadge).toHaveTextContent('#2');
+    expect(handBadge).toHaveTextContent('2');
+    expect(handBadge).not.toHaveTextContent('#');
+    expect(handBadge.className).toContain('text-white');
 
     // Top-left overlays are laid out horizontally (flex-row) so they never stack onto the name pill
     const topLeft = screen.getByTestId('tile-top-left-overlays-user-1');

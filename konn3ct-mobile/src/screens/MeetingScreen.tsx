@@ -79,6 +79,7 @@ import {
   useMeetingStore,
   isSystemParticipant,
   getVisibleHumanParticipants,
+  MAX_GLOBAL_PINNED_PARTICIPANTS,
 } from "../store/useMeetingStore";
 import {
   Settings,
@@ -119,6 +120,8 @@ import {
   ZoomIn,
   ZoomOut,
   Subtitles,
+  Pin,
+  PinOff,
 } from "lucide-react-native";
 import { useAuthStore } from "../store/useAuthStore";
 import PipService from "../native/KonnPip";
@@ -230,6 +233,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     setGroupPhotoCountdown,
     sharedGroupPhoto,
     setSharedGroupPhoto,
+    pinnedParticipants,
   } = useMeetingStore();
   const currentUserId = useMeetingStore((state) => state.currentUserId);
   const isLocalUserSpeaking = useMeetingStore(
@@ -2206,8 +2210,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
     const remoteParticipants = participants.filter(
       (p) => p.userId !== currentUserId && !isSystemParticipant(p),
     );
-    return remoteParticipants.map((p) => {
+    const mapped = remoteParticipants.map((p) => {
       const stream = remoteStreams.find((rs) => rs.id === p.userId);
+      const pinEntry = pinnedParticipants.find(
+        (pin) =>
+          pin.userId === p.userId ||
+          (p.participantId && pin.participantId === p.participantId),
+      );
       return {
         userId: p.userId,
         participantId: p.participantId,
@@ -2217,6 +2226,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         isMuted: p.isMuted,
         isCameraOn: p.isCameraOn,
         isHandRaised: p.isHandRaised,
+        handRaisedAt: p.handRaisedAt,
         isSpeaking: p.isSpeaking,
         role: p.role,
         networkQuality: p.networkQuality,
@@ -2224,9 +2234,35 @@ export default function MeetingScreen({ route, navigation }: Props) {
         audioConnectionStatus: p.audioConnectionStatus,
         audioOnlyMode: p.audioOnlyMode,
         videoSuspendedReason: p.videoSuspendedReason,
+        isPinned: Boolean(pinEntry),
+        pinnedAt: pinEntry?.pinnedAt ?? null,
       };
     });
-  }, [participants, remoteStreams, currentUserId]);
+
+    return mapped.sort((a, b) => {
+      if (a.isPinned !== b.isPinned) {
+        return a.isPinned ? -1 : 1;
+      }
+      if (a.isPinned && b.isPinned) {
+        return (a.pinnedAt || 0) - (b.pinnedAt || 0);
+      }
+      return 0;
+    });
+  }, [participants, remoteStreams, currentUserId, pinnedParticipants]);
+
+  const isLocalParticipantPinned = useMemo(
+    () =>
+      pinnedParticipants.some(
+        (pin) =>
+          pin.userId === currentUserId ||
+          (localParticipant?.participantId &&
+            pin.participantId === localParticipant.participantId),
+      ),
+    [pinnedParticipants, currentUserId, localParticipant?.participantId],
+  );
+
+  const canModeratePins =
+    isHost || currentUserRole === "host" || currentUserRole === "co-host";
 
   const totalItems = mergedRemoteParticipants.length + (isPipMode ? 0 : 1);
   const botParticipantCount = useMemo(
@@ -2302,7 +2338,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
         return (
           <View
             key={p.userId}
-            style={[getCardStyle(), p.isSpeaking && styles.activeSpeakerBorder]}
+            style={[
+              getCardStyle(),
+              p.isPinned && styles.pinnedCardBorder,
+              p.isSpeaking && styles.activeSpeakerBorder,
+            ]}
           >
             {!hasVideo ? (
               <View style={styles.cameraOff}>
@@ -2396,10 +2436,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 )}
             </View>
             {p.isHandRaised && (
-              <View style={styles.raisedHandBadge}>
+              <View style={styles.raisedHandBadge} testID={`tile-raised-hand-${p.userId}`}>
                 <Hand size={12} color="#a83b00" fill="#a83b00" />
                 <Text style={styles.raisedHandText}>Raised</Text>
               </View>
+            )}
+            {p.isPinned && (
+              <TouchableOpacity
+                activeOpacity={canModeratePins ? 0.75 : 1}
+                disabled={!canModeratePins}
+                onPress={() => {
+                  if (canModeratePins) {
+                    serviceRef.current?.unpinParticipantForEveryone(
+                      p.userId,
+                      p.participantId,
+                    );
+                  }
+                }}
+                style={[
+                  styles.pinnedTileBadge,
+                  p.isHandRaised && { top: 40 },
+                ]}
+                testID={`tile-pinned-badge-${p.userId}`}
+              >
+                <Pin size={11} color="#fde047" />
+                <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
+              </TouchableOpacity>
             )}
             {p.isSpeaking && (
               <View style={styles.activeSpeakerBadge}>
@@ -2441,6 +2503,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         <View
           style={[
             getCardStyle(),
+            isLocalParticipantPinned && styles.pinnedCardBorder,
             isLocalUserSpeaking && styles.activeSpeakerBorder,
           ]}
         >
@@ -2517,10 +2580,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
             )}
           </View>
           {isHandRaisedLocally && (
-            <View style={styles.raisedHandBadge}>
+            <View style={styles.raisedHandBadge} testID="tile-raised-hand-local">
               <Hand size={12} color="#a83b00" fill="#a83b00" />
               <Text style={styles.raisedHandText}>Raised</Text>
             </View>
+          )}
+          {isLocalParticipantPinned && (
+            <TouchableOpacity
+              activeOpacity={canModeratePins ? 0.75 : 1}
+              disabled={!canModeratePins}
+              onPress={() => {
+                if (canModeratePins && currentUserId) {
+                  serviceRef.current?.unpinParticipantForEveryone(
+                    currentUserId,
+                    localParticipant?.participantId,
+                  );
+                }
+              }}
+              style={[
+                styles.pinnedTileBadge,
+                isHandRaisedLocally && { top: 40 },
+              ]}
+              testID="tile-pinned-badge-local"
+            >
+              <Pin size={11} color="#fde047" />
+              <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
+            </TouchableOpacity>
           )}
           {isLocalUserSpeaking && (
             <View style={styles.activeSpeakerBadge}>
@@ -3240,6 +3325,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
             activeScreenShare && styles.videoGridShrunk,
           ]}
         >
+          {!isPipMode && pinnedParticipants.length > 0 && (
+            <View
+              style={styles.pinnedStageBanner}
+              testID="pinned-stage-banner"
+            >
+              <View style={styles.pinnedStageBannerLeft}>
+                <Pin size={12} color="#eab308" />
+                <Text style={styles.pinnedStageBannerText}>
+                  Pinned for everyone ({pinnedParticipants.length}/
+                  {MAX_GLOBAL_PINNED_PARTICIPANTS})
+                </Text>
+              </View>
+              {canModeratePins && (
+                <TouchableOpacity
+                  style={styles.unpinAllStageBtn}
+                  onPress={() =>
+                    serviceRef.current?.clearAllPinnedParticipants()
+                  }
+                  testID="unpin-all-btn"
+                >
+                  <PinOff size={11} color="#fef08a" />
+                  <Text style={styles.unpinAllStageBtnText}>Unpin All</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
           {totalItems <= 4 && !activeScreenShare ? (
             <View
               style={[
@@ -4504,6 +4615,72 @@ const getStyles = (t: any) =>
       marginLeft: 5,
       fontFamily: "Inter",
       letterSpacing: 0.2,
+    },
+    pinnedCardBorder: {
+      borderWidth: 2,
+      borderColor: "rgba(234, 179, 8, 0.75)",
+    },
+    pinnedTileBadge: {
+      position: "absolute",
+      top: 10,
+      left: 10,
+      backgroundColor: "rgba(113, 63, 18, 0.88)",
+      borderWidth: 1,
+      borderColor: "rgba(250, 204, 21, 0.55)",
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+      borderRadius: 12,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      zIndex: 11,
+    },
+    pinnedTileBadgeText: {
+      color: "#fef08a",
+      fontSize: 10,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    pinnedStageBanner: {
+      marginHorizontal: 14,
+      marginBottom: 6,
+      paddingHorizontal: 12,
+      paddingVertical: 6,
+      borderRadius: 10,
+      backgroundColor: "rgba(234, 179, 8, 0.14)",
+      borderWidth: 1,
+      borderColor: "rgba(234, 179, 8, 0.35)",
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+    },
+    pinnedStageBannerLeft: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+    },
+    pinnedStageBannerText: {
+      color: "#eab308",
+      fontSize: 11,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    unpinAllStageBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 4,
+      backgroundColor: "rgba(113, 63, 18, 0.85)",
+      borderWidth: 1,
+      borderColor: "rgba(250, 204, 21, 0.45)",
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: 8,
+    },
+    unpinAllStageBtnText: {
+      color: "#fef08a",
+      fontSize: 10,
+      fontWeight: "700",
+      fontFamily: "Inter",
     },
     activeSpeakerBadge: {
       position: "absolute",

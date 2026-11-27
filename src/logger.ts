@@ -42,10 +42,41 @@ const gracefulShutdown = async () => {
   process.exit(0);
 };
 
+function isTransientRedisError(err: any): boolean {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const code = String(err.code || '');
+  const msg = String(err.message || '');
+  return (
+    name === 'AbortError' ||
+    name === 'MaxRetriesPerRequestError' ||
+    code === 'ECONNRESET' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ETIMEDOUT' ||
+    msg.includes('Command aborted due to connection close') ||
+    msg.includes('Reached the max retries per request limit')
+  );
+}
+
 if (process.env.NODE_ENV !== 'test') {
   process.on('SIGTERM', gracefulShutdown);
   process.on('SIGINT', gracefulShutdown);
+  process.on('unhandledRejection', (reason: any) => {
+    logger.error('Unhandled Promise Rejection', {
+      message: reason?.message || String(reason),
+      stack: reason?.stack,
+    });
+  });
   process.on('uncaughtException', async (err) => {
+    if (isTransientRedisError(err)) {
+      logger.error('Transient Redis error caught at process boundary (continuing without exit)', {
+        name: err?.name,
+        code: (err as any)?.code,
+        message: err?.message,
+        stack: err?.stack,
+      });
+      return;
+    }
     logger.error('Uncaught Exception', { message: err.message, stack: err.stack });
     await s3Transport.flush();
     process.exit(1);
