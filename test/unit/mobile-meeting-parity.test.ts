@@ -3102,22 +3102,79 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     svc.disconnect();
   });
 
-  it('supports Android App Links & iOS Universal Links deep linking for Prod (meet.konn3ct.com/join/:room) and Staging (meet.konn3ct.net/join/:room)', () => {
+  it('supports Android App Links & iOS Universal Links deep linking for Prod (meet.konn3ct.com/join/:room) and Staging (meet.konn3ct.net/join/:room)', async () => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const fs = require('fs');
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const path = require('path');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const Module = require('module');
 
-    // 1. Verify AndroidManifest.xml declares optional hardware features (required="false") and autoVerify App Links for meet.konn3ct.com & meet.konn3ct.net
-    const manifestSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/android/app/src/main/AndroidManifest.xml'),
-      'utf8'
+    // 1. Execute the tracked withDeepLinks Expo Config Plugin against a manifest AST to verify it injects
+    //    optional hardware features (required="false") and autoVerify App Links for meet.konn3ct.com & meet.konn3ct.net
+    let manifestModAction: ((modCfg: any) => any) | null = null;
+    const origLoad = Module._load;
+    Module._load = function (request: string, ...args: any[]) {
+      if (request === '@expo/config-plugins') {
+        return {
+          withAndroidManifest: (cfg: any, action: any) => {
+            manifestModAction = action;
+            return cfg;
+          },
+        };
+      }
+      return origLoad.apply(this, [request, ...args]);
+    };
+
+    try {
+      const pluginPath = path.resolve(__dirname, '../../konn3ct-mobile/plugins/withDeepLinks.js');
+      delete require.cache[require.resolve(pluginPath)];
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const withDeepLinks = require(pluginPath);
+      withDeepLinks({});
+    } finally {
+      Module._load = origLoad;
+    }
+
+    expect(manifestModAction).toBeTypeOf('function');
+    const modInput = {
+      modResults: {
+        manifest: {
+          'uses-feature': [],
+          application: [
+            {
+              activity: [{ $: { 'android:name': '.MainActivity' }, 'intent-filter': [] }],
+            },
+          ],
+        },
+      },
+    };
+    const modOutput = await manifestModAction!(modInput);
+    const resultManifest = modOutput.modResults.manifest;
+
+    expect(resultManifest['uses-feature']).toContainEqual({
+      $: { 'android:name': 'android.hardware.wifi', 'android:required': 'false' },
+    });
+    expect(resultManifest['uses-feature']).toContainEqual({
+      $: { 'android:name': 'android.hardware.camera', 'android:required': 'false' },
+    });
+
+    const intentFilters = resultManifest.application[0].activity[0]['intent-filter'];
+    const customSchemeFilter = intentFilters.find((f: any) =>
+      (f.data || []).some((d: any) => d?.$?.['android:scheme'] === 'konn3ct')
     );
-    expect(manifestSrc).toContain('<uses-feature android:name="android.hardware.wifi" android:required="false"/>');
-    expect(manifestSrc).toContain('android:autoVerify="true"');
-    expect(manifestSrc).toContain('android:host="meet.konn3ct.com" android:pathPrefix="/join"');
-    expect(manifestSrc).toContain('android:host="meet.konn3ct.net" android:pathPrefix="/join"');
-    expect(manifestSrc).toContain('<data android:scheme="konn3ct"/>');
+    expect(customSchemeFilter).toBeDefined();
+
+    const appLinksFilter = intentFilters.find(
+      (f: any) => f?.$?.['android:autoVerify'] === 'true'
+    );
+    expect(appLinksFilter).toBeDefined();
+    expect(appLinksFilter.data).toContainEqual({
+      $: { 'android:scheme': 'https', 'android:host': 'meet.konn3ct.com', 'android:pathPrefix': '/join' },
+    });
+    expect(appLinksFilter.data).toContainEqual({
+      $: { 'android:scheme': 'https', 'android:host': 'meet.konn3ct.net', 'android:pathPrefix': '/join' },
+    });
 
     // 2. Verify app.config.js includes scheme, associatedDomains, intentFilters, and withDeepLinks plugin
     const appConfigSrc = fs.readFileSync(
