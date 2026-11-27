@@ -489,11 +489,11 @@ function ParticipantRow({
           )}
           {participant.isHandRaised && (
             <span
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-slate-950 text-[10px] font-bold shadow-xs"
-              title={handOrder ? `Raised hand #${handOrder}` : "Hand raised"}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold shadow-xs"
+              title={handOrder ? `Raised hand ${handOrder}` : "Hand raised"}
             >
-              <Hand className="w-2.5 h-2.5 text-slate-950" />
-              <span>{handOrder !== undefined ? `#${handOrder}` : "Raised"}</span>
+              <Hand className="w-2.5 h-2.5 text-white" />
+              <span>{handOrder !== undefined ? `${handOrder}` : "Raised"}</span>
             </span>
           )}
           {participant.isHandRaised && onLowerHand && (
