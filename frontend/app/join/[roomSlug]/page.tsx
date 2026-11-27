@@ -43,6 +43,7 @@ export default function JoinPage({
   const [isOriginalRatioEnabled, setIsOriginalRatioEnabled] = useState(false);
   const [hasExistingHostSession, setHasExistingHostSession] = useState(false);
   const [existingSessionToken, setExistingSessionToken] = useState<string | null>(null);
+  const [isMobileBrowser, setIsMobileBrowser] = useState(false);
   
   // Validation States
   const [validationStatus, setValidationStatus] = useState<"loading" | "valid" | "invalid">("loading");
@@ -125,6 +126,10 @@ export default function JoinPage({
       const stored = localStorage.getItem("mtg_originalRatio");
       if (stored !== null) {
         setIsOriginalRatioEnabled(stored === "true");
+      }
+      const ua = navigator.userAgent || "";
+      if (/Android|iPhone|iPad|iPod/i.test(ua)) {
+        setIsMobileBrowser(true);
       }
     }
   }, []);
@@ -821,6 +826,26 @@ export default function JoinPage({
                     >
                       Resume as Host
                     </button>
+                  </div>
+                )}
+
+                {/* Mobile App Deep-Link Banner */}
+                {isMobileBrowser && (
+                  <div
+                    data-testid="open-in-mobile-app-banner"
+                    className="p-3.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-xs font-semibold text-white">Have the {appName} Mobile App?</p>
+                      <p className="text-[11px] text-white/50">Join this meeting directly in the native mobile app.</p>
+                    </div>
+                    <a
+                      href={`konn3ct://join/${encodeURIComponent(resolvedParams.roomSlug)}`}
+                      data-testid="open-in-mobile-app-link"
+                      className="px-3 py-1.5 rounded-lg bg-brand-green hover:bg-[#287854] text-white text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0"
+                    >
+                      Open in App
+                    </a>
                   </div>
                 )}
 

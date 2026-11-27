@@ -3101,4 +3101,154 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(capturedWsUrl).not.toContain('roomId=Konn3ct');
     svc.disconnect();
   });
+
+  it('supports Android App Links & iOS Universal Links deep linking for Prod (meet.konn3ct.com/join/:room) and Staging (meet.konn3ct.net/join/:room)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    // 1. Verify AndroidManifest.xml declares optional hardware features (required="false") and autoVerify App Links for meet.konn3ct.com & meet.konn3ct.net
+    const manifestSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/android/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    expect(manifestSrc).toContain('<uses-feature android:name="android.hardware.wifi" android:required="false"/>');
+    expect(manifestSrc).toContain('android:autoVerify="true"');
+    expect(manifestSrc).toContain('android:host="meet.konn3ct.com" android:pathPrefix="/join"');
+    expect(manifestSrc).toContain('android:host="meet.konn3ct.net" android:pathPrefix="/join"');
+    expect(manifestSrc).toContain('<data android:scheme="konn3ct"/>');
+
+    // 2. Verify app.config.js includes scheme, associatedDomains, intentFilters, and withDeepLinks plugin
+    const appConfigSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
+      'utf8'
+    );
+    expect(appConfigSrc).toContain("scheme: 'konn3ct'");
+    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.com'");
+    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.net'");
+    expect(appConfigSrc).toContain("'./plugins/withDeepLinks'");
+
+    // 3. Verify App.tsx deep link parser and incoming URL handlers for Prod & Staging
+    const appTsxSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appTsxSrc).toContain('export function parseMeetingDeepLink');
+    expect(appTsxSrc).toContain('Linking.getInitialURL()');
+    expect(appTsxSrc).toContain("Linking.addEventListener('url'");
+    expect(appTsxSrc).toContain("host === 'meet.konn3ct.com'");
+    expect(appTsxSrc).toContain("host === 'meet.konn3ct.net'");
+
+    // 4. Verify Web /.well-known/assetlinks.json and /.well-known/apple-app-site-association routes & JoinPage banner
+    const assetLinksSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/app/.well-known/assetlinks.json/route.ts'),
+      'utf8'
+    );
+    expect(assetLinksSrc).toContain('delegate_permission/common.handle_all_urls');
+    expect(assetLinksSrc).toContain('package_name: "com.konn3ct"');
+    expect(assetLinksSrc).toContain('A9:7A:08:13:87:74:AC:2B:A8:39:14:23:45:B7:36:EA:8C:D8:A4:FA:D6:13:07:24:2E:24:03:1B:7D:D8:58:0A');
+
+    const aasaSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/app/.well-known/apple-app-site-association/route.ts'),
+      'utf8'
+    );
+    expect(aasaSrc).toContain('"/join/*"');
+    expect(aasaSrc).toContain('.com.konn3ct');
+
+    const joinPageSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/app/join/[roomSlug]/page.tsx'),
+      'utf8'
+    );
+    expect(joinPageSrc).toContain('data-testid="open-in-mobile-app-link"');
+    expect(joinPageSrc).toContain('konn3ct://join/');
+  });
+
+  it('supports Pin Users (Pin for Everyone up to 6) and Hand Raise / Lower Hand queue on mobile', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const { MAX_GLOBAL_PINNED_PARTICIPANTS } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+
+    expect(MAX_GLOBAL_PINNED_PARTICIPANTS).toBe(6);
+
+    // 1. Verify store state for hand raise queue (chronological handRaisedAt + local hand reset on host lower)
+    useMeetingStore.getState().reset();
+    useMeetingStore.getState().setCurrentUser('u-local', 'attendee');
+    useMeetingStore.getState().setIsHandRaisedLocally(true);
+    useMeetingStore.getState().setParticipants([
+      { userId: 'u-local', participantId: 'p-local', name: 'Me', role: 'attendee', isHandRaised: true, handRaisedAt: 1000 },
+      { userId: 'u-bob', participantId: 'p-bob', name: 'Bob', role: 'attendee', isHandRaised: false, handRaisedAt: null },
+    ]);
+
+    useMeetingStore.getState().updateParticipantHandRaise('u-bob', true, 'p-bob', 2000);
+    const bobAfterRaise = useMeetingStore.getState().participants.find((p) => p.userId === 'u-bob');
+    expect(bobAfterRaise?.isHandRaised).toBe(true);
+    expect(bobAfterRaise?.handRaisedAt).toBe(2000);
+
+    // Host lowers local user's hand -> should also reset isHandRaisedLocally to false
+    useMeetingStore.getState().updateParticipantHandRaise('u-local', false, 'p-local', null);
+    const localAfterLower = useMeetingStore.getState().participants.find((p) => p.userId === 'u-local');
+    expect(localAfterLower?.isHandRaised).toBe(false);
+    expect(localAfterLower?.handRaisedAt).toBeNull();
+    expect(useMeetingStore.getState().isHandRaisedLocally).toBe(false);
+
+    // 2. Verify MediasoupService signaling methods for Hand Raise & Pin Users
+    const svc: any = new MediasoupService('room-pin-hand-test');
+    const sentPayloads: any[] = [];
+    svc.ws = {
+      readyState: 1,
+      send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+    };
+
+    svc.sendHandRaise(true);
+    svc.lowerHand('u-bob', 'p-bob');
+    svc.lowerAllHands();
+    svc.pinParticipantForEveryone('u-bob', 'p-bob');
+    svc.unpinParticipantForEveryone('u-bob', 'p-bob');
+    svc.clearAllPinnedParticipants();
+
+    expect(sentPayloads).toEqual([
+      { type: 'hand_raise', isHandRaised: true },
+      { type: 'lower_hand', targetUserId: 'u-bob', userId: 'u-bob', targetParticipantId: 'p-bob', participantId: 'p-bob' },
+      { type: 'lower_all_hands' },
+      { type: 'pin_participant', targetUserId: 'u-bob', userId: 'u-bob', targetParticipantId: 'p-bob', participantId: 'p-bob' },
+      { type: 'unpin_participant', targetUserId: 'u-bob', userId: 'u-bob', targetParticipantId: 'p-bob', participantId: 'p-bob' },
+      { type: 'clear_pinned_participants' },
+    ]);
+
+    // 3. Verify incoming pinned_participants_updated synchronization in store
+    useMeetingStore.getState().setPinnedParticipants([
+      { userId: 'u-bob', participantId: 'p-bob', pinnedBy: 'u-host', pinnedAt: 5000 },
+    ]);
+    expect(useMeetingStore.getState().pinnedParticipants).toHaveLength(1);
+    expect(useMeetingStore.getState().pinnedParticipants[0].userId).toBe('u-bob');
+
+    // 4. Verify UI wiring in ParticipantsPanel.tsx and MeetingScreen.tsx
+    const participantsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsPanelSrc).toContain('testID="raised-hands-section"');
+    expect(participantsPanelSrc).toContain('testID="lower-all-hands-btn"');
+    expect(participantsPanelSrc).toContain('testID="action-toggle-pin-for-everyone"');
+    expect(participantsPanelSrc).toContain('testID="action-lower-participant-hand"');
+    expect(participantsPanelSrc).toContain('service?.pinParticipantForEveryone');
+    expect(participantsPanelSrc).toContain('service?.unpinParticipantForEveryone');
+    expect(participantsPanelSrc).toContain('service?.lowerHand');
+    expect(participantsPanelSrc).toContain('service?.lowerAllHands');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('testID="pinned-stage-banner"');
+    expect(meetingScreenSrc).toContain('testID="unpin-all-btn"');
+    expect(meetingScreenSrc).toContain('testID={`tile-pinned-badge-${p.userId}`}');
+    expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
+    expect(meetingScreenSrc).toContain('clearAllPinnedParticipants()');
+  });
 });
