@@ -3251,4 +3251,29 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
     expect(meetingScreenSrc).toContain('clearAllPinnedParticipants()');
   });
+
+  it('configures the full-screen branded splash screen with a 5-second (5000ms) display delay', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const appTsxSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appTsxSrc).toContain('export const SPLASH_DELAY_MS = 5000');
+    expect(appTsxSrc).toContain('setIsSplashDelayComplete(true)');
+    expect(appTsxSrc).toContain('!isHydrated || !isSplashDelayComplete');
+    expect(appTsxSrc).toContain('testID="mobile-splash-screen"');
+    expect(appTsxSrc).toContain('testID="mobile-splash-image"');
+    expect(appTsxSrc).toContain('resizeMode="cover"');
+
+    const appConfigSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
+      'utf8'
+    );
+    expect(appConfigSrc).toContain("image: './assets/konn3ct-splash.jpeg'");
+    expect(appConfigSrc).toContain("resizeMode: 'cover'");
+  });
 });

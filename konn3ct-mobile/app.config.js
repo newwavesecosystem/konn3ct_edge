@@ -12,7 +12,7 @@ module.exports = {
     userInterfaceStyle: 'light',
     splash: {
       image: './assets/konn3ct-splash.jpeg',
-      resizeMode: 'contain',
+      resizeMode: 'cover',
       backgroundColor: '#ffffff',
     },
     ios: {

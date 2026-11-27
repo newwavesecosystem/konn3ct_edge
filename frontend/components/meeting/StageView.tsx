@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useState, useMemo, useRef, useCallback, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
 import { useMeeting } from "@/lib/meeting-context";
 import { ParticipantTile } from "./ParticipantTile";
 import { cn } from "@/lib/utils";
@@ -30,6 +29,59 @@ import { useVideoHealth } from "@/hooks/useVideoHealth";
 import YouTube from "react-youtube";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
+function getRoleSortRank(role?: string): number {
+  const normalized = (role || "").toLowerCase();
+  if (normalized === "host" || normalized === "admin") return 0;
+  if (normalized === "co-host") return 1;
+  return 2;
+}
+
+/**
+ * Stable deterministic participant ordering for all stage views:
+ *   1. Pinned Participants (in host pin order, up to maxPinnedParticipants)
+ *   2. Host
+ *   3. Co-Host
+ *   4. Attendees (alphabetical, then id)
+ * Never sorts by camera state (isCameraOn) so toggling camera never rearranges tiles.
+ */
+export function sortStageParticipants(
+  participants: Participant[],
+  pinnedParticipants: Array<{ userId?: string; participantId?: string }> = [],
+  maxPinnedParticipants = 6
+): Participant[] {
+  const visible = participants.filter((p) => p.role !== "bot" && p.role !== "recorder");
+
+  const pinRankById = new Map<string, number>();
+  let rank = 0;
+  for (const entry of pinnedParticipants) {
+    if (rank >= maxPinnedParticipants) break;
+    const match = visible.find(
+      (p) =>
+        !pinRankById.has(p.id) &&
+        ((entry.participantId && p.id === entry.participantId) ||
+          (entry.userId && p.userId === entry.userId))
+    );
+    if (match) {
+      pinRankById.set(match.id, rank++);
+    }
+  }
+
+  return [...visible].sort((a, b) => {
+    const pinA = pinRankById.has(a.id) ? pinRankById.get(a.id)! : Number.MAX_SAFE_INTEGER;
+    const pinB = pinRankById.has(b.id) ? pinRankById.get(b.id)! : Number.MAX_SAFE_INTEGER;
+    if (pinA !== pinB) return pinA - pinB;
+
+    const roleA = getRoleSortRank(a.role);
+    const roleB = getRoleSortRank(b.role);
+    if (roleA !== roleB) return roleA - roleB;
+
+    const nameCmp = (a.name || "").localeCompare(b.name || "", undefined, { sensitivity: "base" });
+    if (nameCmp !== 0) return nameCmp;
+
+    return (a.id || "").localeCompare(b.id || "");
+  });
+}
+
 export function StageView() {
   const {
     participants, layoutMode, isScreenSharing, toggleScreenShare, currentUser, eCinemaLink, webrtcClientRef, clientParticipantId,
@@ -48,22 +100,19 @@ export function StageView() {
   const screenSharer = screenSharers.find(p => p.id === activeScreenSharerId) || screenSharers[0];
   const isSomeoneSharing = !!screenSharer;
 
-  // Grid view sorting (no active speaker rearranging)
-  const gridSorted = useMemo(() => {
-    return [...participants].filter(p => p.role !== 'bot' && p.role !== 'recorder').sort((a, b) => {
-      if (a.isCameraOn !== b.isCameraOn) return a.isCameraOn ? -1 : 1;
-      return 0;
-    });
-  }, [participants]);
+  // Deterministic role ordering: Pinned -> Host -> Co-Host -> Attendees (never rearranges on camera toggle)
+  const gridSorted = useMemo(
+    () => sortStageParticipants(participants, pinnedParticipants, maxPinnedParticipants),
+    [participants, pinnedParticipants, maxPinnedParticipants]
+  );
 
-  // Speaker view sorting (uses active speaker)
+  // Speaker view sorting: active speaker first, then deterministic Pinned -> Host -> Co-Host -> Attendees
   const speakerSorted = useMemo(() => {
-    return [...participants].filter(p => p.role !== 'bot' && p.role !== 'recorder').sort((a, b) => {
+    return [...gridSorted].sort((a, b) => {
       if (a.isSpeaking !== b.isSpeaking) return a.isSpeaking ? -1 : 1;
-      if (a.isCameraOn !== b.isCameraOn) return a.isCameraOn ? -1 : 1;
       return 0;
     });
-  }, [participants]);
+  }, [gridSorted]);
 
   // Resolve globally pinned participants (preserving exact host pin order, capped at 6)
   const { globalPinnedList, unpinnedGridList } = useMemo(() => {
@@ -86,10 +135,7 @@ export function StageView() {
     return { globalPinnedList: pinned, unpinnedGridList: unpinned };
   }, [gridSorted, pinnedParticipants, maxPinnedParticipants]);
 
-  const participantsWithPinnedFirst = useMemo(
-    () => (globalPinnedList.length > 0 ? [...globalPinnedList, ...unpinnedGridList] : gridSorted),
-    [globalPinnedList, unpinnedGridList, gridSorted]
-  );
+  const participantsWithPinnedFirst = gridSorted;
 
   const canManagePins = currentUser.role === "host" || currentUser.role === "co-host";
 
@@ -319,54 +365,27 @@ function ResilienceStageOverlay() {
 }
 
 // ═══════════════════════════════════════════════════════════
-// ── Tile motion shell — handles join / leave / reflow ──────
+// ── Tile shell — static (no join/leave/rearrange animations) ─
 // ═══════════════════════════════════════════════════════════
-
-const TILE_TRANSITION = {
-  layout: { type: "spring" as const, stiffness: 300, damping: 32, mass: 0.8 },
-  opacity: { duration: 0.18 },
-  scale: { duration: 0.22, ease: [0.22, 1, 0.36, 1] as const },
-};
 
 function MotionTile({
   participant,
   isLarge,
   fixedAspect,
-  disableLayoutAnimation,
 }: {
   participant: Participant;
   isLarge?: boolean;
   fixedAspect?: boolean;
   disableLayoutAnimation?: boolean;
 }) {
-  if (disableLayoutAnimation) {
-    return (
-      <div className="w-full h-full min-h-0 min-w-0 rounded-2xl overflow-hidden shadow-lg hover:shadow-2xl transition-shadow duration-300">
-        <ParticipantTile
-          participant={participant}
-          isLarge={isLarge}
-          fixedAspect={fixedAspect}
-        />
-      </div>
-    );
-  }
-
   return (
-    <motion.div
-      layout
-      layoutId={`tile-${participant.id}`}
-      initial={{ opacity: 0, scale: 0.92 }}
-      animate={{ opacity: 1, scale: 1 }}
-      exit={{ opacity: 0, scale: 0.92 }}
-      transition={TILE_TRANSITION}
-      className="w-full h-full min-h-0 min-w-0 rounded-2xl overflow-hidden shadow-lg hover:shadow-2xl transition-shadow duration-300"
-    >
+    <div className="w-full h-full min-h-0 min-w-0 rounded-2xl overflow-hidden shadow-lg hover:shadow-2xl transition-shadow duration-300">
       <ParticipantTile
         participant={participant}
         isLarge={isLarge}
         fixedAspect={fixedAspect}
       />
-    </motion.div>
+    </div>
   );
 }
 
@@ -705,15 +724,13 @@ function GridInner({
             isPortrait ? "flex-col h-full items-center" : "flex-row items-center",
           )}
         >
-          <AnimatePresence>
-            {participants.map((p) => (
-              <div key={p.id} className="flex-1 min-w-0 min-h-0 w-full flex justify-center">
-                <div className="w-full max-h-full aspect-video">
-                  <MotionTile participant={p} isLarge />
-                </div>
+          {participants.map((p) => (
+            <div key={p.id} className="flex-1 min-w-0 min-h-0 w-full flex justify-center">
+              <div className="w-full max-h-full aspect-video">
+                <MotionTile participant={p} isLarge />
               </div>
-            ))}
-          </AnimatePresence>
+            </div>
+          ))}
         </div>
       </div>
     );
@@ -724,8 +741,7 @@ function GridInner({
 
   return (
     <div className="absolute inset-0 flex items-center justify-center" style={{ padding: paddingY }}>
-      <motion.div
-        layout
+      <div
         className="grid"
         style={{
           gridTemplateColumns: `repeat(${cols}, ${tileW}px)`,
@@ -733,12 +749,10 @@ function GridInner({
           gap: `${gap}px`,
         }}
       >
-        <AnimatePresence>
-          {participants.map((p) => (
-            <MotionTile key={p.id} participant={p} disableLayoutAnimation={count > 16} />
-          ))}
-        </AnimatePresence>
-      </motion.div>
+        {participants.map((p) => (
+          <MotionTile key={p.id} participant={p} disableLayoutAnimation />
+        ))}
+      </div>
     </div>
   );
 }
@@ -788,18 +802,12 @@ function SpeakerLayout({
     <div className="flex-1 flex flex-col gap-2 p-2 sm:p-3 overflow-hidden">
       {/* Main speaker */}
       <div className="flex-1 min-h-0 relative">
-        <AnimatePresence>
-          <motion.div
-            key={activeSpeaker.id}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.4, ease: "easeInOut" }}
-            className="absolute inset-0 w-full h-full"
-          >
-            <ParticipantTile participant={activeSpeaker} isLarge />
-          </motion.div>
-        </AnimatePresence>
+        <div
+          key={activeSpeaker.id}
+          className="absolute inset-0 w-full h-full"
+        >
+          <ParticipantTile participant={activeSpeaker} isLarge />
+        </div>
       </div>
 
       {/* Filmstrip — clean avatar cards */}
@@ -820,22 +828,14 @@ function SpeakerLayout({
           )}
 
           <div ref={stripRef} className="flex gap-2.5 overflow-x-auto no-scrollbar py-1.5 px-1 scroll-smooth">
-            <AnimatePresence>
-              {others.map((p) => {
-                return (
-                  <motion.div
-                    key={p.id}
-                    initial={{ opacity: 0, scale: 0.92 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.92 }}
-                    transition={TILE_TRANSITION}
-                    className="shrink-0 w-40 h-24 rounded-xl overflow-hidden shadow-sm"
-                  >
-                    <ParticipantTile participant={p} fixedAspect />
-                  </motion.div>
-                );
-              })}
-            </AnimatePresence>
+            {others.map((p) => (
+              <div
+                key={p.id}
+                className="shrink-0 w-40 h-24 rounded-xl overflow-hidden shadow-sm"
+              >
+                <ParticipantTile participant={p} fixedAspect />
+              </div>
+            ))}
           </div>
 
           {canScrollRight && (
@@ -898,13 +898,9 @@ function SpotlightLayout({ participants }: { participants: Participant[] }) {
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
       <div className="flex-1 flex items-center justify-center p-2 sm:p-4 relative min-h-0">
-        <motion.div
-          layout
-          layoutId={`tile-${focused.id}`}
-          className="w-full aspect-video max-h-full max-w-6xl"
-        >
+        <div className="w-full aspect-video max-h-full max-w-6xl">
           <ParticipantTile participant={focused} isLarge />
-        </motion.div>
+        </div>
 
         {count > 1 && (
           <>

@@ -5,9 +5,18 @@ if (Platform.OS !== 'web') {
   registerGlobals();
 }
 
-import React, { useEffect, useRef, useCallback } from 'react';
+import React, { useEffect, useRef, useCallback, useState } from 'react';
 import { View, Text, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar, Linking } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
+
+export const SPLASH_DELAY_MS = 5000;
+
+// Keep the native splash screen visible while we transition to the 5-second branded splash screen
+try {
+  SplashScreen.preventAutoHideAsync().catch(() => {});
+} catch {
+  // Ignore in test environments where native SplashScreen is stubbed
+}
 import { SafeAreaProvider, initialWindowMetrics, type Metrics } from 'react-native-safe-area-context';
 import { NavigationContainer, NavigationContainerRef } from '@react-navigation/native';
 import { useAlertStore } from './src/store/useAlertStore';
@@ -192,6 +201,7 @@ export default function App() {
   const token       = useAuthStore((state) => state.token);
   const isHydrated  = useAuthStore((state) => state.isHydrated);
   const hydrate     = useAuthStore((state) => state.hydrate);
+  const [isSplashDelayComplete, setIsSplashDelayComplete] = useState(false);
   const navigationRef = useRef<NavigationContainerRef<RootStackParamList>>(null);
   const routeNameRef  = useRef<string | undefined>(undefined);
   const pendingDeepLinkRef = useRef<string | null>(null);
@@ -285,15 +295,20 @@ export default function App() {
       // Ignore if expo-notifications native module is unavailable
     }
 
+    // Hold the splash screen for 5 seconds (SPLASH_DELAY_MS) before entering the app
+    const splashDelayTimer = setTimeout(() => {
+      setIsSplashDelayComplete(true);
+      SplashScreen.hideAsync().catch(() => {});
+    }, SPLASH_DELAY_MS);
+
     // Safety fallback so a hanging native module during JS reload can never leave the screen blank
     const fallbackTimer = setTimeout(() => {
       if (!useAuthStore.getState().isHydrated) {
         useAuthStore.setState({ isHydrated: true });
       }
-      SplashScreen.hideAsync().catch(() => {});
     }, 1500);
 
-    // Restore saved session from SecureStore, then hide the splash screen
+    // Restore saved session from SecureStore, then hide the native splash screen so the full-screen branded splash shows for the full 5s
     Promise.allSettled([
       hydrate(),
       useSettingsStore.getState().hydrate(),
@@ -307,7 +322,10 @@ export default function App() {
       SplashScreen.hideAsync().catch(() => {});
     });
 
-    return () => clearTimeout(fallbackTimer);
+    return () => {
+      clearTimeout(fallbackTimer);
+      clearTimeout(splashDelayTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -319,14 +337,18 @@ export default function App() {
   return (
     <ErrorBoundary>
       <SafeAreaProvider initialMetrics={SAFE_INITIAL_METRICS}>
-        {!isHydrated ? (
-          <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center' }}>
+        {!isHydrated || !isSplashDelayComplete ? (
+          <View
+            style={{ flex: 1, backgroundColor: '#ffffff' }}
+            testID="mobile-splash-screen"
+          >
+            <StatusBar translucent backgroundColor="transparent" barStyle="dark-content" />
             <Image
               source={require('./assets/konn3ct-splash.jpeg')}
-              style={{ width: 240, height: 240 }}
-              resizeMode="contain"
+              style={{ width: '100%', height: '100%' }}
+              resizeMode="cover"
+              testID="mobile-splash-image"
             />
-            <ActivityIndicator size="small" color="#10b981" style={{ marginTop: 16 }} />
           </View>
         ) : (
         <NavigationContainer
