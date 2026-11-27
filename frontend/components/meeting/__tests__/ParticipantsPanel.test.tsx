@@ -303,4 +303,137 @@ describe('ParticipantsPanel Filters', () => {
     fireEvent.click(screen.getByRole('button', { name: /lower all/i }));
     expect(lowerAllHands).toHaveBeenCalledTimes(1);
   });
+
+  it('places host moderation actions inside the More (...) dropdown menu instead of inline icons', () => {
+    const changeUserRole = vi.fn();
+    const forceMuteUser = vi.fn();
+    const forceVideoOffUser = vi.fn();
+    const kickUser = vi.fn();
+
+    mockUseMeeting.mockReturnValue({
+      participants: [
+        { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'p_lukman', userId: 'u_lukman', name: 'Lukman Attendee', role: 'attendee', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+      ],
+      currentUser: { id: 'p_host', userId: 'u_host', role: 'host' },
+      waitingUsers: [],
+      admitUser: vi.fn(),
+      denyUser: vi.fn(),
+      admitAllUsers: vi.fn(),
+      denyAllUsers: vi.fn(),
+      forceMuteUser,
+      forceVideoOffUser,
+      kickUser,
+      changeUserRole,
+      roomSettings: { micLocked: false, videoLocked: false },
+      askToUnmute: vi.fn(),
+      participantScreenSharePermissions: {},
+      setParticipantScreenSharePermission: vi.fn(),
+      stopParticipantScreenShare: vi.fn(),
+      pingParticipant: vi.fn(),
+    });
+
+    render(<ParticipantsPanel />);
+
+    // Moderation actions are NOT rendered inline before opening the dropdown
+    expect(screen.queryByRole('button', { name: /make co-host/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /remove from meeting/i })).not.toBeInTheDocument();
+
+    // Open the ... dropdown for Lukman
+    fireEvent.click(screen.getByRole('button', { name: /more actions for lukman attendee/i }));
+
+    fireEvent.click(screen.getByRole('button', { name: /make co-host/i }));
+    expect(changeUserRole).toHaveBeenCalledWith('u_lukman', 'co-host');
+
+    fireEvent.click(screen.getByRole('button', { name: /more actions for lukman attendee/i }));
+    fireEvent.click(screen.getByRole('button', { name: /mute user/i }));
+    expect(forceMuteUser).toHaveBeenCalledWith('u_lukman');
+
+    fireEvent.click(screen.getByRole('button', { name: /more actions for lukman attendee/i }));
+    fireEvent.click(screen.getByRole('button', { name: /turn off video/i }));
+    expect(forceVideoOffUser).toHaveBeenCalledWith('u_lukman');
+
+    fireEvent.click(screen.getByRole('button', { name: /more actions for lukman attendee/i }));
+    fireEvent.click(screen.getByRole('button', { name: /remove from meeting/i }));
+    expect(kickUser).toHaveBeenCalledWith('u_lukman');
+  });
+
+  it('shows Pin/Unpin for Everyone only for Host & Co-Host and enforces max 6 limit', () => {
+    const pinParticipantForEveryone = vi.fn();
+    const unpinParticipantForEveryone = vi.fn();
+
+    // 1. Host sees Pin for Everyone
+    mockUseMeeting.mockReturnValue({
+      participants: [
+        { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'p_att', userId: 'u_att', name: 'Guest One', role: 'attendee', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+      ],
+      currentUser: { id: 'p_host', userId: 'u_host', role: 'host' },
+      waitingUsers: [],
+      admitUser: vi.fn(), denyUser: vi.fn(), admitAllUsers: vi.fn(), denyAllUsers: vi.fn(),
+      forceMuteUser: vi.fn(), forceVideoOffUser: vi.fn(), kickUser: vi.fn(), changeUserRole: vi.fn(),
+      roomSettings: { micLocked: false, videoLocked: false }, askToUnmute: vi.fn(),
+      participantScreenSharePermissions: {}, setParticipantScreenSharePermission: vi.fn(),
+      stopParticipantScreenShare: vi.fn(), pingParticipant: vi.fn(),
+      pinnedParticipants: [],
+      maxPinnedParticipants: 6,
+      pinParticipantForEveryone,
+      unpinParticipantForEveryone,
+    });
+
+    const { rerender } = render(<ParticipantsPanel />);
+    fireEvent.click(screen.getByRole('button', { name: /more actions for guest one/i }));
+    fireEvent.click(screen.getByRole('button', { name: /pin for everyone/i }));
+    expect(pinParticipantForEveryone).toHaveBeenCalledWith('u_att', 'p_att');
+
+    // 2. When 6 are already pinned, Pin button is disabled for a 7th user
+    mockUseMeeting.mockReturnValue({
+      participants: [
+        { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'p_att', userId: 'u_att', name: 'Guest Seven', role: 'attendee', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+      ],
+      currentUser: { id: 'p_host', userId: 'u_host', role: 'host' },
+      waitingUsers: [],
+      admitUser: vi.fn(), denyUser: vi.fn(), admitAllUsers: vi.fn(), denyAllUsers: vi.fn(),
+      forceMuteUser: vi.fn(), forceVideoOffUser: vi.fn(), kickUser: vi.fn(), changeUserRole: vi.fn(),
+      roomSettings: { micLocked: false, videoLocked: false }, askToUnmute: vi.fn(),
+      participantScreenSharePermissions: {}, setParticipantScreenSharePermission: vi.fn(),
+      stopParticipantScreenShare: vi.fn(), pingParticipant: vi.fn(),
+      pinnedParticipants: [
+        { userId: 'u1', participantId: 'p1' },
+        { userId: 'u2', participantId: 'p2' },
+        { userId: 'u3', participantId: 'p3' },
+        { userId: 'u4', participantId: 'p4' },
+        { userId: 'u5', participantId: 'p5' },
+        { userId: 'u6', participantId: 'p6' },
+      ],
+      maxPinnedParticipants: 6,
+      pinParticipantForEveryone,
+      unpinParticipantForEveryone,
+    });
+    rerender(<ParticipantsPanel />);
+    fireEvent.click(screen.getByRole('button', { name: /more actions for guest seven/i }));
+    expect(screen.getByRole('button', { name: /pin for everyone \(max 6\)/i })).toBeDisabled();
+
+    // 3. Regular attendee does NOT see More actions / Pin for Everyone
+    mockUseMeeting.mockReturnValue({
+      participants: [
+        { id: 'p_host', userId: 'u_host', name: 'Host User', role: 'host', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+        { id: 'p_att', userId: 'u_att', name: 'Guest One', role: 'attendee', isMuted: false, isCameraOn: true, isHandRaised: false, isScreenSharing: false },
+      ],
+      currentUser: { id: 'p_att', userId: 'u_att', role: 'attendee' },
+      waitingUsers: [],
+      admitUser: vi.fn(), denyUser: vi.fn(), admitAllUsers: vi.fn(), denyAllUsers: vi.fn(),
+      forceMuteUser: vi.fn(), forceVideoOffUser: vi.fn(), kickUser: vi.fn(), changeUserRole: vi.fn(),
+      roomSettings: { micLocked: false, videoLocked: false }, askToUnmute: vi.fn(),
+      participantScreenSharePermissions: {}, setParticipantScreenSharePermission: vi.fn(),
+      stopParticipantScreenShare: vi.fn(), pingParticipant: vi.fn(),
+      pinnedParticipants: [],
+      maxPinnedParticipants: 6,
+      pinParticipantForEveryone,
+      unpinParticipantForEveryone,
+    });
+    rerender(<ParticipantsPanel />);
+    expect(screen.queryByRole('button', { name: /more actions for host user/i })).not.toBeInTheDocument();
+  });
 });

@@ -340,6 +340,70 @@ const roomECinema = new Map<string, string | null>();
 const roomECinemaState = new Map<string, { action: 'play' | 'pause', time: number, serverTime: number }>();
 export const roomTranscripts = new Map<string, Array<{ name: string, text: string, timestamp: number }>>();
 const roomAdmissions = new Map<string, Set<string>>();
+
+export const MAX_GLOBAL_PINNED_PARTICIPANTS = 6;
+
+interface PinnedParticipantEntry {
+  userId: string;
+  participantId: string;
+  pinnedAt: number;
+  pinnedBy: string;
+}
+
+const roomPinnedCache = new Map<string, PinnedParticipantEntry[]>();
+
+async function getPinnedParticipants(roomId: string): Promise<PinnedParticipantEntry[]> {
+  try {
+    const raw = await redis.get(`room:${roomId}:pinned`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        roomPinnedCache.set(roomId, parsed);
+        return parsed;
+      }
+    }
+  } catch (e) {
+    logger.warn(`[Pin] Failed to read pinned participants for room ${roomId}:`, e);
+  }
+  return roomPinnedCache.get(roomId) || [];
+}
+
+async function setPinnedParticipants(roomId: string, list: PinnedParticipantEntry[]): Promise<void> {
+  const trimmed = list.slice(0, MAX_GLOBAL_PINNED_PARTICIPANTS);
+  roomPinnedCache.set(roomId, trimmed);
+  try {
+    if (trimmed.length === 0) {
+      await redis.del(`room:${roomId}:pinned`);
+    } else {
+      await redis.set(`room:${roomId}:pinned`, JSON.stringify(trimmed), 'EX', 86400);
+    }
+  } catch (e) {
+    logger.warn(`[Pin] Failed to persist pinned participants for room ${roomId}:`, e);
+  }
+}
+
+async function prunePinnedParticipant(roomId: string, userId?: string, participantId?: string): Promise<void> {
+  if (!userId && !participantId) return;
+  const current = await getPinnedParticipants(roomId);
+  if (current.length === 0) return;
+  const next = current.filter(
+    (entry) =>
+      !(
+        (participantId && entry.participantId === participantId) ||
+        (userId && entry.userId === userId)
+      )
+  );
+  if (next.length !== current.length) {
+    await setPinnedParticipants(roomId, next);
+    broadcastToRoom(roomId, {
+      type: 'pinned_participants_updated',
+      pinnedParticipants: next,
+      action: 'auto_unpin',
+      targetUserId: userId,
+      targetParticipantId: participantId,
+    });
+  }
+}
 const sfuConsumeMismatchLogged = new Set<string>();
 const clientAdaptationEpochs = new Map<string, number>();
 
@@ -545,6 +609,7 @@ async function processAdminCommand(data: any) {
         if (targetClient.userId === userId && targetClient.role !== 'host') {
           roomClients.delete(targetClient.participantId);
           await cleanupParticipantMedia(targetClient, roomId);
+          await prunePinnedParticipant(roomId, userId, targetClient.participantId);
           broadcastToRoom(roomId, { type: 'user_left', userId, participantId: targetClient.participantId });
           targetClient.ws.send(JSON.stringify({ 
             type: 'session_status', 
@@ -642,6 +707,8 @@ async function processAdminCommand(data: any) {
       cleanupRoomData(roomId);
       redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
       redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+      redis.del(`room:${roomId}:pinned`).catch((e: any) => logger.warn('Redis del error', e));
+      roomPinnedCache.delete(roomId);
       if (slug) redis.del(`room:${slug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
       roomAdmissions.delete(roomId);
       mediaController.cleanupAudioObserver(roomId);
@@ -891,6 +958,10 @@ async function processAdminCommand(data: any) {
       break;
     }
     case 'admit_all': {
+      const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+      if (!currentSettings.bypassWaitingRoom) {
+        roomSettingsMap.set(roomId, { ...currentSettings, bypassWaitingRoom: true });
+      }
       const meetingInstanceId = await getActiveMeetingInstanceId(roomId, true);
       for (const [id, c] of roomClients.entries()) {
         if (c.status === 'waiting') {
@@ -954,6 +1025,7 @@ async function processAdminCommand(data: any) {
         }
       }
       if (slug) await executeSyncRoomStateToRedis(roomId, slug);
+      broadcastToHosts(roomId, { type: 'waiting_room_admitted_all' });
       broadcastRoomState(roomId);
       break;
     }
@@ -1415,6 +1487,16 @@ export async function sendRoomHistoryAndState(client: Client) {
     const settings = roomSettingsMap.get(roomId);
     if (settings && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'room_settings_updated', settings }));
+    }
+
+    if (ws.readyState === WebSocket.OPEN) {
+      const pinnedParticipants = await getPinnedParticipants(roomId);
+      if (pinnedParticipants.length > 0) {
+        ws.send(JSON.stringify({
+          type: 'pinned_participants_updated',
+          pinnedParticipants,
+        }));
+      }
     }
 
     if (ws.readyState === WebSocket.OPEN) {
@@ -2153,7 +2235,9 @@ export function initializeSignaling(server: Server) {
       ? await getMeetingInstanceSettings(meetingInstanceId, isWaitingRoomEnabled ?? true)
       : { waitingRoomEnabled: isWaitingRoomEnabled ?? true, settingsVersion: 1 };
 
-    const isWaitingRoomActive = instanceSettings.waitingRoomEnabled;
+    const isWaitingRoomActive =
+      instanceSettings.waitingRoomEnabled &&
+      roomSettingsMap.get(roomId)?.bypassWaitingRoom !== true;
     const isHostOrBot = role === 'host' || role === 'bot' || role === 'recorder';
 
     let admission = meetingInstanceId ? await getMeetingAdmission(meetingInstanceId, identityKey) : null;
@@ -2570,6 +2654,7 @@ export function initializeSignaling(server: Server) {
 
       const timeout = setTimeout(async () => {
         logger.info(`Participant ${closingParticipantId} (User ${userId}) visible presence grace expired. Cleaning up visible presence.`);
+        await prunePinnedParticipant(roomId, userId, closingParticipantId);
         logger.info(`[CLEANUP] client_cleanup_completed for user ${userId} in room ${roomId}`);
 
         if (closingMeetingInstanceId && closingSessionGen) {
@@ -2875,7 +2960,9 @@ export function initializeSignaling(server: Server) {
         const instanceSettings = meetingInstanceId 
           ? await getMeetingInstanceSettings(meetingInstanceId, true)
           : { waitingRoomEnabled: true, settingsVersion: 1 };
-        const isWaitingRoomActive = instanceSettings.waitingRoomEnabled;
+        const isWaitingRoomActive =
+      instanceSettings.waitingRoomEnabled &&
+      roomSettingsMap.get(roomId)?.bypassWaitingRoom !== true;
         const isHostOrBot = client.role === 'host' || client.role === 'bot' || client.role === 'recorder';
 
         if (!meetingInstanceId || !resumeToken) {
@@ -4295,6 +4382,105 @@ export function initializeSignaling(server: Server) {
         break;
       }
 
+      case 'pin_participant': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'error', code: 'FORBIDDEN', message: 'Only hosts and co-hosts can pin participants for everyone.' }));
+          }
+          break;
+        }
+        const targetUserId = data.targetUserId || data.userId;
+        const targetParticipantId = data.targetParticipantId || data.participantId || targetUserId;
+        if (!targetUserId && !targetParticipantId) break;
+
+        const currentPinned = await getPinnedParticipants(roomId);
+        const alreadyPinned = currentPinned.some(
+          (p) => (targetParticipantId && p.participantId === targetParticipantId) || (targetUserId && p.userId === targetUserId)
+        );
+        if (alreadyPinned) {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'pinned_participants_updated', pinnedParticipants: currentPinned }));
+          }
+          break;
+        }
+        if (currentPinned.length >= MAX_GLOBAL_PINNED_PARTICIPANTS) {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({
+              type: 'error',
+              code: 'PIN_LIMIT_REACHED',
+              message: `You can pin up to ${MAX_GLOBAL_PINNED_PARTICIPANTS} participants at once.`,
+            }));
+          }
+          break;
+        }
+
+        const nextPinned: PinnedParticipantEntry[] = [
+          ...currentPinned,
+          {
+            userId: targetUserId || targetParticipantId,
+            participantId: targetParticipantId || targetUserId,
+            pinnedAt: Date.now(),
+            pinnedBy: client.userId,
+          },
+        ];
+        await setPinnedParticipants(roomId, nextPinned);
+        broadcastToRoom(roomId, {
+          type: 'pinned_participants_updated',
+          pinnedParticipants: nextPinned,
+          action: 'pin',
+          targetUserId: targetUserId || targetParticipantId,
+          targetParticipantId: targetParticipantId || targetUserId,
+          actorName: client.name,
+        });
+        break;
+      }
+
+      case 'unpin_participant': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'error', code: 'FORBIDDEN', message: 'Only hosts and co-hosts can unpin participants.' }));
+          }
+          break;
+        }
+        const targetUserId = data.targetUserId || data.userId;
+        const targetParticipantId = data.targetParticipantId || data.participantId;
+        const currentPinned = await getPinnedParticipants(roomId);
+        const nextPinned = currentPinned.filter(
+          (p) =>
+            !(
+              (targetParticipantId && p.participantId === targetParticipantId) ||
+              (targetUserId && p.userId === targetUserId)
+            )
+        );
+        await setPinnedParticipants(roomId, nextPinned);
+        broadcastToRoom(roomId, {
+          type: 'pinned_participants_updated',
+          pinnedParticipants: nextPinned,
+          action: 'unpin',
+          targetUserId,
+          targetParticipantId,
+          actorName: client.name,
+        });
+        break;
+      }
+
+      case 'clear_pinned_participants': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'error', code: 'FORBIDDEN', message: 'Only hosts and co-hosts can clear pinned participants.' }));
+          }
+          break;
+        }
+        await setPinnedParticipants(roomId, []);
+        broadcastToRoom(roomId, {
+          type: 'pinned_participants_updated',
+          pinnedParticipants: [],
+          action: 'clear',
+          actorName: client.name,
+        });
+        break;
+      }
+
       case 'sync_panel':
         if (client.role === 'host' || client.role === 'co-host') {
           broadcastToRoom(roomId, {
@@ -4413,11 +4599,25 @@ export function initializeSignaling(server: Server) {
 
       case 'admit_all':
         if (client.role === 'host' || client.role === 'co-host') {
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const newSettings: any = { ...currentSettings, bypassWaitingRoom: true };
+          const activeInstanceId = await getActiveMeetingInstanceId(roomId, true);
+          if (activeInstanceId) {
+            const updated = await setMeetingInstanceWaitingRoom(activeInstanceId, false, client.userId);
+            newSettings.settingsVersion = updated.settingsVersion;
+            newSettings.waitingRoomEnabled = updated.waitingRoomEnabled;
+          }
+          roomSettingsMap.set(roomId, newSettings);
+          broadcastToRoom(roomId, {
+            type: 'room_settings_updated',
+            settings: newSettings
+          });
           redis.publish('signaling:room:broadcast', JSON.stringify({
             roomId,
             command: true,
             action: 'admit_all',
-            slug: client.roomSlug
+            slug: client.roomSlug,
+            sourceUserId: client.userId
           }));
         }
         break;

@@ -758,4 +758,154 @@ describe('Signaling Server Integration', { timeout: 15000 }, () => {
     u1Ws.close();
     u2Ws.close();
   });
+
+  it('auto-admits all subsequent guests and notifies hosts with waiting_room_admitted_all after Admit All', async () => {
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'waiting-room-test';
+
+    const hostToken = jwt.sign({ userId: 'aa-host', email: 'aah@conn3ct', name: 'Host', role: 'host' }, secret);
+    const guest1Token = jwt.sign({ userId: 'aa-guest-1', email: 'g1@conn3ct', name: 'Guest 1', role: 'attendee' }, secret);
+    const guest2Token = jwt.sign({ userId: 'aa-guest-2', email: 'g2@conn3ct', name: 'Guest 2', role: 'attendee' }, secret);
+
+    let gotAdmittedAllEvent = false;
+    let gotBypassSetting = false;
+
+    const hostWs = await new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${hostToken}&participantId=part-aa-host`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'session_status' && msg.status === 'active') {
+          resolve(ws);
+        } else if (msg.type === 'waiting_room_admitted_all') {
+          gotAdmittedAllEvent = true;
+        } else if (msg.type === 'room_settings_updated' && msg.settings?.bypassWaitingRoom === true) {
+          gotBypassSetting = true;
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Guest 1 joins while waiting room is enabled -> placed in waiting room
+    let guest1BecameActive = false;
+    const guest1Ws = await new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${guest1Token}&participantId=part-aa-g1`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'session_status' && msg.status === 'waiting') {
+          resolve(ws);
+        } else if (msg.type === 'session_status' && msg.status === 'active') {
+          guest1BecameActive = true;
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    // Host clicks Admit All
+    hostWs.send(JSON.stringify({ type: 'admit_all' }));
+    await new Promise((r) => setTimeout(r, 150));
+
+    expect(guest1BecameActive).toBe(true);
+    expect(gotAdmittedAllEvent).toBe(true);
+    expect(gotBypassSetting).toBe(true);
+
+    // Subsequent Guest 2 joins -> automatically admitted as active without waiting
+    const guest2Status = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${guest2Token}&participantId=part-aa-g2`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'session_status') {
+          ws.close();
+          resolve(msg.status);
+        }
+      });
+      ws.on('error', reject);
+    });
+
+    expect(guest2Status).toBe('active');
+
+    hostWs.terminate();
+    guest1Ws.terminate();
+  });
+
+  it('allows Host & Co-Host to globally pin up to 6 participants, rejects attendees & 7th pin, and syncs to late joiners', async () => {
+    const secret = process.env.JWT_SECRET || 'your-secret-key';
+    const roomId = 'global-pin-room';
+
+    const hostToken = jwt.sign({ userId: 'pin-host', email: 'ph@conn3ct', name: 'Host', role: 'host' }, secret);
+    const cohostToken = jwt.sign({ userId: 'pin-cohost', email: 'pch@conn3ct', name: 'CoHost', role: 'co-host' }, secret);
+    const attendeeToken = jwt.sign({ userId: 'pin-att', email: 'pa@conn3ct', name: 'Attendee', role: 'attendee' }, secret);
+    const lateToken = jwt.sign({ userId: 'pin-late', email: 'pl@conn3ct', name: 'Late Joiner', role: 'attendee' }, secret);
+
+    const hostErrors: any[] = [];
+    const attendeeErrors: any[] = [];
+    const pinUpdates: any[] = [];
+
+    const connect = (token: string, pid: string, errorArr?: any[], recordPins = false) =>
+      new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${token}&participantId=${pid}`);
+        ws.on('message', (raw: Buffer) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === 'session_status' && msg.status === 'active') {
+            resolve(ws);
+          } else if (msg.type === 'error' && errorArr) {
+            errorArr.push(msg);
+          } else if (msg.type === 'pinned_participants_updated' && recordPins) {
+            pinUpdates.push(msg);
+          }
+        });
+        ws.on('error', reject);
+      });
+
+    const hostWs = await connect(hostToken, 'part-pin-host', hostErrors, true);
+    const cohostWs = await connect(cohostToken, 'part-pin-cohost');
+    const attWs = await connect(attendeeToken, 'part-pin-att', attendeeErrors);
+
+    // 1. Attendee cannot pin -> FORBIDDEN
+    attWs.send(JSON.stringify({ type: 'pin_participant', targetUserId: 'u1', targetParticipantId: 'p1' }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(attendeeErrors.some(e => e.code === 'FORBIDDEN')).toBe(true);
+
+    // 2. Host pins 5, Co-Host pins 6th -> succeeds
+    for (let i = 1; i <= 5; i++) {
+      hostWs.send(JSON.stringify({ type: 'pin_participant', targetUserId: `u${i}`, targetParticipantId: `p${i}` }));
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    cohostWs.send(JSON.stringify({ type: 'pin_participant', targetUserId: 'u6', targetParticipantId: 'p6' }));
+    await new Promise((r) => setTimeout(r, 80));
+
+    const latestUpdate = pinUpdates[pinUpdates.length - 1];
+    expect(latestUpdate?.pinnedParticipants).toHaveLength(6);
+
+    // 3. 7th pin rejected with PIN_LIMIT_REACHED
+    hostWs.send(JSON.stringify({ type: 'pin_participant', targetUserId: 'u7', targetParticipantId: 'p7' }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(hostErrors.some(e => e.code === 'PIN_LIMIT_REACHED')).toBe(true);
+
+    // 4. Late joiner immediately receives the 6 pinned participants
+    const latePins = await new Promise<any[]>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}/signal?roomId=${roomId}&token=${lateToken}&participantId=part-pin-late`);
+      ws.on('message', (raw: Buffer) => {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === 'pinned_participants_updated') {
+          ws.terminate();
+          resolve(msg.pinnedParticipants);
+        }
+      });
+      ws.on('error', reject);
+    });
+    expect(latePins).toHaveLength(6);
+
+    // 5. Unpin 1 -> 5 left; Clear all -> 0 left
+    cohostWs.send(JSON.stringify({ type: 'unpin_participant', targetUserId: 'u6', targetParticipantId: 'p6' }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(pinUpdates[pinUpdates.length - 1]?.pinnedParticipants).toHaveLength(5);
+
+    hostWs.send(JSON.stringify({ type: 'clear_pinned_participants' }));
+    await new Promise((r) => setTimeout(r, 80));
+    expect(pinUpdates[pinUpdates.length - 1]?.pinnedParticipants).toHaveLength(0);
+
+    hostWs.terminate();
+    cohostWs.terminate();
+    attWs.terminate();
+  });
 });

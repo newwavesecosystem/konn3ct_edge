@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { describe, it, expect, vi } from 'vitest';
 import { ParticipantTile } from '../ParticipantTile';
@@ -92,5 +92,64 @@ describe('ParticipantTile Network Detection', () => {
     
     expect(screen.getByText('(You)')).toBeInTheDocument();
     expect(screen.queryByTitle('Unstable Network')).not.toBeInTheDocument();
+  });
+
+  it('shows chronological raised-hand number (#2) beside the hand icon and keeps top-left badges in one horizontal row with Stop Share inside the menu', () => {
+    const stopParticipantScreenShare = vi.fn();
+    const firstRaised = {
+      ...baseParticipant,
+      id: 'user-0',
+      userId: 'user-0-db',
+      name: 'First',
+      isHandRaised: true,
+      handRaisedAt: 1000,
+    };
+    const secondRaised = {
+      ...baseParticipant,
+      id: 'user-1',
+      userId: 'user-1-db',
+      name: 'Samji',
+      isHandRaised: true,
+      handRaisedAt: 2000,
+      isScreenSharing: true,
+    };
+
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'host-1', role: 'host' },
+      selectedDevices: {},
+      isMirrorVideoEnabled: false,
+      pauseRemoteVideo: vi.fn(),
+      resumeRemoteVideo: vi.fn(),
+      stopParticipantScreenShare,
+      pingParticipant: vi.fn(),
+      isRecorderMode: false,
+      isOriginalRatioEnabled: false,
+      roomSettings: { networkDetectionEnabled: false },
+      participants: [firstRaised, secondRaised],
+      pinnedParticipants: [{ participantId: 'user-1', userId: 'user-1-db', pinnedAt: 500, pinnedBy: 'host-1' }],
+      maxPinnedParticipants: 6,
+      pinParticipantForEveryone: vi.fn(),
+      unpinParticipantForEveryone: vi.fn(),
+    });
+
+    render(<ParticipantTile participant={secondRaised} fixedAspect />);
+
+    // Raised hand pill displays #2 beside the hand icon
+    const handBadge = screen.getByTestId('tile-hand-raised-user-1');
+    expect(handBadge).toHaveTextContent('#2');
+
+    // Top-left overlays are laid out horizontally (flex-row) so they never stack onto the name pill
+    const topLeft = screen.getByTestId('tile-top-left-overlays-user-1');
+    expect(topLeft.className).toContain('flex-row');
+    expect(topLeft.className).not.toContain('flex-col');
+
+    // Stop Share is NOT floating over the tile until the ... menu is opened
+    expect(screen.queryByRole('button', { name: /Stop Share/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTitle('More options'));
+    const stopBtn = screen.getByRole('button', { name: /Stop Share/i });
+    expect(stopBtn).toBeInTheDocument();
+    fireEvent.click(stopBtn);
+    expect(stopParticipantScreenShare).toHaveBeenCalledWith('user-1-db');
   });
 });

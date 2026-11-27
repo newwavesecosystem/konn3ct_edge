@@ -413,6 +413,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
       userId,
       roomId: room.slug,
       roomName: room.name,
+      mode: room.mode,
       name: name.trim(),
       email: finalEmail,
       role: trustedRole,
@@ -435,6 +436,7 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
     res.json({
       sessionToken,
       joinPath,
+      mode: room.mode,
       recordingSetting: room.recordingSetting,
       isWaitingRoomEnabled: room.isWaitingRoomEnabled,
       maxParticipants: room.maxParticipants,
@@ -562,6 +564,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
       userId: owner.id,
       roomId: room.slug,
       roomName: room.name,
+      mode: room.mode,
       name: name.trim(),
       email: finalEmail,
       role: trustedRole,
