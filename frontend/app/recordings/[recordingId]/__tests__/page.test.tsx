@@ -3,6 +3,8 @@ import { render, screen, fireEvent, waitFor, act } from '@testing-library/react'
 import '@testing-library/jest-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import RecordingViewerPage from '../page';
+import { buildRecordingMetadata } from '../layout';
+import { getAppBranding } from '@/lib/branding';
 
 const pushMock = vi.fn();
 vi.mock('next/navigation', () => ({
@@ -129,5 +131,81 @@ describe('RecordingViewerPage (/recordings/[recordingId])', () => {
     await waitFor(() => {
       expect(screen.getByText('Recording Not Found')).toBeInTheDocument();
     });
+  });
+
+  it('uses konn3ct_logo.png when app name is konn3ct and conference_logo.png otherwise', async () => {
+    expect(getAppBranding('konn3ct').logoPath).toBe('/konn3ct_logo.png');
+    expect(getAppBranding('Konn3ct').logoPath).toBe('/konn3ct_logo.png');
+    expect(getAppBranding('Gov Conference').logoPath).toBe('/conference_logo.png');
+
+    const prevAppName = process.env.NEXT_PUBLIC_APP_NAME;
+    process.env.NEXT_PUBLIC_APP_NAME = 'Gov Conference';
+    try {
+      getDetailsMock.mockResolvedValueOnce({
+        recording: {
+          id: 'rec-gov-1',
+          title: 'Cabinet Briefing',
+          status: 'completed',
+          url: 'https://cdn.example.com/gov.mp4',
+          duration: 60,
+          createdAt: '2026-11-27T10:00:00.000Z',
+        },
+        summary: null,
+        chatMessages: [],
+        transcriptions: [],
+      });
+
+      const paramsPromise = Promise.resolve({ recordingId: 'rec-gov-1' });
+      await act(async () => {
+        render(
+          <Suspense fallback={<div>loading</div>}>
+            <RecordingViewerPage params={paramsPromise} />
+          </Suspense>
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId('recording-brand-logo')).toHaveAttribute('src', '/conference_logo.png');
+      });
+    } finally {
+      if (prevAppName === undefined) delete process.env.NEXT_PUBLIC_APP_NAME;
+      else process.env.NEXT_PUBLIC_APP_NAME = prevAppName;
+    }
+  });
+
+  it('generates flexible brand-aware SEO metadata (OpenGraph, Twitter, canonical, robots)', () => {
+    const konn3ctMeta = buildRecordingMetadata(
+      'rec-1',
+      {
+        title: 'Family Celebration - Recording',
+        roomName: 'Family Celebration',
+        owner: 'Odejinmi Samuel',
+        isPaid: false,
+      },
+      'https://meet.konn3ct.net',
+      'konn3ct'
+    );
+
+    expect(konn3ctMeta.title).toBe('Family Celebration - Recording | konn3ct');
+    expect(konn3ctMeta.description).toContain('Family Celebration - Recording');
+    expect(konn3ctMeta.alternates?.canonical).toBe('https://meet.konn3ct.net/recordings/rec-1');
+    expect((konn3ctMeta.openGraph as any)?.images?.[0]?.url).toBe('https://meet.konn3ct.net/konn3ct_logo.png');
+    expect((konn3ctMeta.robots as any)?.index).toBe(true);
+
+    const govPaidMeta = buildRecordingMetadata(
+      'rec-2',
+      {
+        title: 'Executive Briefing',
+        roomName: 'Cabinet Room',
+        owner: 'Admin',
+        isPaid: true,
+      },
+      'https://conference.gov.ng',
+      'Gov Conference'
+    );
+
+    expect(govPaidMeta.title).toBe('Executive Briefing | Gov Conference');
+    expect((govPaidMeta.openGraph as any)?.images?.[0]?.url).toBe('https://conference.gov.ng/conference_logo.png');
+    expect((govPaidMeta.robots as any)?.index).toBe(false);
   });
 });

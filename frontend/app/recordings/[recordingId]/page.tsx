@@ -11,6 +11,7 @@ import {
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
 import { apiClient, type User } from "@/lib/api-client";
+import { getAppBranding } from "@/lib/branding";
 
 const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 
@@ -75,6 +76,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
   const { recordingId } = use(params);
   const router = useRouter();
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const branding = getAppBranding();
 
   const [data, setData] = useState<any>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
@@ -108,6 +110,12 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
     void loadData(false);
     apiClient.auth.getMe().then((u) => setCurrentUser(u)).catch(() => setCurrentUser(null));
   }, [loadData]);
+
+  useEffect(() => {
+    if (typeof document !== "undefined" && data?.recording?.title) {
+      document.title = `${data.recording.title} | ${branding.appName}`;
+    }
+  }, [data?.recording?.title, branding.appName]);
 
   const handleSpeedChange = (speed: number) => {
     setPlaybackRate(speed);
@@ -213,9 +221,13 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
       {/* Top Navigation */}
       <nav className={`fixed top-0 w-full z-50 bg-gradient-to-b ${theme.navBg} to-transparent p-4 sm:p-6 flex justify-between items-center transition-colors duration-500`}>
         <div className="flex items-center gap-3 sm:gap-4 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-brand-green flex items-center justify-center font-bold text-xl text-white shadow-[0_0_20px_rgba(32,116,80,0.3)] shrink-0">
-            K
-          </div>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img
+            src={branding.logoPath}
+            alt={branding.logoAlt}
+            data-testid="recording-brand-logo"
+            className="w-10 h-10 rounded-xl object-contain shrink-0 shadow-sm"
+          />
           <div className="hidden sm:block min-w-0">
             <p className={`text-xs ${theme.textMuted} font-medium tracking-wider uppercase`}>Recording Playback</p>
             <p className="text-sm font-semibold truncate max-w-[260px]">
