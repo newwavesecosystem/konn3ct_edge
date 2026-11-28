@@ -2,7 +2,7 @@ import React, { Suspense } from 'react';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import RecordingViewerPage from '../page';
+import RecordingViewerPage, { parseTranscriptEntries } from '../page';
 import { buildRecordingMetadata } from '../layout';
 import { getAppBranding } from '@/lib/branding';
 
@@ -207,5 +207,70 @@ describe('RecordingViewerPage (/recordings/[recordingId])', () => {
     expect(govPaidMeta.title).toBe('Executive Briefing | Gov Conference');
     expect((govPaidMeta.openGraph as any)?.images?.[0]?.url).toBe('https://conference.gov.ng/conference_logo.png');
     expect((govPaidMeta.robots as any)?.index).toBe(false);
+  });
+
+  it('parses inline timestamped transcript blobs into merged speaker turns, renders Markdown summary headings cleanly, and resolves duration from video metadata', async () => {
+    const turns = parseTranscriptEntries([
+      {
+        id: 'blob-1',
+        content:
+          '[7:40:25 AM] Joshua: First line. [7:40:31 AM] Odejinmi Samuel: I think [7:40:34 AM] Odejinmi Samuel: we should ship it.',
+      },
+    ]);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]).toMatchObject({ speaker: 'Joshua', timestamp: '7:40:25 AM', text: 'First line.' });
+    expect(turns[1]).toMatchObject({
+      speaker: 'Odejinmi Samuel',
+      timestamp: '7:40:31 AM',
+      text: 'I think we should ship it.',
+    });
+
+    getDetailsMock.mockResolvedValueOnce({
+      recording: {
+        id: 'rec-md-1',
+        title: 'Standup Meeting - Recording',
+        status: 'completed',
+        url: 'https://cdn.example.com/standup.mp4',
+        duration: 0,
+        createdAt: '2026-11-26T10:00:00.000Z',
+        room: { name: 'Standup Meeting', slug: 'standup' },
+        owner: { name: 'Odejinmi Samuel', email: 'sam@example.com' },
+      },
+      summary: {
+        summary: '### Key Discussion Points\n- UI issues were identified.\n- **Unique IDs** were approved.',
+        highlights: [],
+        minutes: '### Decisions Made\n- Remove hash number.',
+        actionItems: null,
+      },
+      chatMessages: [],
+      transcriptions: [],
+    });
+
+    const paramsPromise = Promise.resolve({ recordingId: 'rec-md-1' });
+    await act(async () => {
+      render(
+        <Suspense fallback={<div>loading</div>}>
+          <RecordingViewerPage params={paramsPromise} />
+        </Suspense>
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('recording-video-player')).toBeInTheDocument();
+    });
+
+    // No "Unknown Duration" badge when duration is 0
+    expect(screen.queryByText('Unknown Duration')).not.toBeInTheDocument();
+
+    // Simulate video metadata loaded with 245 seconds -> displays "4m 5s"
+    const videoEl = screen.getByTestId('recording-video-player') as HTMLVideoElement;
+    Object.defineProperty(videoEl, 'duration', { value: 245, configurable: true });
+    fireEvent.loadedMetadata(videoEl);
+    expect(screen.getByText('4m 5s')).toBeInTheDocument();
+
+    // Markdown headings rendered without raw "###"
+    expect(screen.getByRole('heading', { name: 'Key Discussion Points' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Decisions Made' })).toBeInTheDocument();
+    expect(screen.queryByText(/### Key Discussion Points/)).not.toBeInTheDocument();
   });
 });

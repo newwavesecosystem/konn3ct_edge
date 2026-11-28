@@ -1,12 +1,12 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback, use } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, use } from "react";
 import { useRouter } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   Download, Share2, Info, MessageSquare, FileText,
   Clock, Calendar, Users, Sun, Moon, X, Copy, Check,
-  RotateCcw, RotateCw, RefreshCw, AlertTriangle, Lock, Sparkles, LayoutDashboard
+  RotateCcw, RotateCw, RefreshCw, AlertTriangle, Lock, Sparkles, LayoutDashboard, Search
 } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
@@ -15,13 +15,189 @@ import { getAppBranding } from "@/lib/branding";
 
 const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 
-function formatDuration(seconds?: number | null): string {
-  if (!seconds || seconds <= 0) return "Unknown Duration";
-  const hrs = Math.floor(seconds / 3600);
-  const mins = Math.floor((seconds % 3600) / 60);
-  const secs = Math.floor(seconds % 60);
+function formatDuration(seconds?: number | null): string | null {
+  if (!seconds || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const totalSecs = Math.round(seconds);
+  const hrs = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
   if (hrs > 0) return `${hrs}h ${mins}m ${secs}s`;
-  return `${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export interface ParsedTranscriptTurn {
+  id: string;
+  speaker: string;
+  timestamp: string;
+  text: string;
+}
+
+/**
+ * Splits raw transcript blobs containing inline "[7:40:25 AM] Speaker Name: text" entries
+ * into structured speaker turns and merges consecutive turns by the same speaker.
+ */
+export function parseTranscriptEntries(entries: any[]): ParsedTranscriptTurn[] {
+  const rawTurns: Array<{ speaker: string; timestamp: string; text: string }> = [];
+  const turnPattern = /\[(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\]\s*([^:\n\]]+?):\s*/gi;
+
+  for (const entry of entries) {
+    const content = typeof entry?.content === "string" ? entry.content.trim() : "";
+    if (!content) continue;
+
+    const matches: RegExpMatchArray[] = Array.from(content.matchAll(turnPattern));
+    if (matches.length === 0) {
+      const fallbackTime = entry?.createdAt
+        ? new Date(entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        : "";
+      rawTurns.push({
+        speaker: entry?.speakerName || "Speaker",
+        timestamp: fallbackTime,
+        text: content,
+      });
+      continue;
+    }
+
+    for (let i = 0; i < matches.length; i++) {
+      const match = matches[i];
+      const start = (match.index ?? 0) + match[0].length;
+      const end = i + 1 < matches.length ? (matches[i + 1].index ?? content.length) : content.length;
+      const text = content.slice(start, end).replace(/\s+/g, " ").trim();
+      if (!text) continue;
+      rawTurns.push({
+        timestamp: match[1].trim(),
+        speaker: match[2].trim(),
+        text,
+      });
+    }
+  }
+
+  // Merge consecutive turns by the same speaker for cleaner readability
+  const merged: ParsedTranscriptTurn[] = [];
+  for (let i = 0; i < rawTurns.length; i++) {
+    const turn = rawTurns[i];
+    const prev = merged[merged.length - 1];
+    if (prev && prev.speaker.toLowerCase() === turn.speaker.toLowerCase()) {
+      prev.text = `${prev.text} ${turn.text}`;
+    } else {
+      merged.push({
+        id: `turn-${i}`,
+        speaker: turn.speaker,
+        timestamp: turn.timestamp,
+        text: turn.text,
+      });
+    }
+  }
+  return merged;
+}
+
+function renderInlineMarkdown(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={idx} className="font-semibold text-current">{part.slice(2, -2)}</strong>;
+    }
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code key={idx} className="px-1.5 py-0.5 rounded bg-black/15 dark:bg-white/10 text-xs font-mono">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return <em key={idx}>{part.slice(1, -1)}</em>;
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function FormattedMarkdown({
+  content,
+  textClass,
+  mutedClass,
+}: {
+  content: string;
+  textClass: string;
+  mutedClass: string;
+}) {
+  const lines = content.split(/\r?\n/);
+  const blocks: React.ReactNode[] = [];
+  let listItems: string[] = [];
+  let listType: "ul" | "ol" | null = null;
+
+  const flushList = () => {
+    if (listItems.length === 0) return;
+    const key = `list-${blocks.length}`;
+    if (listType === "ol") {
+      blocks.push(
+        <ol key={key} className="space-y-1.5 pl-5 list-decimal">
+          {listItems.map((item, idx) => (
+            <li key={idx} className={`text-sm ${mutedClass} leading-relaxed`}>
+              {renderInlineMarkdown(item)}
+            </li>
+          ))}
+        </ol>
+      );
+    } else {
+      blocks.push(
+        <ul key={key} className="space-y-1.5">
+          {listItems.map((item, idx) => (
+            <li key={idx} className={`text-sm ${mutedClass} leading-relaxed flex items-start gap-2`}>
+              <span className="text-brand-green mt-1 shrink-0">•</span>
+              <span>{renderInlineMarkdown(item)}</span>
+            </li>
+          ))}
+        </ul>
+      );
+    }
+    listItems = [];
+    listType = null;
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) {
+      flushList();
+      continue;
+    }
+
+    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (headingMatch) {
+      flushList();
+      blocks.push(
+        <h4 key={`h-${i}`} className={`text-sm sm:text-base font-semibold ${textClass} pt-2 first:pt-0`}>
+          {renderInlineMarkdown(headingMatch[2])}
+        </h4>
+      );
+      continue;
+    }
+
+    const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      if (listType === "ol") flushList();
+      listType = "ul";
+      listItems.push(bulletMatch[1]);
+      continue;
+    }
+
+    const orderedMatch = line.match(/^\d+\.\s+(.+)$/);
+    if (orderedMatch) {
+      if (listType === "ul") flushList();
+      listType = "ol";
+      listItems.push(orderedMatch[1]);
+      continue;
+    }
+
+    flushList();
+    blocks.push(
+      <p key={`p-${i}`} className={`text-sm ${mutedClass} leading-relaxed`}>
+        {renderInlineMarkdown(line)}
+      </p>
+    );
+  }
+  flushList();
+
+  return <div className="space-y-2.5">{blocks}</div>;
 }
 
 function parseActionItems(raw: unknown): Array<{ text: string; assignee?: string }> {
@@ -86,6 +262,8 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
 
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [videoDurationSeconds, setVideoDurationSeconds] = useState<number | null>(null);
+  const [transcriptQuery, setTranscriptQuery] = useState<string>("");
   const [isDarkMode, setIsDarkMode] = useState(true);
   const [drawerTab, setDrawerTab] = useState<"chat" | "transcript" | null>(null);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
@@ -145,6 +323,35 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
     router.push(`/login?redirect=${encodeURIComponent(`/recordings/${recordingId}`)}`);
   };
 
+  const recording = data?.recording;
+  const summary = data?.summary;
+  const chatMessages: any[] = Array.isArray(data?.chatMessages) ? data.chatMessages : [];
+  const transcriptions: any[] = Array.isArray(data?.transcriptions) ? data.transcriptions : [];
+  const parsedTranscriptTurns = useMemo(() => parseTranscriptEntries(transcriptions), [transcriptions]);
+  const filteredTranscriptTurns = useMemo(() => {
+    const q = transcriptQuery.trim().toLowerCase();
+    if (!q) return parsedTranscriptTurns;
+    return parsedTranscriptTurns.filter(
+      (t) => t.speaker.toLowerCase().includes(q) || t.text.toLowerCase().includes(q)
+    );
+  }, [parsedTranscriptTurns, transcriptQuery]);
+
+  const fallbackTimestampDuration = useMemo(() => {
+    if (recording?.startedAt && recording?.endedAt) {
+      const diff = (new Date(recording.endedAt).getTime() - new Date(recording.startedAt).getTime()) / 1000;
+      return diff > 0 ? diff : null;
+    }
+    if (recording?.createdAt && recording?.endedAt) {
+      const diff = (new Date(recording.endedAt).getTime() - new Date(recording.createdAt).getTime()) / 1000;
+      return diff > 0 ? diff : null;
+    }
+    return null;
+  }, [recording?.startedAt, recording?.createdAt, recording?.endedAt]);
+
+  const effectiveDurationLabel = formatDuration(
+    videoDurationSeconds || (recording?.duration > 0 ? recording.duration : fallbackTimestampDuration)
+  );
+
   if (!isLoaded) {
     return (
       <div className={`min-h-screen ${isDarkMode ? "bg-[#0A0A0A]" : "bg-[#F8FAFC]"} flex items-center justify-center transition-colors duration-500`}>
@@ -170,7 +377,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
         <h2 className={`text-xl font-bold ${isDarkMode ? "text-white" : "text-slate-900"} mb-2`}>{heading}</h2>
         <p className={`${isDarkMode ? "text-white/60" : "text-slate-500"} mb-6 max-w-md`}>{error}</p>
         <div className="flex items-center gap-3">
-          {!currentUser ? (
+          {/* {!currentUser ? (
             <Button onClick={handleSignIn} className="bg-brand-green hover:bg-[#287854] text-white rounded-xl h-10 px-6">
               Sign In
             </Button>
@@ -178,7 +385,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
             <Button onClick={() => router.push("/dashboard/recordings")} className="bg-brand-green hover:bg-[#287854] text-white rounded-xl h-10 px-6">
               Go to Recordings
             </Button>
-          )}
+          )} */}
           <Button
             onClick={() => void loadData(true)}
             variant="outline"
@@ -192,10 +399,6 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
     );
   }
 
-  const recording = data?.recording;
-  const summary = data?.summary;
-  const chatMessages: any[] = Array.isArray(data?.chatMessages) ? data.chatMessages : [];
-  const transcriptions: any[] = Array.isArray(data?.transcriptions) ? data.transcriptions : [];
   const actionItems = parseActionItems(summary?.actionItems);
   const highlights = parseHighlights(summary?.highlights);
   const isCompleted = !recording?.status || recording.status === "completed";
@@ -289,7 +492,12 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
                 className="w-full h-full object-contain"
                 crossOrigin="anonymous"
                 onLoadedMetadata={() => {
-                  if (videoRef.current) videoRef.current.playbackRate = playbackRate;
+                  if (videoRef.current) {
+                    videoRef.current.playbackRate = playbackRate;
+                    if (Number.isFinite(videoRef.current.duration) && videoRef.current.duration > 0) {
+                      setVideoDurationSeconds(videoRef.current.duration);
+                    }
+                  }
                 }}
                 onError={() => {
                   setPlaybackError("Video playback failed or the temporary media link expired.");
@@ -387,9 +595,11 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
                   <Calendar className="w-4 h-4" />{" "}
                   {recording?.createdAt ? new Date(recording.createdAt).toLocaleDateString() : "N/A"}
                 </div>
-                <div className={`flex items-center gap-1.5 ${theme.iconBg} px-3 py-1.5 rounded-lg border ${theme.border}`}>
-                  <Clock className="w-4 h-4" /> {formatDuration(recording?.duration)}
-                </div>
+                {effectiveDurationLabel && (
+                  <div className={`flex items-center gap-1.5 ${theme.iconBg} px-3 py-1.5 rounded-lg border ${theme.border}`}>
+                    <Clock className="w-4 h-4" /> {effectiveDurationLabel}
+                  </div>
+                )}
                 <div className={`flex items-center gap-1.5 ${theme.iconBg} px-3 py-1.5 rounded-lg border ${theme.border}`}>
                   <Users className="w-4 h-4" /> {recording?.room?.name || "N/A"}
                 </div>
@@ -403,12 +613,14 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
             {/* AI Summary & Highlights */}
             <div className={`p-6 rounded-2xl ${theme.cardBg} border ${theme.border} ${theme.cardShadow} space-y-5`}>
               <div>
-                <h3 className={`text-lg font-semibold mb-2 flex items-center gap-2 ${theme.text}`}>
+                <h3 className={`text-lg font-semibold mb-3 flex items-center gap-2 ${theme.text}`}>
                   <Info className="w-5 h-5 text-brand-green" /> Summary
                 </h3>
-                <p className={`${theme.textMuted} leading-relaxed whitespace-pre-wrap`}>
-                  {summary?.summary || "No AI summary available for this recording."}
-                </p>
+                {summary?.summary ? (
+                  <FormattedMarkdown content={summary.summary} textClass={theme.text} mutedClass={theme.textMuted} />
+                ) : (
+                  <p className={`text-sm ${theme.textMuted}`}>No AI summary available for this recording.</p>
+                )}
               </div>
 
               {highlights.length > 0 && (
@@ -420,7 +632,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
                     {highlights.map((item, idx) => (
                       <li key={idx} className={`text-sm ${theme.textMuted} flex items-start gap-2`}>
                         <span className="text-brand-green mt-0.5">•</span>
-                        <span>{item}</span>
+                        <span>{renderInlineMarkdown(item)}</span>
                       </li>
                     ))}
                   </ul>
@@ -429,12 +641,10 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
 
               {summary?.minutes && (
                 <div className={`pt-4 border-t ${theme.border}`}>
-                  <h4 className={`text-sm font-semibold mb-2 flex items-center gap-2 ${theme.text}`}>
+                  <h4 className={`text-sm font-semibold mb-3 flex items-center gap-2 ${theme.text}`}>
                     <FileText className="w-4 h-4 text-brand-green" /> Meeting Minutes
                   </h4>
-                  <p className={`text-sm ${theme.textMuted} leading-relaxed whitespace-pre-wrap`}>
-                    {summary.minutes}
-                  </p>
+                  <FormattedMarkdown content={summary.minutes} textClass={theme.text} mutedClass={theme.textMuted} />
                 </div>
               )}
             </div>
@@ -466,7 +676,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
                 onClick={() => setDrawerTab("transcript")}
                 className={`w-full h-12 ${theme.iconBg} ${theme.hoverIconBg} ${theme.text} justify-start px-4 border ${theme.border} rounded-xl transition-all shadow-none`}
               >
-                <FileText className="w-4 h-4 mr-3 text-brand-green" /> View Transcript ({transcriptions.length})
+                <FileText className="w-4 h-4 mr-3 text-brand-green" /> View Transcript ({parsedTranscriptTurns.length})
               </Button>
             </div>
           </div>
@@ -540,7 +750,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
                         : `${theme.iconBg} ${theme.textMuted}`
                     }`}
                   >
-                    Transcript ({transcriptions.length})
+                    Transcript ({parsedTranscriptTurns.length})
                   </button>
                 </div>
                 <button
@@ -579,20 +789,52 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
                       No chat messages found for this meeting.
                     </p>
                   )
-                ) : transcriptions.length > 0 ? (
-                  transcriptions.map((entry: any, i: number) => (
-                    <div key={entry.id || i} className={`p-3 rounded-xl ${theme.iconBg} border ${theme.border}`}>
-                      <div className="flex items-center justify-between gap-2 mb-1">
-                        <span className={`text-xs font-semibold ${theme.text}`}>
-                          {entry.speakerName || "Speaker"}
-                        </span>
-                        <span className={`text-[11px] ${theme.textSubtle}`}>
-                          {entry.createdAt ? new Date(entry.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : ""}
-                        </span>
-                      </div>
-                      <p className={`text-sm ${theme.textMuted} leading-relaxed`}>{entry.content}</p>
+                ) : parsedTranscriptTurns.length > 0 ? (
+                  <div className="space-y-4">
+                    <div className="relative">
+                      <Search className={`w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 ${theme.textSubtle}`} />
+                      <input
+                        type="text"
+                        value={transcriptQuery}
+                        onChange={(e) => setTranscriptQuery(e.target.value)}
+                        placeholder="Search transcript or speaker..."
+                        className={`w-full pl-9 pr-3 py-2 rounded-xl border text-xs outline-none ${
+                          isDarkMode
+                            ? "bg-white/5 border-white/10 text-white placeholder:text-white/40"
+                            : "bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400"
+                        }`}
+                      />
                     </div>
-                  ))
+
+                    {filteredTranscriptTurns.length > 0 ? (
+                      filteredTranscriptTurns.map((turn) => (
+                        <div key={turn.id} className="flex gap-3">
+                          <div className="w-8 h-8 rounded-full bg-brand-green/20 flex items-center justify-center font-bold text-brand-green shrink-0 text-xs mt-0.5">
+                            {turn.speaker.charAt(0).toUpperCase()}
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <span className={`text-xs font-semibold truncate ${theme.text}`}>
+                                {turn.speaker}
+                              </span>
+                              {turn.timestamp && (
+                                <span className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${theme.iconBg} ${theme.textSubtle} shrink-0`}>
+                                  {turn.timestamp}
+                                </span>
+                              )}
+                            </div>
+                            <p className={`text-sm ${theme.textMuted} leading-relaxed break-words`}>
+                              {turn.text}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    ) : (
+                      <p className={`text-sm ${theme.textMuted} text-center mt-8`}>
+                        No transcript lines match &ldquo;{transcriptQuery}&rdquo;.
+                      </p>
+                    )}
+                  </div>
                 ) : (
                   <p className={`text-sm ${theme.textMuted} text-center mt-10`}>
                     No transcript available for this recording.
