@@ -273,4 +273,48 @@ describe('RecordingViewerPage (/recordings/[recordingId])', () => {
     expect(screen.getByRole('heading', { name: 'Decisions Made' })).toBeInTheDocument();
     expect(screen.queryByText(/### Key Discussion Points/)).not.toBeInTheDocument();
   });
+
+  it('downloads recording directly via attachment downloadUrl without opening a new tab', async () => {
+    const windowOpenSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    try {
+      getDetailsMock.mockResolvedValueOnce({
+        recording: {
+          id: 'rec-dl-1',
+          title: 'Standup Meeting',
+          status: 'completed',
+          url: 'https://cdn.example.com/inline.mp4',
+          downloadUrl: 'https://cdn.example.com/inline.mp4?response-content-disposition=attachment',
+          duration: 120,
+          createdAt: '2026-11-27T10:00:00.000Z',
+        },
+        downloadUrl: 'https://cdn.example.com/inline.mp4?response-content-disposition=attachment',
+        summary: null,
+        chatMessages: [],
+        transcriptions: [],
+      });
+
+      const paramsPromise = Promise.resolve({ recordingId: 'rec-dl-1' });
+      await act(async () => {
+        render(
+          <Suspense fallback={<div>loading</div>}>
+            <RecordingViewerPage params={paramsPromise} />
+          </Suspense>
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /Download Recording/i })).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /Download Recording/i }));
+
+      expect(windowOpenSpy).not.toHaveBeenCalled();
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      windowOpenSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  });
 });

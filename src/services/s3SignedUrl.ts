@@ -27,7 +27,22 @@ if (accessKeyId && secretAccessKey) {
   });
 }
 
-export async function generateSignedPlaybackUrl(storageKey: string, ttlSeconds = 3600): Promise<string> {
+export function sanitizeDownloadFilename(title?: string | null, fallbackId?: string): string {
+  const base = (title || fallbackId || 'recording')
+    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 100);
+  const safeBase = base || 'recording';
+  return safeBase.toLowerCase().endsWith('.mp4') ? safeBase : `${safeBase}.mp4`;
+}
+
+export async function generateSignedPlaybackUrl(
+  storageKey: string,
+  ttlSeconds = 3600,
+  downloadFilename?: string
+): Promise<string> {
   if (!s3Client) {
     logger.warn('S3 client not configured, falling back to public url behavior if possible');
     return '';
@@ -40,7 +55,10 @@ export async function generateSignedPlaybackUrl(storageKey: string, ttlSeconds =
   // @ts-ignore
   const command = new GetObjectCommand({
     Bucket: bucket,
-    Key: storageKey
+    Key: storageKey,
+    ...(downloadFilename
+      ? { ResponseContentDisposition: `attachment; filename="${sanitizeDownloadFilename(downloadFilename)}"` }
+      : {}),
   });
 
   try {

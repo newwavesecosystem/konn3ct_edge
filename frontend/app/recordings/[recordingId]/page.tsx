@@ -268,6 +268,7 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
   const [drawerTab, setDrawerTab] = useState<"chat" | "transcript" | null>(null);
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
 
   const loadData = useCallback(async (showSpinner = false) => {
     if (showSpinner) setIsRefreshing(true);
@@ -321,6 +322,56 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
 
   const handleSignIn = () => {
     router.push(`/login?redirect=${encodeURIComponent(`/recordings/${recordingId}`)}`);
+  };
+
+  const handleDownloadRecording = async () => {
+    const rec = data?.recording;
+    const directDownloadUrl: string | undefined = data?.downloadUrl || rec?.downloadUrl;
+    const fallbackMediaUrl: string | undefined = rec?.url;
+    const safeName = ((rec?.title || recordingId || "recording") as string)
+      .replace(/[<>:"/\\|?*\x00-\x1F]+/g, "")
+      .replace(/\s+/g, "_")
+      .slice(0, 100);
+    const filename = safeName.toLowerCase().endsWith(".mp4") ? safeName : `${safeName || "recording"}.mp4`;
+
+    // Preferred path: S3 presigned URL with ResponseContentDisposition=attachment triggers
+    // an instant native browser download without opening a new tab or buffering into RAM.
+    if (directDownloadUrl) {
+      const link = document.createElement("a");
+      link.href = directDownloadUrl;
+      link.download = filename;
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      return;
+    }
+
+    if (!fallbackMediaUrl) return;
+    setIsDownloading(true);
+    try {
+      const res = await fetch(fallbackMediaUrl);
+      if (!res.ok) throw new Error("Download failed");
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+    } catch {
+      const link = document.createElement("a");
+      link.href = fallbackMediaUrl;
+      link.download = filename;
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } finally {
+      setIsDownloading(false);
+    }
   };
 
   const recording = data?.recording;
@@ -658,13 +709,12 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
             <h3 className={`text-lg font-semibold mb-4 ${theme.text}`}>Recording Options</h3>
             <div className="space-y-3">
               <Button
-                disabled={!recording?.url}
-                onClick={() => {
-                  if (recording?.url) window.open(recording.url, "_blank", "noopener,noreferrer");
-                }}
+                disabled={(!data?.downloadUrl && !recording?.downloadUrl && !recording?.url) || isDownloading}
+                onClick={() => void handleDownloadRecording()}
                 className={`w-full h-12 ${theme.iconBg} ${theme.hoverIconBg} ${theme.text} justify-start px-4 border ${theme.border} rounded-xl transition-all shadow-none disabled:opacity-40`}
               >
-                <Download className="w-4 h-4 mr-3 text-brand-green" /> Download Recording
+                <Download className="w-4 h-4 mr-3 text-brand-green" />
+                {isDownloading ? "Downloading..." : "Download Recording"}
               </Button>
               <Button
                 onClick={() => setDrawerTab("chat")}
