@@ -5,6 +5,7 @@ import { useMeetingTheme, type MeetingTheme } from "@/lib/meeting-theme-context"
 import { useMeeting } from "@/lib/meeting-context";
 import { useMeetingDevicePreferences } from "@/lib/meeting-device-preferences";
 import { useVirtualBackgrounds } from "@/hooks/use-virtual-backgrounds";
+import { AUTO_DETECT_LANGUAGE_HINT, SPOKEN_LANGUAGE_OPTIONS, TRANSLATION_LANGUAGE_OPTIONS } from "@/lib/caption-languages";
 import type { GridOverflowMode } from "@/lib/types/meeting";
 import {
   Speaker,
@@ -367,37 +368,22 @@ export function SettingsPanel() {
                   className="w-full accent-brand-green"
                 />
               </div>
-              <SettingsSelect
-                icon={<Mic className="w-4 h-4" />}
-                label="My Spoken Language"
-                options={[
-                  { value: "auto", label: "Auto-detect (Multilingual)" },
-                  { value: "en", label: "English" },
-                  { value: "fr", label: "French" },
-                  { value: "es", label: "Spanish" },
-                  { value: "de", label: "German" },
-                  { value: "zh", label: "Chinese" },
-                  { value: "yo", label: "Yoruba" },
-                  { value: "ha", label: "Hausa" },
-                  { value: "ig", label: "Igbo" }
-                ]}
-                value={spokenLanguage}
-                onChange={(val) => setSpokenLanguage(val)}
-              />
+              <div>
+                <SettingsSelect
+                  icon={<Mic className="w-4 h-4" />}
+                  label="My Spoken Language"
+                  options={SPOKEN_LANGUAGE_OPTIONS}
+                  value={spokenLanguage}
+                  onChange={(val) => setSpokenLanguage(val)}
+                />
+                <p className="text-[11px] mt-1.5 leading-relaxed" style={{ color: "var(--mt-text-muted)" }}>
+                  {AUTO_DETECT_LANGUAGE_HINT}
+                </p>
+              </div>
               <SettingsSelect
                 icon={<Globe className="w-4 h-4" />}
                 label="Translate Captions & Speech To"
-                options={[
-                  { value: "original", label: "Original Language (Off)" },
-                  { value: "en", label: "English" },
-                  { value: "fr", label: "French" },
-                  { value: "es", label: "Spanish" },
-                  { value: "de", label: "German" },
-                  { value: "zh", label: "Chinese" },
-                  { value: "yo", label: "Yoruba" },
-                  { value: "ha", label: "Hausa" },
-                  { value: "ig", label: "Igbo" }
-                ]}
+                options={TRANSLATION_LANGUAGE_OPTIONS}
                 value={translationLanguage}
                 onChange={(val) => setTranslationLanguage(val)}
               />

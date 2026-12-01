@@ -109,27 +109,102 @@ const startingUserProducers = new Map<string, string>();
 // Per-user spoken language preference ("multi", "en", "fr", "es", "de", "zh", "yo", "ig", "ha", etc.)
 const userSpokenLanguages = new Map<string, string>();
 
-const SUPPORTED_DG_SINGLE_LANGS = new Set([
-  'en', 'fr', 'es', 'de', 'zh', 'pt', 'it', 'nl', 'hi', 'ja', 'ko', 'ru', 'tr', 'pl', 'uk', 'sv', 'da', 'no', 'fi', 'id'
+export const SUPPORTED_DG_SINGLE_LANGS = new Set([
+  // Core & Global Deepgram Nova-3 General languages
+  'en', 'fr', 'es', 'de', 'zh', 'pt', 'it', 'nl', 'ja', 'ko', 'ru', 'tr', 'pl', 'uk',
+  'sv', 'da', 'no', 'fi', 'id', 'ar',
+  // Additional Deepgram Nova-3 General languages
+  'bg', 'ca', 'cs', 'el', 'et', 'hu', 'lt', 'lv', 'ms', 'ro', 'sk', 'th', 'vi',
+  'be', 'bs', 'hr', 'sr', 'tl',
+  // Indian Official & Regional Languages supported by Deepgram Nova-3
+  'hi', 'ta', 'te', 'kn', 'ml', 'bn', 'mr', 'gu', 'pa', 'ur',
 ]);
+
+// Regional locale variants explicitly supported by Deepgram Nova-3
+const SUPPORTED_DG_REGIONAL_LANGS: Record<string, string> = {
+  'en-in': 'en-IN',
+  'en-us': 'en-US',
+  'en-gb': 'en-GB',
+  'en-au': 'en-AU',
+  'en-nz': 'en-NZ',
+  'es-419': 'es-419',
+  'fr-ca': 'fr-CA',
+  'de-ch': 'de-CH',
+  'nl-be': 'nl-BE',
+  'pt-br': 'pt-BR',
+  'pt-pt': 'pt-PT',
+  'da-dk': 'da-DK',
+  'ko-kr': 'ko-KR',
+  'sv-se': 'sv-SE',
+  'th-th': 'th-TH',
+  'gu-in': 'gu-IN',
+  'pa-in': 'pa-IN',
+};
 
 const NIGERIAN_SPITCH_LANGS = new Set(['yo', 'ig', 'ha']);
 
-function resolveTranscriberLanguage(rawLang?: string | null): string {
+export function resolveTranscriberLanguage(rawLang?: string | null): string {
   if (!rawLang) return 'multi';
   const clean = rawLang.trim().toLowerCase();
   if (clean === 'auto' || clean === 'multi' || clean === 'original') {
     return 'multi';
+  }
+  if (SUPPORTED_DG_REGIONAL_LANGS[clean]) {
+    return SUPPORTED_DG_REGIONAL_LANGS[clean];
   }
   const nameMap: Record<string, string> = {
     yoruba: 'yo',
     igbo: 'ig',
     hausa: 'ha',
     english: 'en',
+    'english (india)': 'en-IN',
+    hindi: 'hi',
+    tamil: 'ta',
+    telugu: 'te',
+    kannada: 'kn',
+    malayalam: 'ml',
+    bengali: 'bn',
+    marathi: 'mr',
+    gujarati: 'gu',
+    punjabi: 'pa',
+    urdu: 'ur',
     french: 'fr',
     spanish: 'es',
     german: 'de',
     chinese: 'zh',
+    arabic: 'ar',
+    portuguese: 'pt',
+    italian: 'it',
+    dutch: 'nl',
+    japanese: 'ja',
+    korean: 'ko',
+    russian: 'ru',
+    turkish: 'tr',
+    polish: 'pl',
+    ukrainian: 'uk',
+    swedish: 'sv',
+    danish: 'da',
+    norwegian: 'no',
+    finnish: 'fi',
+    indonesian: 'id',
+    bulgarian: 'bg',
+    catalan: 'ca',
+    czech: 'cs',
+    greek: 'el',
+    estonian: 'et',
+    hungarian: 'hu',
+    lithuanian: 'lt',
+    latvian: 'lv',
+    malay: 'ms',
+    romanian: 'ro',
+    slovak: 'sk',
+    thai: 'th',
+    vietnamese: 'vi',
+    belarusian: 'be',
+    bosnian: 'bs',
+    croatian: 'hr',
+    serbian: 'sr',
+    tagalog: 'tl',
   };
   if (nameMap[clean]) return nameMap[clean];
   const base = clean.split('-')[0];
@@ -620,8 +695,8 @@ export async function startTranscription(
         });
       }
     } else {
-      // --- DEEPGRAM NOVA-2 LIVE WEBSOCKET ENGINE ---
-      const deepgramUrl = `wss://api.deepgram.com/v1/listen?model=nova-2&language=${dgLanguage}&smart_format=true&interim_results=true&endpointing=300&vad_events=true&encoding=linear16&sample_rate=48000&channels=1`;
+      // --- DEEPGRAM NOVA-3 LIVE WEBSOCKET ENGINE ---
+      const deepgramUrl = `wss://api.deepgram.com/v1/listen?model=nova-3&language=${dgLanguage}&smart_format=true&interim_results=true&endpointing=300&vad_events=true&encoding=linear16&sample_rate=48000&channels=1`;
       dgSocket = new WebSocket(deepgramUrl, {
         headers: {
           Authorization: `Token ${activeDeepgramApiKey}`
