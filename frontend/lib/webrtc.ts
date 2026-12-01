@@ -73,6 +73,20 @@ export class WebRTCClient {
   private iceReconnectAttempts = 0;
   private maxIceReconnectAttempts = 5;
   private isRepublishing = false;
+  // Priority 2: Send Transport 'disconnected' ICE recovery timer (6s)
+  private sendIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
+  private readonly SEND_ICE_DISCONNECTED_RECOVERY_MS = 6000;
+  // Priority 2 & 3: Zombie-track (muted > 3s) & Unmuted-Only Outbound Audio Flow Watchdog
+  private rawAudioMutedSince: number | null = null;
+  private readonly RAW_AUDIO_MUTED_RECOVERY_MS = 3000;
+  private lastAudioPacketsSent: number | null = null;
+  private audioStallConsecutiveTicks = 0;
+  private readonly AUDIO_STALL_THRESHOLD_TICKS = 4; // 4 x 2s = 8s of 0 new audio packets while unmuted
+  private lastAudioWatchdogHealAt = 0;
+  private readonly AUDIO_WATCHDOG_COOLDOWN_MS = 45000; // 45s anti-flap cooldown
+  private audioWatchdogHealCount = 0;
+  private readonly AUDIO_WATCHDOG_MAX_RETRIES = 3;
+  private audioSelfHealInFlight = false;
   public currentIceServers: any[] = [];
   public turnCredentialsMeta: {
     ttlSeconds: number;
@@ -1432,11 +1446,16 @@ export class WebRTCClient {
         console.log(`[WebRTC] Send Transport ICE State changed to: ${state}`);
         if (state === 'connected') {
           this.iceReconnectAttempts = 0;
+          this.clearSendTransportDisconnectedRecovery();
         } else if (state === 'disconnected') {
-          console.warn('[WebRTC] Send Transport ICE State disconnected. Waiting for auto-recovery...');
+          console.warn('[WebRTC] Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
+          this.scheduleSendTransportDisconnectedRecovery(this.sendTransport);
         } else if (state === 'failed') {
+          this.clearSendTransportDisconnectedRecovery();
           console.error('[WebRTC] Send Transport connection failed! (Possible firewall/UDP port issue). Forcing republish...');
           this.restartTransportIce(this.sendTransport);
+        } else if (state === 'closed') {
+          this.clearSendTransportDisconnectedRecovery();
         }
       });
     }
@@ -1652,6 +1671,7 @@ export class WebRTCClient {
         let bytesSent = 0;
         let bytesRecv = 0;
         let packetsSent = 0;
+        let audioPacketsSent: number | null = null;
         let packetsRecv = 0;
         let inboundLoss = 0;
         let outboundLoss = 0;
@@ -1675,7 +1695,9 @@ export class WebRTCClient {
             if (stat.type === 'outbound-rtp') {
               bytesSent += stat.bytesSent || 0;
               packetsSent += stat.packetsSent || 0;
-              if (stat.kind === 'video') {
+              if (stat.kind === 'audio' || stat.mediaType === 'audio') {
+                audioPacketsSent = (audioPacketsSent ?? 0) + (stat.packetsSent || 0);
+              } else if (stat.kind === 'video') {
                 framesEncoded += stat.framesEncoded || 0;
               }
             }
@@ -1787,6 +1809,7 @@ export class WebRTCClient {
             (this.purifyInstance as any).audioContext.resume().catch(() => {});
           }
         }
+        this.evaluateOutboundAudioHealth(now, audioPacketsSent);
 
         // 5. Emit directional telemetry and UI callbacks
         this.onDirectionalNetworkQualityChange?.(directionalStats);
@@ -2138,6 +2161,160 @@ export class WebRTCClient {
     return this.inFlightTurnRefresh;
   }
 
+  private clearSendTransportDisconnectedRecovery() {
+    if (this.sendIceDisconnectedTimer) {
+      clearTimeout(this.sendIceDisconnectedTimer);
+      this.sendIceDisconnectedTimer = undefined;
+    }
+  }
+
+  private scheduleSendTransportDisconnectedRecovery(transport: any) {
+    this.clearSendTransportDisconnectedRecovery();
+    if (!transport || this.isIntentionalDisconnect) return;
+    this.sendIceDisconnectedTimer = setTimeout(() => {
+      this.sendIceDisconnectedTimer = undefined;
+      if (this.isIntentionalDisconnect) return;
+      if (this.sendTransport === transport && transport.connectionState === 'disconnected') {
+        console.warn(`[WebRTC] Send Transport remained disconnected for ${this.SEND_ICE_DISCONNECTED_RECOVERY_MS}ms. Triggering ICE restart...`);
+        this.restartTransportIce(transport);
+      }
+    }, this.SEND_ICE_DISCONNECTED_RECOVERY_MS);
+  }
+
+  private resetAudioFlowWatchdog(resetRetryCap = false) {
+    this.lastAudioPacketsSent = null;
+    this.audioStallConsecutiveTicks = 0;
+    this.rawAudioMutedSince = null;
+    if (resetRetryCap) {
+      this.audioWatchdogHealCount = 0;
+    }
+  }
+
+  private async rebuildPurifyVoicePipeline() {
+    if (!this.isAINoiseSuppressionEnabled) return;
+    try {
+      const oldInstance = this.purifyInstance;
+      this.purifyInstance = null;
+      if (oldInstance) {
+        try {
+          if (typeof oldInstance.destroy === 'function') {
+            await oldInstance.destroy();
+          } else if (oldInstance.audioContext && oldInstance.audioContext.state !== 'closed') {
+            await oldInstance.audioContext.close().catch(() => {});
+          }
+        } catch {}
+      }
+      const { Purify } = await import('purify-voice');
+      const freshInstance = new Purify();
+      await freshInstance.initialize();
+      this.purifyInstance = freshInstance;
+      console.log('[WebRTC] Rebuilt purify-voice AI noise suppression pipeline during mic self-heal.');
+    } catch (err) {
+      console.warn('[WebRTC] Failed to rebuild purify-voice pipeline; continuing with raw mic recovery:', err);
+      this.purifyInstance = null;
+    }
+  }
+
+  private async selfHealStaleMicrophone(
+    reason: 'zombie_muted_track' | 'outbound_audio_stall' | 'resume_muted_track',
+    bypassCooldown = false
+  ): Promise<boolean> {
+    if (this.audioSelfHealInFlight || this.isRecorderMode || this.isRepublishing || this.desiredMicMuted) {
+      return false;
+    }
+    const now = Date.now();
+    if (!bypassCooldown) {
+      if (this.audioWatchdogHealCount >= this.AUDIO_WATCHDOG_MAX_RETRIES) {
+        return false;
+      }
+      if (this.lastAudioWatchdogHealAt > 0 && now - this.lastAudioWatchdogHealAt < this.AUDIO_WATCHDOG_COOLDOWN_MS) {
+        return false;
+      }
+    }
+
+    this.audioSelfHealInFlight = true;
+    this.lastAudioWatchdogHealAt = now;
+    if (!bypassCooldown) {
+      this.audioWatchdogHealCount += 1;
+    }
+    this.lastAudioPacketsSent = null;
+    this.audioStallConsecutiveTicks = 0;
+    this.rawAudioMutedSince = null;
+
+    console.warn(
+      `[WebRTC] Self-healing stale microphone (reason=${reason}, attempt=${this.audioWatchdogHealCount}/${this.AUDIO_WATCHDOG_MAX_RETRIES}, aiNoiseSuppression=${this.isAINoiseSuppressionEnabled})`
+    );
+
+    try {
+      if (this.isAINoiseSuppressionEnabled) {
+        await this.rebuildPurifyVoicePipeline();
+      }
+      await this.enableMic(true, false);
+      return true;
+    } catch (err) {
+      console.error(`[WebRTC] Microphone self-heal failed (reason=${reason}):`, err);
+      return false;
+    } finally {
+      this.audioSelfHealInFlight = false;
+    }
+  }
+
+  private evaluateOutboundAudioHealth(now: number, audioPacketsSent: number | null) {
+    // Strictly skip & reset when muted, recorder mode, republishing, or no active unmuted audio producer
+    if (
+      this.isRecorderMode ||
+      this.isRepublishing ||
+      this.desiredMicMuted ||
+      !this.localAudioProducer ||
+      this.localAudioProducer.closed ||
+      this.localAudioProducer.paused
+    ) {
+      this.lastAudioPacketsSent = null;
+      this.audioStallConsecutiveTicks = 0;
+      if (this.desiredMicMuted) {
+        this.rawAudioMutedSince = null;
+      }
+      return;
+    }
+
+    // Priority 2: Zombie-track detection (rawAudioTrack.muted === true persists > 3s while unmuted)
+    if (this.rawAudioTrack && this.rawAudioTrack.readyState === 'live' && this.rawAudioTrack.muted === true) {
+      if (this.rawAudioMutedSince === null) {
+        this.rawAudioMutedSince = now;
+      } else if (now - this.rawAudioMutedSince >= this.RAW_AUDIO_MUTED_RECOVERY_MS) {
+        this.selfHealStaleMicrophone('zombie_muted_track').catch(() => {});
+        return;
+      }
+    } else {
+      this.rawAudioMutedSince = null;
+    }
+
+    // Priority 3: Unmuted-only outbound audio flow watchdog (strictly gated to connected sendTransport)
+    if (this.sendTransport?.connectionState !== 'connected') {
+      this.lastAudioPacketsSent = null;
+      this.audioStallConsecutiveTicks = 0;
+      return;
+    }
+
+    if (audioPacketsSent === null) {
+      return;
+    }
+
+    if (this.lastAudioPacketsSent !== null) {
+      if (audioPacketsSent > this.lastAudioPacketsSent) {
+        // Audio RTP packets are actively flowing — reset stall counter and retry budget
+        this.audioStallConsecutiveTicks = 0;
+        this.audioWatchdogHealCount = 0;
+      } else {
+        this.audioStallConsecutiveTicks += 1;
+        if (this.audioStallConsecutiveTicks >= this.AUDIO_STALL_THRESHOLD_TICKS) {
+          this.selfHealStaleMicrophone('outbound_audio_stall').catch(() => {});
+        }
+      }
+    }
+    this.lastAudioPacketsSent = audioPacketsSent;
+  }
+
   private async restartTransportIce(transport: any) {
     if (!transport) return;
     try {
@@ -2242,11 +2419,16 @@ export class WebRTCClient {
         console.log(`[WebRTC] Republish Send Transport ICE State changed to: ${state}`);
         if (state === 'connected') {
           this.iceReconnectAttempts = 0;
+          this.clearSendTransportDisconnectedRecovery();
         } else if (state === 'disconnected') {
-          console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Waiting for auto-recovery...');
+          console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
+          this.scheduleSendTransportDisconnectedRecovery(this.sendTransport);
         } else if (state === 'failed') {
+          this.clearSendTransportDisconnectedRecovery();
           console.error('[WebRTC] Send Transport connection failed! Forcing republish...');
           this.restartTransportIce(this.sendTransport);
+        } else if (state === 'closed') {
+          this.clearSendTransportDisconnectedRecovery();
         }
       });
     }
@@ -2996,7 +3178,14 @@ export class WebRTCClient {
       }
       let currentDesiredMuted = this.desiredMicMuted;
 
-      this.rawAudioTrack = stream.getAudioTracks()[0];
+      const nextRawTrack = stream.getAudioTracks()[0];
+      if (isReconnect && this.rawAudioTrack && this.rawAudioTrack !== nextRawTrack) {
+        try {
+          this.rawAudioTrack.onended = null;
+          this.rawAudioTrack.stop();
+        } catch {}
+      }
+      this.rawAudioTrack = nextRawTrack;
       this.rawAudioTrack.enabled = !currentDesiredMuted;
       this.emitTelemetry('audio_track_ready');
       
@@ -3330,6 +3519,7 @@ export class WebRTCClient {
   
   public pauseMic() {
     this.setDesiredMicMuted(true, 'USER_PAUSE_MIC');
+    this.resetAudioFlowWatchdog(true);
     if (this.localAudioProducer && !this.localAudioProducer.paused) {
       this.localAudioProducer.pause();
     }
@@ -3349,9 +3539,24 @@ export class WebRTCClient {
 
   public async resumeMic() {
     this.setDesiredMicMuted(false, 'USER_RESUME_MIC');
-    if (!this.localAudioProducer || this.localAudioProducer.closed || this.localAudioProducer.track?.readyState === 'ended' || this.rawAudioTrack?.readyState === 'ended') {
-      console.warn("[WebRTC] Microphone track is ended or producer is closed. Re-initializing hardware.");
+    this.resetAudioFlowWatchdog(true);
+    const isRawTrackZombieMuted = this.rawAudioTrack?.muted === true;
+    if (
+      !this.localAudioProducer ||
+      this.localAudioProducer.closed ||
+      this.localAudioProducer.track?.readyState === 'ended' ||
+      this.rawAudioTrack?.readyState === 'ended' ||
+      isRawTrackZombieMuted
+    ) {
+      console.warn(
+        isRawTrackZombieMuted
+          ? "[WebRTC] Microphone track is OS/hardware muted (zombie track) on resume. Re-acquiring hardware..."
+          : "[WebRTC] Microphone track is ended or producer is closed. Re-initializing hardware."
+      );
       try {
+        if (isRawTrackZombieMuted && this.isAINoiseSuppressionEnabled) {
+          await this.rebuildPurifyVoicePipeline();
+        }
         await this.enableMic(true, false);
       } catch (e) {
         console.error("[WebRTC] Failed to re-initialize mic during resume:", e);
@@ -3755,6 +3960,8 @@ export class WebRTCClient {
       clearTimeout(this.reconnectTimeoutId);
       this.reconnectTimeoutId = undefined;
     }
+    this.clearSendTransportDisconnectedRecovery();
+    this.resetAudioFlowWatchdog(true);
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.networkInterval) clearInterval(this.networkInterval);
     if (this.statsInterval) clearInterval(this.statsInterval);
