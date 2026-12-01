@@ -14,6 +14,44 @@ const redis = new Redis(redisUrl, {
 });
 redis.on("error", () => {});
 
+let clusterCpuCache: { minCpu: number | null; expiresAt: number } | null = null;
+const CLUSTER_CPU_CACHE_TTL_MS = 2000;
+const POD_CPU_STALE_MS = 15000;
+
+async function getClusterMinSignalingCpu(): Promise<number | null> {
+  const now = Date.now();
+  if (process.env.NODE_ENV !== "test" && clusterCpuCache && clusterCpuCache.expiresAt > now) {
+    return clusterCpuCache.minCpu;
+  }
+
+  if (typeof (redis as any).hgetall !== "function") {
+    return null;
+  }
+
+  const podsMap = await (redis as any).hgetall("signaling:pods:cpu");
+  if (!podsMap || typeof podsMap !== "object") {
+    return null;
+  }
+
+  const activeLoads: number[] = [];
+  for (const raw of Object.values(podsMap)) {
+    try {
+      const parsed = JSON.parse(raw as string);
+      const cpu = typeof parsed?.cpu === "number" ? parsed.cpu : parseFloat(String(parsed?.cpu));
+      const updatedAt = typeof parsed?.updatedAt === "number" ? parsed.updatedAt : 0;
+      if (!Number.isNaN(cpu) && (now - updatedAt <= POD_CPU_STALE_MS)) {
+        activeLoads.push(cpu);
+      }
+    } catch {
+      // Ignore malformed entries
+    }
+  }
+
+  const minCpu = activeLoads.length > 0 ? Math.min(...activeLoads) : null;
+  clusterCpuCache = { minCpu, expiresAt: now + CLUSTER_CPU_CACHE_TTL_MS };
+  return minCpu;
+}
+
 export async function POST(request: NextRequest) {
   if (!process.env.JWT_SECRET) {
     return NextResponse.json({ error: 'Server misconfiguration' }, { status: 500 });
@@ -222,12 +260,22 @@ export async function POST(request: NextRequest) {
 
     // ── Redis capacity pre-flight check ────────────────────────────────────────
     try {
+      const maxRejectionLoad = parseFloat(process.env.MAX_REJECTION_CPU_LOAD || "90");
       const mappedPod = await redis.get(`room:${canonicalRoomId}:pod`);
-      if (mappedPod) {
+
+      // Prefer cluster-wide signaling pod load: only reject with 503 if EVERY active signaling pod is overloaded.
+      const clusterMinCpu = await getClusterMinSignalingCpu();
+      if (clusterMinCpu !== null) {
+        if (clusterMinCpu > maxRejectionLoad) {
+          return NextResponse.json({
+            error: "This meeting is currently at maximum capacity (Server Overload). Please wait for someone to leave."
+          }, { status: 503 });
+        }
+      } else if (mappedPod) {
+        // Fallback for older signaling pods that only publish per-pod `pod:<id>:cpu`
         const cpuStr = await redis.get(`pod:${mappedPod}:cpu`);
         if (cpuStr) {
           const cpuUsage = parseFloat(cpuStr);
-          const maxRejectionLoad = parseFloat(process.env.MAX_REJECTION_CPU_LOAD || "90");
           if (cpuUsage > maxRejectionLoad) {
             return NextResponse.json({
               error: "This meeting is currently at maximum capacity (Server Overload). Please wait for someone to leave."
