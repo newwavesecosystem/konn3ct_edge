@@ -70,7 +70,7 @@ internalRecordingsRouter.post('/smoke-test', async (req: Request, res: Response)
       { expiresIn: '1h' }
     );
 
-    const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'edge.konn3ct.net';
+    const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'meet.konn3ct.com';
     
     const protocol = frontendDomain.includes('localhost') ? 'http' : 'https';
     const recorderUrl = `${protocol}://${frontendDomain}/recording/${roomSlug}?botToken=${botToken}`;

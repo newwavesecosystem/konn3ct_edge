@@ -199,26 +199,46 @@ export class NetworkAdaptationController {
     const sendBitrateBps = Math.round((dBytesSent * 8) / dt);
     const recvBitrateBps = Math.round((dBytesRecv * 8) / dt);
 
-    const instantDownlinkLoss = (dPacketsRecv + dInboundLoss) > 0 
+    // Enforce Google Meet / Zoom / LiveKit minimum packet sample floor (>= 20 packets in window)
+    // so 1-2 late RTCP loss reports during mute / Opus DTX silence never compute 50%-100% loss.
+    const MIN_PACKETS_SAMPLE_THRESHOLD = 20;
+    const instantDownlinkLoss = (dPacketsRecv + dInboundLoss) >= MIN_PACKETS_SAMPLE_THRESHOLD
       ? (dInboundLoss / (dPacketsRecv + dInboundLoss)) * 100 
       : 0;
 
-    const instantUplinkLoss = (dPacketsSent + dOutboundLoss) > 0 
+    const instantUplinkLoss = (dPacketsSent + dOutboundLoss) >= MIN_PACKETS_SAMPLE_THRESHOLD
       ? (dOutboundLoss / (dPacketsSent + dOutboundLoss)) * 100 
       : 0;
 
     const totalFrames = dFramesEncoded + dFramesDropped;
     const frameDropRate = totalFrames > 0 ? (dFramesDropped / totalFrames) : 0;
 
-    // 3. Apply EWMA Smoothing
+    // 3. Apply EWMA Smoothing (ignore frozen jitter on paused/DTX-silent tracks when packet sample is below floor)
+    const hasActivePacketSample =
+      (dPacketsRecv + dInboundLoss) >= MIN_PACKETS_SAMPLE_THRESHOLD ||
+      (dPacketsSent + dOutboundLoss) >= MIN_PACKETS_SAMPLE_THRESHOLD;
+    const effectiveJitterMs = hasActivePacketSample ? rawStats.jitterMs : Math.min(rawStats.jitterMs, 10);
+
     this.smoothedRtt = this.applyEwma(this.smoothedRtt, rawStats.rttMs);
-    this.smoothedJitter = this.applyEwma(this.smoothedJitter, rawStats.jitterMs);
+    this.smoothedJitter = this.applyEwma(this.smoothedJitter, effectiveJitterMs);
     this.smoothedDownlinkLoss = this.applyEwma(this.smoothedDownlinkLoss, instantDownlinkLoss);
     this.smoothedUplinkLoss = this.applyEwma(this.smoothedUplinkLoss, instantUplinkLoss);
 
-    // 4. Directional Evaluation
-    const availableUplinkBps = rawStats.availableOutgoingBitrate || Math.max(sendBitrateBps, 150000);
-    const availableDownlinkBps = Math.max(recvBitrateBps, 200000);
+    // 4. Demand-Aware Directional Evaluation (Google Meet / Zoom standard):
+    // When camera is OFF (audio-only / muted, low bitrate with ~0% packet loss), do not mistake
+    // low media demand (~0-32 kbps Opus) for low available network capacity (< 400 kbps).
+    const isSendingVideo = dFramesEncoded > 0 || sendBitrateBps > 100000;
+    const isReceivingVideo = recvBitrateBps > 100000;
+
+    const availableUplinkBps = rawStats.availableOutgoingBitrate
+      ? (isSendingVideo || instantUplinkLoss > 0 || this.smoothedUplinkLoss >= 1.0
+          ? rawStats.availableOutgoingBitrate
+          : Math.max(rawStats.availableOutgoingBitrate, 1500000))
+      : (isSendingVideo ? Math.max(sendBitrateBps, 150000) : 1500000);
+
+    const availableDownlinkBps = isReceivingVideo || instantDownlinkLoss > 0 || this.smoothedDownlinkLoss >= 1.0
+      ? Math.max(recvBitrateBps, 200000)
+      : 2000000;
 
     const targetDownlinkTier = this.classifyDownlinkTier(
       this.smoothedRtt, 
@@ -440,18 +460,36 @@ export class NetworkAdaptationController {
       return 'CRITICAL';
     }
 
-    // Critical fast-path: severe RTT (>600ms), catastrophic packet loss (>6%), or severe jitter (>60ms)
-    if (smoothedLossPercent >= 6.0 || instantLossPercent >= 8.0 || smoothedRttMs >= 600 || instantRttMs >= 600 || smoothedJitterMs >= 60) {
+    // Critical fast-path: severe RTT (>600ms), catastrophic packet loss (>6%), or severe jitter accompanied by loss/latency
+    if (
+      smoothedLossPercent >= 6.0 ||
+      instantLossPercent >= 8.0 ||
+      smoothedRttMs >= 600 ||
+      instantRttMs >= 600 ||
+      (smoothedJitterMs >= 60 && (smoothedLossPercent >= 1.0 || instantLossPercent > 0 || smoothedRttMs >= 250))
+    ) {
       return 'CRITICAL';
     }
 
-    // Poor thresholds: requires loss >= 3.0%, bandwidth < 400 kbps, or severe RTT with jitter
-    if (smoothedLossPercent >= 3.0 || instantLossPercent >= 3.5 || availableDownlinkBps < 400000 || (smoothedRttMs >= 350 && smoothedLossPercent > 0) || smoothedJitterMs >= 35) {
+    // Poor thresholds: requires loss >= 3.0%, bandwidth < 400 kbps, or severe RTT/jitter with packet loss
+    if (
+      smoothedLossPercent >= 3.0 ||
+      instantLossPercent >= 3.5 ||
+      availableDownlinkBps < 400000 ||
+      (smoothedRttMs >= 350 && smoothedLossPercent > 0) ||
+      (smoothedJitterMs >= 35 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0 || smoothedRttMs >= 250))
+    ) {
       return 'POOR';
     }
 
-    // Fair thresholds: requires loss >= 1%, bandwidth < 800 kbps, or moderate RTT with jitter
-    if (smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5 || availableDownlinkBps < 800000 || (smoothedRttMs >= 180 && smoothedLossPercent > 0) || smoothedJitterMs >= 15) {
+    // Fair thresholds: requires loss >= 1%, bandwidth < 800 kbps, or moderate RTT/jitter with loss
+    if (
+      smoothedLossPercent >= 1.0 ||
+      instantLossPercent >= 1.5 ||
+      availableDownlinkBps < 800000 ||
+      (smoothedRttMs >= 180 && smoothedLossPercent > 0) ||
+      (smoothedJitterMs >= 15 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0 || smoothedRttMs >= 150))
+    ) {
       return 'FAIR';
     }
 

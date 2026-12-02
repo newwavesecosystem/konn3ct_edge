@@ -87,6 +87,26 @@ const startRecordingSchema = z.object({
   durationMinutes: z.number().min(1).max(120).optional()
 });
 
+const roomRecordingStartLocks = new Map<string, Promise<any>>();
+
+async function withRoomRecordingStartLock<T>(roomId: string, fn: () => Promise<T>): Promise<T> {
+  const prev = roomRecordingStartLocks.get(roomId) || Promise.resolve();
+  let release!: () => void;
+  const nextLock = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => nextLock);
+  roomRecordingStartLocks.set(roomId, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (roomRecordingStartLocks.get(roomId) === chained) {
+      roomRecordingStartLocks.delete(roomId);
+    }
+  }
+}
 
 recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response) => {
   try {
@@ -96,25 +116,32 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
     const room = await db.room.findUnique({ where: { slug: roomSlug } });
     if (!room) return res.status(404).json({ error: 'Room not found' });
 
-    let recordingId: string;
-    
-    // Race-safe transaction
-    const result = await db.$transaction(async (tx: any) => {
-      const active = await tx.recording.findFirst({
-        where: { roomId: room.id, status: { in: ['starting', 'recording', 'stopping'] } }
-      });
-      if (active) return { activeRecording: active };
-
-      const newRec = await tx.recording.create({
-        data: {
-          title,
-          url: '',
-          roomId: room.id,
-          ownerId: room.ownerId,
-          status: 'starting'
+    // Serialize concurrent start attempts for the same room (in-process queue + Postgres row lock)
+    const result = await withRoomRecordingStartLock(room.id, async () => {
+      return db.$transaction(async (tx: any) => {
+        if (typeof tx.$queryRaw === 'function') {
+          try {
+            await tx.$queryRaw`SELECT id FROM "Room" WHERE id = ${room.id} FOR UPDATE`;
+          } catch {
+            // Ignore if mocked tx does not implement $queryRaw
+          }
         }
+        const active = await tx.recording.findFirst({
+          where: { roomId: room.id, status: { in: ['starting', 'recording', 'stopping'] } }
+        });
+        if (active) return { activeRecording: active };
+
+        const newRec = await tx.recording.create({
+          data: {
+            title,
+            url: '',
+            roomId: room.id,
+            ownerId: room.ownerId,
+            status: 'starting'
+          }
+        });
+        return { newRecording: newRec };
       });
-      return { newRecording: newRec };
     });
 
     if (result.activeRecording) {
@@ -128,7 +155,7 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
     const recording = result.newRecording!;
     await setRecordingControlState(recording.id, 'STARTING', 'ANY');
 
-    const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'edge.konn3ct.net';
+    const frontendDomain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'meet.konn3ct.com';
     
     // Generate secure short-lived token for the bot
     const participantId = crypto.randomUUID();
@@ -440,7 +467,7 @@ recordingsRouter.patch('/:id', requireAuth, async (req: Request, res: Response) 
   }
 });
 
-import { generateSignedPlaybackUrl } from '../services/s3SignedUrl';
+import { generateSignedPlaybackUrl, sanitizeDownloadFilename } from '../services/s3SignedUrl';
 import { determineRecordingAccess } from '../utils/helpers';
 
 // Secure endpoint to get the actual media URL (Paywall Logic)
@@ -555,6 +582,7 @@ recordingsRouter.get('/:id/details', optionalAuth, async (req: Request, res: Res
     // Fetch related data
     let chatMessages: any[] = [];
     let summary = null;
+    let transcriptions: any[] = [];
 
     if (recording.roomId) {
       chatMessages = await db.chatMessage.findMany({
@@ -562,25 +590,42 @@ recordingsRouter.get('/:id/details', optionalAuth, async (req: Request, res: Res
         orderBy: { createdAt: 'asc' }
       });
 
-      summary = await db.meetingSummary.findUnique({
-        where: { roomId: recording.roomId }
+      summary = await db.meetingSummary.findFirst({
+        where: { roomId: recording.roomId },
+        orderBy: { createdAt: 'desc' }
       });
+
+      if (db.transcription?.findMany) {
+        transcriptions = await db.transcription.findMany({
+          where: { roomId: recording.roomId },
+          orderBy: { createdAt: 'asc' },
+          take: 200
+        });
+      }
     }
 
     const ttl = parseInt(process.env.SIGNED_RECORDING_URL_TTL_SECONDS || '3600', 10);
+    let signedUrlExpiresAt: string | null = null;
+    let downloadUrl: string | null = null;
     if (recording.storageKey) {
-      console.log('storageKey', recording.storageKey);
-      const playbackUrl = await generateSignedPlaybackUrl(recording.storageKey, ttl);
-      console.log('storageKey generateSignedPlaybackUrl', playbackUrl);
+      const downloadFilename = sanitizeDownloadFilename(recording.title, recording.id);
+      const [playbackUrl, signedDownloadUrl] = await Promise.all([
+        generateSignedPlaybackUrl(recording.storageKey, ttl),
+        generateSignedPlaybackUrl(recording.storageKey, ttl, downloadFilename),
+      ]);
       (recording as any).url = playbackUrl;
-    }else{
-      console.log('storageKey not found', recording.storageKey);
+      (recording as any).downloadUrl = signedDownloadUrl;
+      downloadUrl = signedDownloadUrl;
+      signedUrlExpiresAt = new Date(Date.now() + ttl * 1000).toISOString();
     }
 
     res.status(200).json({
       recording,
+      downloadUrl,
       chatMessages,
-      summary
+      summary,
+      transcriptions,
+      signedUrlExpiresAt
     });
   } catch (error) {
     logger.error('Error fetching recording details', error);

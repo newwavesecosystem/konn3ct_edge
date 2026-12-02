@@ -97,6 +97,7 @@ interface MeetingContextValue {
   activeInterpretingSpeaker: string | null;
   isDonationActive: boolean;
   totalDonations: number;
+  donationsByCurrency: Record<string, number>;
   captionSize: number;
   micExempted: boolean;
 
@@ -110,6 +111,13 @@ interface MeetingContextValue {
   stopAllParticipantScreenShares: () => void;
   toggleRecording: () => void;
   toggleHandRaise: () => void;
+  lowerHand?: (userId: string, participantId?: string) => void;
+  lowerAllHands?: () => void;
+  pinnedParticipants?: Array<{ userId: string; participantId: string }>;
+  maxPinnedParticipants?: number;
+  pinParticipantForEveryone?: (userId: string, participantId?: string) => void;
+  unpinParticipantForEveryone?: (userId: string, participantId?: string) => void;
+  clearAllPinnedParticipants?: () => void;
   toggleCaptions: () => void;
   toggleDonation: () => void;
   sendDonationSuccess: (amount: number, currency: string) => void;
@@ -240,6 +248,37 @@ interface MeetingContextValue {
   idleWarningCountdown: number | null;
   confirmStillHere: () => void;
   sleepDisconnectReason: 'sleep_timeout' | 'new_meeting_instance' | null;
+  showGroupPhotoModal: boolean;
+  setShowGroupPhotoModal: (show: boolean) => void;
+  groupPhotoSession: {
+    sessionId: string;
+    countdownSec: number;
+    secondsLeft: number | null;
+    templateId: string;
+    posePrompt?: string;
+    initiatedBy?: string;
+    initiatedByName?: string;
+    shutterFlash?: boolean;
+  } | null;
+  groupPhotoFrames: Record<string, {
+    participantId: string;
+    userId?: string;
+    name: string;
+    role?: string;
+    frameDataUrl: string | null;
+    hasCamera: boolean;
+  }>;
+  sharedGroupPhoto: {
+    sessionId: string;
+    photoDataUrl: string;
+    templateId: string;
+    title?: string;
+    sharedBy?: string;
+    timestamp: number;
+  } | null;
+  dismissSharedGroupPhoto: () => void;
+  startGroupPhoto: (templateId?: string, countdownSec?: number, posePrompt?: string) => void;
+  shareGroupPhoto: (sessionId: string, photoDataUrl: string, templateId: string, title?: string) => void;
 }
 
 const MeetingContext = createContext<MeetingContextValue | null>(null);
@@ -461,6 +500,24 @@ export function MeetingProvider({
   const localScreenTrackRef = useRef<MediaStreamTrack | null>(null);
   const localCaptureRegistryRef = useRef<Set<string>>(new Set());
   const notifiedWaitingUsersRef = useRef<Set<string>>(new Set());
+  const waitingToastIdsRef = useRef<Map<string, string | number>>(new Map());
+
+  const dismissWaitingToast = useCallback((userId: string) => {
+    const toastId = waitingToastIdsRef.current.get(userId);
+    if (toastId !== undefined) {
+      toast.dismiss(toastId);
+      waitingToastIdsRef.current.delete(userId);
+    }
+    notifiedWaitingUsersRef.current.delete(userId);
+  }, []);
+
+  const dismissAllWaitingToasts = useCallback(() => {
+    for (const toastId of waitingToastIdsRef.current.values()) {
+      toast.dismiss(toastId);
+    }
+    waitingToastIdsRef.current.clear();
+    notifiedWaitingUsersRef.current.clear();
+  }, []);
   const localIsSpeakingRef = useRef<boolean>(false);
   const hasLeftMeetingRef = useRef<boolean>(false);
   const pingDedupeRef = useRef<Set<string>>(new Set());
@@ -616,6 +673,14 @@ export function MeetingProvider({
 
   const exitTranscriptOnlyMode = useCallback(() => {
     webrtcClient.current?.exitTranscriptOnlyMode();
+    setAudioPlaybackError(false);
+    const audioElements = document.querySelectorAll('audio[data-participant-audio="true"]');
+    audioElements.forEach(audio => {
+      const el = audio as HTMLAudioElement;
+      if (el.srcObject) {
+        el.play().catch(e => console.warn("Resume play failed:", e));
+      }
+    });
   }, []);
 
   const dismissCatchUpSummary = useCallback(() => {
@@ -660,9 +725,12 @@ export function MeetingProvider({
 
   const [meetingInfo, setMeetingInfo] = useState<MeetingInfo>({
     ...mockMeetingInfo,
-    roomName: formattedTitle,
+    roomName: storedJoinInfo?.roomName || formattedTitle,
     roomSlug,
     isWaitingRoomEnabled: storedJoinInfo?.isWaitingRoomEnabled !== undefined ? storedJoinInfo.isWaitingRoomEnabled : true,
+    recordingSetting: storedJoinInfo?.recordingSetting ?? undefined,
+    brandingImage: storedJoinInfo?.brandingImage ?? null,
+    meetingMaxDuration: storedJoinInfo?.meetingMaxDuration ?? null,
   });
   const [reactions, setReactions] = useState<Reaction[]>([]);
   const [activePanel, setActivePanel] = useState<SidePanel>(null);
@@ -759,6 +827,8 @@ export function MeetingProvider({
     });
   }, [participants]);
   const [isHandRaised, setIsHandRaised] = useState(false);
+  const [pinnedParticipants, setPinnedParticipants] = useState<Array<{ userId: string; participantId: string }>>([]);
+  const MAX_PINNED_PARTICIPANTS = 6;
   const [showLeaveDialog, setShowLeaveDialog] = useState(false);
   const [aiMessages, setAiMessages] = useState<{ role: 'user' | 'ai'; content: string }[]>([
     { role: "ai", content: "Hi! I am Konn3ct AI. I am actively reading the live meeting transcript. Ask me anything about what has been discussed!" }
@@ -785,6 +855,7 @@ export function MeetingProvider({
   const [isCaptionsEnabled, setIsCaptionsEnabled] = useState(false);
   const [isDonationActive, setIsDonationActive] = useState(false);
   const [totalDonations, setTotalDonations] = useState(0);
+  const [donationsByCurrency, setDonationsByCurrency] = useState<Record<string, number>>({});
   const [captions, setCaptions] = useState<CaptionMessage[]>([]);
   const [captionLanguage, setCaptionLanguage] = useState("en-US");
   const [translationLanguage, setTranslationLanguage] = useState("original");
@@ -1035,6 +1106,36 @@ export function MeetingProvider({
   const [isLowBandwidthEnabled, setIsLowBandwidthEnabled] = useState(false);
   const [isAudioOnlyModeEnabled, setIsAudioOnlyModeEnabled] = useState(false);
   const [isAlwaysMuteOnJoin, setIsAlwaysMuteOnJoin] = useState(false);
+
+  // Virtual Group Photograph State
+  const [showGroupPhotoModal, setShowGroupPhotoModal] = useState(false);
+  const [groupPhotoSession, setGroupPhotoSession] = useState<{
+    sessionId: string;
+    countdownSec: number;
+    secondsLeft: number | null;
+    templateId: string;
+    posePrompt?: string;
+    initiatedBy?: string;
+    initiatedByName?: string;
+    shutterFlash?: boolean;
+  } | null>(null);
+  const [groupPhotoFrames, setGroupPhotoFrames] = useState<Record<string, {
+    participantId: string;
+    userId?: string;
+    name: string;
+    role?: string;
+    frameDataUrl: string | null;
+    hasCamera: boolean;
+  }>>({});
+  const [sharedGroupPhoto, setSharedGroupPhoto] = useState<{
+    sessionId: string;
+    photoDataUrl: string;
+    templateId: string;
+    title?: string;
+    sharedBy?: string;
+    timestamp: number;
+  } | null>(null);
+  const groupPhotoCountdownTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const DEFAULT_NETWORK_DETECTION_CONFIG = {
     networkDetectionEnabled: true,
@@ -1377,6 +1478,25 @@ export function MeetingProvider({
                 donationsEnabled: decoded.donationsEnabled ?? true,
                 virtualBackgroundEnabled: decoded.virtualBackgroundEnabled ?? true,
               });
+              if (
+                decoded.brandingImage !== undefined ||
+                decoded.meetingMaxDuration !== undefined ||
+                decoded.recordingSetting !== undefined ||
+                decoded.isWaitingRoomEnabled !== undefined ||
+                decoded.mode === 'webinar' ||
+                decoded.mode === 'meeting' ||
+                decoded.roomName
+              ) {
+                setMeetingInfo((prev) => ({
+                  ...prev,
+                  ...(decoded.roomName ? { roomName: decoded.roomName } : {}),
+                  ...(decoded.mode === 'webinar' || decoded.mode === 'meeting' ? { roomType: decoded.mode } : {}),
+                  ...(decoded.brandingImage !== undefined ? { brandingImage: decoded.brandingImage } : {}),
+                  ...(decoded.meetingMaxDuration !== undefined ? { meetingMaxDuration: decoded.meetingMaxDuration } : {}),
+                  ...(decoded.recordingSetting !== undefined ? { recordingSetting: decoded.recordingSetting } : {}),
+                  ...(decoded.isWaitingRoomEnabled !== undefined ? { isWaitingRoomEnabled: decoded.isWaitingRoomEnabled } : {}),
+                }));
+              }
               client.isVirtualBackgroundEnabled = decoded.virtualBackgroundEnabled ?? true;
               if (decoded.logoutUrl) {
                 setLogoutUrl(decoded.logoutUrl);
@@ -1509,9 +1629,17 @@ export function MeetingProvider({
         };
 
         client.onDonationSuccessReceived = (userId, name, amount, currency) => {
-          setTotalDonations(prev => prev + amount);
+          const numericAmount = Number(amount) || 0;
+          const normCurrency = (currency || "NGN").toUpperCase();
+          if (numericAmount > 0) {
+            setTotalDonations((prev) => prev + numericAmount);
+            setDonationsByCurrency((prev) => ({
+              ...prev,
+              [normCurrency]: (prev[normCurrency] || 0) + numericAmount,
+            }));
+          }
           if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-            toast.success(`${name} just donated ${currency} ${amount}!`, {
+            toast.success(`${name} just donated ${normCurrency} ${numericAmount}!`, {
               icon: "🎁",
               duration: 5000,
             });
@@ -1563,10 +1691,12 @@ export function MeetingProvider({
               toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
             }
           } else if (stage === 'audio_only') {
+            resumeAudioPlayback();
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
               toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
             }
           } else if (stage === 'normal') {
+            resumeAudioPlayback();
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
               toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
             }
@@ -1623,6 +1753,54 @@ export function MeetingProvider({
           }
         };
 
+        client.onRecordingStopped = () => {
+          setIsRecording(false);
+          setRecordingStatus('idle');
+          toast.info("Recording has stopped.", { id: 'recording_status' });
+        };
+
+        client.onGroupPhotoCountdown = (msg) => {
+          if (groupPhotoCountdownTimerRef.current) {
+            clearInterval(groupPhotoCountdownTimerRef.current);
+          }
+          setGroupPhotoFrames({});
+          setGroupPhotoSession({
+            sessionId: msg.sessionId,
+            countdownSec: msg.countdownSec,
+            secondsLeft: msg.countdownSec,
+            templateId: msg.templateId || 'auditorium',
+            posePrompt: msg.posePrompt || 'smile',
+            initiatedBy: msg.initiatedBy,
+            initiatedByName: msg.initiatedByName,
+            shutterFlash: false,
+          });
+        };
+
+        client.onGroupPhotoFrame = (msg) => {
+          setGroupPhotoFrames((prev) => ({
+            ...prev,
+            [msg.participantId]: {
+              participantId: msg.participantId,
+              userId: msg.userId,
+              name: msg.name,
+              role: msg.role,
+              frameDataUrl: msg.frameDataUrl,
+              hasCamera: msg.hasCamera,
+            },
+          }));
+        };
+
+        client.onGroupPhotoResult = (msg) => {
+          setSharedGroupPhoto({
+            sessionId: msg.sessionId,
+            photoDataUrl: msg.photoDataUrl,
+            templateId: msg.templateId,
+            title: msg.title,
+            sharedBy: msg.sharedBy,
+            timestamp: msg.timestamp,
+          });
+          toast.success(`${msg.sharedBy || 'Host'} shared the room group photo! 📸`);
+        };
         client.onRecordingStopped = () => {
           setIsRecording(false);
           setRecordingStatus('idle');
@@ -2128,16 +2306,23 @@ export function MeetingProvider({
         client.onHandRaise = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          const nextRaised = !!msg.isHandRaised;
+          if (isLocal) {
+            setIsHandRaised(nextRaised);
+          }
           
           setParticipants((prev) => {
             const updated = prev.map(p => {
+              const nextHandRaisedAt = nextRaised
+                ? (typeof msg.handRaisedAt === 'number' ? msg.handRaisedAt : (p.handRaisedAt ?? Date.now()))
+                : null;
               if (isLocal) {
                 return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
-                  ? { ...p, isHandRaised: msg.isHandRaised }
+                  ? { ...p, isHandRaised: nextRaised, handRaisedAt: nextHandRaisedAt }
                   : p;
               }
               return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
-                ? { ...p, isHandRaised: msg.isHandRaised }
+                ? { ...p, isHandRaised: nextRaised, handRaisedAt: nextHandRaisedAt }
                 : p;
             });
             
@@ -2266,7 +2451,7 @@ export function MeetingProvider({
                             activeTheme === 'slate' ? 'rgba(255,255,255,0.06)' :
                             activeTheme === 'soft' ? 'rgba(0,0,0,0.06)' : 'rgba(0,0,0,0.07)';
 
-          toast.custom((t) => (
+          const waitingToastId = toast.custom((t) => (
             <div 
               className="p-4 rounded-xl shadow-2xl border w-full flex flex-col gap-3 backdrop-blur-2xl" 
               style={{ 
@@ -2281,7 +2466,8 @@ export function MeetingProvider({
                 <button 
                   onClick={() => { 
                     webrtcClient.current?.sendAdmitUser(msg.userId); 
-                    notifiedWaitingUsersRef.current.delete(msg.userId);
+                    setWaitingUsers(prev => prev.filter(u => u.userId !== msg.userId));
+                    dismissWaitingToast(msg.userId);
                     toast.dismiss(t);
                   }}
                   className="px-4 py-2 text-xs font-medium rounded-md transition-colors border"
@@ -2296,7 +2482,8 @@ export function MeetingProvider({
                 <button 
                   onClick={() => {
                     webrtcClient.current?.sendAdmitAll();
-                    notifiedWaitingUsersRef.current.clear();
+                    setWaitingUsers([]);
+                    dismissAllWaitingToasts();
                     toast.dismiss(t);
                   }}
                   className="px-4 py-2 text-xs font-medium rounded-md transition-colors bg-brand-green hover:bg-brand-green/90 text-white"
@@ -2306,6 +2493,7 @@ export function MeetingProvider({
               </div>
             </div>
           ), { duration: 10000 });
+          waitingToastIdsRef.current.set(msg.userId, waitingToastId);
 
           setWaitingUsers(prev => {
             if (prev.find(u => u.userId === msg.userId)) return prev;
@@ -2315,12 +2503,56 @@ export function MeetingProvider({
 
         client.onWaitingRoomDenied = (msg) => {
           setWaitingUsers(prev => prev.filter(u => u.userId !== msg.userId));
-          notifiedWaitingUsersRef.current.delete(msg.userId);
+          dismissWaitingToast(msg.userId);
         };
 
         client.onWaitingRoomDeniedAll = () => {
           setWaitingUsers([]);
-          notifiedWaitingUsersRef.current.clear();
+          dismissAllWaitingToasts();
+        };
+
+        client.onWaitingRoomAdmittedAll = () => {
+          setWaitingUsers([]);
+          dismissAllWaitingToasts();
+        };
+
+        client.onPinnedParticipantsUpdated = (msg) => {
+          const nextList = Array.isArray(msg?.pinnedParticipants) ? msg.pinnedParticipants : [];
+          setPinnedParticipants(nextList);
+          if (msg?.action === 'pin') {
+            const pinnedSelf = isLocalIdentifier(msg.targetUserId) || isLocalIdentifier(msg.targetParticipantId);
+            if (pinnedSelf) {
+              toast.info(`${msg.actorName || 'The host'} pinned you for everyone`, { id: 'global-pin-self', duration: 4000 });
+            }
+          }
+        };
+
+        client.onCameraBackgroundStateChange = (state, newTrack) => {
+          if (state === 'paused') {
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: false }
+                : p
+            ));
+          } else if (state === 'recovered') {
+            if (newTrack) {
+              localCameraTrackRef.current = newTrack;
+            }
+            setIsCameraOn(true);
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: true, ...(newTrack ? { videoTrack: newTrack } : {}) }
+                : p
+            ));
+          } else if (state === 'failed') {
+            localCameraTrackRef.current = null;
+            setIsCameraOn(false);
+            setParticipants(prev => prev.map(p =>
+              isLocalIdentifier(p.id) || isLocalIdentifier(p.userId)
+                ? { ...p, isCameraOn: false, videoTrack: undefined }
+                : p
+            ));
+          }
         };
 
         client.onConnectionStateChange = (state) => {
@@ -2719,6 +2951,54 @@ export function MeetingProvider({
           toast.info("Recording has stopped.", { id: 'recording_status' });
         };
 
+        client.onGroupPhotoCountdown = (msg) => {
+          if (groupPhotoCountdownTimerRef.current) {
+            clearInterval(groupPhotoCountdownTimerRef.current);
+          }
+          setGroupPhotoFrames({});
+          setGroupPhotoSession({
+            sessionId: msg.sessionId,
+            countdownSec: msg.countdownSec,
+            secondsLeft: msg.countdownSec,
+            templateId: msg.templateId || 'auditorium',
+            posePrompt: msg.posePrompt || 'smile',
+            initiatedBy: msg.initiatedBy,
+            initiatedByName: msg.initiatedByName,
+            shutterFlash: false,
+          });
+        };
+
+        client.onGroupPhotoFrame = (msg) => {
+          setGroupPhotoFrames((prev) => ({
+            ...prev,
+            [msg.participantId]: {
+              participantId: msg.participantId,
+              userId: msg.userId,
+              name: msg.name,
+              role: msg.role,
+              frameDataUrl: msg.frameDataUrl,
+              hasCamera: msg.hasCamera,
+            },
+          }));
+        };
+
+        client.onGroupPhotoResult = (msg) => {
+          setSharedGroupPhoto({
+            sessionId: msg.sessionId,
+            photoDataUrl: msg.photoDataUrl,
+            templateId: msg.templateId,
+            title: msg.title,
+            sharedBy: msg.sharedBy,
+            timestamp: msg.timestamp,
+          });
+          toast.success(`${msg.sharedBy || 'Host'} shared the room group photo! 📸`);
+        };
+        client.onRecordingStopped = () => {
+          setIsRecording(false);
+          setRecordingStatus('idle');
+          toast.info("Recording has stopped.", { id: 'recording_status' });
+        };
+
         client.onParticipantsList = (backendParticipants, meta) => {
           setTotalParticipantCount(meta?.totalParticipantCount ?? backendParticipants.length);
           setIsLargeRoomRosterTruncated(!!meta?.isLargeRoomRosterTruncated);
@@ -2814,7 +3094,9 @@ export function MeetingProvider({
                   isMuted: (p as any).isMuted !== undefined ? (p as any).isMuted : existing.isMuted,
                   audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode,
                   videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
-                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus
+                  audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus,
+                  isHandRaised: (p as any).isHandRaised !== undefined ? !!(p as any).isHandRaised : existing.isHandRaised,
+                  handRaisedAt: (p as any).handRaisedAt !== undefined ? (p as any).handRaisedAt : existing.handRaisedAt,
                 });
               } else {
                 remoteParticipants.push({
@@ -2827,7 +3109,8 @@ export function MeetingProvider({
                   audioOnlyMode: p.audioOnlyMode,
                   videoSuspendedReason: p.videoSuspendedReason,
                   isScreenSharing: false,
-                  isHandRaised: false,
+                  isHandRaised: !!(p as any).isHandRaised,
+                  handRaisedAt: (p as any).handRaisedAt ?? null,
                   isSpeaking: false,
                   networkQuality: 'good',
                   joinedAt: new Date().toISOString(),
@@ -3413,6 +3696,16 @@ export function MeetingProvider({
         }
       } else {
         const currentlySpeaking = average > 5;
+        if (
+          currentlySpeaking &&
+          webrtcClient.current?.localAudioProducer &&
+          !webrtcClient.current.localAudioProducer.closed &&
+          webrtcClient.current.localAudioProducer.paused &&
+          !webrtcClient.current.getDesiredMicMuted()
+        ) {
+          webrtcClient.current.resumeMic();
+          webrtcClient.current.sendMuteState(false);
+        }
         if (currentlySpeaking !== localIsSpeakingRef.current) {
           localIsSpeakingRef.current = currentlySpeaking;
           setParticipants((prev) => prev.map(p =>
@@ -3601,14 +3894,66 @@ export function MeetingProvider({
   }, [recordingStatus]);
   const toggleHandRaise = useCallback(() => {
     const newState = !isHandRaised;
+    const optimisticTs = newState ? Date.now() : null;
     setIsHandRaised(newState);
     webrtcClient.current?.sendHandRaise(newState);
     setParticipants(prev => prev.map(p =>
       (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-        ? { ...p, isHandRaised: newState }
+        ? { ...p, isHandRaised: newState, handRaisedAt: optimisticTs }
         : p
     ));
   }, [isHandRaised, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
+
+  const lowerHand = useCallback((userId: string, participantId?: string) => {
+    webrtcClient.current?.sendLowerHand(userId, participantId);
+    setParticipants(prev => prev.map(p =>
+      ((participantId && p.id === participantId) || p.userId === userId)
+        ? { ...p, isHandRaised: false, handRaisedAt: null }
+        : p
+    ));
+  }, []);
+
+  const lowerAllHands = useCallback(() => {
+    webrtcClient.current?.sendLowerAllHands();
+    setIsHandRaised(false);
+    setParticipants(prev => prev.map(p =>
+      p.isHandRaised ? { ...p, isHandRaised: false, handRaisedAt: null } : p
+    ));
+  }, []);
+
+  const pinParticipantForEveryone = useCallback((userId: string, participantId?: string) => {
+    const targetPid = participantId || userId;
+    const alreadyPinned = pinnedParticipants.some(
+      (p) => (targetPid && p.participantId === targetPid) || (userId && p.userId === userId)
+    );
+    if (alreadyPinned) return;
+    if (pinnedParticipants.length >= MAX_PINNED_PARTICIPANTS) {
+      toast.warning(`You can pin up to ${MAX_PINNED_PARTICIPANTS} participants at once.`);
+      return;
+    }
+    webrtcClient.current?.sendPinParticipant(userId, targetPid);
+    setPinnedParticipants((prev) =>
+      prev.length >= MAX_PINNED_PARTICIPANTS ? prev : [...prev, { userId, participantId: targetPid }]
+    );
+  }, [pinnedParticipants]);
+
+  const unpinParticipantForEveryone = useCallback((userId: string, participantId?: string) => {
+    webrtcClient.current?.sendUnpinParticipant(userId, participantId);
+    setPinnedParticipants((prev) =>
+      prev.filter(
+        (p) =>
+          !(
+            (participantId && p.participantId === participantId) ||
+            (userId && p.userId === userId)
+          )
+      )
+    );
+  }, []);
+
+  const clearAllPinnedParticipants = useCallback(() => {
+    webrtcClient.current?.sendClearPinnedParticipants();
+    setPinnedParticipants([]);
+  }, []);
 
   const sendMessage = useCallback(
     (content: string, targetUserId?: string, fileUrl?: string) => {
@@ -3735,8 +4080,17 @@ export function MeetingProvider({
     }
   }, [isDonationActive]);
 
-  const sendDonationSuccess = useCallback((amount: number, currency: string) => {
-    webrtcClient.current?.sendDonationSuccess(amount, currency);
+  const sendDonationSuccess = useCallback((amount: number, currency: string = "NGN") => {
+    const numericAmount = Number(amount) || 0;
+    const normCurrency = (currency || "NGN").toUpperCase();
+    if (numericAmount > 0) {
+      setTotalDonations((prev) => prev + numericAmount);
+      setDonationsByCurrency((prev) => ({
+        ...prev,
+        [normCurrency]: (prev[normCurrency] || 0) + numericAmount,
+      }));
+    }
+    webrtcClient.current?.sendDonationSuccess(numericAmount, normCurrency);
   }, []);
 
   const sendReaction = useCallback(
@@ -3830,12 +4184,26 @@ export function MeetingProvider({
   const admitUser = useCallback((userId: string) => {
     webrtcClient.current?.sendAdmitUser(userId);
     setWaitingUsers(prev => prev.filter(u => u.userId !== userId));
-  }, []);
+    dismissWaitingToast(userId);
+  }, [dismissWaitingToast]);
 
   const denyUser = useCallback((userId: string) => {
     webrtcClient.current?.sendDenyUser(userId);
     setWaitingUsers(prev => prev.filter(u => u.userId !== userId));
-  }, []);
+    dismissWaitingToast(userId);
+  }, [dismissWaitingToast]);
+
+  const admitAllUsers = useCallback(() => {
+    webrtcClient.current?.admitAllUsers();
+    setWaitingUsers([]);
+    dismissAllWaitingToasts();
+  }, [dismissAllWaitingToasts]);
+
+  const denyAllUsers = useCallback(() => {
+    webrtcClient.current?.denyAllUsers();
+    setWaitingUsers([]);
+    dismissAllWaitingToasts();
+  }, [dismissAllWaitingToasts]);
 
   const kickUser = useCallback((userId: string) => {
     webrtcClient.current?.sendKickUser(userId);
@@ -3995,6 +4363,95 @@ export function MeetingProvider({
     return () => clearTimeout(timer);
   }, [idleWarningCountdown, leaveMeeting]);
 
+  const captureLocalGroupPhotoFrame = useCallback(async (sessionId: string) => {
+    try {
+      let frameDataUrl: string | null = null;
+      const track = localCameraTrackRef.current;
+      if (isCameraOn && track && track.readyState === 'live') {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = new MediaStream([track]);
+        await video.play().catch(() => {});
+        const vw = video.videoWidth || 640;
+        const vh = video.videoHeight || 480;
+        const scale = Math.min(1, 640 / vw, 480 / vh);
+        const w = Math.max(1, Math.round(vw * scale));
+        const h = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, w, h);
+          frameDataUrl = canvas.toDataURL('image/jpeg', 0.84);
+        }
+        video.pause();
+        video.srcObject = null;
+      }
+      const myPid = clientParticipantId || webrtcClient.current?.participantId || currentUser.id;
+      setGroupPhotoFrames((prev) => ({
+        ...prev,
+        [myPid]: {
+          participantId: myPid,
+          userId: currentUser.userId || currentUser.id,
+          name: currentUser.name,
+          role: currentUser.role,
+          frameDataUrl,
+          hasCamera: Boolean(frameDataUrl),
+        },
+      }));
+      webrtcClient.current?.sendGroupPhotoFrame(sessionId, frameDataUrl, Boolean(frameDataUrl));
+    } catch (err) {
+      console.warn('[GroupPhoto] Failed to capture local frame:', err);
+      webrtcClient.current?.sendGroupPhotoFrame(sessionId, null, false);
+    }
+  }, [isCameraOn, clientParticipantId, currentUser]);
+
+  const captureLocalGroupPhotoFrameRef = useRef(captureLocalGroupPhotoFrame);
+  useEffect(() => {
+    captureLocalGroupPhotoFrameRef.current = captureLocalGroupPhotoFrame;
+  }, [captureLocalGroupPhotoFrame]);
+
+  useEffect(() => {
+    if (!groupPhotoSession || groupPhotoSession.secondsLeft === null) return;
+    if (groupPhotoSession.secondsLeft <= 0) {
+      const sid = groupPhotoSession.sessionId;
+      setGroupPhotoSession((prev) => prev ? { ...prev, secondsLeft: null, shutterFlash: true } : null);
+      void captureLocalGroupPhotoFrameRef.current(sid);
+      setTimeout(() => {
+        setGroupPhotoSession((prev) =>
+          prev && prev.sessionId === sid ? { ...prev, shutterFlash: false } : prev
+        );
+      }, 350);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setGroupPhotoSession((prev) =>
+        prev && prev.secondsLeft !== null ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : prev
+      );
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [groupPhotoSession?.sessionId, groupPhotoSession?.secondsLeft]);
+
+  const startGroupPhoto = useCallback((templateId: string = 'auditorium', countdownSec: number = 3, posePrompt: string = 'smile') => {
+    const sessionId = `gp-${Date.now()}`;
+    setGroupPhotoFrames({});
+    webrtcClient.current?.sendGroupPhotoStart(sessionId, countdownSec, templateId, posePrompt);
+  }, []);
+
+  const shareGroupPhoto = useCallback((sessionId: string, photoDataUrl: string, templateId: string, title?: string) => {
+    webrtcClient.current?.sendGroupPhotoShare(sessionId, photoDataUrl, templateId, title);
+    // Also post a persistent card into the Meeting Chat so participants can view/download it anytime during the call
+    const label = title || meetingInfo.roomName || 'Meeting Group Photo';
+    webrtcClient.current?.sendChatMessage(`📸 Shared the Virtual Group Photo (${label})`, undefined, photoDataUrl);
+    toast.success('Group photo shared with everyone & saved to Meeting Chat!');
+  }, [meetingInfo.roomName]);
+
+  const dismissSharedGroupPhoto = useCallback(() => {
+    setSharedGroupPhoto(null);
+  }, []);
+
   const __noopResumeTrack = () => {
   };
 
@@ -4049,12 +4506,20 @@ export function MeetingProvider({
         activeInterpretingSpeaker,
         isDonationActive,
         totalDonations,
+        donationsByCurrency,
         captionSize,
         toggleMute,
         toggleCamera,
         toggleScreenShare,
         toggleRecording,
         toggleHandRaise,
+        lowerHand,
+        lowerAllHands,
+        pinnedParticipants,
+        maxPinnedParticipants: MAX_PINNED_PARTICIPANTS,
+        pinParticipantForEveryone,
+        unpinParticipantForEveryone,
+        clearAllPinnedParticipants,
         toggleCaptions,
         toggleDonation,
         sendDonationSuccess,
@@ -4079,8 +4544,8 @@ export function MeetingProvider({
         setIsMobilePanelOpen,
         admitUser,
         denyUser,
-        admitAllUsers: () => webrtcClient.current?.admitAllUsers(),
-        denyAllUsers: () => webrtcClient.current?.denyAllUsers(),
+        admitAllUsers,
+        denyAllUsers,
         kickUser,
         setScreenSharePolicy,
         setParticipantScreenSharePermission,
@@ -4220,6 +4685,14 @@ export function MeetingProvider({
         idleWarningCountdown,
         confirmStillHere,
         sleepDisconnectReason,
+        showGroupPhotoModal,
+        setShowGroupPhotoModal,
+        groupPhotoSession,
+        groupPhotoFrames,
+        sharedGroupPhoto,
+        dismissSharedGroupPhoto,
+        startGroupPhoto,
+        shareGroupPhoto,
       }}
     >
       <GlobalAudioRenderer 
@@ -4571,8 +5044,9 @@ export function AudioRenderer({
       if (audioRef.current.srcObject) {
         const stream = audioRef.current.srcObject as MediaStream;
         if (stream.getAudioTracks()[0] !== track) {
-          stream.getAudioTracks().forEach(t => stream.removeTrack(t));
-          stream.addTrack(track);
+          audioRef.current.srcObject = new MediaStream([track]);
+
+
         }
       } else {
         audioRef.current.srcObject = new MediaStream([track]);

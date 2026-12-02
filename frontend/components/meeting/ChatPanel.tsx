@@ -56,6 +56,75 @@ const LinkifiedText = ({ text }: { text: string }) => {
   );
 };
 
+export function resolveAttachmentFilename(fileUrl: string, content?: string): string {
+  if (content) {
+    const sharedMatch = content.match(/^Shared a file:\s*(.+)$/i);
+    if (sharedMatch && sharedMatch[1].trim()) {
+      return sharedMatch[1].trim();
+    }
+  }
+  if (fileUrl.startsWith("data:image/")) {
+    const mimeMatch = fileUrl.match(/^data:image\/([a-zA-Z0-9+]+);/);
+    const ext = mimeMatch?.[1] === "png" ? "png" : "jpg";
+    return `konn3ct-group-photo.${ext}`;
+  }
+  try {
+    const base = typeof window !== "undefined" ? window.location.origin : "http://localhost";
+    const parsed = new URL(fileUrl, base);
+    const rawName = decodeURIComponent(parsed.pathname.split("/").pop() || "");
+    const stripped = rawName.replace(/^[0-9a-f]{16}_/i, "");
+    if (stripped) return stripped;
+  } catch {
+    // ignore URL parse error
+  }
+  return "konn3ct-attachment";
+}
+
+export async function downloadChatAttachment(fileUrl: string, content?: string): Promise<void> {
+  const filename = resolveAttachmentFilename(fileUrl, content);
+  let blob: Blob | null = null;
+
+  if (fileUrl.startsWith("data:")) {
+    const [header, base64Data] = fileUrl.split(",");
+    const mimeMatch = header?.match(/data:([^;]+)/);
+    const mime = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+    const binary = atob(base64Data || "");
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    blob = new Blob([bytes], { type: mime });
+  } else {
+    try {
+      const proxyUrl = `/api/download?url=${encodeURIComponent(fileUrl)}&filename=${encodeURIComponent(filename)}`;
+      const proxyRes = await fetch(proxyUrl);
+      if (proxyRes.ok) {
+        blob = await proxyRes.blob();
+      }
+    } catch {
+      // Fall back to direct fetch if proxy is unavailable
+    }
+
+    if (!blob) {
+      const directRes = await fetch(fileUrl);
+      if (!directRes.ok) {
+        throw new Error("Failed to download file");
+      }
+      blob = await directRes.blob();
+    }
+  }
+
+  const blobUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = blobUrl;
+  link.download = filename;
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+}
+
 export function ChatPanel() {
   const { chatMessages, sendMessage, currentUser, participants, roomSettings, markChatMessageRendered, clearChat } = useMeeting();
   
@@ -150,6 +219,14 @@ export function ChatPanel() {
   const formatTime = (ts: string) => {
     const d = new Date(ts);
     return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  };
+
+  const handleDownloadAttachment = async (fileUrl: string, content?: string) => {
+    try {
+      await downloadChatAttachment(fileUrl, content);
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to download attachment");
+    }
   };
 
   return (
@@ -278,15 +355,33 @@ export function ChatPanel() {
                   
                   {msg.fileUrl && (
                     <div className="mt-2 pt-2" style={{ borderTop: "1px solid var(--mt-border)" }}>
-                      {msg.fileUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
-                        <a href={msg.fileUrl} target="_blank" rel="noreferrer">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img src={msg.fileUrl} alt="attachment" className="max-w-full rounded-lg max-h-48 object-cover" />
-                        </a>
+                      {msg.fileUrl.startsWith("data:image/") || msg.fileUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
+                        <div className="flex flex-col gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadAttachment(msg.fileUrl!, msg.content)}
+                            className="block text-left cursor-pointer"
+                            title="Save Photo"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={msg.fileUrl} alt="attachment" className="max-w-full rounded-lg max-h-48 object-cover border border-white/10" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDownloadAttachment(msg.fileUrl!, msg.content)}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold underline opacity-90 hover:opacity-100 w-fit cursor-pointer"
+                          >
+                            <Paperclip className="w-3 h-3" /> Save Photo
+                          </button>
+                        </div>
                       ) : (
-                        <a href={msg.fileUrl} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 text-xs underline opacity-80 hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => void handleDownloadAttachment(msg.fileUrl!, msg.content)}
+                          className="flex items-center gap-1.5 text-xs underline opacity-80 hover:opacity-100 cursor-pointer"
+                        >
                           <Paperclip className="w-3.5 h-3.5" /> Download File
-                        </a>
+                        </button>
                       )}
                     </div>
                   )}

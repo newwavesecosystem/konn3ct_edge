@@ -19,7 +19,10 @@ roomsRouter.post('/:slug/feedback', async (req: Request, res: Response) => {
     const slug = req.params.slug as string;
     const { rating, feedback } = feedbackSchema.parse(req.body);
 
-    const room = await db.room.findUnique({ where: { slug } });
+    let room = await db.room.findUnique({ where: { slug } });
+    if (!room && typeof (db.room as any).findFirst === 'function') {
+      room = await db.room.findFirst({ where: { slug: { equals: slug, mode: 'insensitive' } } });
+    }
     if (!room) {
       return res.status(404).json({ error: 'Room not found' });
     }
@@ -203,10 +206,16 @@ roomsRouter.get('/', async (req: Request, res: Response) => {
 roomsRouter.get('/:slug', async (req: Request, res: Response) => {
   try {
     const slug = req.params.slug as string;
-    const room = await db.room.findUnique({
+    let room = await db.room.findUnique({
       where: { slug },
       include: { owner: { select: { name: true, email: true } } }
     });
+    if (!room && typeof (db.room as any).findFirst === 'function') {
+      room = await db.room.findFirst({
+        where: { slug: { equals: slug, mode: 'insensitive' } },
+        include: { owner: { select: { name: true, email: true } } }
+      });
+    }
 
     if (!room) {
       return res.status(404).json({ error: 'Room not found' });

@@ -49,6 +49,7 @@ export interface Participant {
   isCameraOn: boolean;
   isScreenSharing: boolean;
   isHandRaised: boolean;
+  handRaisedAt?: number | null;
   isSpeaking: boolean;
   joinedAt: string;
   videoTrack?: MediaStreamTrack | null;
@@ -149,9 +150,12 @@ export interface MeetingInfo {
   meetingLink: string;
   accessCode?: string;
   isRecording: boolean;
+  recordingSetting?: 'off' | 'free' | 'paid';
   isWaitingRoomEnabled: boolean;
   participantCount: number;
   maxParticipants: number;
+  brandingImage?: string | null;
+  meetingMaxDuration?: number | null;
 }
 
 export interface DocNote {

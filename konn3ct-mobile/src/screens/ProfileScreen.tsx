@@ -13,6 +13,7 @@ import {
   Alert,
   KeyboardAvoidingView,
   Platform,
+  Linking,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -27,12 +28,16 @@ import {
   User,
   CreditCard,
   Smartphone,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react-native';
 
 import { useNavigation } from '@react-navigation/native';
-import { fetchProfile, updateProfile, updatePassword, ProfileData } from '../api/profile';
+import { fetchProfile, updateProfile, updatePassword, deleteAccount, ProfileData } from '../api/profile';
 import { useAuthStore } from '../store/useAuthStore';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 import * as Device from 'expo-device';
 
 const { width } = Dimensions.get('window');
@@ -53,7 +58,8 @@ const COLORS = {
 export default function ProfileScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const { user, login } = useAuthStore();
+  const { user, login, updateUser, logout } = useAuthStore();
+  const { lang } = useLanguageStore();
   
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -61,6 +67,9 @@ export default function ProfileScreen() {
   // Modal states
   const [isEditModalVisible, setEditModalVisible] = useState(false);
   const [isPasswordModalVisible, setPasswordModalVisible] = useState(false);
+  const [isDeleteModalVisible, setDeleteModalVisible] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   
   // Form states
   const [formFirstname, setFormFirstname] = useState('');
@@ -76,6 +85,17 @@ export default function ProfileScreen() {
     try {
       const data = await fetchProfile();
       setProfile(data);
+      if (data) {
+        const profPlan = data.user_plan?.id ?? data.user?.plan ?? data.plan;
+        const profSub = data.user?.subscription ?? data.subscription;
+        if (profPlan !== undefined || data.user_plan !== undefined || profSub !== undefined) {
+          updateUser({
+            ...(profPlan !== undefined ? { plan: profPlan } : {}),
+            ...(profSub !== undefined ? { subscription: profSub } : {}),
+            ...(data.user_plan !== undefined ? { user_plan: data.user_plan } : {}),
+          });
+        }
+      }
     } catch (e) {
       console.error('Failed to load profile', e);
     } finally {
@@ -97,9 +117,9 @@ export default function ProfileScreen() {
     
   const email = profile?.user?.email || user?.email || 'user@example.com';
   const phone = profile?.user?.phone || '';
-  const plan = profile?.user_plan?.name || 'Basic Plan';
+  const plan = profile?.user_plan?.name || user?.user_plan?.name || 'Basic Plan';
   const referralCode = profile?.user?.referral_code || 'KONN3CT-2026';
-  const referralLink = `https://konn3ct.com/r/${referralCode}`;
+  const referralLink = `https://dashboard.konn3ct.com/register?ref=${referralCode}`;
   
   const handleEditProfilePress = () => {
     setFormFirstname(actualFirstName || user?.name?.split(' ')[1] || '');
@@ -148,7 +168,36 @@ export default function ProfileScreen() {
   };
 
   const handleLogout = () => {
-    console.log('Logout pressed');
+    logout();
+  };
+
+  const handleOpenDeleteAccountModal = () => {
+    setDeleteConfirmText('');
+    setDeleteModalVisible(true);
+  };
+
+  const submitDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      Alert.alert('Confirmation Required', 'Please type DELETE to confirm permanent account deletion.');
+      return;
+    }
+    setIsDeletingAccount(true);
+    try {
+      await deleteAccount({ email });
+      setDeleteModalVisible(false);
+      setDeleteConfirmText('');
+      Alert.alert(
+        t(lang, 'account_deleted'),
+        t(lang, 'account_deleted_desc'),
+        [{ text: 'OK', onPress: () => logout() }],
+        { cancelable: false }
+      );
+      logout();
+    } catch (e: any) {
+      Alert.alert('Error', e?.message || 'Failed to delete account. Please try again.');
+    } finally {
+      setIsDeletingAccount(false);
+    }
   };
 
   return (
@@ -164,12 +213,17 @@ export default function ProfileScreen() {
               <Text style={styles.avatarBadgeText}>2</Text>
             </View>
           </TouchableOpacity>
-          <Text style={styles.stickyHeaderName}>Hi, {firstName.toUpperCase()}</Text>
+          <Text style={styles.stickyHeaderName}>{t(lang, 'hi')}, {firstName.toUpperCase()}</Text>
         </View>
 
         <View style={styles.stickyHeaderRight}>
           {APP_CONFIG.SHOW_HELP_ICON && (
-          <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7}>
+          <TouchableOpacity
+            testID="support-btn"
+            style={styles.iconBtn}
+            activeOpacity={0.7}
+            onPress={() => Linking.openURL('https://www.konn3ct.com/support')}
+          >
             <Headset color={COLORS.textPrimary} size={24} />
           </TouchableOpacity>
           )}
@@ -177,9 +231,6 @@ export default function ProfileScreen() {
           {APP_CONFIG.SHOW_NOTIFICATIONS && (
           <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
             <Bell color={COLORS.textPrimary} size={24} />
-            <View style={styles.notificationBadge}>
-              <Text style={styles.notificationBadgeText}>20</Text>
-            </View>
           </TouchableOpacity>
           )}
         </View>
@@ -192,8 +243,8 @@ export default function ProfileScreen() {
       >
         {/* Page Header */}
         <View style={styles.pageHeader}>
-          <Text style={styles.pageTitle}>Profile</Text>
-          <Text style={styles.pageSubtitle}>Manage your account preferences and profile.</Text>
+          <Text style={styles.pageTitle}>{t(lang, 'profile')}</Text>
+          <Text style={styles.pageSubtitle}>{t(lang, 'profileSubtitle')}</Text>
         </View>
 
         {/* --- Profile Info & Plan Card --- */}
@@ -203,8 +254,8 @@ export default function ProfileScreen() {
               <User color={COLORS.brandBlue} size={20} />
             </View>
             <View style={styles.cardHeaderTextGroup}>
-              <Text style={styles.cardTitle}>Profile Information</Text>
-              <Text style={styles.cardSubtitle}>Your personal details and active plan</Text>
+              <Text style={styles.cardTitle}>{t(lang, 'profileInfo')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'profileInfoDesc')}</Text>
             </View>
           </View>
           
@@ -218,7 +269,7 @@ export default function ProfileScreen() {
                 <Text style={styles.profileEmail}>{email}</Text>
               </View>
               <TouchableOpacity testID="edit-profile-btn" style={styles.outlineBtnSmall} onPress={handleEditProfilePress}>
-                <Text style={styles.outlineBtnSmallText}>Edit</Text>
+                <Text style={styles.outlineBtnSmallText}>{t(lang, 'edit')}</Text>
               </TouchableOpacity>
             </View>
 
@@ -231,11 +282,11 @@ export default function ProfileScreen() {
                     <CreditCard color={COLORS.textPrimary} size={18} />
                     <View style={{ marginLeft: 12 }}>
                       <Text style={styles.planName}>{plan}</Text>
-                      <Text style={styles.planDesc}>Current subscription plan</Text>
+                      <Text style={styles.planDesc}>{t(lang, 'currentSubscriptionPlan')}</Text>
                     </View>
                   </View>
                   <View style={styles.planBadge}>
-                    <Text style={styles.planBadgeText}>ACTIVE</Text>
+                    <Text style={styles.planBadgeText}>{t(lang, 'activePlan')}</Text>
                   </View>
                 </View>
               </>
@@ -248,7 +299,7 @@ export default function ProfileScreen() {
           <View style={styles.card}>
             <View style={styles.cardBody}>
               <View style={styles.referralHeaderRow}>
-                <Text style={styles.cardTitle}>Referral Program</Text>
+                <Text style={styles.cardTitle}>{t(lang, 'referralProgram')}</Text>
                 <View style={styles.referralCodeBox}>
                   <Text style={styles.referralCodeText}>{referralCode}</Text>
                   <TouchableOpacity onPress={() => handleCopy(referralCode)} style={styles.iconBtnSmall}>
@@ -258,7 +309,7 @@ export default function ProfileScreen() {
               </View>
               
               <View style={{ marginTop: 16 }}>
-                <Text style={styles.inputLabel}>Referral Link</Text>
+                <Text style={styles.inputLabel}>{t(lang, 'referralLink')}</Text>
                 <View style={styles.inputRow}>
                   <TextInput
                     style={styles.textInput}
@@ -282,8 +333,8 @@ export default function ProfileScreen() {
               <Shield color={COLORS.brandBlue} size={20} />
             </View>
             <View style={styles.cardHeaderTextGroup}>
-              <Text style={styles.cardTitle}>Security</Text>
-              <Text style={styles.cardSubtitle}>Manage your password and authentication</Text>
+              <Text style={styles.cardTitle}>{t(lang, 'security')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'securityDesc')}</Text>
             </View>
           </View>
           
@@ -294,12 +345,12 @@ export default function ProfileScreen() {
                   <Lock color={COLORS.textMuted} size={18} />
                 </View>
                 <View>
-                  <Text style={styles.actionRowTitle}>Password</Text>
-                  <Text style={styles.actionRowSubtitle}>Keep your account secure</Text>
+                  <Text style={styles.actionRowTitle}>{t(lang, 'password')}</Text>
+                  <Text style={styles.actionRowSubtitle}>{t(lang, 'keepAccountSecure')}</Text>
                 </View>
               </View>
               <View style={styles.outlineBtnSmall}>
-                <Text style={styles.outlineBtnSmallText}>Change</Text>
+                <Text style={styles.outlineBtnSmallText}>{t(lang, 'change')}</Text>
               </View>
             </TouchableOpacity>
           </View>
@@ -313,8 +364,8 @@ export default function ProfileScreen() {
               <Monitor color={COLORS.amber} size={20} />
             </View>
             <View style={styles.cardHeaderTextGroup}>
-              <Text style={styles.cardTitle}>Active Sessions</Text>
-              <Text style={styles.cardSubtitle}>Manage devices logged into your account</Text>
+              <Text style={styles.cardTitle}>{t(lang, 'activeSessions')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'activeSessionsDesc')}</Text>
             </View>
           </View>
           
@@ -326,13 +377,52 @@ export default function ProfileScreen() {
                 </View>
                 <View>
                   <Text style={styles.actionRowTitle}>{Device.modelName || Device.deviceName || (Platform.OS === 'ios' ? 'iOS Device' : 'Android Device')} - App</Text>
-                  <Text style={styles.actionRowSubtitle}>Lagos, Nigeria • <Text style={{ color: COLORS.brandGreen }}>This device</Text></Text>
+                  <Text style={styles.actionRowSubtitle}>Lagos, Nigeria • <Text style={{ color: COLORS.brandGreen }}>{t(lang, 'thisDevice')}</Text></Text>
                 </View>
               </View>
-              <TouchableOpacity style={[styles.outlineBtnSmall, { borderColor: `${COLORS.danger}30` }]}>
-                <Text style={[styles.outlineBtnSmallText, { color: COLORS.danger }]}>Sign Out</Text>
+              <TouchableOpacity
+                testID="sign-out-session-btn"
+                style={[styles.outlineBtnSmall, { borderColor: `${COLORS.danger}30` }]}
+                onPress={handleLogout}
+              >
+                <Text style={[styles.outlineBtnSmallText, { color: COLORS.danger }]}>{t(lang, 'signOut')}</Text>
               </TouchableOpacity>
             </View>
+          </View>
+        </View>
+
+        {/* --- Danger Zone / Delete Account Card (Apple Guideline 5.1.1(v)) --- */}
+        <View testID="delete-account-card" style={[styles.card, { borderColor: `${COLORS.danger}30` }]}>
+          <View style={styles.cardHeader}>
+            <View style={[styles.cardIconBox, { backgroundColor: `${COLORS.danger}15` }]}>
+              <Trash2 color={COLORS.danger} size={20} />
+            </View>
+            <View style={styles.cardHeaderTextGroup}>
+              <Text style={[styles.cardTitle, { color: COLORS.danger }]}>{t(lang, 'danger_zone')}</Text>
+              <Text style={styles.cardSubtitle}>{t(lang, 'delete_account_desc')}</Text>
+            </View>
+          </View>
+
+          <View style={styles.cardBody}>
+            <TouchableOpacity
+              testID="delete-account-btn"
+              style={[styles.actionRowBtn, { borderColor: `${COLORS.danger}40`, backgroundColor: '#fef2f2' }]}
+              activeOpacity={0.7}
+              onPress={handleOpenDeleteAccountModal}
+            >
+              <View style={[styles.actionRowLeft, { flex: 1, paddingRight: 12 }]}>
+                <View style={[styles.actionRowIconBox, { backgroundColor: `${COLORS.danger}20` }]}>
+                  <Trash2 color={COLORS.danger} size={18} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.actionRowTitle, { color: COLORS.danger }]}>{t(lang, 'delete_account')}</Text>
+                  <Text style={styles.actionRowSubtitle}>{t(lang, 'delete_account_desc')}</Text>
+                </View>
+              </View>
+              <View style={[styles.outlineBtnSmall, { borderColor: COLORS.danger, backgroundColor: COLORS.danger }]}>
+                <Text style={[styles.outlineBtnSmallText, { color: '#ffffff' }]}>{t(lang, 'delete_account')}</Text>
+              </View>
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -390,6 +480,67 @@ export default function ProfileScreen() {
               <View style={[styles.modalFooter, { paddingBottom: Math.max(insets.bottom, 24) + 16 }]}>
                 <TouchableOpacity style={styles.primaryBtn} onPress={submitUpdatePassword} disabled={isSubmitting}>
                   {isSubmitting ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>Update Password</Text>}
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Delete Account Confirmation Modal (Apple Guideline 5.1.1(v)) */}
+      <Modal visible={isDeleteModalVisible} transparent animationType="fade" onRequestClose={() => setDeleteModalVisible(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
+          <View testID="delete-account-modal" style={styles.modalOverlay}>
+            <View style={[styles.modalContent, { height: 'auto', maxHeight: '80%' }]}>
+              <View style={styles.modalHeader}>
+                <Text style={[styles.modalTitle, { color: COLORS.danger }]}>{t(lang, 'delete_account')}</Text>
+                <TouchableOpacity testID="cancel-delete-account-btn" onPress={() => setDeleteModalVisible(false)} disabled={isDeletingAccount}>
+                  <Text style={styles.closeModalText}>{t(lang, 'cancel')}</Text>
+                </TouchableOpacity>
+              </View>
+              <ScrollView style={{ paddingHorizontal: 20, paddingTop: 16 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'flex-start', backgroundColor: '#fef2f2', borderColor: '#fecaca', borderWidth: 1, borderRadius: 12, padding: 14, marginBottom: 16, gap: 10 }}>
+                  <AlertTriangle color={COLORS.danger} size={22} style={{ marginTop: 2 }} />
+                  <Text style={{ flex: 1, fontSize: 13, lineHeight: 19, color: '#991b1b', fontWeight: '500' }}>
+                    {t(lang, 'delete_account_warning')}
+                  </Text>
+                </View>
+
+                <Text style={styles.inputLabel}>Account to be deleted</Text>
+                <View style={[styles.textInputFull, { justifyContent: 'center', backgroundColor: 'rgba(0,0,0,0.03)' }]}>
+                  <Text style={{ fontSize: 14, fontWeight: '600', color: COLORS.textPrimary }}>{email}</Text>
+                </View>
+
+                <Text style={styles.inputLabel}>{t(lang, 'type_delete_to_confirm')}</Text>
+                <TextInput
+                  testID="delete-account-confirm-input"
+                  style={styles.textInputFull}
+                  value={deleteConfirmText}
+                  onChangeText={setDeleteConfirmText}
+                  placeholder="DELETE"
+                  placeholderTextColor={COLORS.textMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                />
+              </ScrollView>
+              <View style={[styles.modalFooter, { paddingBottom: Math.max(insets.bottom, 24) + 16 }]}>
+                <TouchableOpacity
+                  testID="confirm-delete-account-btn"
+                  style={[
+                    styles.primaryBtn,
+                    {
+                      backgroundColor: COLORS.danger,
+                      opacity: deleteConfirmText.trim().toUpperCase() === 'DELETE' && !isDeletingAccount ? 1 : 0.5,
+                    },
+                  ]}
+                  onPress={submitDeleteAccount}
+                  disabled={deleteConfirmText.trim().toUpperCase() !== 'DELETE' || isDeletingAccount}
+                >
+                  {isDeletingAccount ? (
+                    <ActivityIndicator color="#fff" />
+                  ) : (
+                    <Text style={styles.primaryBtnText}>{t(lang, 'permanently_delete_account')}</Text>
+                  )}
                 </TouchableOpacity>
               </View>
             </View>

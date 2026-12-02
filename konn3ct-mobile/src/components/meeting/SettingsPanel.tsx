@@ -1,20 +1,110 @@
 import React from 'react';
-import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Switch } from 'react-native';
-import { Settings, Camera, Video, Mic, Smartphone, Volume2, X, MessageSquare } from 'lucide-react-native';
+import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Switch, Platform } from 'react-native';
+import { Settings, Camera, Video, Volume2, X, MessageSquare, Globe, Wifi } from 'lucide-react-native';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Platform } from 'react-native';
-import { useSettingsStore } from '../../store/useSettingsStore';
+import { useSettingsStore, AudioOutputMode, VideoQualityMode } from '../../store/useSettingsStore';
+
+const AUDIO_OUTPUT_OPTIONS: { value: AudioOutputMode; label: string; desc: string }[] = [
+  { value: 'speaker', label: 'Speaker', desc: 'Speakerphone (Loudspeaker)' },
+  { value: 'earpiece', label: 'Earpiece', desc: 'Phone Receiver / Earpiece' },
+  { value: 'bluetooth', label: 'Bluetooth', desc: 'Bluetooth / Wired Headset' },
+  { value: 'auto', label: 'Auto', desc: 'System Default' },
+];
+
+const VIDEO_QUALITY_OPTIONS: { value: VideoQualityMode; label: string; desc: string }[] = [
+  { value: 'auto', label: 'Auto', desc: 'Optimized for your network' },
+  { value: 'hd', label: 'HD 720p', desc: 'High definition (720p @ 30fps)' },
+  { value: 'sd', label: 'SD 360p', desc: 'Standard definition (saves data)' },
+];
 
 interface SettingsPanelProps {
   service: MediasoupService | null;
 }
 
+const CORE_LANGUAGES = [
+  { code: 'en', label: 'English' },
+  { code: 'en-IN', label: 'English (India)' },
+  { code: 'ha', label: 'Hausa' },
+  { code: 'yo', label: 'Yoruba' },
+  { code: 'ig', label: 'Igbo' },
+  // Indian Official & Regional Languages (Deepgram Nova-3)
+  { code: 'hi', label: 'Hindi' },
+  { code: 'bn', label: 'Bengali' },
+  { code: 'gu', label: 'Gujarati' },
+  { code: 'kn', label: 'Kannada' },
+  { code: 'ml', label: 'Malayalam' },
+  { code: 'mr', label: 'Marathi' },
+  { code: 'pa', label: 'Punjabi' },
+  { code: 'ta', label: 'Tamil' },
+  { code: 'te', label: 'Telugu' },
+  { code: 'ur', label: 'Urdu' },
+  // Global Deepgram Nova-3 Languages
+  { code: 'ar', label: 'Arabic' },
+  { code: 'be', label: 'Belarusian' },
+  { code: 'bs', label: 'Bosnian' },
+  { code: 'bg', label: 'Bulgarian' },
+  { code: 'ca', label: 'Catalan' },
+  { code: 'zh', label: 'Chinese' },
+  { code: 'hr', label: 'Croatian' },
+  { code: 'cs', label: 'Czech' },
+  { code: 'da', label: 'Danish' },
+  { code: 'nl', label: 'Dutch' },
+  { code: 'et', label: 'Estonian' },
+  { code: 'fi', label: 'Finnish' },
+  { code: 'fr', label: 'French' },
+  { code: 'de', label: 'German' },
+  { code: 'el', label: 'Greek' },
+  { code: 'hu', label: 'Hungarian' },
+  { code: 'id', label: 'Indonesian' },
+  { code: 'it', label: 'Italian' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'ko', label: 'Korean' },
+  { code: 'lv', label: 'Latvian' },
+  { code: 'lt', label: 'Lithuanian' },
+  { code: 'ms', label: 'Malay' },
+  { code: 'no', label: 'Norwegian' },
+  { code: 'pl', label: 'Polish' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'ro', label: 'Romanian' },
+  { code: 'ru', label: 'Russian' },
+  { code: 'sr', label: 'Serbian' },
+  { code: 'sk', label: 'Slovak' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'sv', label: 'Swedish' },
+  { code: 'tl', label: 'Tagalog' },
+  { code: 'th', label: 'Thai' },
+  { code: 'tr', label: 'Turkish' },
+  { code: 'uk', label: 'Ukrainian' },
+  { code: 'vi', label: 'Vietnamese' },
+];
+
+const CAPTION_LANGUAGES = [
+  { code: 'original', label: 'Original' },
+  ...CORE_LANGUAGES.filter((l) => l.code !== 'en-IN'),
+];
+
+const SPOKEN_LANGUAGES = [
+  { code: 'auto', label: 'Auto-detect' },
+  ...CORE_LANGUAGES,
+];
+
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setActivePane = useMeetingStore(state => state.setActivePane);
   const theme = useMeetingStore(state => state.theme);
+  const degradationStage = useMeetingStore(state => state.degradationStage);
+  const isCaptionsEnabled = useMeetingStore(state => state.isCaptionsEnabled);
+  const setIsCaptionsEnabled = useMeetingStore(state => state.setIsCaptionsEnabled);
+  const translationLanguage = useMeetingStore(state => state.translationLanguage);
+  const setTranslationLanguage = useMeetingStore(state => state.setTranslationLanguage);
+  const setCaptionLanguage = useMeetingStore(state => state.setCaptionLanguage);
+  const spokenLanguage = useMeetingStore(state => state.spokenLanguage);
+  const setSpokenLanguage = useMeetingStore(state => state.setSpokenLanguage);
+  const isVoiceTranslationEnabled = useMeetingStore(state => state.isVoiceTranslationEnabled);
+  const setIsVoiceTranslationEnabled = useMeetingStore(state => state.setIsVoiceTranslationEnabled);
+
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
 
@@ -22,6 +112,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setChatNotificationSound = useSettingsStore(state => state.setChatNotificationSound);
   const chatToastEnabled = useSettingsStore(state => state.chatToastEnabled);
   const setChatToastEnabled = useSettingsStore(state => state.setChatToastEnabled);
+  const audioOutputMode = useSettingsStore(state => state.audioOutputMode);
+  const setAudioOutputMode = useSettingsStore(state => state.setAudioOutputMode);
+  const videoQualityMode = useSettingsStore(state => state.videoQualityMode);
+  const setVideoQualityMode = useSettingsStore(state => state.setVideoQualityMode);
 
   const insets = useSafeAreaInsets();
   const safeBottom = Platform.OS === 'android' ? Math.max(insets.bottom, 24) : insets.bottom;
@@ -29,6 +123,93 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const handleSwitchCamera = () => {
     if (service) {
       service.switchCamera();
+    }
+  };
+
+  const handleSelectAudioOutput = (mode: AudioOutputMode) => {
+    setAudioOutputMode(mode);
+    if (service) {
+      service.setAudioOutput(mode);
+    } else if (Platform.OS !== 'web') {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const InCallManager = require('react-native-incall-manager')?.default;
+        if (InCallManager) {
+          if (mode === 'speaker') {
+            InCallManager.setForceSpeakerphoneOn?.(true);
+            InCallManager.chooseAudioRoute?.('SPEAKER_PHONE');
+          } else if (mode === 'earpiece') {
+            InCallManager.setForceSpeakerphoneOn?.(false);
+            InCallManager.chooseAudioRoute?.('EARPIECE');
+          } else if (mode === 'bluetooth') {
+            InCallManager.setForceSpeakerphoneOn?.(null);
+            InCallManager.chooseAudioRoute?.('BLUETOOTH');
+          } else {
+            InCallManager.setForceSpeakerphoneOn?.(null);
+          }
+        }
+      } catch (_) {}
+    }
+  };
+
+  const handleCycleAudioOutput = () => {
+    const idx = AUDIO_OUTPUT_OPTIONS.findIndex(o => o.value === audioOutputMode);
+    const next = AUDIO_OUTPUT_OPTIONS[(idx + 1) % AUDIO_OUTPUT_OPTIONS.length];
+    handleSelectAudioOutput(next.value);
+  };
+
+  const handleSelectVideoQuality = (mode: VideoQualityMode) => {
+    setVideoQualityMode(mode);
+    if (service) {
+      void service.setVideoQuality(mode);
+    }
+  };
+
+  const handleCycleVideoQuality = () => {
+    const idx = VIDEO_QUALITY_OPTIONS.findIndex(o => o.value === videoQualityMode);
+    const next = VIDEO_QUALITY_OPTIONS[(idx + 1) % VIDEO_QUALITY_OPTIONS.length];
+    handleSelectVideoQuality(next.value);
+  };
+
+  const currentAudioOutputMeta =
+    AUDIO_OUTPUT_OPTIONS.find(o => o.value === audioOutputMode) || AUDIO_OUTPUT_OPTIONS[0];
+  const currentVideoQualityMeta =
+    VIDEO_QUALITY_OPTIONS.find(o => o.value === videoQualityMode) || VIDEO_QUALITY_OPTIONS[0];
+
+  const handleSelectTranslationLang = (code: string) => {
+    if (!isCaptionsEnabled) {
+      setIsCaptionsEnabled(true);
+    }
+    setTranslationLanguage(code);
+    setCaptionLanguage(code);
+    service?.setCaptionLanguage(code);
+  };
+
+  const handleSelectSpokenLang = (code: string) => {
+    setSpokenLanguage(code);
+    service?.setSpokenLanguage(code);
+  };
+
+  const handleToggleVoiceTranslation = (enabled: boolean) => {
+    setIsVoiceTranslationEnabled(enabled);
+    if (enabled && (!translationLanguage || translationLanguage === 'original')) {
+      handleSelectTranslationLang('en');
+    }
+  };
+
+  const handleToggleAudioOnly = (enabled: boolean) => {
+    if (enabled) {
+      service?.enterAudioOnlyMode('Low bandwidth mode enabled');
+    } else {
+      service?.exitAudioOnlyMode();
+    }
+  };
+
+  const handleToggleTranscriptOnly = (enabled: boolean) => {
+    if (enabled) {
+      service?.enterTranscriptOnlyMode(true, 'Transcript-Only Mode enabled manually');
+    } else {
+      service?.exitTranscriptOnlyMode();
     }
   };
 
@@ -99,6 +280,159 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
           </View>
         </View>
 
+        {/* Captions & Multi-Language Translation */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>CAPTIONS & TRANSLATION</Text>
+          <View style={styles.cardGroup}>
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <MessageSquare size={20} color={isCaptionsEnabled ? tokens.primary : tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Live Captions</Text>
+                  <Text style={styles.settingDesc}>
+                    Show real-time speech captions on screen
+                  </Text>
+                </View>
+              </View>
+              <Switch
+                value={isCaptionsEnabled}
+                onValueChange={setIsCaptionsEnabled}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                accessibilityLabel="Toggle live captions"
+                testID="live-captions-switch"
+              />
+            </View>
+
+            <View style={styles.dividerFull} />
+
+            <View style={styles.langBlock}>
+              <View style={styles.langHeaderRow}>
+                <Globe size={16} color={tokens.primary} />
+                <Text style={styles.settingTitle}>Translate Captions Into</Text>
+              </View>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
+                {CAPTION_LANGUAGES.map(lang => {
+                  const active = translationLanguage === lang.code;
+                  return (
+                    <TouchableOpacity
+                      key={lang.code}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectTranslationLang(lang.code)}
+                      testID={`caption-lang-${lang.code}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {lang.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            <View style={styles.dividerFull} />
+
+            <View style={styles.langBlock}>
+              <View style={styles.langHeaderRow}>
+                <Globe size={16} color={tokens.textSecondary} />
+                <Text style={styles.settingTitle}>My Spoken Language</Text>
+              </View>
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
+                {SPOKEN_LANGUAGES.map(lang => {
+                  const active = spokenLanguage === lang.code;
+                  return (
+                    <TouchableOpacity
+                      key={lang.code}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectSpokenLang(lang.code)}
+                      testID={`spoken-lang-${lang.code}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {lang.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+              <Text style={[styles.settingDesc, { marginTop: 8 }]}>
+                Auto-detect supports English, Hindi, Spanish, French, German, Italian, Japanese, Dutch, Portuguese, and Russian. For other regional or local languages (e.g., Tamil, Bengali, Yoruba), select your spoken language directly.
+              </Text>
+            </View>
+
+            <View style={styles.dividerFull} />
+
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <Volume2 size={20} color={isVoiceTranslationEnabled ? tokens.primary : tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Translate to Speech (Voice Interpreter)</Text>
+                  <Text style={styles.settingDesc}>
+                    Speaks translated captions aloud in your selected language
+                  </Text>
+                </View>
+              </View>
+              <Switch
+                value={isVoiceTranslationEnabled}
+                onValueChange={handleToggleVoiceTranslation}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                accessibilityLabel="Toggle live voice translation"
+                testID="voice-translation-switch"
+              />
+            </View>
+          </View>
+        </View>
+
+        {/* Network & Survival Modes */}
+        <View style={styles.section}>
+          <Text style={styles.sectionTitle}>BANDWIDTH & SURVIVAL MODES</Text>
+          <View style={styles.cardGroup}>
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <Wifi size={20} color={tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Audio-Only (Low Data)</Text>
+                  <Text style={styles.settingDesc}>Pause incoming & outgoing video to save data</Text>
+                </View>
+              </View>
+              <Switch
+                value={degradationStage === 'audio_only'}
+                onValueChange={handleToggleAudioOnly}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                testID="audio-only-mode-switch"
+              />
+            </View>
+
+            <View style={styles.divider} />
+
+            <View style={styles.settingRow}>
+              <View style={styles.settingInfo}>
+                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                  <MessageSquare size={20} color={tokens.textSecondary} />
+                </View>
+                <View style={styles.textContainer}>
+                  <Text style={styles.settingTitle}>Transcript-Only Survival Mode</Text>
+                  <Text style={styles.settingDesc}>Ultra-low bandwidth live text captions only</Text>
+                </View>
+              </View>
+              <Switch
+                value={degradationStage === 'transcript_only'}
+                onValueChange={handleToggleTranscriptOnly}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                testID="transcript-only-mode-switch"
+              />
+            </View>
+          </View>
+        </View>
+
         {/* Device Settings */}
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>DEVICE</Text>
@@ -121,19 +455,48 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
 
             <View style={styles.divider} />
 
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <Volume2 size={20} color={tokens.textSecondary} />
+            <View style={styles.expandableSettingBlock}>
+              <TouchableOpacity
+                style={styles.settingRow}
+                activeOpacity={0.75}
+                onPress={handleCycleAudioOutput}
+                testID="audio-output-cycle-btn"
+              >
+                <View style={styles.settingInfo}>
+                  <View style={[styles.iconWrapper, { backgroundColor: tokens.bgActiveBadge }]}>
+                    <Volume2 size={20} color={tokens.primary} />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>Audio Output</Text>
+                    <Text style={styles.settingDesc}>{currentAudioOutputMeta.desc}</Text>
+                  </View>
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>Audio Output</Text>
-                  <Text style={styles.settingDesc}>System Default</Text>
+                <View style={styles.actionBtn}>
+                  <Text style={styles.actionBtnText}>{currentAudioOutputMeta.label}</Text>
                 </View>
-              </View>
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>Auto</Text>
-              </View>
+              </TouchableOpacity>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.inlineOptionPillsRow}
+              >
+                {AUDIO_OUTPUT_OPTIONS.map(opt => {
+                  const active = audioOutputMode === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectAudioOutput(opt.value)}
+                      testID={`audio-output-${opt.value}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             </View>
           </View>
         </View>
@@ -143,19 +506,48 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
           <Text style={styles.sectionTitle}>QUALITY</Text>
           
           <View style={styles.cardGroup}>
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <Video size={20} color={tokens.textSecondary} />
+            <View style={styles.expandableSettingBlock}>
+              <TouchableOpacity
+                style={styles.settingRow}
+                activeOpacity={0.75}
+                onPress={handleCycleVideoQuality}
+                testID="hd-video-cycle-btn"
+              >
+                <View style={styles.settingInfo}>
+                  <View style={[styles.iconWrapper, { backgroundColor: tokens.bgActiveBadge }]}>
+                    <Video size={20} color={tokens.primary} />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>HD Video</Text>
+                    <Text style={styles.settingDesc}>{currentVideoQualityMeta.desc}</Text>
+                  </View>
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>HD Video</Text>
-                  <Text style={styles.settingDesc}>Optimized for your network</Text>
+                <View style={styles.actionBtn}>
+                  <Text style={styles.actionBtnText}>{currentVideoQualityMeta.label}</Text>
                 </View>
-              </View>
-              <View style={styles.badge}>
-                <Text style={styles.badgeText}>Auto</Text>
-              </View>
+              </TouchableOpacity>
+
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.inlineOptionPillsRow}
+              >
+                {VIDEO_QUALITY_OPTIONS.map(opt => {
+                  const active = videoQualityMode === opt.value;
+                  return (
+                    <TouchableOpacity
+                      key={opt.value}
+                      style={[styles.langPill, active && styles.langPillActive]}
+                      onPress={() => handleSelectVideoQuality(opt.value)}
+                      testID={`video-quality-${opt.value}`}
+                    >
+                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
             </View>
           </View>
         </View>
@@ -169,7 +561,7 @@ const getStyles = (t: any) => StyleSheet.create({
   container: {
     position: 'absolute',
     bottom: 0, left: 0, right: 0,
-    height: '65%',
+    height: '75%',
     backgroundColor: t.bgElevated,
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
@@ -229,7 +621,7 @@ const getStyles = (t: any) => StyleSheet.create({
     padding: 20,
   },
   section: {
-    marginBottom: 28,
+    marginBottom: 24,
   },
   sectionTitle: {
     color: t.textMuted,
@@ -256,6 +648,10 @@ const getStyles = (t: any) => StyleSheet.create({
     height: 1,
     backgroundColor: t.border,
     marginLeft: 72,
+  },
+  dividerFull: {
+    height: 1,
+    backgroundColor: t.border,
   },
   settingInfo: {
     flexDirection: 'row',
@@ -285,6 +681,47 @@ const getStyles = (t: any) => StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
   },
+  langBlock: {
+    padding: 16,
+  },
+  langHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  langPillsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  expandableSettingBlock: {
+    paddingBottom: 14,
+  },
+  inlineOptionPillsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 16,
+  },
+  langPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 16,
+    backgroundColor: t.bgElevated,
+    borderWidth: 1,
+    borderColor: t.border,
+  },
+  langPillActive: {
+    backgroundColor: t.primary,
+    borderColor: t.primary,
+  },
+  langPillText: {
+    color: t.textSecondary,
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  langPillTextActive: {
+    color: '#fff',
+  },
   actionBtn: {
     backgroundColor: t.primary,
     paddingHorizontal: 16,
@@ -302,17 +739,14 @@ const getStyles = (t: any) => StyleSheet.create({
     fontSize: 14,
   },
   badge: {
-    backgroundColor: t.bgElevated,
-    borderWidth: 1,
-    borderColor: t.border,
+    backgroundColor: t.border,
     paddingHorizontal: 12,
     paddingVertical: 6,
-    borderRadius: 16,
+    borderRadius: 12,
   },
   badgeText: {
-    color: t.textSecondary,
-    fontSize: 13,
+    color: t.textMuted,
+    fontSize: 12,
     fontWeight: 'bold',
-  },
+  }
 });
-

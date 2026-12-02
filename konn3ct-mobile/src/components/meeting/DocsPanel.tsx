@@ -1,21 +1,44 @@
-import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import React, { useRef, useEffect } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Platform } from 'react-native';
 import { WebView } from 'react-native-webview';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Platform } from 'react-native';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
+import { MediasoupService } from '../../webrtc/MediasoupService';
 
-export const DocsPanel: React.FC = () => {
+interface DocsPanelProps {
+  service?: MediasoupService | null;
+}
+
+export const DocsPanel: React.FC<DocsPanelProps> = ({ service }) => {
   const setActivePane = useMeetingStore(state => state.setActivePane);
+  const sharedNoteContent = useMeetingStore(state => state.sharedNoteContent);
+  const setSharedNoteContent = useMeetingStore(state => state.setSharedNoteContent);
   const theme = useMeetingStore(state => state.theme);
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
 
+  const webViewRef = useRef<any>(null);
+  const lastLocalHtmlRef = useRef<string>(sharedNoteContent || '');
+  const WebViewComponent = WebView as any;
+
   const insets = useSafeAreaInsets();
   const safeBottom = Platform.OS === 'android' ? Math.max(insets.bottom, 24) : insets.bottom;
 
-  // A lightweight QuillJS HTML wrapper
+  // Push remote note updates into the Quill WebView when sharedNoteContent changes externally
+  useEffect(() => {
+    if (sharedNoteContent !== lastLocalHtmlRef.current && webViewRef.current) {
+      lastLocalHtmlRef.current = sharedNoteContent;
+      const escaped = JSON.stringify(sharedNoteContent);
+      webViewRef.current.injectJavaScript(
+        `if (window.setRemoteNoteContent) { window.setRemoteNoteContent(${escaped}); } true;`
+      );
+    }
+  }, [sharedNoteContent]);
+
+  const initialEscaped = JSON.stringify(sharedNoteContent || '');
+
+  // A lightweight QuillJS HTML wrapper with two-way sync
   const htmlContent = `
     <!DOCTYPE html>
     <html>
@@ -48,6 +71,21 @@ export const DocsPanel: React.FC = () => {
             ]
           }
         });
+
+        var initialHtml = ${initialEscaped};
+        if (initialHtml) {
+          quill.root.innerHTML = initialHtml;
+        }
+
+        window.setRemoteNoteContent = function(html) {
+          if (quill.root.innerHTML !== html) {
+            var sel = quill.getSelection();
+            quill.root.innerHTML = html || '';
+            if (sel) {
+              try { quill.setSelection(sel); } catch (e) {}
+            }
+          }
+        };
         
         quill.on('text-change', function(delta, oldDelta, source) {
           if (source === 'user') {
@@ -65,21 +103,23 @@ export const DocsPanel: React.FC = () => {
   return (
     <View style={[styles.container, { paddingBottom: safeBottom }]}>
       <View style={styles.header}>
-        <Text style={styles.title}>Docs</Text>
+        <Text style={styles.title}>Shared Notes</Text>
         <TouchableOpacity onPress={() => setActivePane('none')} style={styles.closeBtn}>
           <Text style={styles.closeText}>✕</Text>
         </TouchableOpacity>
       </View>
-      <WebView 
+      <WebViewComponent 
+        ref={webViewRef}
         originWhitelist={['*']}
         source={{ html: htmlContent }} 
         style={styles.webview}
-        onMessage={(event) => {
-          // Handle messages from Quill (e.g. syncing to WebRTC)
+        onMessage={(event: any) => {
           try {
             const data = JSON.parse(event.nativeEvent.data);
-            if (data.type === 'text-change') {
-              // TODO: Sync to useMeetingStore.sharedNoteContent
+            if (data.type === 'text-change' && typeof data.html === 'string') {
+              lastLocalHtmlRef.current = data.html;
+              setSharedNoteContent(data.html);
+              service?.sendNoteUpdate(data.html);
             }
           } catch (e) {}
         }}
@@ -121,7 +161,11 @@ const getStyles = (t: any) => StyleSheet.create({
     backgroundColor: 'transparent',
   },
   loadingContainer: {
-    ...StyleSheet.absoluteFillObject,
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
     backgroundColor: t.bgElevated,
     justifyContent: 'center',
     alignItems: 'center',

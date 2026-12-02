@@ -43,6 +43,7 @@ export default function JoinPage({
   const [isOriginalRatioEnabled, setIsOriginalRatioEnabled] = useState(false);
   const [hasExistingHostSession, setHasExistingHostSession] = useState(false);
   const [existingSessionToken, setExistingSessionToken] = useState<string | null>(null);
+  const [isMobileBrowser, setIsMobileBrowser] = useState(false);
   
   // Validation States
   const [validationStatus, setValidationStatus] = useState<"loading" | "valid" | "invalid">("loading");
@@ -125,6 +126,10 @@ export default function JoinPage({
       const stored = localStorage.getItem("mtg_originalRatio");
       if (stored !== null) {
         setIsOriginalRatioEnabled(stored === "true");
+      }
+      const ua = navigator.userAgent || "";
+      if (/Android|iPhone|iPad|iPod/i.test(ua)) {
+        setIsMobileBrowser(true);
       }
     }
   }, []);
@@ -469,7 +474,6 @@ export default function JoinPage({
   };
 
   const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
-  const appInitial = appName.charAt(0).toUpperCase();
 
   const { backgrounds } = useVirtualBackgrounds();
   return (
@@ -477,9 +481,11 @@ export default function JoinPage({
       {/* Top bar */}
       <header className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-4 border-b border-white/5">
         <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-brand-green/20 flex items-center justify-center">
-            <span className="text-brand-green font-bold text-sm">{appInitial}</span>
-          </div>
+          <img
+            src="/konn3ct-icon.png"
+            alt={appName}
+            className="w-8 h-8 rounded-lg object-contain shrink-0"
+          />
           <span className="text-sm font-semibold text-white">{appName}</span>
         </div>
         <button
@@ -820,6 +826,26 @@ export default function JoinPage({
                     >
                       Resume as Host
                     </button>
+                  </div>
+                )}
+
+                {/* Mobile App Deep-Link Banner */}
+                {isMobileBrowser && (
+                  <div
+                    data-testid="open-in-mobile-app-banner"
+                    className="p-3.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-xs font-semibold text-white">Have the {appName} Mobile App?</p>
+                      <p className="text-[11px] text-white/50">Join this meeting directly in the native mobile app.</p>
+                    </div>
+                    <a
+                      href={`konn3ct://join/${encodeURIComponent(resolvedParams.roomSlug)}`}
+                      data-testid="open-in-mobile-app-link"
+                      className="px-3 py-1.5 rounded-lg bg-brand-green hover:bg-[#287854] text-white text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0"
+                    >
+                      Open in App
+                    </a>
                   </div>
                 )}
 

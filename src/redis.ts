@@ -519,7 +519,7 @@ function createRedisClient(): any {
   }
 
   const client = new Redis(redisUrl, {
-    maxRetriesPerRequest: 3,
+    maxRetriesPerRequest: 20,
     enableAutoPipelining: true,
     retryStrategy: (times) => Math.min(times * 100, 3000),
   });
@@ -531,6 +531,29 @@ function createRedisClient(): any {
 }
 
 export const redis = createRedisClient();
+
+/**
+ * Publish to Redis safely without risking unhandled promise rejections
+ * when Redis is momentarily restarting or reconnecting.
+ */
+export function safeRedisPublish(channel: string, message: string, context?: string): Promise<number> {
+  if (!redis || typeof redis.publish !== 'function') {
+    return Promise.resolve(0);
+  }
+  try {
+    const res = redis.publish(channel, message);
+    if (res && typeof res.catch === 'function') {
+      return res.catch((err: any) => {
+        logger.error(`Redis publish failed${context ? ` (${context})` : ''} on channel ${channel}:`, err?.message || err);
+        return 0;
+      });
+    }
+    return Promise.resolve(res ?? 0);
+  } catch (err: any) {
+    logger.error(`Redis publish threw synchronously${context ? ` (${context})` : ''} on channel ${channel}:`, err?.message || err);
+    return Promise.resolve(0);
+  }
+}
 
 // Simple latency monitor (disabled during unit/integration tests)
 if (process.env.NODE_ENV !== 'test') {
@@ -547,7 +570,13 @@ if (process.env.NODE_ENV !== 'test') {
 
 export function duplicateRedis(client: any) {
   if (client && typeof client.duplicate === 'function') {
-    return client.duplicate();
+    const dup = process.env.NODE_ENV !== 'test'
+      ? client.duplicate({ maxRetriesPerRequest: null })
+      : client.duplicate();
+    if (dup && typeof dup.on === 'function') {
+      dup.on('error', (err: any) => logger.error('Redis duplicate connection error:', err));
+    }
+    return dup;
   }
   return client;
 }

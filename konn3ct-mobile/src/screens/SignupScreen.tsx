@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { apiClient } from '../api/client';
+import { unmarkAccountDeleted } from '../api/profile';
 import { Mail, Lock, User, Phone, CheckCircle, Eye, EyeOff } from 'lucide-react-native';
 import Svg, { Path } from 'react-native-svg';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -111,6 +112,7 @@ function RegisterStep({
       });
 
       const resData = response.data;
+      await unmarkAccountDeleted(email);
       if (resData.success) {
         // Full success — go to email verification step
         onSuccess(email);
@@ -391,6 +393,7 @@ function VerifyStep({
       });
 
       const resData = response.data;
+      await unmarkAccountDeleted(email);
       if (resData.success) {
         setSuccess('Account verified successfully!');
         setTimeout(() => onVerified(), 1200);

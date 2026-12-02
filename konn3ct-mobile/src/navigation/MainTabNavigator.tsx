@@ -1,5 +1,6 @@
 import React from 'react';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import { Home, Calendar } from 'lucide-react-native';
 import DashboardScreen from '../screens/DashboardScreen';
 import ScheduleScreen from '../screens/ScheduleScreen';
 import ProfileScreen from '../screens/ProfileScreen';
@@ -74,4 +75,3 @@ export default function MainTabNavigator() {
     </Tab.Navigator>
   );
 }
-

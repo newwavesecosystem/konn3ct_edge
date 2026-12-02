@@ -12,6 +12,7 @@ export function MeetingInfoPanel() {
     meetingDuration, 
     userDuration,
     totalDonations, 
+    donationsByCurrency,
     currentUser, 
     roomFeatureFlags, 
     roomSettings,
@@ -37,6 +38,20 @@ export function MeetingInfoPanel() {
     if (m > 0) return `${m}m ${s}s`;
     return `${s}s`;
   };
+
+  const formatCurrencyAmount = (amount: number, currency: string) => {
+    const upper = (currency || "NGN").toUpperCase();
+    const symbol = upper === "NGN" ? "₦" : upper === "USD" ? "$" : `${upper} `;
+    const formatted = Number(amount || 0).toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return `${symbol}${formatted}`;
+  };
+
+  const donationEntries = Object.entries(donationsByCurrency || {}).filter(
+    ([, val]) => Number(val) > 0
+  );
 
   return (
     <div className="flex flex-col h-full">
@@ -140,9 +155,19 @@ export function MeetingInfoPanel() {
             >
               <Gift className="w-3.5 h-3.5" /> Total Donations
             </p>
-            <p className="text-xl font-bold text-brand-green">
-              ${totalDonations.toFixed(2)}
-            </p>
+            {donationEntries.length > 0 ? (
+              <div className="flex flex-col gap-1" data-testid="total-donations-display">
+                {donationEntries.map(([curr, amt]) => (
+                  <p key={curr} className="text-xl font-bold text-brand-green">
+                    {formatCurrencyAmount(Number(amt), curr)}
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xl font-bold text-brand-green" data-testid="total-donations-display">
+                {formatCurrencyAmount(Number(totalDonations || 0), "NGN")}
+              </p>
+            )}
           </div>
         )}
 

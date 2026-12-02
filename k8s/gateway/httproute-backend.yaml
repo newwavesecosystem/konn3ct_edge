@@ -12,7 +12,7 @@ spec:
       namespace: default
       sectionName: https-backend
   hostnames:
-    - "konn3ctedge.konn3ct.net"
+    - "meetingapi.konn3ct.com"
   rules:
     - matches:
         - path:

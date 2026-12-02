@@ -834,6 +834,199 @@ describe('Konn3ct Incidents 1-4 Regression Suite (R1-R7)', () => {
       expect(client.localAudioProducer?.id).toBe('prod-mic-new');
       expect(client.audioConnectionStatus).toBe('connected');
       expect(audioTrackReplacedCalled).toBe(true);
+      expect(typeof liveMicTrack.onended).toBe('function');
+    });
+
+    it('clears stale producerToConsumer and inFlightConsumes maps during republishMedia so remote audio is re-consumed', async () => {
+      const { WebRTCClient } = await import('../../frontend/lib/webrtc');
+      const client = new WebRTCClient('room-reconnect-3', 'token-3', 'part-reconnect-3');
+
+      const oldConsumer: any = {
+        id: 'consumer-old-audio',
+        producerId: 'remote-prod-audio-1',
+        kind: 'audio',
+        closed: false,
+        close: vi.fn(() => { oldConsumer.closed = true; }),
+      };
+      client.consumers.set('consumer-old-audio', oldConsumer);
+      (client as any).producerToConsumer.set('remote-prod-audio-1', 'consumer-old-audio');
+      (client as any).inFlightConsumes.set('remote-prod-audio-1', Promise.resolve());
+      (client as any).consumerMetadata.set('consumer-old-audio', { participantId: 'p-remote', kind: 'audio' });
+      (client as any).consumerPauseReasons.set('consumer-old-audio', new Set(['NETWORK']));
+
+      (client as any).device = {
+        loaded: true,
+        rtpCapabilities: { codecs: [{ kind: 'audio', mimeType: 'audio/opus' }] },
+        createSendTransport: vi.fn().mockReturnValue({
+          id: 'send-t',
+          connectionState: 'connected',
+          on: vi.fn(),
+          produce: vi.fn(),
+          close: vi.fn(),
+        }),
+        createRecvTransport: vi.fn().mockReturnValue({
+          id: 'recv-t',
+          connectionState: 'connected',
+          on: vi.fn(),
+          consume: vi.fn(),
+          close: vi.fn(),
+        }),
+      };
+      (client as any).ws = { readyState: 1, send: vi.fn() };
+      client.setDesiredMicMuted(true, 'INITIAL');
+
+      const consumeSpy = vi.spyOn(client as any, 'consumeRemoteStream').mockResolvedValue(undefined);
+      vi.spyOn(client as any, 'request').mockImplementation(async (type: any, _expect: any, payload: any) => {
+        if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+        if (type === 'createWebRtcTransport') {
+          return {
+            transportParams: {
+              id: payload.direction === 'send' ? 'send-t' : 'recv-t',
+              iceParameters: {},
+              iceCandidates: [],
+              dtlsParameters: {},
+            },
+          };
+        }
+        if (type === 'getProducers') {
+          return {
+            producers: [
+              {
+                producerId: 'remote-prod-audio-1',
+                participantId: 'p-remote',
+                userId: 'u-remote',
+                name: 'Remote Speaker',
+                kind: 'audio',
+                appData: { source: 'mic' },
+              },
+            ],
+          };
+        }
+        return {};
+      });
+
+      await (client as any).republishMedia();
+
+      expect((client as any).producerToConsumer.has('remote-prod-audio-1')).toBe(false);
+      expect((client as any).inFlightConsumes.has('remote-prod-audio-1')).toBe(false);
+      expect((client as any).consumerMetadata.size).toBe(0);
+      expect((client as any).consumerPauseReasons.size).toBe(0);
+      expect(consumeSpy).toHaveBeenCalledWith(
+        'remote-prod-audio-1',
+        'p-remote',
+        'u-remote',
+        'Remote Speaker',
+        'audio',
+        { source: 'mic' }
+      );
+    });
+
+    it('resumes paused audio consumers when recovering from transcript_only or disconnected mode and detaches stale ws on manualReconnect', async () => {
+      const { WebRTCClient } = await import('../../frontend/lib/webrtc');
+      const client = new WebRTCClient('room-reconnect-4', 'token-4', 'part-reconnect-4');
+      const GlobalWS = (global as any).WebSocket;
+      (global as any).WebSocket = Object.assign(function () {}, GlobalWS, { OPEN: 1, CLOSED: 3 });
+
+      const audioTrack: any = { id: 'remote-audio-t1', enabled: false };
+      const audioConsumer: any = {
+        id: 'c-audio-1',
+        kind: 'audio',
+        paused: true,
+        closed: false,
+        track: audioTrack,
+        pause: vi.fn(() => { audioConsumer.paused = true; }),
+        resume: vi.fn(() => { audioConsumer.paused = false; }),
+      };
+      client.consumers.set('c-audio-1', audioConsumer);
+      (client as any).consumerPauseReasons.set('c-audio-1', new Set(['NETWORK']));
+
+      const requestSpy = vi.spyOn(client as any, 'request').mockResolvedValue({});
+      (client as any).ws = { readyState: 1, send: vi.fn(), close: vi.fn() };
+
+      client.enterTranscriptOnlyMode();
+      expect((client as any).manualTranscriptSurvivalMode).toBe(true);
+      expect(client.degradationStage).toBe('transcript_only');
+
+      client.resumePausedAudioConsumers();
+      expect(audioConsumer.paused).toBe(false);
+      expect(audioTrack.enabled).toBe(true);
+      expect((client as any).consumerPauseReasons.get('c-audio-1')?.has('NETWORK')).toBe(false);
+      expect(requestSpy).toHaveBeenCalledWith('resume', 'resumed', { consumerId: 'c-audio-1' });
+
+      // Verify manualReconnect detaches old socket handlers and resets manualTranscriptSurvivalMode
+      const oldWs: any = {
+        readyState: 1,
+        onopen: vi.fn(),
+        onmessage: vi.fn(),
+        onerror: vi.fn(),
+        onclose: vi.fn(),
+        close: vi.fn(),
+      };
+      (client as any).ws = oldWs;
+      vi.spyOn(client, 'connect').mockResolvedValue(undefined);
+
+      await client.manualReconnect();
+      expect(oldWs.onclose).toBeNull();
+      expect(oldWs.onerror).toBeNull();
+      expect(oldWs.onmessage).toBeNull();
+      expect(oldWs.close).toHaveBeenCalled();
+      expect((client as any).manualTranscriptSurvivalMode).toBe(false);
+    });
+
+    it('detects missing localAudioProducer in myProducerIds during selective reconciliation and triggers republishMedia', async () => {
+      const { WebRTCClient } = await import('../../frontend/lib/webrtc');
+      const client = new WebRTCClient('room-reconnect-5', 'token-5', 'part-reconnect-5');
+      const GlobalWS = (global as any).WebSocket;
+      let capturedWs: any = null;
+      (global as any).WebSocket = function () {
+        capturedWs = {
+          readyState: 1,
+          send: vi.fn(),
+          close: vi.fn(),
+        };
+        return capturedWs;
+      } as any;
+      (global as any).WebSocket.OPEN = 1;
+
+      try {
+        await client.connect();
+        (client as any).device = { loaded: true };
+        (client as any).sendTransport = { id: 'send-1', connectionState: 'connected' };
+        (client as any).recvTransport = { id: 'recv-1', connectionState: 'connected' };
+        client.setDesiredMicMuted(false, 'USER_UNMUTE');
+        client.localAudioProducer = {
+          id: 'local-audio-prod-stale',
+          closed: false,
+          paused: false,
+        } as any;
+
+        const sendMuteSpy = vi.spyOn(client, 'sendMuteState').mockImplementation(() => {});
+        const republishSpy = vi.spyOn(client as any, 'republishMedia').mockResolvedValue(undefined);
+        vi.spyOn(client as any, 'request').mockImplementation(async (type: any) => {
+          if (type === 'getProducers') {
+            return {
+              producers: [],
+              myProducerIds: [], // Server wiped our producer on previous socket drop!
+            };
+          }
+          return {};
+        });
+
+        await capturedWs.onmessage({
+          data: JSON.stringify({
+            type: 'session_status',
+            status: 'active',
+            recovered: true,
+          }),
+        });
+
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(sendMuteSpy).toHaveBeenCalledWith(false);
+        expect(republishSpy).toHaveBeenCalled();
+      } finally {
+        (global as any).WebSocket = GlobalWS;
+      }
     });
   });
   describe('BlockedAudioSlots Check', () => {

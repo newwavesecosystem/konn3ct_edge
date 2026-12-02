@@ -4,13 +4,14 @@ import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { logger } from '../logger';
 
+const stripQuotes = (v?: string) => (v ? v.replace(/^["']+|["']+$/g, '').trim() : '');
 // Check if we have S3 env vars
-const region = process.env.DO_SPACES_REGION || 'us-east-1';
-const accessKeyId = process.env.DO_SPACES_KEY || '';
-const secretAccessKey = process.env.DO_SPACES_SECRET || '';
-const rawEndpoint = process.env.DO_SPACES_ENDPOINT;
+const region = stripQuotes(process.env.DO_SPACES_REGION) || 'us-east-1';
+const accessKeyId = stripQuotes(process.env.DO_SPACES_KEY) || '';
+const secretAccessKey = stripQuotes(process.env.DO_SPACES_SECRET) || '';
+const rawEndpoint = stripQuotes(process.env.DO_SPACES_ENDPOINT) || undefined;
 const endpoint = rawEndpoint ? (rawEndpoint.startsWith('http') ? rawEndpoint : (rawEndpoint.includes(':') || rawEndpoint.includes('minio') ? `http://${rawEndpoint}` : `https://${rawEndpoint}`)) : undefined;
-const bucket = process.env.DO_SPACES_BUCKET || '';
+const bucket = stripQuotes(process.env.DO_SPACES_BUCKET) || '';
 const forcePathStyle = process.env.S3_FORCE_PATH_STYLE === 'true';
 
 // @ts-ignore
@@ -26,7 +27,22 @@ if (accessKeyId && secretAccessKey) {
   });
 }
 
-export async function generateSignedPlaybackUrl(storageKey: string, ttlSeconds = 3600): Promise<string> {
+export function sanitizeDownloadFilename(title?: string | null, fallbackId?: string): string {
+  const base = (title || fallbackId || 'recording')
+    .replace(/[<>:"/\\|?*\x00-\x1F]+/g, '')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '')
+    .slice(0, 100);
+  const safeBase = base || 'recording';
+  return safeBase.toLowerCase().endsWith('.mp4') ? safeBase : `${safeBase}.mp4`;
+}
+
+export async function generateSignedPlaybackUrl(
+  storageKey: string,
+  ttlSeconds = 3600,
+  downloadFilename?: string
+): Promise<string> {
   if (!s3Client) {
     logger.warn('S3 client not configured, falling back to public url behavior if possible');
     return '';
@@ -39,7 +55,10 @@ export async function generateSignedPlaybackUrl(storageKey: string, ttlSeconds =
   // @ts-ignore
   const command = new GetObjectCommand({
     Bucket: bucket,
-    Key: storageKey
+    Key: storageKey,
+    ...(downloadFilename
+      ? { ResponseContentDisposition: `attachment; filename="${sanitizeDownloadFilename(downloadFilename)}"` }
+      : {}),
   });
 
   try {

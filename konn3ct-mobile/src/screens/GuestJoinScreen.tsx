@@ -6,7 +6,7 @@ import {
 } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useRoute } from '@react-navigation/native';
 import { User, Hash, Mic, MicOff, Video, VideoOff } from 'lucide-react-native';
 import Svg, { Path } from 'react-native-svg';
 import { validateMeetingKv4 } from '../api/rooms';
@@ -33,11 +33,13 @@ const COLORS = {
 
 export default function GuestJoinScreen() {
   const navigation = useNavigation<any>();
+  const route = useRoute<any>();
   const insets = useSafeAreaInsets();
 
   const authUser = useAuthStore(s => s.user);
+  const initialDeepLinkRoomId = typeof route.params?.roomId === 'string' ? route.params.roomId.trim() : '';
   const [guestName, setGuestName] = useState(authUser?.name || '');
-  const [roomId, setRoomId]       = useState('');
+  const [roomId, setRoomId]       = useState(initialDeepLinkRoomId);
   const [loading, setLoading]     = useState(false);
   const [error, setError]         = useState('');
   const [micOn, setMicOn]         = useState(false);
@@ -48,6 +50,12 @@ export default function GuestJoinScreen() {
 
   const fadeAnim  = useRef(new Animated.Value(0)).current;
   const slideAnim = useRef(new Animated.Value(30)).current;
+
+  useEffect(() => {
+    if (typeof route.params?.roomId === 'string' && route.params.roomId.trim()) {
+      setRoomId(route.params.roomId.trim());
+    }
+  }, [route.params?.roomId]);
 
   useEffect(() => {
     if (authUser?.name && !guestName) {
@@ -88,12 +96,20 @@ export default function GuestJoinScreen() {
       );
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
-      const signalUrl = typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl;
+      const deepLinkSignalUrl = typeof route.params?.signalUrl === 'string' ? route.params.signalUrl : undefined;
+      const signalUrl = (typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl) || deepLinkSignalUrl;
+      const canonicalRoom =
+        (typeof tokenRes !== 'string' && tokenRes.roomId) ||
+        validation?.room?.url ||
+        validation?.room?.slug ||
+        validation?.data?.url ||
+        validation?.data?.slug ||
+        room;
 
       // 3. Navigate to the lobby, which handles waiting-room admission
       //    before forwarding to the meeting screen.
       navigation.navigate('GuestLobby', {
-        roomId: room,
+        roomId: canonicalRoom,
         meetingToken,
         signalUrl,
         micOn,

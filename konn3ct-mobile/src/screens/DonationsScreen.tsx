@@ -7,11 +7,9 @@ import {
   TouchableOpacity,
   Dimensions,
   Platform,
-  ActivityIndicator,
   RefreshControl,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { LinearGradient } from 'expo-linear-gradient';
 import {
   X,
   DollarSign,
@@ -23,6 +21,9 @@ import {
 } from 'lucide-react-native';
 import { useNavigation } from '@react-navigation/native';
 import { fetchDonationStats, fetchDonationsIn, DonationStats, DonationItem } from '../api/donations';
+import { toSafeText } from '../api/payments';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const { width } = Dimensions.get('window');
 
@@ -39,20 +40,22 @@ const COLORS = {
   warning: '#f59e0b',
 };
 
-const formatDate = (dateStr: string) => {
-  if (!dateStr) return '';
+const formatDate = (dateStr: any) => {
+  const safe = toSafeText(dateStr, '');
+  if (!safe) return '';
   try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
+    const d = new Date(safe);
+    if (isNaN(d.getTime())) return safe;
     return d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
   } catch {
-    return dateStr;
+    return safe;
   }
 };
 
 export default function DonationsScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { lang } = useLanguageStore();
 
   const [stats, setStats] = React.useState<DonationStats | null>(null);
   const [donations, setDonations] = React.useState<DonationItem[]>([]);
@@ -61,12 +64,13 @@ export default function DonationsScreen() {
   const loadData = async () => {
     setIsLoading(true);
     try {
-      const [statsData, listData] = await Promise.all([
+      const [statsRes, listRes] = await Promise.allSettled([
         fetchDonationStats(),
-        fetchDonationsIn()
+        fetchDonationsIn(),
       ]);
-      setStats(statsData);
-      setDonations(listData);
+      setStats(statsRes.status === 'fulfilled' ? statsRes.value : null);
+      const listData = listRes.status === 'fulfilled' ? listRes.value : [];
+      setDonations(Array.isArray(listData) ? listData : []);
     } catch (error) {
       console.error('Failed to fetch donation data:', error);
     } finally {
@@ -79,7 +83,7 @@ export default function DonationsScreen() {
   }, []);
 
   const renderStatusBadge = (status: string) => {
-    switch(status) {
+    switch (status) {
       case 'successful':
         return (
           <View style={[styles.badge, { backgroundColor: 'rgba(32, 116, 80, 0.1)' }]}>
@@ -101,16 +105,20 @@ export default function DonationsScreen() {
             <Text style={[styles.badgeText, { color: COLORS.danger }]}>Failed</Text>
           </View>
         );
+      default:
+        return null;
     }
   };
+
+  const safeDonations = Array.isArray(donations) ? donations : [];
 
   return (
     <View style={styles.container}>
       {/* ===== HEADER ===== */}
       <View style={[styles.modalHeaderTop, { paddingTop: Math.max(insets.top, 24) }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
-          <Text style={styles.modalTitle}>Donations</Text>
-          <Text style={styles.modalSubtitle}>Track and manage your incoming donations and settlements.</Text>
+          <Text style={styles.modalTitle}>{t(lang, 'donations')}</Text>
+          <Text style={styles.modalSubtitle}>{t(lang, 'donationsPageSubtitle')}</Text>
         </View>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.closeBtn}>
           <X size={24} color="#64748b" />
@@ -123,9 +131,9 @@ export default function DonationsScreen() {
         refreshControl={<RefreshControl refreshing={isLoading} onRefresh={loadData} />}
       >
         {/* Stats Grid */}
-        <ScrollView 
-          horizontal 
-          showsHorizontalScrollIndicator={false} 
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
           contentContainerStyle={styles.statsScroll}
           decelerationRate="fast"
           snapToInterval={width * 0.75 + 16}
@@ -136,10 +144,10 @@ export default function DonationsScreen() {
               <View style={[styles.statIconBox, { backgroundColor: 'rgba(32, 116, 80, 0.1)' }]}>
                 <DollarSign color={COLORS.brandGreen} size={20} />
               </View>
-              <Text style={styles.statLabel}>Total Donations</Text>
+              <Text style={styles.statLabel}>{t(lang, 'totalDonations')}</Text>
             </View>
-            <Text style={styles.statAmount}>NGN {stats?.donation_sum || '0'}</Text>
-            <Text style={[styles.statCount, { color: COLORS.brandGreen }]}>{stats?.donation_count || 0} Donations Received</Text>
+            <Text style={styles.statAmount}>NGN {toSafeText(stats?.donation_sum, '0')}</Text>
+            <Text style={[styles.statCount, { color: COLORS.brandGreen }]}>{toSafeText(stats?.donation_count, '0')} {t(lang, 'donationsReceived')}</Text>
           </View>
 
           {/* Settlements */}
@@ -148,10 +156,10 @@ export default function DonationsScreen() {
               <View style={[styles.statIconBox, { backgroundColor: 'rgba(1, 46, 137, 0.1)' }]}>
                 <CreditCard color={COLORS.brandBlue} size={20} />
               </View>
-              <Text style={styles.statLabel}>Settlements</Text>
+              <Text style={styles.statLabel}>{t(lang, 'settlements')}</Text>
             </View>
-            <Text style={styles.statAmount}>NGN {stats?.settlement_sum || '0'}</Text>
-            <Text style={[styles.statCount, { color: COLORS.brandBlue }]}>{stats?.settlement_count || 0} Completed</Text>
+            <Text style={styles.statAmount}>NGN {toSafeText(stats?.settlement_sum, '0')}</Text>
+            <Text style={[styles.statCount, { color: COLORS.brandBlue }]}>{toSafeText(stats?.settlement_count, '0')} Completed</Text>
           </View>
 
           {/* Pending */}
@@ -162,8 +170,8 @@ export default function DonationsScreen() {
               </View>
               <Text style={styles.statLabel}>Pending</Text>
             </View>
-            <Text style={styles.statAmount}>NGN {stats?.pending_sum || '0'}</Text>
-            <Text style={[styles.statCount, { color: COLORS.warning }]}>{stats?.pending_count || 0} Transactions</Text>
+            <Text style={styles.statAmount}>NGN {toSafeText(stats?.pending_sum, '0')}</Text>
+            <Text style={[styles.statCount, { color: COLORS.warning }]}>{toSafeText(stats?.pending_count, '0')} Transactions</Text>
           </View>
         </ScrollView>
 
@@ -181,32 +189,33 @@ export default function DonationsScreen() {
 
         {/* History List */}
         <View style={styles.historyList}>
-          {donations.length === 0 && !isLoading ? (
+          {safeDonations.length === 0 && !isLoading ? (
             <View style={{ padding: 40, alignItems: 'center' }}>
               <Text style={{ color: COLORS.textMuted }}>No incoming donations found.</Text>
             </View>
           ) : (
-            donations.map((don, i) => {
-              const donor = don.donor || don.donor_name || 'Anonymous';
-              const amount = don.amount || '0';
-              const desc = don.desc || don.description || don.topic || 'Donation';
-              const provider = don.provider || don.payment_provider || 'N/A';
-              const status = (don.status || 'successful').toLowerCase();
-              const date = don.date ? formatDate(don.date) : don.created_at ? formatDate(don.created_at) : 'No date';
-              const ref = don.ref || don.reference || don.id || 'N/A';
+            safeDonations.map((don, i) => {
+              const donor = toSafeText(don?.donor ?? don?.donor_name, 'Anonymous');
+              const amount = toSafeText(don?.amount, '0');
+              const desc = toSafeText(don?.desc ?? don?.description ?? don?.topic, 'Donation');
+              const provider = toSafeText(don?.provider ?? don?.payment_provider, 'N/A');
+              const status = toSafeText(don?.status, 'successful').toLowerCase();
+              const rawDate = don?.date ?? don?.created_at;
+              const date = rawDate ? formatDate(rawDate) : 'No date';
+              const ref = toSafeText(don?.ref ?? don?.reference ?? don?.id, 'N/A');
 
               return (
-                <View key={don.id || i} style={[styles.historyItem, i === donations.length - 1 && { borderBottomWidth: 0 }]}>
+                <View key={toSafeText(don?.id, String(i))} style={[styles.historyItem, i === safeDonations.length - 1 && { borderBottomWidth: 0 }]}>
                   <View style={styles.historyRowTop}>
                     <Text style={styles.donorName}>{donor}</Text>
                     <Text style={styles.donationAmount}>NGN {amount}</Text>
                   </View>
-                  
+
                   <View style={styles.historyRowMid}>
                     <Text style={styles.donationDesc} numberOfLines={1}>{desc}</Text>
                     {renderStatusBadge(status)}
                   </View>
-                  
+
                   <View style={styles.historyRowBottom}>
                     <Text style={styles.donationMeta}>{date} • {provider}</Text>
                     <Text style={styles.donationRef}>{ref}</Text>
@@ -226,7 +235,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.pageBg,
   },
-  
+
   // Header
   modalHeaderTop: {
     flexDirection: 'row',

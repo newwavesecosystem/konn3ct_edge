@@ -15,6 +15,7 @@ import {
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useAuthStore } from '../store/useAuthStore';
 import { apiClient, IS_DEV } from '../api/client';
+import { isAccountMarkedDeleted } from '../api/profile';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -126,6 +127,9 @@ export default function LoginScreen() {
         ? `${userData.lastname || ''} ${userData.firstname}`.trim()
         : (userData?.name || email.split('@')[0]),
       role: userData?.roles?.[0]?.name || userData?.role || undefined,
+      plan: userData?.user_plan?.id ?? userData?.plan,
+      subscription: userData?.subscription ?? null,
+      user_plan: userData?.user_plan ?? null,
     };
 
     if (rememberMe) {
@@ -149,6 +153,10 @@ export default function LoginScreen() {
     if (!email || !password) { setError('Please fill in all fields'); return; }
     setLoading(true); setError(''); setSuccess('');
     try {
+      if (await isAccountMarkedDeleted(email)) {
+        setError('This account has been permanently deleted.');
+        return;
+      }
       const endpoint = IS_DEV ? '/login' : '/auth/login';
       const payload = IS_DEV ? { username: email, password } : { email, password };
       const response = await apiClient.post(endpoint, payload);
@@ -158,7 +166,11 @@ export default function LoginScreen() {
         : (resData?.token);
 
       if (isSuccess) {
-        const userData = IS_DEV ? (resData.data || {}) : (resData.user || {});
+        const rawUser = IS_DEV ? (resData.data || {}) : (resData.user || {});
+        const userData = {
+          ...rawUser,
+          ...(resData.user_plan && !rawUser.user_plan ? { user_plan: resData.user_plan } : {}),
+        };
         await finaliseLogin(resData.token, userData);
       } else {
         setError(resData?.message || 'Login failed. Please try again.');
@@ -286,6 +298,9 @@ export default function LoginScreen() {
             id: String(parsed?.id || 'unknown-id'),
             email: parsed?.email || '',
             name: parsed?.name || parsed?.email || 'User',
+            plan: parsed?.plan,
+            subscription: parsed?.subscription ?? null,
+            user_plan: parsed?.user_plan ?? null,
           };
           // Restore the session token so API calls work
           await SecureStore.setItemAsync('konn3ct_token', savedToken);

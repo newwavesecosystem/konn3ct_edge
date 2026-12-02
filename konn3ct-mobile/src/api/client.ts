@@ -3,7 +3,7 @@ import { useAuthStore } from '../store/useAuthStore';
 
 // Connected to Kubernetes Backend Ingress Domain
 export const IS_DEV = true;
-const API_URL = process.env.EXPO_PUBLIC_API_URL || 'https://govsupport.convergenceondemand.com/conferencing/api/app';
+const API_URL = process.env.EXPO_PUBLIC_API_URL || 'https://api.konn3ct.com/api/app';
 export const apiClient = axios.create({
   baseURL: API_URL,
   headers: {

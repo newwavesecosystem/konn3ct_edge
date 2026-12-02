@@ -23,8 +23,8 @@ k8s/
 │   ├── README.md                        # Detailed Gateway & TLS architecture + QA guide
 │   ├── base/                            # Shared Gateway, HTTPRoutes, ClusterIssuer & Certificate
 │   └── overlays/
-│       ├── prod/                        # Production TLS & hostnames (konn3ctedge.konn3ct.net, edge.konn3ct.net)
-│       └── test/                        # Test/Staging TLS & hostnames (konn3ctedge-test.konn3ct.net, edge-test.konn3ct.net)
+│       ├── prod/                        # Production TLS & hostnames (meetingapi.konn3ct.com, meet.konn3ct.com)
+│       └── test/                        # Test/Staging TLS & hostnames (meetingapi.konn3ct.net, meet.konn3ct.net)
 └── overlays/
     ├── test/                            # DigitalOcean Staging / Test (1-node cluster)
     │   ├── kustomization.yaml
@@ -122,10 +122,10 @@ kubectl apply -k k8s/overlays/prod
 
 ### Environment Hostname Mapping
 
-| Environment | Overlay Path | Backend Hostname | Frontend Hostname |
-| :--- | :--- | :--- | :--- |
-| **Production (`prod`)** | `k8s/gateway/overlays/prod` | `konn3ctedge.konn3ct.net` | `edge.konn3ct.net` |
-| **Test / Staging (`main`)** | `k8s/gateway/overlays/test` | `konn3ctedge-test.konn3ct.net` | `edge-test.konn3ct.net` |
+| Environment | Cluster | Overlay Path | Backend Hostname | Frontend Hostname |
+| :--- | :--- | :--- | :--- | :--- |
+| **Production (`prod`)** | `k8s-1-37-2-do-0-lon1-prod` | `k8s/gateway/overlays/prod` | `meetingapi.konn3ct.com` | `meet.konn3ct.com` |
+| **Test / Staging (`main`)** | `k8s-1-36-0-do-2-lon1-178281stag` | `k8s/gateway/overlays/test` | `meetingapi.konn3ct.net` | `meet.konn3ct.net` |
 
 ---
 

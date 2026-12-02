@@ -27,8 +27,10 @@ import { NetworkDebugOverlay } from "./NetworkDebugOverlay";
 import dynamic from "next/dynamic";
 
 const DonationModal = dynamic(() => import("./DonationModal").then(mod => mod.DonationModal), { ssr: false });
+const GroupPhotoModal = dynamic(() => import("./GroupPhotoModal").then(mod => mod.GroupPhotoModal), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Circle, RefreshCw } from "lucide-react";
+import { X, Circle, RefreshCw, Clock } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useWakeLock } from "@/hooks/useWakeLock";
 
@@ -57,7 +59,9 @@ export function MeetingShell() {
     micError,
     audioPlaybackError,
     resumeAudioPlayback,
-    retryConnection
+    retryConnection,
+    endMeetingForAll,
+    leaveMeeting,
   } = useMeeting();
 
   const formatDuration = (s: number) => {
@@ -73,6 +77,82 @@ export function MeetingShell() {
   const isBot = !!searchParams?.get('botToken');
   const [isRetrying, setIsRetrying] = React.useState(false);
   const [hasBeenAdmitted, setHasBeenAdmitted] = React.useState(webrtcStatus === 'connected');
+  const firedDurationWarningsRef = React.useRef<Set<number>>(new Set());
+  const hasForcedMaxDurationEndRef = React.useRef(false);
+  const [durationWarningBanner, setDurationWarningBanner] = React.useState<string | null>(null);
+  const [showBrandingModal, setShowBrandingModal] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!showBrandingModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowBrandingModal(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showBrandingModal]);
+
+  const maxDurationMinutes = meetingInfo?.meetingMaxDuration ? Number(meetingInfo.meetingMaxDuration) : 0;
+  const maxDurationSeconds = maxDurationMinutes > 0 ? maxDurationMinutes * 60 : 0;
+  const remainingSeconds = maxDurationSeconds > 0 ? Math.max(0, maxDurationSeconds - meetingDuration) : null;
+
+  React.useEffect(() => {
+    if (isBot || webrtcStatus !== 'connected' || maxDurationSeconds <= 0 || meetingDuration <= 0) {
+      return;
+    }
+
+    const remaining = maxDurationSeconds - meetingDuration;
+
+    if (remaining <= 0) {
+      if (!hasForcedMaxDurationEndRef.current) {
+        hasForcedMaxDurationEndRef.current = true;
+        toast.error("Maximum meeting duration reached. This meeting has ended.");
+        const isHostUser = ['host', 'admin', 'co-host'].includes(currentUser?.role || '');
+        if (isHostUser && typeof endMeetingForAll === 'function') {
+          endMeetingForAll();
+        } else if (typeof leaveMeeting === 'function') {
+          leaveMeeting();
+        }
+        const params = new URLSearchParams();
+        if (currentUser?.role) params.set("role", currentUser.role);
+        if (logoutUrl) params.set("logoutUrl", logoutUrl);
+        router.push(`/post-meeting/${meetingInfo.roomSlug}?${params.toString()}`);
+      }
+      return;
+    }
+
+    const milestones = [
+      { mins: 30, secs: 1800, label: "30 minutes remaining before this meeting reaches its maximum duration." },
+      { mins: 15, secs: 900, label: "15 minutes remaining before this meeting ends automatically." },
+      { mins: 5, secs: 300, label: "5 minutes remaining — please wrap up your discussion." },
+      { mins: 1, secs: 60, label: "1 minute remaining! The meeting will end automatically in 60 seconds." },
+    ];
+
+    for (const m of milestones) {
+      if (maxDurationSeconds >= m.secs && remaining <= m.secs && !firedDurationWarningsRef.current.has(m.mins)) {
+        firedDurationWarningsRef.current.add(m.mins);
+        const lowerReached = milestones.some((other) => other.secs < m.secs && remaining <= other.secs);
+        if (!lowerReached) {
+          setDurationWarningBanner(m.label);
+          if (m.mins === 1) {
+            toast.error(m.label, { duration: 10000 });
+          } else {
+            toast.warning(m.label, { duration: 8000 });
+          }
+        }
+      }
+    }
+  }, [
+    isBot,
+    webrtcStatus,
+    maxDurationSeconds,
+    meetingDuration,
+    currentUser?.role,
+    endMeetingForAll,
+    leaveMeeting,
+    logoutUrl,
+    meetingInfo.roomSlug,
+    router,
+  ]);
 
   React.useEffect(() => {
     if (webrtcStatus === 'connected') {
@@ -123,7 +203,6 @@ export function MeetingShell() {
   };
 
   const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
-  const appInitial = appName.charAt(0).toUpperCase();
 
   const isPreAdmissionConnecting = !hasBeenAdmitted && !isBot && searchParams?.get('bot') !== 'true' && ['disconnected', 'fetching-token', 'connecting', 'reconnecting'].includes(webrtcStatus);
 
@@ -132,9 +211,11 @@ export function MeetingShell() {
     return (
       <div className="flex flex-col items-center justify-center h-[100dvh]" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
         <div className="p-8 rounded-2xl max-w-md w-full text-center" style={{ backgroundColor: "var(--mt-bg-elevated)", border: "1px solid var(--mt-border)" }}>
-          <div className="w-16 h-16 rounded-full bg-brand-green/20 text-brand-green flex items-center justify-center mx-auto mb-6">
-            <span className="text-2xl font-bold">{appInitial}</span>
-          </div>
+          <img
+            src="/konn3ct-icon.png"
+            alt={appName}
+            className="w-16 h-16 rounded-2xl object-contain mx-auto mb-6"
+          />
           <h2 className="text-xl font-semibold mb-2">
             {isWaitingForHost ? "Waiting for the host to let you in" : "Connecting to meeting..."}
           </h2>
@@ -254,9 +335,11 @@ export function MeetingShell() {
       >
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg bg-brand-green/20 flex items-center justify-center">
-              <span className="text-brand-green font-bold text-xs">{appInitial}</span>
-            </div>
+            <img
+              src="/konn3ct-icon.png"
+              alt={appName}
+              className="w-7 h-7 rounded-lg object-contain shrink-0"
+            />
             <span
               className="text-sm font-semibold truncate max-w-[120px] sm:max-w-[200px] lg:max-w-none"
               style={{ color: "var(--mt-text)" }}
@@ -265,17 +348,6 @@ export function MeetingShell() {
             </span>
           </div>
 
-          {/* Mobile-only timer badge — shown here to avoid overlap in bottom bar */}
-          <span
-            className="flex sm:hidden items-center gap-1.5 text-[10px] font-mono tabular-nums px-2 py-0.5 rounded-full shrink-0"
-            style={{
-              color: "var(--mt-text-muted)",
-              backgroundColor: "var(--mt-bg-control, rgba(255,255,255,0.06))",
-            }}
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-brand-green animate-pulse" />
-            {formatDuration(meetingDuration)}
-          </span>
           {recordingStatus !== 'idle' && recordingStatus !== 'failed' && (
             <span className={cn(
               "flex items-center gap-1.5 text-[10px] font-semibold px-2 py-0.5 rounded-full shrink-0 transition-all duration-300",
@@ -308,7 +380,7 @@ export function MeetingShell() {
 
           {/* WebRTC Connection Status Badge */}
           <div className={cn(
-            "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border",
+            "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0",
             webrtcStatus === 'connected' ? "bg-brand-green/10 text-brand-green border-brand-green/20" :
               (webrtcStatus === 'connecting' || webrtcStatus === 'reconnecting') ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20" :
                 "bg-red-400/10 text-red-400 border-red-400/20"
@@ -324,9 +396,62 @@ export function MeetingShell() {
               webrtcStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
           </div>
 
+          {/* Meeting duration timer badge beside Connected status (Desktop & Mobile) */}
+          <span
+            data-testid="top-bar-meeting-timer"
+            className={cn(
+              "flex items-center gap-1.5 text-[10px] sm:text-xs font-mono tabular-nums px-2 py-0.5 rounded-full shrink-0",
+              remainingSeconds !== null && remainingSeconds <= 60
+                ? "bg-red-600 text-white border border-red-700 animate-pulse font-semibold shadow-sm"
+                : remainingSeconds !== null && remainingSeconds <= 300
+                ? "bg-amber-500 text-slate-950 border border-amber-600 font-semibold shadow-sm"
+                : ""
+            )}
+            style={
+              remainingSeconds === null || remainingSeconds > 300
+                ? {
+                    color: "var(--mt-text-muted)",
+                    backgroundColor: "var(--mt-bg-control, rgba(255,255,255,0.06))",
+                  }
+                : undefined
+            }
+          >
+            <span className={cn(
+              "w-1.5 h-1.5 rounded-full sm:hidden",
+              remainingSeconds !== null && remainingSeconds <= 60
+                ? "bg-white"
+                : remainingSeconds !== null && remainingSeconds <= 300
+                ? "bg-slate-950"
+                : "bg-brand-green animate-pulse"
+            )} />
+            {formatDuration(meetingDuration)}
+            {remainingSeconds !== null && remainingSeconds <= 300 && (
+              <span className="text-[10px]">
+                ({formatDuration(remainingSeconds)} left)
+              </span>
+            )}
+          </span>
+
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
+          {meetingInfo.brandingImage && (
+            <button
+              type="button"
+              onClick={() => setShowBrandingModal(true)}
+              title="Click to expand branding image"
+              aria-label="Expand branding image"
+              className="flex sm:hidden items-center justify-center h-8 max-h-8 max-w-[120px] overflow-hidden shrink-0 cursor-pointer rounded transition-transform duration-150 hover:opacity-90 active:scale-95 focus:outline-none"
+              data-testid="meeting-branding-mobile"
+            >
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={meetingInfo.brandingImage}
+                alt="Meeting Branding"
+                className="max-h-8 max-w-[120px] w-auto h-full object-contain rounded"
+              />
+            </button>
+          )}
           <span
             className="text-[11px] hidden sm:block"
             style={{ color: "var(--mt-text-faint)" }}
@@ -336,6 +461,32 @@ export function MeetingShell() {
           </span>
         </div>
       </div>
+      )}
+
+      {/* Maximum Duration Warning Banner */}
+      {!isBot && durationWarningBanner && (
+        <div
+          data-testid="max-duration-warning-banner"
+          className={cn(
+            "px-4 py-2 text-xs sm:text-sm flex items-center justify-between gap-2 font-semibold z-30 border-b shadow-sm",
+            remainingSeconds !== null && remainingSeconds <= 60
+              ? "bg-red-600 border-red-700 text-white"
+              : "bg-amber-400 border-amber-500 text-slate-950"
+          )}
+        >
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 shrink-0" />
+            <span>{durationWarningBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDurationWarningBanner(null)}
+            className="p-1 rounded hover:bg-black/15 transition-colors"
+            aria-label="Dismiss duration warning"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       )}
 
       {/* Reconnecting Signaling Banner */}
@@ -461,6 +612,36 @@ export function MeetingShell() {
       <MicIssueDialog />
       <CamIssueDialog />
       {showDonationModal && <DonationModal onClose={() => setShowDonationModal(false)} />}
+      <GroupPhotoModal />
+
+      {showBrandingModal && meetingInfo.brandingImage && (
+        <div
+          data-testid="branding-image-modal"
+          onClick={() => setShowBrandingModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-150"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative max-w-[90vw] max-h-[85vh] flex items-center justify-center"
+          >
+            <button
+              type="button"
+              data-testid="close-branding-modal"
+              onClick={() => setShowBrandingModal(false)}
+              aria-label="Close branding image preview"
+              className="absolute -top-3 -right-3 z-10 flex items-center justify-center w-8 h-8 rounded-full bg-black/80 text-white border border-white/20 shadow-lg hover:bg-black transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={meetingInfo.brandingImage}
+              alt="Meeting Branding Preview"
+              className="max-w-[90vw] max-h-[85vh] w-auto h-auto object-contain rounded-xl shadow-2xl"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

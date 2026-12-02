@@ -101,6 +101,8 @@ model Room {
   maxScreenShares Int    @default(1)
   maxViewersPerRelayRouter Int @default(500)
   relayProvisionThresholdPercent Int @default(80)
+  brandingImage      String?                       // Optional custom branding logo URL
+  meetingMaxDuration Int?                          // Optional maximum meeting duration in minutes
 
   createdAt DateTime @default(now())
 
@@ -112,7 +114,7 @@ model Room {
   sessions MeetingSession[]
   cdrs CallDetailRecord[]
   transcriptions Transcription[]
-  summary MeetingSummary?
+  summaries MeetingSummary[]
   chatMessages ChatMessage[]
   polls MeetingPoll[]
   sharedNote SharedNote?
@@ -297,23 +299,39 @@ model PaymentTransaction {
 }
 
 model Transcription {
-  id        String   @id @default(cuid())
-  roomId    String
-  content   String   // The full text
-  createdAt DateTime @default(now())
+  id                String   @id @default(cuid())
+  roomId            String
+  meetingInstanceId String?
+  externalMeetingId String?
+  content           String   // The full text
+  createdAt         DateTime @default(now())
 
   room Room @relation(fields: [roomId], references: [id])
   @@index([roomId])
+  @@index([meetingInstanceId])
+  @@index([externalMeetingId])
 }
 
 model MeetingSummary {
-  id          String   @id @default(cuid())
-  roomId      String   @unique
-  actionItems String
-  summary     String
-  createdAt   DateTime @default(now())
+  id                String    @id @default(cuid())
+  roomId            String
+  meetingInstanceId String?   @unique
+  externalMeetingId String?
+  title             String?
+  startedAt         DateTime?
+  endedAt           DateTime?
+  actionItems       String
+  summary           String
+  minutes           String?
+  highlights        Json?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @default(now()) @updatedAt
 
   room Room @relation(fields: [roomId], references: [id])
+
+  @@index([roomId])
+  @@index([externalMeetingId])
+  @@index([createdAt])
 }
 
 model ChatMessage {

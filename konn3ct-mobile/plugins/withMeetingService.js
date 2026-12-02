@@ -6,8 +6,11 @@
  * permissions and foreground service types, and registers the native
  * package in MainApplication.
  *
- * This service keeps WebSocket and audio connections alive when the app
- * is minimized during an active meeting.
+ * Features:
+ * - Google Meet–style ongoing call notification (`Notification.CallStyle.forOngoingCall` on Android 12+
+ *   with a red "Leave" button, "Mute/Unmute" button, and live call duration chronometer)
+ * - Clicking the notification returns directly to the active meeting (`MainActivity`)
+ * - Auto-dismisses immediately when the user leaves, when the meeting ends, or when the task is removed
  */
 const { withAndroidManifest, withDangerousMod, withMainApplication } = require('@expo/config-plugins');
 const fs = require('fs');
@@ -15,55 +18,354 @@ const path = require('path');
 
 const MEETING_SERVICE_CODE = `package com.onegov.govmeeting.meeting
 
+import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Person
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.drawable.Icon
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.text.SpannableString
+import android.text.style.ForegroundColorSpan
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.onegov.govmeeting.MainActivity
+import com.onegov.govmeeting.R
+import com.onegov.govmeeting.pip.PipActionsReceiver
+import com.onegov.govmeeting.pip.PipModule
 
 class KonnMeetingForegroundService : Service() {
 
     companion object {
-        private const val CHANNEL_ID = "meeting_channel"
-        private const val NOTIFICATION_ID = 9001
+        const val CHANNEL_ID = "konn3ct_ongoing_meeting_channel"
+        const val NOTIFICATION_ID = 9001
+        const val ACTION_STOP_MEETING = "com.onegov.govmeeting.ACTION_STOP_MEETING"
+        const val ACTION_UPDATE_MUTE = "com.onegov.govmeeting.ACTION_UPDATE_MUTE"
+
+        @Volatile var instance: KonnMeetingForegroundService? = null
+        @Volatile var currentTitle: String = "Konn3ct Meeting"
+        @Volatile var currentServiceType: Int = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        @Volatile var meetingStartedAtMs: Long = 0L
+
+        fun stopNow(context: Context) {
+            try {
+                instance?.let { svc ->
+                    svc.releaseKeepAliveLocks()
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        svc.stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        svc.stopForeground(true)
+                    }
+                    svc.stopSelf()
+                }
+            } catch (_: Exception) {}
+            instance = null
+            meetingStartedAtMs = 0L
+
+            try {
+                context.stopService(Intent(context, KonnMeetingForegroundService::class.java))
+            } catch (_: Exception) {}
+
+            try {
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                manager?.cancel(NOTIFICATION_ID)
+            } catch (_: Exception) {}
+        }
+    }
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    private fun acquireKeepAliveLocks() {
+        try {
+            if (wakeLock == null) {
+                val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "Konn3ct:MeetingWakeLock"
+                )?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wakeLock?.isHeld == false) {
+                // Hold up to 4 hours per meeting session to prevent Doze/CPU sleep during screen share
+                wakeLock?.acquire(4 * 60 * 60 * 1000L)
+            }
+        } catch (_: Exception) {}
+
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(lockMode, "Konn3ct:MeetingWifiLock")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+            }
+        } catch (_: Exception) {}
+    }
+
+    fun releaseKeepAliveLocks() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {}
+        wakeLock = null
+
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Exception) {}
+        wifiLock = null
+    }
+
+    private fun resolveValidServiceType(rawFlags: Int): Int {
+        var resolved = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val hasMicPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            // Always include MICROPHONE foreground service type when RECORD_AUDIO permission is granted
+            // so Android 11-14 never silences AudioRecord when the user switches to another app (e.g. PDF viewer)
+            if (hasMicPerm) {
+                resolved = resolved or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            val wantsCamera = (rawFlags and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA) != 0
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (wantsCamera && hasCameraPerm) {
+                resolved = resolved or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+        }
+        return resolved
     }
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val title = intent?.getStringExtra("title") ?: "Meeting in progress"
-        val serviceType = intent?.getIntExtra("serviceType",
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-        ) ?: ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+        instance = this
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle(title)
-            .setSmallIcon(android.R.drawable.ic_menu_call)
-            .setOngoing(true)
-            .build()
+        if (intent?.action == ACTION_STOP_MEETING) {
+            // User tapped the Red "Leave" button on the notification
+            stopNow(this)
+            PipModule.staticReactContext?.let { reactContext ->
+                try {
+                    val params = Arguments.createMap()
+                    params.putString("action", "leave_immediate")
+                    reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                        .emit("KonnPipAction", params)
+                } catch (_: Exception) {}
+            }
+            return START_NOT_STICKY
+        }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, serviceType)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, serviceType)
+        if (intent?.hasExtra("title") == true) {
+            currentTitle = intent.getStringExtra("title") ?: currentTitle
+        }
+        val requestedType = if (intent?.hasExtra("serviceType") == true) {
+            intent.getIntExtra(
+                "serviceType",
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            )
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            currentServiceType
+        }
+        currentServiceType = resolveValidServiceType(requestedType)
+        if (meetingStartedAtMs == 0L) {
+            meetingStartedAtMs = System.currentTimeMillis()
+        }
+
+        acquireKeepAliveLocks()
+
+        val isMuted = PipModule.isMuted
+        val notification = buildMeetingNotification(currentTitle, isMuted)
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification, currentServiceType)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (_: Exception) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (_: Exception) {}
         }
 
         return START_STICKY
     }
 
+    fun refreshNotification(isMuted: Boolean) {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            manager.notify(NOTIFICATION_ID, buildMeetingNotification(currentTitle, isMuted))
+        } catch (_: Exception) {}
+    }
+
+    private fun buildMeetingNotification(title: String, isMuted: Boolean): Notification {
+        // 1. Content intent: tapping the notification opens/returns to MainActivity (active meeting)
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        }
+        val openAppPendingIntent = PendingIntent.getActivity(
+            this,
+            9002,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        // 2. Mute / Unmute toggle intent
+        val muteIntent = Intent(this, PipActionsReceiver::class.java).apply {
+            action = PipActionsReceiver.ACTION_TOGGLE_MUTE
+        }
+        val mutePendingIntent = PendingIntent.getBroadcast(
+            this,
+            if (isMuted) 9004 else 9003,
+            muteIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val muteIconRes = if (isMuted) R.drawable.ic_pip_mic_off else R.drawable.ic_pip_mic_on
+        val muteLabel = if (isMuted) "Unmute" else "Mute"
+
+        // 3. Red "Leave" button intent
+        val leaveIntent = Intent(this, KonnMeetingForegroundService::class.java).apply {
+            action = ACTION_STOP_MEETING
+        }
+        val leavePendingIntent = PendingIntent.getService(
+            this,
+            9005,
+            leaveIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val subtitle = if (isMuted) {
+            "Mic muted • Tap to return to meeting"
+        } else {
+            "Active meeting • Tap to return to meeting"
+        }
+
+        // Android 12+ (API 31+): Use native Google Meet CallStyle with pill-shaped Red Leave button
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                val caller = Person.Builder()
+                    .setName(title)
+                    .setImportant(true)
+                    .build()
+
+                val callStyle = Notification.CallStyle.forOngoingCall(caller, leavePendingIntent)
+                val muteAction = Notification.Action.Builder(
+                    Icon.createWithResource(this, muteIconRes),
+                    muteLabel,
+                    mutePendingIntent
+                ).build()
+
+                return Notification.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_pip_mic_on)
+                    .setContentTitle(title)
+                    .setContentText(subtitle)
+                    .setSubText("Konn3ct Live")
+                    .setContentIntent(openAppPendingIntent)
+                    .setStyle(callStyle)
+                    .addAction(muteAction)
+                    .setUsesChronometer(true)
+                    .setWhen(if (meetingStartedAtMs > 0L) meetingStartedAtMs else System.currentTimeMillis())
+                    .setShowWhen(true)
+                    .setOngoing(true)
+                    .setCategory(Notification.CATEGORY_CALL)
+                    .setVisibility(Notification.VISIBILITY_PUBLIC)
+                    .setColor(Color.parseColor("#10B981"))
+                    .build()
+            } catch (_: Exception) {
+                // Fallback to NotificationCompat below if device OEM blocks CallStyle
+            }
+        }
+
+        // Fallback (Android 8 - 11): Rich NotificationCompat with red-colored "Leave" action button
+        val redLeaveText = SpannableString("Leave").apply {
+            setSpan(ForegroundColorSpan(Color.parseColor("#EF4444")), 0, length, 0)
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_pip_mic_on)
+            .setContentTitle(title)
+            .setContentText(subtitle)
+            .setSubText("Konn3ct Live")
+            .setContentIntent(openAppPendingIntent)
+            .setUsesChronometer(true)
+            .setWhen(if (meetingStartedAtMs > 0L) meetingStartedAtMs else System.currentTimeMillis())
+            .setShowWhen(true)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setColor(Color.parseColor("#10B981"))
+            .setColorized(true)
+            .addAction(muteIconRes, muteLabel, mutePendingIntent)
+            .addAction(R.drawable.ic_pip_leave, redLeaveText, leavePendingIntent)
+            .build()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopNow(this)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        releaseKeepAliveLocks()
+        instance = null
+        meetingStartedAtMs = 0L
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.cancel(NOTIFICATION_ID)
+        } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -71,10 +373,13 @@ class KonnMeetingForegroundService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Meeting",
-                NotificationManager.IMPORTANCE_LOW
+                "Ongoing Meetings",
+                NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Active meeting notification"
+                description = "Active Konn3ct meeting controls"
+                setSound(null, null)
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.createNotificationChannel(channel)
@@ -85,18 +390,43 @@ class KonnMeetingForegroundService : Service() {
 
 const MEETING_MODULE_CODE = `package com.onegov.govmeeting.meeting
 
+import android.content.Context
 import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
 
 class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
+
+    @Volatile private var desiredAudioRoute: String = "speaker"
+    @Volatile private var isMeetingActive: Boolean = false
+    @Volatile private var wasInExternalCall: Boolean = false
+    private var modeChangedListener: AudioManager.OnModeChangedListener? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val heartbeatIntervalMs = 8000L
+    private val heartbeatRunnable = object : Runnable {
+        override fun run() {
+            if (!isMeetingActive) return
+            emitMeetingHeartbeat()
+            mainHandler.postDelayed(this, heartbeatIntervalMs)
+        }
+    }
 
     override fun getName(): String = "KonnMeetingService"
 
     @ReactMethod
     fun start(title: String, serviceTypeFlags: Int) {
+        isMeetingActive = true
+        registerAudioModeWatchdog()
+        startNativeHeartbeat()
         val intent = Intent(reactContext, KonnMeetingForegroundService::class.java).apply {
             putExtra("title", title)
             putExtra("serviceType", serviceTypeFlags)
@@ -105,13 +435,174 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     }
 
     @ReactMethod
+    fun updateMuteState(isMuted: Boolean) {
+        KonnMeetingForegroundService.instance?.refreshNotification(isMuted)
+    }
+
+    @ReactMethod
+    fun enforceAudioRoute(mode: String) {
+        desiredAudioRoute = mode
+        applyAudioRouteInternal(mode)
+    }
+
+    @ReactMethod
     fun stop() {
-        val intent = Intent(reactContext, KonnMeetingForegroundService::class.java)
-        reactContext.stopService(intent)
+        isMeetingActive = false
+        wasInExternalCall = false
+        stopNativeHeartbeat()
+        unregisterAudioModeWatchdog()
+        KonnMeetingForegroundService.stopNow(reactContext)
+    }
+
+    private fun startNativeHeartbeat() {
+        mainHandler.removeCallbacks(heartbeatRunnable)
+        mainHandler.postDelayed(heartbeatRunnable, heartbeatIntervalMs)
+    }
+
+    private fun stopNativeHeartbeat() {
+        mainHandler.removeCallbacks(heartbeatRunnable)
+    }
+
+    private fun emitMeetingHeartbeat() {
+        try {
+            if (reactContext.hasActiveCatalystInstance()) {
+                val params = Arguments.createMap().apply {
+                    putDouble("timestamp", System.currentTimeMillis().toDouble())
+                }
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("KonnMeetingHeartbeat", params)
+            }
+        } catch (_: Exception) {}
     }
 
     @ReactMethod(isBlockingSynchronousMethod = true)
     fun isAvailable(): Boolean = true
+
+    private fun applyAudioRouteInternal(mode: String) {
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            if (audioManager.mode == AudioManager.MODE_IN_CALL || audioManager.mode == AudioManager.MODE_RINGTONE) {
+                wasInExternalCall = true
+                return
+            }
+
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+
+            when (mode) {
+                "speaker" -> {
+                    audioManager.isSpeakerphoneOn = true
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                        }
+                        if (speaker != null) {
+                            audioManager.setCommunicationDevice(speaker)
+                        }
+                    }
+                }
+                "earpiece" -> {
+                    audioManager.isSpeakerphoneOn = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val earpiece = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+                        }
+                        if (earpiece != null) {
+                            audioManager.setCommunicationDevice(earpiece)
+                        }
+                    }
+                }
+                "bluetooth" -> {
+                    audioManager.isSpeakerphoneOn = false
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val bt = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                        }
+                        if (bt != null) {
+                            audioManager.setCommunicationDevice(bt)
+                        }
+                    }
+                }
+                else -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val externalDevice = audioManager.availableCommunicationDevices.firstOrNull {
+                            it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                            it.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                            it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                            it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                        }
+                        if (externalDevice != null) {
+                            audioManager.isSpeakerphoneOn = false
+                            audioManager.setCommunicationDevice(externalDevice)
+                        } else {
+                            audioManager.isSpeakerphoneOn = true
+                            val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            }
+                            if (speaker != null) {
+                                audioManager.setCommunicationDevice(speaker)
+                            }
+                        }
+                    } else {
+                        audioManager.isSpeakerphoneOn = true
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun registerAudioModeWatchdog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || modeChangedListener != null) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val listener = AudioManager.OnModeChangedListener { newMode ->
+                if (!isMeetingActive) return@OnModeChangedListener
+                if (newMode == AudioManager.MODE_IN_CALL || newMode == AudioManager.MODE_RINGTONE) {
+                    wasInExternalCall = true
+                    emitAudioModeEvent(newMode, "call_active")
+                } else if (newMode == AudioManager.MODE_NORMAL || (wasInExternalCall && newMode == AudioManager.MODE_IN_COMMUNICATION)) {
+                    wasInExternalCall = false
+                    mainHandler.postDelayed({
+                        if (isMeetingActive) {
+                            applyAudioRouteInternal(desiredAudioRoute)
+                            emitAudioModeEvent(newMode, "call_ended")
+                        }
+                    }, 250L)
+                }
+            }
+            audioManager.addOnModeChangedListener(reactContext.mainExecutor, listener)
+            modeChangedListener = listener
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterAudioModeWatchdog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            modeChangedListener?.let { listener ->
+                audioManager?.removeOnModeChangedListener(listener)
+            }
+        } catch (_: Exception) {}
+        modeChangedListener = null
+    }
+
+    private fun emitAudioModeEvent(mode: Int, state: String) {
+        try {
+            if (reactContext.hasActiveCatalystInstance()) {
+                val params = Arguments.createMap().apply {
+                    putInt("mode", mode)
+                    putString("state", state)
+                    putString("desiredRoute", desiredAudioRoute)
+                }
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("KonnAudioModeChanged", params)
+            }
+        } catch (_: Exception) {}
+    }
 }
 `;
 
@@ -147,6 +638,9 @@ function addMeetingServiceSupport(androidManifest) {
     'android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK',
     'android.permission.FOREGROUND_SERVICE_MICROPHONE',
     'android.permission.FOREGROUND_SERVICE_CAMERA',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.WAKE_LOCK',
+    'android.permission.ACCESS_WIFI_STATE',
   ];
 
   for (const perm of requiredPermissions) {
@@ -175,8 +669,14 @@ function addMeetingServiceSupport(androidManifest) {
         'android:name': serviceName,
         'android:foregroundServiceType': 'mediaPlayback|microphone|camera',
         'android:exported': 'false',
+        'android:stopWithTask': 'true',
       },
     });
+  } else {
+    const svc = app.service.find((s) => s.$?.['android:name'] === serviceName);
+    if (svc && svc.$) {
+      svc.$['android:stopWithTask'] = 'true';
+    }
   }
 
   return androidManifest;
@@ -190,6 +690,7 @@ const withMeetingServiceKotlinFiles = (config) => {
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, 'KonnMeetingForegroundService.kt'), MEETING_SERVICE_CODE);
       fs.writeFileSync(path.join(dir, 'KonnMeetingServiceModule.kt'), MEETING_MODULE_CODE);
+      fs.writeFileSync(path.join(dir, 'KonnMeetingPackage.kt'), MEETING_PACKAGE_CODE);
       fs.writeFileSync(path.join(dir, 'KonnMeetingServicePackage.kt'), MEETING_PACKAGE_CODE);
 
       return config;

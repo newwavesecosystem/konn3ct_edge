@@ -14,6 +14,8 @@ import {
   X,
   MicOff,
   Users,
+  Monitor,
+  MonitorOff,
 } from "lucide-react-native";
 import { meetingThemeTokens } from "../../theme/meetingTheme";
 import { useMeetingStore } from "../../store/useMeetingStore";
@@ -31,6 +33,7 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
   const videoLocked = useMeetingStore((state) => state.videoLocked);
   const chatLocked = useMeetingStore((state) => state.chatLocked);
   const bypassWaitingRoom = useMeetingStore((state) => state.bypassWaitingRoom);
+  const screenSharePolicyMode = useMeetingStore((state) => state.screenSharePolicyMode);
 
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
@@ -54,6 +57,16 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
     service.updateRoomSettings(setting);
   };
 
+  const handleSetScreenSharePolicy = (mode: 'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED') => {
+    useMeetingStore.getState().setScreenSharePolicyMode(mode);
+    service?.setScreenSharePolicy(mode);
+  };
+
+  const handleStopAllScreenShares = () => {
+    service?.stopAllParticipantScreenShares();
+    Alert.alert("Screen Shares Stopped", "All participant screen shares have been stopped.");
+  };
+
   const handleMuteAttendees = () => {
     Alert.alert(
       "Mute Attendees",
@@ -72,7 +85,7 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
   const handleMuteExceptPresenters = () => {
     Alert.alert(
       "Mute Except Presenters",
-      "Mute all participants except hosts and presenters?",
+      "Mute everyone except participants currently sharing their screen?",
       [
         { text: "Cancel", style: "cancel" },
         {
@@ -209,6 +222,46 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
             />
           </View>
         </View>
+
+        {/* Screen Share Policy */}
+        <View style={styles.toggleCard}>
+          <View style={styles.policyHeader}>
+            <Monitor color={tokens.primary} size={18} />
+            <Text style={styles.toggleTitle}>Screen Share Policy</Text>
+          </View>
+          <View style={styles.policyBtnRow}>
+            {(
+              [
+                { key: "EVERYONE", testKey: "everyone", label: "Everyone" },
+                { key: "HOSTS_ONLY", testKey: "host_only", label: "Hosts Only" },
+                { key: "SELECTED", testKey: "selected_participants", label: "Selected" },
+              ] as const
+            ).map((opt) => {
+              const active = screenSharePolicyMode === opt.key;
+              return (
+                <TouchableOpacity
+                  key={opt.key}
+                  style={[styles.policyPill, active && styles.policyPillActive]}
+                  onPress={() => handleSetScreenSharePolicy(opt.key)}
+                  testID={`screenshare-policy-${opt.testKey}`}
+                >
+                  <Text style={[styles.policyPillText, active && styles.policyPillTextActive]}>
+                    {opt.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          <TouchableOpacity
+            style={styles.stopAllSharesBtn}
+            onPress={handleStopAllScreenShares}
+            testID="stop-all-screenshares-btn"
+          >
+            <MonitorOff color={tokens.danger} size={16} />
+            <Text style={styles.stopAllSharesText}>Stop All Screen Shares</Text>
+          </TouchableOpacity>
+        </View>
       </ScrollView>
     </View>
   );
@@ -336,5 +389,55 @@ const getStyles = (t: any) =>
     toggleDesc: {
       fontSize: 12,
       color: t.textMuted,
+    },
+    policyHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+      paddingTop: 14,
+      paddingBottom: 10,
+    },
+    policyBtnRow: {
+      flexDirection: "row",
+      gap: 8,
+      paddingBottom: 12,
+    },
+    policyPill: {
+      flex: 1,
+      paddingVertical: 8,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: t.border,
+      alignItems: "center",
+      backgroundColor: t.bgElevated,
+    },
+    policyPillActive: {
+      backgroundColor: t.primary,
+      borderColor: t.primary,
+    },
+    policyPillText: {
+      fontSize: 12,
+      fontWeight: "600",
+      color: t.textMuted,
+    },
+    policyPillTextActive: {
+      color: "#fff",
+    },
+    stopAllSharesBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      paddingVertical: 12,
+      marginBottom: 12,
+      borderRadius: 10,
+      backgroundColor: "rgba(239,68,68,0.12)",
+      borderWidth: 1,
+      borderColor: "rgba(239,68,68,0.3)",
+    },
+    stopAllSharesText: {
+      color: t.danger,
+      fontSize: 13,
+      fontWeight: "700",
     },
   });

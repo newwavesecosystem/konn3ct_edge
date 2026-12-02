@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => {
     get: vi.fn(),
     set: vi.fn().mockResolvedValue('OK'),
     recordingFindMany: vi.fn(),
+    recordingUpdate: vi.fn().mockResolvedValue({}),
     roomFindUnique: vi.fn(),
     segmentFindFirst: vi.fn(),
   };
@@ -31,6 +32,7 @@ vi.mock('../../src/db', () => ({
   db: {
     recording: {
       findMany: mocks.recordingFindMany,
+      update: mocks.recordingUpdate,
     },
     room: {
       findUnique: mocks.roomFindUnique,
@@ -109,5 +111,35 @@ describe('Recording Supervisor', () => {
     expect(decoded.roomSlug).toBe('test-room-slug');
     expect(decoded.recordingId).toBe('rec-123');
     expect(decoded.participantId).toBeDefined();
+
+    // Verify newest-first ordering and expanded batch limit so recent recordings are never starved
+    expect(mocks.recordingFindMany).toHaveBeenCalledWith({
+      where: { status: { in: ['starting', 'recording'] } },
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+    });
+  });
+
+  it('should mark orphaned recordings (>2h old with no lease and no Redis control key) as stopping', async () => {
+    const { startRecordingSupervisor } = await import('../../src/signaling/supervisor');
+
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000);
+    mocks.recordingFindMany.mockResolvedValueOnce([
+      { id: 'rec-orphan-1', roomId: 'room-old', status: 'recording', createdAt: threeHoursAgo }
+    ]);
+    mocks.exists.mockResolvedValueOnce(0); // no lease
+    mocks.get.mockResolvedValueOnce(null); // no control key
+
+    vi.useFakeTimers();
+    startRecordingSupervisor();
+    await vi.advanceTimersByTimeAsync(15000);
+    vi.clearAllTimers();
+    vi.useRealTimers();
+
+    expect(mocks.recordingUpdate).toHaveBeenCalledWith({
+      where: { id: 'rec-orphan-1' },
+      data: { status: 'stopping' },
+    });
+    expect(mocks.lpush).not.toHaveBeenCalled();
   });
 });
