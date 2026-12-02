@@ -3177,14 +3177,11 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     });
 
     // 2. Verify app.config.js includes scheme, associatedDomains, intentFilters, and withDeepLinks plugin
-    const appConfigSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
-      'utf8'
-    );
-    expect(appConfigSrc).toContain("scheme: 'konn3ct'");
-    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.com'");
-    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.net'");
-    expect(appConfigSrc).toContain("'./plugins/withDeepLinks'");
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.scheme).toBe('konn3ct');
+    expect(appConfig.expo.ios.associatedDomains).toContain('applinks:meet.konn3ct.com');
+    expect(appConfig.expo.ios.associatedDomains).toContain('applinks:meet.konn3ct.net');
+    expect(appConfig.expo.plugins).toContain('./plugins/withDeepLinks');
 
     // 3. Verify App.tsx deep link parser and incoming URL handlers for Prod & Staging
     const appTsxSrc = fs.readFileSync(
@@ -3335,12 +3332,9 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appTsxSrc).toContain('testID="mobile-splash-image"');
     expect(appTsxSrc).toContain('resizeMode="cover"');
 
-    const appConfigSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
-      'utf8'
-    );
-    expect(appConfigSrc).toContain("image: './assets/konn3ct-splash.jpeg'");
-    expect(appConfigSrc).toContain("resizeMode: 'cover'");
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.splash.image).toBe('./assets/konn3ct-splash.jpeg');
+    expect(appConfig.expo.splash.resizeMode).toBe('cover');
   });
 
   it('uses the cohesive airy splash-aligned UI across Welcome, GuestJoin, Login, and Signup screens', () => {

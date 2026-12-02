@@ -359,6 +359,15 @@ export default function LoginScreen() {
               ? 'Complete two-factor verification to access your account.'
               : `Sign in to your ${APP_CONFIG.APP_NAME} workspace to host or join meetings.`}
           </Text>
+          {APP_CONFIG.GOV_LOGIN && !twoFAPending && (
+            <View style={styles.oneGovBadgeWrap} testID="onegov-cloud-badge">
+              <Image
+                source={require('../../assets/1gov-cloud-logo.webp')}
+                style={styles.oneGovBadgeImage}
+                resizeMode="contain"
+              />
+            </View>
+          )}
         </Animated.View>
 
         <Animated.View
@@ -523,10 +532,14 @@ export default function LoginScreen() {
                       value={mda}
                       onChangeText={setMda}
                       autoCapitalize="none"
+                      autoCorrect={false}
                       onFocus={() => setMdaFocused(true)}
                       onBlur={() => setMdaFocused(false)}
                       testID="mda-input"
                     />
+                    <Text style={styles.mdaSuffix} testID="mda-domain-suffix">
+                      .gov.ng
+                    </Text>
                   </View>
                 </View>
               )}
@@ -728,6 +741,21 @@ const styles = StyleSheet.create({
   },
   title: { fontSize: 27, fontWeight: '800', color: COLORS.textPrimary, letterSpacing: -0.5, marginBottom: 6, textAlign: 'center' },
   subtitle: { fontSize: 13.5, color: COLORS.textSecondary, lineHeight: 20, textAlign: 'center', maxWidth: 300 },
+  oneGovBadgeWrap: {
+    marginTop: 14,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.78)',
+    borderWidth: 1,
+    borderColor: 'rgba(20, 83, 45, 0.10)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  oneGovBadgeImage: {
+    width: 176,
+    height: 38,
+  },
   errorBox: {
     backgroundColor: COLORS.dangerBg,
     borderWidth: 1,
@@ -789,6 +817,12 @@ const styles = StyleSheet.create({
   inputIcon: { marginRight: 10 },
   input: { flex: 1, fontSize: 15, color: COLORS.textPrimary, paddingVertical: 0 },
   eyeButton: { padding: 4 },
+  mdaSuffix: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: COLORS.brandGreen,
+    paddingLeft: 8,
+  },
   optionsRow: {
     flexDirection: 'row', justifyContent: 'space-between',
     alignItems: 'center', marginBottom: 18,

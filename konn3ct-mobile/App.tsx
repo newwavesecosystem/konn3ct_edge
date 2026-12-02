@@ -153,6 +153,7 @@ import NotificationsScreen from './src/screens/NotificationsScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { useAuthStore, registerForPushNotificationsAsync } from './src/store/useAuthStore';
+import { APP_LOGO, APP_SPLASH, IS_GOV_BRAND } from './src/config/appConfig';
 import { useSettingsStore } from './src/store/useSettingsStore';
 import { useLanguageStore } from './src/store/useLanguageStore';
 import NotificationSoundService from './src/services/NotificationSoundService';
@@ -380,16 +381,30 @@ export default function App() {
       <SafeAreaProvider initialMetrics={SAFE_INITIAL_METRICS}>
         {!isHydrated || !isSplashDelayComplete ? (
           <View
-            style={{ flex: 1, backgroundColor: '#ffffff' }}
+            style={{
+              flex: 1,
+              backgroundColor: '#ffffff',
+              justifyContent: 'center',
+              alignItems: 'center',
+            }}
             testID="mobile-splash-screen"
           >
             <StatusBar translucent backgroundColor="transparent" barStyle="dark-content" />
-            <Image
-              source={require('./assets/konn3ct-splash.jpeg')}
-              style={{ width: '100%', height: '100%' }}
-              resizeMode="cover"
-              testID="mobile-splash-image"
-            />
+            {IS_GOV_BRAND ? (
+              <Image
+                source={APP_LOGO}
+                style={{ width: 180, height: 180 }}
+                resizeMode="contain"
+                testID="mobile-splash-image"
+              />
+            ) : (
+              <Image
+                source={APP_SPLASH}
+                style={{ width: '100%', height: '100%' }}
+                resizeMode="cover"
+                testID="mobile-splash-image"
+              />
+            )}
           </View>
         ) : (
         <NavigationContainer
