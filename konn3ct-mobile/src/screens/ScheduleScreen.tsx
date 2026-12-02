@@ -15,7 +15,8 @@ import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
 import { apiClient } from '../api/client';
-import { fetchSchedules, createSchedule, cancelSchedule } from '../api/schedule';
+import { createSchedule, cancelSchedule } from '../api/schedule';
+import { fetchUpcomingMeetings } from '../api/dashboard';
 import { fetchMyRooms } from '../api/rooms';
 import { useAuthStore } from '../store/useAuthStore';
 import { useLanguageStore } from '../store/useLanguageStore';
@@ -75,10 +76,10 @@ export default function ScheduleScreen({ navigation, route }: Props) {
   const fetchData = async () => {
     try {
       const [meetRes, roomsRes] = await Promise.all([
-        fetchSchedules().catch(() => []),
+        fetchUpcomingMeetings().catch(() => []),
         fetchMyRooms().catch(() => [])
       ]);
-      setMeetings(Array.isArray(meetRes) ? meetRes : meetRes?.data || []);
+      setMeetings(Array.isArray(meetRes) ? meetRes : []);
       
       const parsedRooms = Array.isArray(roomsRes) ? roomsRes : roomsRes?.data || [];
       setRooms(parsedRooms);

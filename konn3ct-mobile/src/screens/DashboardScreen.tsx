@@ -23,8 +23,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
 import { apiClient, IS_DEV } from '../api/client';
-import { fetchDashboardStats, fetchTodayMeetings, DashboardStats, TodayMeeting } from '../api/dashboard';
-import { fetchSchedules } from '../api/schedule';
+import { fetchDashboardStats, fetchTodayMeetings, fetchUpcomingMeetings, fetchAiSummaries, DashboardStats, TodayMeeting, AiSummaryInsight } from '../api/dashboard';
 import { createRoom, fetchMyRooms, fetchMyRoomsData, startRoom, joinRoomKv4, validateMeetingKv4 } from '../api/rooms';
 import { fetchProfile } from '../api/profile';
 import { isFreePlanUser } from '../api/payments';
@@ -203,10 +202,10 @@ export default function DashboardScreen({ navigation }: Props) {
 
   const loadData = async () => {
     try {
-      const [summariesRes, schedRes, statsRes, todayRes, roomsRes, profileRes] = await Promise.all([
+      const [summariesRes, upcomingRes, statsRes, todayRes, roomsRes, profileRes] = await Promise.all([
         // === PRODUCTION ENDPOINTS (PRESERVED) ===
-        apiClient.get('/ai/summaries').catch(() => ({ data: [] })),
-        fetchSchedules().catch(() => []),
+        fetchAiSummaries().catch(() => []),
+        fetchUpcomingMeetings().catch(() => []),
         
         // === DEV ENDPOINTS (NEW) ===
         fetchDashboardStats(),
@@ -226,15 +225,9 @@ export default function DashboardScreen({ navigation }: Props) {
           });
         }
       }
-      setPastRooms(summariesRes.data.slice(0, 3));
-      const schedulesArray = Array.isArray(schedRes) ? schedRes : schedRes?.data || [];
-      const now = new Date().getTime();
-      const futureSchedules = schedulesArray.filter((m: any) => {
-        const meetingTime = new Date(m.time || m.start_time || m.startTime || m.date).getTime();
-        // Keep it if it's in the future, or if parsing failed
-        return isNaN(meetingTime) || meetingTime >= now;
-      });
-      setUpcoming(futureSchedules);
+      setPastRooms(Array.isArray(summariesRes) ? summariesRes.slice(0, 5) : []);
+      const upcomingArray = Array.isArray(upcomingRes) ? upcomingRes : [];
+      setUpcoming(upcomingArray);
       
       const adjustedStats = statsRes ? { ...statsRes } : { rooms: 0, upcoming_meetings: 0, streaming: 0, recordings: 0 };
       if (roomsRes && typeof roomsRes === 'object' && 'total_rooms' in roomsRes) {
@@ -1073,32 +1066,54 @@ export default function DashboardScreen({ navigation }: Props) {
               </Text>
             </View>
           ) : (
-            pastRooms.map((room, i) => (
-              <TouchableOpacity
-                key={i}
-                style={styles.aiCard}
-                onPress={() => navigation.navigate('MeetingSummary', { roomId: room.roomId })}
-                activeOpacity={0.7}
-              >
-                <View style={styles.aiCardLeft}>
-                  <View style={styles.aiIconContainer}>
-                    <Sparkles color={COLORS.brandGreen} size={18} />
+            pastRooms.map((room: AiSummaryInsight, i) => {
+              const dateStr = room.generatedAt || room.createdAt || room.startedAt;
+              let formattedDate = '';
+              if (dateStr) {
+                const parsed = new Date(dateStr);
+                if (!isNaN(parsed.getTime())) {
+                  formattedDate = parsed.toLocaleDateString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                  });
+                }
+              }
+              const subtitleText = [formattedDate, room.roomId || room.roomSlug]
+                .filter(Boolean)
+                .join(' • ');
+
+              return (
+                <TouchableOpacity
+                  key={room.id || i}
+                  style={styles.aiCard}
+                  onPress={() =>
+                    navigation.navigate('MeetingSummary', {
+                      roomId: room.roomId,
+                      insight: room,
+                    })
+                  }
+                  activeOpacity={0.7}
+                >
+                  <View style={styles.aiCardLeft}>
+                    <View style={styles.aiIconContainer}>
+                      <Sparkles color={COLORS.brandGreen} size={18} />
+                    </View>
+                    <View style={styles.aiCardInfo}>
+                      <Text style={styles.aiCardTitle} numberOfLines={1}>
+                        {room.title || room.roomName || room.roomId}
+                      </Text>
+                      <Text style={styles.aiCardSubtitle} numberOfLines={1}>
+                        {subtitleText}
+                      </Text>
+                    </View>
                   </View>
-                  <View style={styles.aiCardInfo}>
-                    <Text style={styles.aiCardTitle} numberOfLines={1}>
-                      {room.roomName}
-                    </Text>
-                    <Text style={styles.aiCardSubtitle} numberOfLines={1}>
-                      {room.roomSlug}
-                    </Text>
+                  <View style={styles.aiBadge}>
+                    <Text style={styles.aiBadgeText}>AI</Text>
+                    <ArrowRight color={COLORS.brandGreen} size={12} style={{ marginLeft: 4 }} />
                   </View>
-                </View>
-                <View style={styles.aiBadge}>
-                  <Text style={styles.aiBadgeText}>AI</Text>
-                  <ArrowRight color={COLORS.brandGreen} size={12} style={{ marginLeft: 4 }} />
-                </View>
-              </TouchableOpacity>
-            ))
+                </TouchableOpacity>
+              );
+            })
           )}
         </Animated.View>
         )}

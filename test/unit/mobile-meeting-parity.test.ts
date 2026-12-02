@@ -3548,5 +3548,35 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(donationPanelSrc).toContain('/api/payments/config');
     expect(donationPanelSrc).not.toContain('pk_test_');
     expect(donationPanelSrc).toContain('useSafeAreaInsets');
+
+    const dashboardApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/dashboard.ts'),
+      'utf8'
+    );
+    expect(dashboardApiSrc).toContain("apiClient.get('/upcoming-meetings')");
+
+    const dashboardScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    expect(dashboardScreenSrc).toContain('fetchUpcomingMeetings()');
+
+    const scheduleScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ScheduleScreen.tsx'),
+      'utf8'
+    );
+    expect(scheduleScreenSrc).toContain('fetchUpcomingMeetings()');
+
+    expect(dashboardApiSrc).toContain("apiClient.get('/ai-summaries')");
+    expect(dashboardScreenSrc).toContain('fetchAiSummaries()');
+
+    const meetingSummarySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingSummaryScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSummarySrc).toContain('fetchAiSummaries');
+    expect(meetingSummarySrc).toContain('insight?.highlights');
+    expect(meetingSummarySrc).toContain('insight?.actionPoints');
+    expect(meetingSummarySrc).toContain('insight?.minutes');
   });
 });

@@ -161,7 +161,7 @@ export type RootStackParamList = {
   MainTabs: undefined;
   Lobby: { roomId: string; meetingToken?: string; signalUrl?: string; micOn?: boolean; cameraOn?: boolean };
   Meeting: { roomId: string; meetingToken?: string; signalUrl?: string; micOn?: boolean; cameraOn?: boolean };
-  MeetingSummary: { roomId: string };
+  MeetingSummary: { roomId: string; insight?: any };
   Streaming: undefined;
   Recordings: undefined;
   Events: undefined;
