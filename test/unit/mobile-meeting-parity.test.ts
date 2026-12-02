@@ -3538,7 +3538,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission');
   });
 
-  it('fetches live Paystack publicKey from /api/payments/config instead of hardcoding pk_test_ in DonationPanel', () => {
+  it('fetches live Paystack publicKey from /api/payments/config instead of hardcoding pk_test_ in DonationPanel', async () => {
     const fs = require('fs');
     const path = require('path');
     const donationPanelSrc = fs.readFileSync(
@@ -3578,5 +3578,36 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSummarySrc).toContain('insight?.highlights');
     expect(meetingSummarySrc).toContain('insight?.actionPoints');
     expect(meetingSummarySrc).toContain('insight?.minutes');
+
+    const { normalizeRecordingItem } = await import('../../konn3ct-mobile/src/api/recordings');
+    const normalizedRec = normalizeRecordingItem({
+      id: 'cmx5zygek0001cz0i92nql6tk',
+      title: 'Standup Meeting - Recording',
+      url: 'https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4',
+      createdAt: '2026-12-02T10:42:32.204Z',
+      playbackUrl: 'https://meet.konn3ct.com/recordings/cmx5zygek0001cz0i92nql6tk',
+      download_url: 'https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4',
+    });
+    expect(normalizedRec.playbackUrl).toBe('https://meet.konn3ct.com/recordings/cmx5zygek0001cz0i92nql6tk');
+    expect(normalizedRec.download_url).toBe('https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4');
+    expect(normalizedRec.startTime).toBe('2026-12-02T10:42:32.204Z');
+
+    const recordingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/RecordingsScreen.tsx'),
+      'utf8'
+    );
+    expect(recordingsScreenSrc).toContain('rec.playbackUrl');
+    expect(recordingsScreenSrc).toContain('rec.download_url');
+
+    const { SUPPORTED_LANGUAGES, isSupportedLangCode, t } = await import('../../konn3ct-mobile/src/config/translations');
+    expect(SUPPORTED_LANGUAGES.length).toBeGreaterThanOrEqual(15);
+    expect(isSupportedLangCode('es')).toBe(true);
+    expect(isSupportedLangCode('yo')).toBe(true);
+    expect(isSupportedLangCode('ha')).toBe(true);
+    expect(isSupportedLangCode('ig')).toBe(true);
+    expect(isSupportedLangCode('ar')).toBe(true);
+    expect(isSupportedLangCode('zh')).toBe(true);
+    expect(t('es', 'settings')).toBe('Configuración');
+    expect(t('yo', 'settings')).toBe('Àwọn Ètò');
   });
 });
