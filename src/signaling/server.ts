@@ -696,7 +696,8 @@ async function processAdminCommand(data: any) {
       break;
     }
     case 'end_meeting': {
-      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+      const meetingInstanceId = data.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false);
+      const endedStartedAt = data.startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
       if (meetingInstanceId) {
         await closeActiveMeetingInstance(roomId, meetingInstanceId);
         redis.del(`meeting:${meetingInstanceId}:sessions`).catch((e: any) => logger.warn('Redis del error', e));
@@ -768,7 +769,7 @@ async function processAdminCommand(data: any) {
         })
         .catch((e: unknown) => logger.error("Failed to fetch streams to stop on end_meeting", e));
 
-      generateMeetingSummary(roomId).catch(e => logger.error(e));
+      generateMeetingSummary(roomId, meetingInstanceId, endedStartedAt).catch(e => logger.error(e));
       break;
     }
     case 'change_role': {
@@ -1819,14 +1820,45 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
   }
 }
 
-async function generateMeetingSummary(
+export async function generateMeetingSummary(
   roomId: string,
   meetingInstanceId?: string | null,
   startedAtMs?: number | null
 ) {
+  let lockAcquired = false;
   try {
-    const transcripts = roomTranscripts.get(roomId);
-    if (!transcripts || transcripts.length === 0) return;
+    // Distributed lock across signaling pods so only ONE pod generates insights per meeting end
+    const summaryLockKey = `room:${roomId}:summary_lock`;
+    const lockRes = await redis.set(summaryLockKey, '1', 'EX', 60, 'NX').catch(() => 'OK');
+    if (!lockRes) {
+      logger.info(`[SUMMARY] Skipping duplicate summary generation for room ${roomId} (already locked by another pod)`);
+      return;
+    }
+    lockAcquired = true;
+
+    // Prefer the canonical cluster-wide Redis transcript list; fall back to pod-local memory if empty
+    let transcripts: Array<{ name: string; text: string; timestamp: number }> = [];
+    try {
+      if (typeof (redis as any).lrange === 'function') {
+        const rawRedisList = await redis.lrange(`room:${roomId}:transcripts`, 0, -1);
+        if (Array.isArray(rawRedisList) && rawRedisList.length > 0) {
+          transcripts = rawRedisList
+            .map((item: string) => {
+              try { return JSON.parse(item); } catch { return null; }
+            })
+            .filter((t: any): t is { name: string; text: string; timestamp: number } =>
+              Boolean(t && typeof t.text === 'string' && typeof t.timestamp === 'number')
+            );
+        }
+      }
+    } catch {
+      // Fall back to in-memory transcripts below
+    }
+
+    if (transcripts.length === 0) {
+      transcripts = roomTranscripts.get(roomId) || [];
+    }
+    if (transcripts.length === 0) return;
 
     const sortedTranscripts = [...transcripts].sort((a, b) => a.timestamp - b.timestamp);
 
@@ -1910,8 +1942,11 @@ async function generateMeetingSummary(
   } catch (error) {
     logger.error(`Failed to generate summary for room ${roomId}:`, error);
   } finally {
-    // Clean up memory
+    // Clean up local memory on every pod; clear shared Redis transcript list only on lock-winning pod
     roomTranscripts.delete(roomId);
+    if (lockAcquired) {
+      await redis.del(`room:${roomId}:transcripts`).catch(() => {});
+    }
   }
 }
 
@@ -3920,12 +3955,16 @@ export function initializeSignaling(server: Server) {
       case 'end_meeting':
         if (['host', 'admin', 'co-host'].includes(client.role)) {
           logger.info(`Host/Co-host ${userId} initiated end_meeting for room ${roomId}`);
+          const endMeetingInstanceId = client.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false).catch(() => null);
+          const endMeetingStartedAtMs = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
           redis.publish('signaling:room:broadcast', JSON.stringify({
             roomId,
             command: true,
             action: 'end_meeting',
             userId: client.userId,
-            slug: client.roomSlug
+            slug: client.roomSlug,
+            meetingInstanceId: endMeetingInstanceId,
+            startedAtMs: endMeetingStartedAtMs,
           }));
         }
         break;
