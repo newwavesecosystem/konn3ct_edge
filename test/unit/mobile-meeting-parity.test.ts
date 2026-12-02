@@ -3193,6 +3193,16 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appTsxSrc).toContain("Linking.addEventListener('url'");
     expect(appTsxSrc).toContain("host === 'meet.konn3ct.com'");
     expect(appTsxSrc).toContain("host === 'meet.konn3ct.net'");
+    expect(appTsxSrc).toContain("host === 'meetingapp2.1gov.ng'");
+    expect(appTsxSrc).toContain('govconference');
+
+    const withDeepLinks = require('../../konn3ct-mobile/plugins/withDeepLinks.js');
+    const govDeepLinkCfg = withDeepLinks.resolveDeepLinkConfig({
+      scheme: 'govconference',
+      ios: { associatedDomains: ['applinks:meetingapp2.1gov.ng'] },
+    });
+    expect(govDeepLinkCfg.scheme).toBe('govconference');
+    expect(govDeepLinkCfg.hosts).toEqual(['meetingapp2.1gov.ng']);
 
     // 4. Verify Web /.well-known/assetlinks.json and /.well-known/apple-app-site-association routes & JoinPage banner
     const assetLinksSrc = fs.readFileSync(
