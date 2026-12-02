@@ -24,30 +24,71 @@ interface SettingsPanelProps {
   service: MediasoupService | null;
 }
 
-const CAPTION_LANGUAGES = [
-  { code: 'original', label: 'Original' },
+const CORE_LANGUAGES = [
   { code: 'en', label: 'English' },
-  { code: 'fr', label: 'French' },
-  { code: 'es', label: 'Spanish' },
-  { code: 'ar', label: 'Arabic' },
-  { code: 'pt', label: 'Portuguese' },
-  { code: 'de', label: 'German' },
-  { code: 'zh', label: 'Chinese' },
+  { code: 'en-IN', label: 'English (India)' },
   { code: 'ha', label: 'Hausa' },
   { code: 'yo', label: 'Yoruba' },
   { code: 'ig', label: 'Igbo' },
+  // Indian Official & Regional Languages (Deepgram Nova-3)
+  { code: 'hi', label: 'Hindi' },
+  { code: 'bn', label: 'Bengali' },
+  { code: 'gu', label: 'Gujarati' },
+  { code: 'kn', label: 'Kannada' },
+  { code: 'ml', label: 'Malayalam' },
+  { code: 'mr', label: 'Marathi' },
+  { code: 'pa', label: 'Punjabi' },
+  { code: 'ta', label: 'Tamil' },
+  { code: 'te', label: 'Telugu' },
+  { code: 'ur', label: 'Urdu' },
+  // Global Deepgram Nova-3 Languages
+  { code: 'ar', label: 'Arabic' },
+  { code: 'be', label: 'Belarusian' },
+  { code: 'bs', label: 'Bosnian' },
+  { code: 'bg', label: 'Bulgarian' },
+  { code: 'ca', label: 'Catalan' },
+  { code: 'zh', label: 'Chinese' },
+  { code: 'hr', label: 'Croatian' },
+  { code: 'cs', label: 'Czech' },
+  { code: 'da', label: 'Danish' },
+  { code: 'nl', label: 'Dutch' },
+  { code: 'et', label: 'Estonian' },
+  { code: 'fi', label: 'Finnish' },
+  { code: 'fr', label: 'French' },
+  { code: 'de', label: 'German' },
+  { code: 'el', label: 'Greek' },
+  { code: 'hu', label: 'Hungarian' },
+  { code: 'id', label: 'Indonesian' },
+  { code: 'it', label: 'Italian' },
+  { code: 'ja', label: 'Japanese' },
+  { code: 'ko', label: 'Korean' },
+  { code: 'lv', label: 'Latvian' },
+  { code: 'lt', label: 'Lithuanian' },
+  { code: 'ms', label: 'Malay' },
+  { code: 'no', label: 'Norwegian' },
+  { code: 'pl', label: 'Polish' },
+  { code: 'pt', label: 'Portuguese' },
+  { code: 'ro', label: 'Romanian' },
+  { code: 'ru', label: 'Russian' },
+  { code: 'sr', label: 'Serbian' },
+  { code: 'sk', label: 'Slovak' },
+  { code: 'es', label: 'Spanish' },
+  { code: 'sv', label: 'Swedish' },
+  { code: 'tl', label: 'Tagalog' },
+  { code: 'th', label: 'Thai' },
+  { code: 'tr', label: 'Turkish' },
+  { code: 'uk', label: 'Ukrainian' },
+  { code: 'vi', label: 'Vietnamese' },
+];
+
+const CAPTION_LANGUAGES = [
+  { code: 'original', label: 'Original' },
+  ...CORE_LANGUAGES.filter((l) => l.code !== 'en-IN'),
 ];
 
 const SPOKEN_LANGUAGES = [
   { code: 'auto', label: 'Auto-detect' },
-  { code: 'en', label: 'English' },
-  { code: 'fr', label: 'French' },
-  { code: 'es', label: 'Spanish' },
-  { code: 'ar', label: 'Arabic' },
-  { code: 'pt', label: 'Portuguese' },
-  { code: 'ha', label: 'Hausa' },
-  { code: 'yo', label: 'Yoruba' },
-  { code: 'ig', label: 'Igbo' },
+  ...CORE_LANGUAGES,
 ];
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
@@ -315,6 +356,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
                   );
                 })}
               </ScrollView>
+              <Text style={[styles.settingDesc, { marginTop: 8 }]}>
+                Auto-detect supports English, Hindi, Spanish, French, German, Italian, Japanese, Dutch, Portuguese, and Russian. For other regional or local languages (e.g., Tamil, Bengali, Yoruba), select your spoken language directly.
+              </Text>
             </View>
 
             <View style={styles.dividerFull} />

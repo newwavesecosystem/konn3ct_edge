@@ -48,6 +48,7 @@ import {
   invalidateActiveRoomParticipantsCache,
   isRoomGloballyEmpty,
   broadcastToRoom,
+  computeEffectivePodCpuLoad,
 } from '../../src/signaling/server';
 
 describe('High-Scale Redis Resilience & O(N^2) Storm Prevention (10k Readiness)', () => {
@@ -139,5 +140,16 @@ describe('High-Scale Redis Resilience & O(N^2) Storm Prevention (10k Readiness)'
 
     expect(() => broadcastToRoom('room-large-1', { type: 'test' })).not.toThrow();
     await new Promise((r) => setTimeout(r, 10));
+  });
+
+  it('caps pod CPU load at 85% when event loop lag is healthy (<250ms), and reports >90% only when both CPU and lag are high', () => {
+    // Normal load: 1000ms CPU over 5000ms wall time = 20%
+    expect(computeEffectivePodCpuLoad({ user: 800_000, system: 200_000 }, 5000, 10)).toBeCloseTo(20, 1);
+
+    // Busy pod (96% CPU) with healthy event loop (loopLagMs = 40ms) -> capped at 85% so /api/join does not 503
+    expect(computeEffectivePodCpuLoad({ user: 4_000_000, system: 800_000 }, 5000, 40)).toBe(85);
+
+    // Genuinely overloaded pod (96% CPU) with lagging event loop (loopLagMs = 400ms) -> reports 96%
+    expect(computeEffectivePodCpuLoad({ user: 4_000_000, system: 800_000 }, 5000, 400)).toBeCloseTo(96, 1);
   });
 });

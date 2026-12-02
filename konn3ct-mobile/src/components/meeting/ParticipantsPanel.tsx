@@ -9,6 +9,7 @@ import {
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useResponsiveLayout } from '../../hooks/useResponsiveLayout';
 import {
   Mic, MicOff, Video, VideoOff, Shield, ShieldOff, UserMinus,
   ChevronRight, Search, Bell, Monitor, MonitorOff, AlertTriangle, WifiOff,
@@ -613,8 +614,10 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   const humanParticipants = getVisibleHumanParticipants(participants);
   const displayedTotal = Math.max(Math.max(0, totalParticipantCount - botCount), humanParticipants.length);
 
+  const { isTablet } = useResponsiveLayout();
+
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, isTablet && styles.tabletContainer]}>
       <View style={styles.header}>
         <Text style={styles.title}>Participants ({displayedTotal})</Text>
         <TouchableOpacity onPress={() => setActivePane('none')} style={styles.closeBtn}>
@@ -736,6 +739,16 @@ const getStyles = (t: any) => StyleSheet.create({
     shadowColor: '#000', shadowOffset: { width: 0, height: -5 },
     shadowOpacity: t.shadowOpacity, shadowRadius: 10, elevation: 10,
     zIndex: 100,
+  },
+  tabletContainer: {
+    left: undefined,
+    right: 16,
+    bottom: 92,
+    width: 400,
+    height: '76%',
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: t.border,
   },
   header: {
     flexDirection: 'row',

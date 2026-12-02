@@ -3,7 +3,7 @@ import { GoogleGenAI } from '@google/genai';
 import { redis } from '../redis';
 import { logger } from '../logger';
 
-const LANGUAGE_NAME_MAP: Record<string, string> = {
+export const LANGUAGE_NAME_MAP: Record<string, string> = {
   en: 'English',
   fr: 'French',
   es: 'Spanish',
@@ -14,11 +14,49 @@ const LANGUAGE_NAME_MAP: Record<string, string> = {
   ig: 'Igbo',
   pt: 'Portuguese',
   ar: 'Arabic',
+  // Indian Official & Regional Languages
   hi: 'Hindi',
+  bn: 'Bengali',
+  gu: 'Gujarati',
+  kn: 'Kannada',
+  ml: 'Malayalam',
+  mr: 'Marathi',
+  pa: 'Punjabi',
+  ta: 'Tamil',
+  te: 'Telugu',
+  ur: 'Urdu',
+  // Global Deepgram Nova-3 Languages
   ja: 'Japanese',
   ko: 'Korean',
   ru: 'Russian',
   it: 'Italian',
+  nl: 'Dutch',
+  tr: 'Turkish',
+  pl: 'Polish',
+  uk: 'Ukrainian',
+  sv: 'Swedish',
+  da: 'Danish',
+  no: 'Norwegian',
+  fi: 'Finnish',
+  id: 'Indonesian',
+  bg: 'Bulgarian',
+  ca: 'Catalan',
+  cs: 'Czech',
+  el: 'Greek',
+  et: 'Estonian',
+  hu: 'Hungarian',
+  lt: 'Lithuanian',
+  lv: 'Latvian',
+  ms: 'Malay',
+  ro: 'Romanian',
+  sk: 'Slovak',
+  th: 'Thai',
+  vi: 'Vietnamese',
+  be: 'Belarusian',
+  bs: 'Bosnian',
+  hr: 'Croatian',
+  sr: 'Serbian',
+  tl: 'Tagalog',
 };
 
 // In-memory LRU cache for ultra-fast repeated lookup
@@ -31,7 +69,7 @@ export function normalizeLanguageCode(lang: string): string {
   if (trimmed === 'original' || trimmed === 'off') {
     return 'original';
   }
-  if (trimmed === 'en' || trimmed === 'en-us' || trimmed === 'en-gb' || trimmed === 'english') {
+  if (trimmed === 'en' || trimmed === 'en-us' || trimmed === 'en-gb' || trimmed === 'en-in' || trimmed === 'en-au' || trimmed === 'en-nz' || trimmed === 'english') {
     return 'en';
   }
   const nameToCode: Record<string, string> = {
@@ -42,6 +80,49 @@ export function normalizeLanguageCode(lang: string): string {
     yoruba: 'yo',
     hausa: 'ha',
     igbo: 'ig',
+    hindi: 'hi',
+    bengali: 'bn',
+    gujarati: 'gu',
+    kannada: 'kn',
+    malayalam: 'ml',
+    marathi: 'mr',
+    punjabi: 'pa',
+    tamil: 'ta',
+    telugu: 'te',
+    urdu: 'ur',
+    arabic: 'ar',
+    portuguese: 'pt',
+    italian: 'it',
+    dutch: 'nl',
+    japanese: 'ja',
+    korean: 'ko',
+    russian: 'ru',
+    turkish: 'tr',
+    polish: 'pl',
+    ukrainian: 'uk',
+    swedish: 'sv',
+    danish: 'da',
+    norwegian: 'no',
+    finnish: 'fi',
+    indonesian: 'id',
+    bulgarian: 'bg',
+    catalan: 'ca',
+    czech: 'cs',
+    greek: 'el',
+    estonian: 'et',
+    hungarian: 'hu',
+    lithuanian: 'lt',
+    latvian: 'lv',
+    malay: 'ms',
+    romanian: 'ro',
+    slovak: 'sk',
+    thai: 'th',
+    vietnamese: 'vi',
+    belarusian: 'be',
+    bosnian: 'bs',
+    croatian: 'hr',
+    serbian: 'sr',
+    tagalog: 'tl',
   };
   if (nameToCode[trimmed]) return nameToCode[trimmed];
   return trimmed.split('-')[0];

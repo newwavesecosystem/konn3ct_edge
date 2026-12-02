@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import jwt from 'jsonwebtoken';
 
-const { mockRedisGet } = vi.hoisted(() => ({
+const { mockRedisGet, mockRedisHgetall } = vi.hoisted(() => ({
   mockRedisGet: vi.fn().mockResolvedValue(null),
+  mockRedisHgetall: vi.fn().mockResolvedValue({}),
 }));
 
 vi.mock('ioredis', () => {
@@ -10,6 +11,7 @@ vi.mock('ioredis', () => {
     default: class MockRedis {
       on = vi.fn();
       get = mockRedisGet;
+      hgetall = mockRedisHgetall;
     },
   };
 });
@@ -112,5 +114,53 @@ describe('POST /api/join', () => {
     expect(decoded.mode).toBe('webinar');
     expect(decoded.maxWebinarAudience).toBe(1000);
     expect(decoded.isWaitingRoomEnabled).toBe(true);
+  });
+
+  it('allows joining when one signaling pod is overloaded but another active pod has capacity', async () => {
+    const now = Date.now();
+    mockRedisGet.mockResolvedValueOnce('pod-overloaded');
+    mockRedisHgetall.mockResolvedValueOnce({
+      'pod-overloaded': JSON.stringify({ cpu: 98, loopLagMs: 500, updatedAt: now }),
+      'pod-healthy': JSON.stringify({ cpu: 42, loopLagMs: 12, updatedAt: now }),
+    });
+
+    const sessionToken = jwt.sign(
+      { userId: 'guest_3', roomId: 'load-room', name: 'Guest 3', email: 'g3@test.com', role: 'attendee' },
+      process.env.JWT_SECRET!
+    );
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ slug: 'load-room', guestJoinAllowed: true }),
+    } as any);
+
+    const res = await POST(makeRequest({ roomId: 'load-room', sessionToken }));
+    expect(res.status).toBe(200);
+  });
+
+  it('returns 503 Server Overload only when ALL active signaling pods exceed MAX_REJECTION_CPU_LOAD', async () => {
+    const now = Date.now();
+    mockRedisGet.mockResolvedValueOnce('pod-1');
+    mockRedisHgetall.mockResolvedValueOnce({
+      'pod-1': JSON.stringify({ cpu: 96, loopLagMs: 400, updatedAt: now }),
+      'pod-2': JSON.stringify({ cpu: 94, loopLagMs: 350, updatedAt: now }),
+      // Stale pod entry (>15s old) should be ignored even if its old CPU was low
+      'pod-stale': JSON.stringify({ cpu: 10, loopLagMs: 5, updatedAt: now - 30000 }),
+    });
+
+    const sessionToken = jwt.sign(
+      { userId: 'guest_4', roomId: 'load-room', name: 'Guest 4', email: 'g4@test.com', role: 'attendee' },
+      process.env.JWT_SECRET!
+    );
+    global.fetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ slug: 'load-room', guestJoinAllowed: true }),
+    } as any);
+
+    const res = await POST(makeRequest({ roomId: 'load-room', sessionToken }));
+    const data = await res.json();
+    expect(res.status).toBe(503);
+    expect(data.error).toContain('Server Overload');
   });
 });

@@ -97,10 +97,26 @@ jobs:
             console.log("Verified workflow & deployment credential boundary invariants.");
           '
 
+      - name: Cache node_modules (includes mediasoup-worker & Prisma client)
+        id: node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            /tmp/mobile-test-deps/node_modules
+          key: ${{ runner.os }}-node20-modules-${{ hashFiles('package-lock.json', 'prisma/schema.prisma') }}
+
       - name: Install Dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
         run: |
           npm ci
+          npx prisma generate
           npm install --prefix /tmp/mobile-test-deps --no-save --no-package-lock --ignore-scripts zustand@5.0.13 axios@1.16.1
+
+      - name: Prepare Mobile Parity Test Stubs & Android Prebuild
+        run: |
           mkdir -p konn3ct-mobile/node_modules
           cp -r /tmp/mobile-test-deps/node_modules/* konn3ct-mobile/node_modules/
           node -e '
