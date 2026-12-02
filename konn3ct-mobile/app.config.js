@@ -6,7 +6,7 @@ module.exports = {
     name: APP_NAME,
     slug: 'konn3ct',
     scheme: 'konn3ct',
-    version: '2.0.2',
+    version: '2.0.3',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
@@ -33,7 +33,7 @@ module.exports = {
     },
     android: {
       package: 'com.konn3ct',
-      versionCode: 22,
+      versionCode: 23,
       googleServicesFile: './google-services.json',
       adaptiveIcon: {
         backgroundColor: '#ffffff',
