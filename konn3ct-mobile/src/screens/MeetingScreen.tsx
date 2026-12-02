@@ -238,7 +238,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
     setSharedGroupPhoto,
     pinnedParticipants,
     roomName,
+    brandingImage,
   } = useMeetingStore();
+  const [brandingImageFailed, setBrandingImageFailed] = useState(false);
+  useEffect(() => {
+    setBrandingImageFailed(false);
+  }, [brandingImage]);
   const routeRoomName = (route.params as any)?.roomName as string | undefined;
   const displayedMeetingTitle =
     (typeof routeRoomName === "string" && routeRoomName.trim()) ||
@@ -2260,16 +2265,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
     });
   }, [participants, remoteStreams, currentUserId, pinnedParticipants]);
 
-  const isLocalParticipantPinned = useMemo(
+  const localPinEntry = useMemo(
     () =>
-      pinnedParticipants.some(
+      pinnedParticipants.find(
         (pin) =>
           pin.userId === currentUserId ||
           (localParticipant?.participantId &&
             pin.participantId === localParticipant.participantId),
-      ),
+      ) || null,
     [pinnedParticipants, currentUserId, localParticipant?.participantId],
   );
+  const isLocalParticipantPinned = Boolean(localPinEntry);
 
   const canModeratePins =
     isHost || currentUserRole === "host" || currentUserRole === "co-host";
@@ -2284,7 +2290,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     getVisibleHumanParticipants(participants).length,
     totalItems,
   );
-  const getCardStyle = () => {
+  const getCardStyle = (index?: number) => {
     if (activeScreenShare) {
       if (isTabletLandscape) return styles.cardTabletSidebar;
       if (isTablet) return styles.cardTabletGrid;
@@ -2296,6 +2302,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
       case 2:
         return isTabletLandscape ? styles.cardTabletDoubleLandscape : styles.cardDouble;
       case 3:
+        // On phone portrait, give the 3rd tile full width (2-over-1) so there are no awkward empty side margins
+        if (!isTablet && index === 2) {
+          return styles.cardTripleFull;
+        }
+        return styles.cardQuad;
       case 4:
         return styles.cardQuad;
       default:
@@ -2317,362 +2328,396 @@ export default function MeetingScreen({ route, navigation }: Props) {
     [participants, currentUserId],
   );
 
-  const renderCards = () => (
-    <>
-      {mergedRemoteParticipants.map((p) => {
-        // Check if stream has an active, enabled, unmuted video track
-        const videoTrack = p.stream?.getVideoTracks()?.[0];
-        const hasVideo =
-          !!videoTrack &&
-          videoTrack.enabled &&
-          !videoTrack.muted &&
-          videoTrack.readyState === "live";
+  const renderCards = () => {
+    type OrderedTile =
+      | { kind: "remote"; key: string; isPinned: boolean; pinnedAt: number; participant: (typeof mergedRemoteParticipants)[number] }
+      | { kind: "local"; key: string; isPinned: boolean; pinnedAt: number };
 
-        // Prefer the server-signalled mute state (via mute_state WS message) stored in
-        // the Zustand store. Fall back to track-existence check only when no signal has
-        // been received yet (e.g. the participant joined before the handler was set up).
-        const isRemoteMicMuted =
-          p.isMuted !== undefined
-            ? p.isMuted
-            : !p.stream || p.stream.getAudioTracks().length === 0;
+    const tiles: OrderedTile[] = mergedRemoteParticipants.map((p) => ({
+      kind: "remote",
+      key: p.userId,
+      isPinned: p.isPinned,
+      pinnedAt: p.pinnedAt || 0,
+      participant: p,
+    }));
 
-        const isPeerReconnecting =
-          p.networkQuality === "reconnecting" ||
-          p.degradationMode === "reconnecting" ||
-          p.degradationMode === "disconnected";
+    if (!isPipMode) {
+      tiles.push({
+        kind: "local",
+        key: "__local__",
+        isPinned: isLocalParticipantPinned,
+        pinnedAt: localPinEntry?.pinnedAt || 0,
+      });
+    }
 
-        const audioStatus =
-          p.audioConnectionStatus || (isRemoteMicMuted ? "muted" : "connected");
-        const hasAudioIssue = audioStatus === "failed";
-        const isAudioReconnecting =
-          audioStatus === "connecting" || audioStatus === "reconnecting";
+    // Always place all Pinned tiles (including local user when pinned) together at the top
+    tiles.sort((a, b) => {
+      if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
+      if (a.isPinned && b.isPinned) return a.pinnedAt - b.pinnedAt;
+      return 0;
+    });
 
-        return (
-          <View
-            key={p.userId}
-            style={[
-              getCardStyle(),
-              p.isPinned && styles.pinnedCardBorder,
-              p.isSpeaking && styles.activeSpeakerBorder,
-            ]}
-          >
-            {!hasVideo ? (
-              <View style={styles.cameraOff}>
-                <View style={styles.avatarRing}>
-                  <View style={styles.avatarCircle}>
-                    <Text style={styles.avatarText}>{getInitials(p.name)}</Text>
-                  </View>
-                </View>
-                {p.audioOnlyMode && !isPeerReconnecting && (
-                  <View style={styles.audioOnlyPill}>
-                    <WifiOff size={10} color="#fbbf24" />
-                    <Text style={styles.audioOnlyPillText}>Audio Only</Text>
+    return (
+      <>
+        {tiles.map((tile, tileIndex) => {
+          if (tile.kind === "local") {
+            return (
+              <View
+                key="__local__"
+                style={[
+                  getCardStyle(tileIndex),
+                  isLocalParticipantPinned && styles.pinnedCardBorder,
+                  isLocalUserSpeaking && styles.activeSpeakerBorder,
+                ]}
+              >
+                {localStream && !isCameraOff ? (
+                  // key forces a full unmount+remount on Android every toggle.
+                  // Without this, the GL surface freezes green and won't recover.
+                  <RTCView
+                    key={`local-cam-${cameraKey}`}
+                    streamURL={localStream.toURL ? localStream.toURL() : ""}
+                    style={styles.rtcView}
+                    objectFit="cover"
+                    mirror={true}
+                    zOrder={0}
+                  />
+                ) : (
+                  <View style={styles.cameraOff}>
+                    <View style={styles.avatarRing}>
+                      <View style={styles.avatarCircle}>
+                        <Text style={styles.avatarText}>
+                          {getInitials(localUserName)}
+                        </Text>
+                      </View>
+                    </View>
+                    {displayedHumanCount <= 1 && !activeScreenShare && !isPipMode && (
+                      <TouchableOpacity
+                        style={styles.soloInvitePill}
+                        activeOpacity={0.78}
+                        onPress={copyMeetingLink}
+                        testID="solo-invite-hint-pill"
+                      >
+                        <UserPlus size={12} color="rgba(255,255,255,0.9)" strokeWidth={2.2} />
+                        <Text style={styles.soloInvitePillText}>
+                          Waiting for others • Tap to invite
+                        </Text>
+                      </TouchableOpacity>
+                    )}
                   </View>
                 )}
-              </View>
-            ) : (
-              <RTCView
-                key={`remote-video-${p.userId}-${p.stream!.id}`}
-                streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
-                style={styles.rtcView}
-                objectFit="cover"
-                zOrder={0}
-              />
-            )}
-            {hasVideo && (
-              <LinearGradient
-                colors={["transparent", "rgba(0,0,0,0.6)"]}
-                style={styles.videoGradient}
-                pointerEvents="none"
-              />
-            )}
-            {isPeerReconnecting && (
-              <View
-                style={styles.tileReconnectOverlay}
-                testID={`tile-reconnecting-overlay-${p.userId}`}
-              >
-                <ActivityIndicator size="small" color="#10b981" />
-                <Text style={styles.tileReconnectOverlayText}>
-                  Reconnecting...
-                </Text>
-              </View>
-            )}
-            <View style={styles.nameBadgeContainer}>
-              <Text style={styles.nameText} numberOfLines={1}>
-                {p.name}
-              </Text>
-              {(p.role === "host" || p.role === "co-host") && (
-                <View
-                  style={[
-                    styles.rolePill,
-                    p.role === "host"
-                      ? styles.rolePillHost
-                      : styles.rolePillCoHost,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.rolePillText,
-                      p.role === "host"
-                        ? styles.rolePillTextHost
-                        : styles.rolePillTextCoHost,
-                    ]}
+                {localStream && !isCameraOff && (
+                  <LinearGradient
+                    colors={["transparent", "rgba(0,0,0,0.6)"]}
+                    style={styles.videoGradient}
+                    pointerEvents="none"
+                  />
+                )}
+                {isReconnecting && (
+                  <View
+                    style={styles.tileReconnectOverlay}
+                    testID="tile-reconnecting-overlay-local"
                   >
-                    {p.role === "host" ? "Host" : "Co-host"}
-                  </Text>
+                    <ActivityIndicator size="small" color="#10b981" />
+                    <Text style={styles.tileReconnectOverlayText}>
+                      Reconnecting...
+                    </Text>
+                  </View>
+                )}
+                <View style={styles.nameBadgeContainer}>
+                  <Text style={styles.nameText}>{localUserName}</Text>
+                  {(currentUserRole === "host" || currentUserRole === "co-host") && (
+                    <View
+                      style={[
+                        styles.rolePill,
+                        currentUserRole === "host"
+                          ? styles.rolePillHost
+                          : styles.rolePillCoHost,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.rolePillText,
+                          currentUserRole === "host"
+                            ? styles.rolePillTextHost
+                            : styles.rolePillTextCoHost,
+                        ]}
+                      >
+                        {currentUserRole === "host" ? "Host" : "Co-host"}
+                      </Text>
+                    </View>
+                  )}
+                  {isReconnecting && (
+                    <View
+                      style={styles.tileReconnectPill}
+                      testID="tile-reconnecting-pill-local"
+                    >
+                      <Text style={styles.tileReconnectPillText}>
+                        Reconnecting...
+                      </Text>
+                    </View>
+                  )}
                 </View>
+                {isHandRaisedLocally && (
+                  <View style={styles.raisedHandBadge} testID="tile-raised-hand-local">
+                    <Hand size={12} color="#a83b00" fill="#a83b00" />
+                    <Text style={styles.raisedHandText}>Raised</Text>
+                  </View>
+                )}
+                {isLocalParticipantPinned && (
+                  <TouchableOpacity
+                    activeOpacity={canModeratePins ? 0.75 : 1}
+                    disabled={!canModeratePins}
+                    onPress={() => {
+                      if (canModeratePins && currentUserId) {
+                        serviceRef.current?.unpinParticipantForEveryone(
+                          currentUserId,
+                          localParticipant?.participantId,
+                        );
+                      }
+                    }}
+                    style={[
+                      styles.pinnedTileBadge,
+                      isHandRaisedLocally && { top: 40 },
+                    ]}
+                    testID="tile-pinned-badge-local"
+                  >
+                    <Pin size={11} color="#fde047" />
+                    <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
+                  </TouchableOpacity>
+                )}
+                {isLocalUserSpeaking && (
+                  <View style={styles.activeSpeakerBadge}>
+                    <Volume2 size={12} color="#0b57d0" />
+                  </View>
+                )}
+                {localParticipantEntry?.audioConnectionStatus === "failed" ? (
+                  <View
+                    style={styles.audioIssueBadge}
+                    testID="tile-audio-issue-local"
+                  >
+                    <AlertTriangle size={12} color="#f87171" />
+                    <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
+                  </View>
+                ) : localParticipantEntry?.audioConnectionStatus === "connecting" ||
+                  localParticipantEntry?.audioConnectionStatus === "reconnecting" ? (
+                  <View
+                    style={styles.audioReconnectingBadge}
+                    testID="tile-audio-reconnecting-local"
+                  >
+                    <Mic size={12} color="#fbbf24" />
+                    <Text style={styles.audioReconnectingBadgeText}>
+                      {localParticipantEntry.audioConnectionStatus === "connecting"
+                        ? "Connecting Audio..."
+                        : "Reconnecting Audio..."}
+                    </Text>
+                  </View>
+                ) : (
+                  isMicMuted && (
+                    <View style={styles.mutedBadge}>
+                      <MicOff size={14} color="white" />
+                    </View>
+                  )
+                )}
+              </View>
+            );
+          }
+
+          const p = tile.participant;
+          // Check if stream has an active, enabled, unmuted video track
+          const videoTrack = p.stream?.getVideoTracks()?.[0];
+          const hasVideo =
+            !!videoTrack &&
+            videoTrack.enabled &&
+            !videoTrack.muted &&
+            videoTrack.readyState === "live";
+
+          // Prefer the server-signalled mute state (via mute_state WS message) stored in
+          // the Zustand store. Fall back to track-existence check only when no signal has
+          // been received yet (e.g. the participant joined before the handler was set up).
+          const isRemoteMicMuted =
+            p.isMuted !== undefined
+              ? p.isMuted
+              : !p.stream || p.stream.getAudioTracks().length === 0;
+
+          const isPeerReconnecting =
+            p.networkQuality === "reconnecting" ||
+            p.degradationMode === "reconnecting" ||
+            p.degradationMode === "disconnected";
+
+          const audioStatus =
+            p.audioConnectionStatus || (isRemoteMicMuted ? "muted" : "connected");
+          const hasAudioIssue = audioStatus === "failed";
+          const isAudioReconnecting =
+            audioStatus === "connecting" || audioStatus === "reconnecting";
+
+          return (
+            <View
+              key={p.userId}
+              style={[
+                getCardStyle(tileIndex),
+                p.isPinned && styles.pinnedCardBorder,
+                p.isSpeaking && styles.activeSpeakerBorder,
+              ]}
+            >
+              {!hasVideo ? (
+                <View style={styles.cameraOff}>
+                  <View style={styles.avatarRing}>
+                    <View style={styles.avatarCircle}>
+                      <Text style={styles.avatarText}>{getInitials(p.name)}</Text>
+                    </View>
+                  </View>
+                  {p.audioOnlyMode && !isPeerReconnecting && (
+                    <View style={styles.audioOnlyPill}>
+                      <WifiOff size={10} color="#fbbf24" />
+                      <Text style={styles.audioOnlyPillText}>Audio Only</Text>
+                    </View>
+                  )}
+                </View>
+              ) : (
+                <RTCView
+                  key={`remote-video-${p.userId}-${p.stream!.id}`}
+                  streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
+                  style={styles.rtcView}
+                  objectFit="cover"
+                  zOrder={0}
+                />
+              )}
+              {hasVideo && (
+                <LinearGradient
+                  colors={["transparent", "rgba(0,0,0,0.6)"]}
+                  style={styles.videoGradient}
+                  pointerEvents="none"
+                />
               )}
               {isPeerReconnecting && (
                 <View
-                  style={styles.tileReconnectPill}
-                  testID={`tile-reconnecting-pill-${p.userId}`}
+                  style={styles.tileReconnectOverlay}
+                  testID={`tile-reconnecting-overlay-${p.userId}`}
                 >
-                  <Text style={styles.tileReconnectPillText}>
+                  <ActivityIndicator size="small" color="#10b981" />
+                  <Text style={styles.tileReconnectOverlayText}>
                     Reconnecting...
                   </Text>
                 </View>
               )}
-              {!isPeerReconnecting &&
-                p.degradationMode === "transcript_only" && (
-                  <View style={styles.transcriptModePill}>
-                    <Text style={styles.transcriptModePillText}>
-                      Transcript Mode
+              <View style={styles.nameBadgeContainer}>
+                <Text style={styles.nameText} numberOfLines={1}>
+                  {p.name}
+                </Text>
+                {(p.role === "host" || p.role === "co-host") && (
+                  <View
+                    style={[
+                      styles.rolePill,
+                      p.role === "host"
+                        ? styles.rolePillHost
+                        : styles.rolePillCoHost,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.rolePillText,
+                        p.role === "host"
+                          ? styles.rolePillTextHost
+                          : styles.rolePillTextCoHost,
+                      ]}
+                    >
+                      {p.role === "host" ? "Host" : "Co-host"}
                     </Text>
                   </View>
                 )}
-              {!isPeerReconnecting &&
-                p.networkQuality === "poor_network" &&
-                p.degradationMode !== "transcript_only" && (
-                  <View style={styles.weakLinkPill}>
-                    <WifiOff size={10} color="#f87171" />
-                    <Text style={styles.weakLinkPillText}>Weak Link</Text>
+                {isPeerReconnecting && (
+                  <View
+                    style={styles.tileReconnectPill}
+                    testID={`tile-reconnecting-pill-${p.userId}`}
+                  >
+                    <Text style={styles.tileReconnectPillText}>
+                      Reconnecting...
+                    </Text>
                   </View>
                 )}
-            </View>
-            {p.isHandRaised && (
-              <View style={styles.raisedHandBadge} testID={`tile-raised-hand-${p.userId}`}>
-                <Hand size={12} color="#a83b00" fill="#a83b00" />
-                <Text style={styles.raisedHandText}>Raised</Text>
+                {!isPeerReconnecting &&
+                  p.degradationMode === "transcript_only" && (
+                    <View style={styles.transcriptModePill}>
+                      <Text style={styles.transcriptModePillText}>
+                        Transcript Mode
+                      </Text>
+                    </View>
+                  )}
+                {!isPeerReconnecting &&
+                  p.networkQuality === "poor_network" &&
+                  p.degradationMode !== "transcript_only" && (
+                    <View style={styles.weakLinkPill}>
+                      <WifiOff size={10} color="#f87171" />
+                      <Text style={styles.weakLinkPillText}>Weak Link</Text>
+                    </View>
+                  )}
               </View>
-            )}
-            {p.isPinned && (
-              <TouchableOpacity
-                activeOpacity={canModeratePins ? 0.75 : 1}
-                disabled={!canModeratePins}
-                onPress={() => {
-                  if (canModeratePins) {
-                    serviceRef.current?.unpinParticipantForEveryone(
-                      p.userId,
-                      p.participantId,
-                    );
-                  }
-                }}
-                style={[
-                  styles.pinnedTileBadge,
-                  p.isHandRaised && { top: 40 },
-                ]}
-                testID={`tile-pinned-badge-${p.userId}`}
-              >
-                <Pin size={11} color="#fde047" />
-                <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
-              </TouchableOpacity>
-            )}
-            {p.isSpeaking && (
-              <View style={styles.activeSpeakerBadge}>
-                <Volume2 size={12} color="#0b57d0" />
-              </View>
-            )}
-            {hasAudioIssue ? (
-              <View
-                style={styles.audioIssueBadge}
-                testID={`tile-audio-issue-${p.userId}`}
-              >
-                <AlertTriangle size={12} color="#f87171" />
-                <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
-              </View>
-            ) : isAudioReconnecting ? (
-              <View
-                style={styles.audioReconnectingBadge}
-                testID={`tile-audio-reconnecting-${p.userId}`}
-              >
-                <Mic size={12} color="#fbbf24" />
-                <Text style={styles.audioReconnectingBadgeText}>
-                  {audioStatus === "connecting"
-                    ? "Connecting Audio..."
-                    : "Reconnecting Audio..."}
-                </Text>
-              </View>
-            ) : (
-              isRemoteMicMuted && (
-                <View style={styles.mutedBadge}>
-                  <MicOff size={14} color="white" />
+              {p.isHandRaised && (
+                <View style={styles.raisedHandBadge} testID={`tile-raised-hand-${p.userId}`}>
+                  <Hand size={12} color="#a83b00" fill="#a83b00" />
+                  <Text style={styles.raisedHandText}>Raised</Text>
                 </View>
-              )
-            )}
-          </View>
-        );
-      })}
-
-      {!isPipMode && (
-        <View
-          style={[
-            getCardStyle(),
-            isLocalParticipantPinned && styles.pinnedCardBorder,
-            isLocalUserSpeaking && styles.activeSpeakerBorder,
-          ]}
-        >
-          {localStream && !isCameraOff ? (
-            // key forces a full unmount+remount on Android every toggle.
-            // Without this, the GL surface freezes green and won't recover.
-            <RTCView
-              key={`local-cam-${cameraKey}`}
-              streamURL={localStream.toURL ? localStream.toURL() : ""}
-              style={styles.rtcView}
-              objectFit="cover"
-              mirror={true}
-              zOrder={0}
-            />
-          ) : (
-            <View style={styles.cameraOff}>
-              <View style={styles.avatarRing}>
-                <View style={styles.avatarCircle}>
-                  <Text style={styles.avatarText}>
-                    {getInitials(localUserName)}
-                  </Text>
-                </View>
-              </View>
-              {displayedHumanCount <= 1 && !activeScreenShare && !isPipMode && (
+              )}
+              {p.isPinned && (
                 <TouchableOpacity
-                  style={styles.soloInvitePill}
-                  activeOpacity={0.78}
-                  onPress={copyMeetingLink}
-                  testID="solo-invite-hint-pill"
+                  activeOpacity={canModeratePins ? 0.75 : 1}
+                  disabled={!canModeratePins}
+                  onPress={() => {
+                    if (canModeratePins) {
+                      serviceRef.current?.unpinParticipantForEveryone(
+                        p.userId,
+                        p.participantId,
+                      );
+                    }
+                  }}
+                  style={[
+                    styles.pinnedTileBadge,
+                    p.isHandRaised && { top: 40 },
+                  ]}
+                  testID={`tile-pinned-badge-${p.userId}`}
                 >
-                  <UserPlus size={12} color="rgba(255,255,255,0.9)" strokeWidth={2.2} />
-                  <Text style={styles.soloInvitePillText}>
-                    Waiting for others • Tap to invite
-                  </Text>
+                  <Pin size={11} color="#fde047" />
+                  <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
                 </TouchableOpacity>
               )}
-            </View>
-          )}
-          {localStream && !isCameraOff && (
-            <LinearGradient
-              colors={["transparent", "rgba(0,0,0,0.6)"]}
-              style={styles.videoGradient}
-              pointerEvents="none"
-            />
-          )}
-          {isReconnecting && (
-            <View
-              style={styles.tileReconnectOverlay}
-              testID="tile-reconnecting-overlay-local"
-            >
-              <ActivityIndicator size="small" color="#10b981" />
-              <Text style={styles.tileReconnectOverlayText}>
-                Reconnecting...
-              </Text>
-            </View>
-          )}
-          <View style={styles.nameBadgeContainer}>
-            <Text style={styles.nameText}>{localUserName}</Text>
-            {(currentUserRole === "host" || currentUserRole === "co-host") && (
-              <View
-                style={[
-                  styles.rolePill,
-                  currentUserRole === "host"
-                    ? styles.rolePillHost
-                    : styles.rolePillCoHost,
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.rolePillText,
-                    currentUserRole === "host"
-                      ? styles.rolePillTextHost
-                      : styles.rolePillTextCoHost,
-                  ]}
+              {p.isSpeaking && (
+                <View style={styles.activeSpeakerBadge}>
+                  <Volume2 size={12} color="#0b57d0" />
+                </View>
+              )}
+              {hasAudioIssue ? (
+                <View
+                  style={styles.audioIssueBadge}
+                  testID={`tile-audio-issue-${p.userId}`}
                 >
-                  {currentUserRole === "host" ? "Host" : "Co-host"}
-                </Text>
-              </View>
-            )}
-            {isReconnecting && (
-              <View
-                style={styles.tileReconnectPill}
-                testID="tile-reconnecting-pill-local"
-              >
-                <Text style={styles.tileReconnectPillText}>
-                  Reconnecting...
-                </Text>
-              </View>
-            )}
-          </View>
-          {isHandRaisedLocally && (
-            <View style={styles.raisedHandBadge} testID="tile-raised-hand-local">
-              <Hand size={12} color="#a83b00" fill="#a83b00" />
-              <Text style={styles.raisedHandText}>Raised</Text>
+                  <AlertTriangle size={12} color="#f87171" />
+                  <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
+                </View>
+              ) : isAudioReconnecting ? (
+                <View
+                  style={styles.audioReconnectingBadge}
+                  testID={`tile-audio-reconnecting-${p.userId}`}
+                >
+                  <Mic size={12} color="#fbbf24" />
+                  <Text style={styles.audioReconnectingBadgeText}>
+                    {audioStatus === "connecting"
+                      ? "Connecting Audio..."
+                      : "Reconnecting Audio..."}
+                  </Text>
+                </View>
+              ) : (
+                isRemoteMicMuted && (
+                  <View style={styles.mutedBadge}>
+                    <MicOff size={14} color="white" />
+                  </View>
+                )
+              )}
             </View>
-          )}
-          {isLocalParticipantPinned && (
-            <TouchableOpacity
-              activeOpacity={canModeratePins ? 0.75 : 1}
-              disabled={!canModeratePins}
-              onPress={() => {
-                if (canModeratePins && currentUserId) {
-                  serviceRef.current?.unpinParticipantForEveryone(
-                    currentUserId,
-                    localParticipant?.participantId,
-                  );
-                }
-              }}
-              style={[
-                styles.pinnedTileBadge,
-                isHandRaisedLocally && { top: 40 },
-              ]}
-              testID="tile-pinned-badge-local"
-            >
-              <Pin size={11} color="#fde047" />
-              <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
-            </TouchableOpacity>
-          )}
-          {isLocalUserSpeaking && (
-            <View style={styles.activeSpeakerBadge}>
-              <Volume2 size={12} color="#0b57d0" />
-            </View>
-          )}
-          {localParticipantEntry?.audioConnectionStatus === "failed" ? (
-            <View
-              style={styles.audioIssueBadge}
-              testID="tile-audio-issue-local"
-            >
-              <AlertTriangle size={12} color="#f87171" />
-              <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
-            </View>
-          ) : localParticipantEntry?.audioConnectionStatus === "connecting" ||
-            localParticipantEntry?.audioConnectionStatus === "reconnecting" ? (
-            <View
-              style={styles.audioReconnectingBadge}
-              testID="tile-audio-reconnecting-local"
-            >
-              <Mic size={12} color="#fbbf24" />
-              <Text style={styles.audioReconnectingBadgeText}>
-                {localParticipantEntry.audioConnectionStatus === "connecting"
-                  ? "Connecting Audio..."
-                  : "Reconnecting Audio..."}
-              </Text>
-            </View>
-          ) : (
-            isMicMuted && (
-              <View style={styles.mutedBadge}>
-                <MicOff size={14} color="white" />
-              </View>
-            )
-          )}
-        </View>
-      )}
-    </>
-  );
+          );
+        })}
+      </>
+    );
+  };
 
   /* ── PiP mode: show only the most relevant video ──────────────────────── */
   if (isPipMode) {
@@ -2916,9 +2961,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
           <View style={styles.headerRow}>
             {/* Meeting Info */}
             <View style={styles.headerInfoGroup}>
-              <View style={styles.securityIcon}>
-                <Lock size={10} color={tokens.primary} strokeWidth={2.5} />
-              </View>
+              {brandingImage && !brandingImageFailed ? (
+                <View style={styles.headerBrandingWrap}>
+                  <Image
+                    source={{ uri: brandingImage }}
+                    style={styles.headerBrandingImage}
+                    resizeMode="cover"
+                    onError={() => setBrandingImageFailed(true)}
+                    testID="meeting-header-branding-image"
+                  />
+                </View>
+              ) : (
+                <View style={styles.securityIcon}>
+                  <Lock size={10} color={tokens.primary} strokeWidth={2.5} />
+                </View>
+              )}
               <View style={styles.headerTextStack}>
                 <Text
                   style={styles.headerTitle}
@@ -3514,8 +3571,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
             styles.videoGrid,
             !activeScreenShare &&
               !isPipMode && {
-                paddingTop: safeTop + 62,
-                paddingBottom: safeBottom + (isTablet ? 92 : 76),
+                position: "absolute",
+                top: safeTop + 62,
+                left: 0,
+                right: 0,
+                bottom:
+                  safeBottom +
+                  (isScreenSharing ? 144 : isTablet ? 104 : 92),
               },
             activeScreenShare && styles.videoGridShrunk,
           ]}
@@ -3555,7 +3617,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               style={[
                 styles.gridInner,
                 styles.remoteGrid,
-                { flex: 1, alignContent: "center", alignItems: "center" },
+                { flex: 1, alignContent: "flex-start" },
               ]}
             >
               {renderCards()}
@@ -4702,6 +4764,20 @@ const getStyles = (t: any) =>
       alignItems: "center",
       marginRight: 8,
     },
+    headerBrandingWrap: {
+      width: 34,
+      height: 34,
+      borderRadius: 10,
+      overflow: "hidden",
+      backgroundColor: t.bgActiveBadge,
+      borderWidth: 1,
+      borderColor: t.border,
+      marginRight: 9,
+    },
+    headerBrandingImage: {
+      width: "100%",
+      height: "100%",
+    },
     headerTextStack: {
       flex: 1,
     },
@@ -4965,6 +5041,18 @@ const getStyles = (t: any) =>
       height: "47%",
       backgroundColor: t.bgTile,
       margin: "1.5%",
+      borderRadius: 20,
+      overflow: "hidden",
+      position: "relative",
+      borderWidth: 2.5,
+      borderColor: "transparent",
+    },
+    cardTripleFull: {
+      width: "96%",
+      height: "47%",
+      backgroundColor: t.bgTile,
+      marginHorizontal: "2%",
+      marginVertical: "1.5%",
       borderRadius: 20,
       overflow: "hidden",
       position: "relative",

@@ -3308,9 +3308,12 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
     expect(meetingScreenSrc).toContain('testID="solo-invite-hint-pill"');
     expect(meetingScreenSrc).toContain('testID="meeting-header-title"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-branding-image"');
     expect(meetingScreenSrc).toContain('testID="single-participant-stage"');
     expect(meetingScreenSrc).toContain('{displayedMeetingTitle}');
-    expect(meetingScreenSrc).toContain('alignContent: "center"');
+    expect(meetingScreenSrc).toContain('isScreenSharing ? 144 : isTablet ? 104 : 92');
+    expect(meetingScreenSrc).toContain('cardTripleFull');
+    expect(meetingScreenSrc).toContain('top: safeTop + 62');
     expect(meetingScreenSrc).toContain('maxWidth: "72%"');
     expect(meetingScreenSrc).toContain('clearAllPinnedParticipants()');
   });

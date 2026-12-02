@@ -997,6 +997,13 @@ export class MediasoupService {
           (this as any).roomName = tokenRoomName;
           useMeetingStore.getState().setRoomName(tokenRoomName);
         }
+        const tokenBrandingImage =
+          (typeof payload?.brandingImage === 'string' && payload.brandingImage.trim()) ||
+          (typeof payload?.branding_image === 'string' && payload.branding_image.trim()) ||
+          null;
+        if (tokenBrandingImage) {
+          useMeetingStore.getState().setBrandingImage(tokenBrandingImage);
+        }
       }
     } catch (_) {
       // Ignore if token is opaque/non-JWT in unit tests
@@ -1269,6 +1276,13 @@ export class MediasoupService {
             } else if (typeof msg.roomTitle === 'string' && msg.roomTitle.trim()) {
               (this as any).roomName = msg.roomTitle.trim();
               useMeetingStore.getState().setRoomName(msg.roomTitle.trim());
+            }
+            const msgBranding =
+              (typeof msg.brandingImage === 'string' && msg.brandingImage.trim()) ||
+              (typeof msg.branding_image === 'string' && msg.branding_image.trim()) ||
+              null;
+            if (msgBranding) {
+              useMeetingStore.getState().setBrandingImage(msgBranding);
             }
 
             // Monotonic session state version guard
