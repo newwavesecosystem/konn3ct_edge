@@ -26,7 +26,7 @@ import {
   AlertTriangle,
 } from 'lucide-react-native';
 import { useLanguageStore } from '../store/useLanguageStore';
-import { t } from '../config/translations';
+import { t, SUPPORTED_LANGUAGES } from '../config/translations';
 import { useNavigation } from '@react-navigation/native';
 import { APP_CONFIG } from '../config/appConfig';
 import { useAuthStore } from '../store/useAuthStore';
@@ -49,11 +49,7 @@ const THEMES = [
   { id: 'system', titleKey: 'system', descKey: 'system_desc', icon: MonitorSmartphone },
 ];
 
-const LANGUAGES = [
-  { id: 'en', label: 'English', native: 'English' },
-  { id: 'fr', label: 'French', native: 'Français' },
-  { id: 'sw', label: 'Swahili', native: 'Kiswahili' },
-];
+const LANGUAGES = SUPPORTED_LANGUAGES;
 
 export default function SettingsScreen() {
   const insets = useSafeAreaInsets();
@@ -330,7 +326,11 @@ export default function SettingsScreen() {
             <Text style={styles.langSheetTitle}>{t(lang, 'select_language')}</Text>
             <Text style={styles.langSheetSubtitle}>{t(lang, 'language_desc')}</Text>
 
-            <View style={styles.langList}>
+            <ScrollView
+              style={{ maxHeight: 380 }}
+              contentContainerStyle={styles.langList}
+              showsVerticalScrollIndicator={true}
+            >
               {LANGUAGES.map((option) => {
                 const isSelected = activeLanguage.id === option.id;
                 return (
@@ -339,7 +339,7 @@ export default function SettingsScreen() {
                     style={[styles.langRow, isSelected && styles.langRowActive]}
                     activeOpacity={0.7}
                     onPress={() => {
-                      setLang(option.id as any);
+                      setLang(option.id);
                       setLangPickerVisible(false);
                     }}
                   >
@@ -364,7 +364,7 @@ export default function SettingsScreen() {
                   </TouchableOpacity>
                 );
               })}
-            </View>
+            </ScrollView>
 
             <TouchableOpacity
               style={styles.langCancelBtn}

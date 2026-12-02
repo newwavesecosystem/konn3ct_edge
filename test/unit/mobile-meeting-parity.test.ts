@@ -3306,6 +3306,15 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('testID="unpin-all-btn"');
     expect(meetingScreenSrc).toContain('testID={`tile-pinned-badge-${p.userId}`}');
     expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
+    expect(meetingScreenSrc).toContain('testID="solo-invite-hint-pill"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-title"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-branding-image"');
+    expect(meetingScreenSrc).toContain('testID="single-participant-stage"');
+    expect(meetingScreenSrc).toContain('{displayedMeetingTitle}');
+    expect(meetingScreenSrc).toContain('isScreenSharing ? 144 : isTablet ? 104 : 92');
+    expect(meetingScreenSrc).toContain('cardTripleFull');
+    expect(meetingScreenSrc).toContain('top: safeTop + 62');
+    expect(meetingScreenSrc).toContain('maxWidth: "72%"');
     expect(meetingScreenSrc).toContain('clearAllPinnedParticipants()');
   });
 
@@ -3332,5 +3341,331 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(appConfigSrc).toContain("image: './assets/konn3ct-splash.jpeg'");
     expect(appConfigSrc).toContain("resizeMode: 'cover'");
+  });
+
+  it('uses the cohesive airy splash-aligned UI across Welcome, GuestJoin, Login, and Signup screens', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const backdropSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/auth/AuthBackdrop.tsx'),
+      'utf8'
+    );
+    expect(backdropSrc).toContain('testID="auth-airy-backdrop"');
+    expect(backdropSrc).toContain('barStyle="dark-content"');
+
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain('<AuthBackdrop />');
+    expect(welcomeSrc).toContain('Connection Freedom');
+    expect(welcomeSrc).toContain('testID="welcome-signin-button"');
+    expect(welcomeSrc).toContain('testID="welcome-guest-button"');
+    expect(welcomeSrc).not.toContain('svgContainer');
+
+    const guestJoinSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/GuestJoinScreen.tsx'),
+      'utf8'
+    );
+    expect(guestJoinSrc).toContain('<AuthBackdrop />');
+    expect(guestJoinSrc).toContain('testID="guest-back-button"');
+    expect(guestJoinSrc).toContain('testID="guest-preview-card"');
+    expect(guestJoinSrc).toContain('testID="guest-mic-toggle"');
+    expect(guestJoinSrc).toContain('testID="guest-camera-toggle"');
+    expect(guestJoinSrc).toContain('testID="guest-camera-rtcview"');
+    expect(guestJoinSrc).toContain('zOrder={1}');
+    expect(guestJoinSrc).toContain('mediaDevices.getUserMedia');
+    expect(guestJoinSrc).toContain('stopAllPreviewMedia()');
+    expect(guestJoinSrc).toContain('testID="guest-paste-room-btn"');
+    expect(guestJoinSrc).toContain('extractRoomIdFromInput');
+
+    const loginSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LoginScreen.tsx'),
+      'utf8'
+    );
+    expect(loginSrc).toContain('<AuthBackdrop />');
+    expect(loginSrc).toContain('testID="login-back-button"');
+    expect(loginSrc).toContain("navigation.navigate('ForgotPassword'");
+    expect(loginSrc).toContain("justifyContent: 'center'");
+    expect(loginSrc).not.toContain('svgContainer');
+
+    const forgotSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ForgotPasswordScreen.tsx'),
+      'utf8'
+    );
+    expect(forgotSrc).toContain('<AuthBackdrop />');
+    expect(forgotSrc).toContain("apiClient.post('/forgot-password-request'");
+    expect(forgotSrc).toContain("apiClient.post('/forgot-password'");
+    expect(forgotSrc).toContain('testID="forgot-email-input"');
+    expect(forgotSrc).toContain('testID="forgot-request-button"');
+    expect(forgotSrc).toContain('testID="forgot-code-input"');
+    expect(forgotSrc).toContain('testID="forgot-reset-submit-button"');
+
+    const authNavSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/navigation/AuthStackNavigator.tsx'),
+      'utf8'
+    );
+    expect(authNavSrc).toContain('name="ForgotPassword"');
+    expect(authNavSrc).toContain('component={ForgotPasswordScreen}');
+
+    const signupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/SignupScreen.tsx'),
+      'utf8'
+    );
+    expect(signupSrc).toContain('<AuthBackdrop />');
+    expect(signupSrc).toContain('testID="signup-back-button"');
+    expect(signupSrc).not.toContain('svgContainer');
+  });
+
+  it('adapts auth screens, MeetingScreen toolbar, split screen-share stage, and side panels for iPad/tablet layouts', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const responsiveHookSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/hooks/useResponsiveLayout.ts'),
+      'utf8'
+    );
+    expect(responsiveHookSrc).toContain('useWindowDimensions');
+    expect(responsiveHookSrc).toContain('const isTablet = width >= 768');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('testID="tablet-desktop-toolbar"');
+    expect(meetingSrc).toContain('testID="tablet-captions-btn"');
+    expect(meetingSrc).toContain('testID="tablet-chat-btn"');
+    expect(meetingSrc).toContain('testID="tablet-participants-btn"');
+    expect(meetingSrc).toContain('testID="tablet-screenshare-split-stage"');
+    expect(meetingSrc).toContain('cardTabletGrid');
+    expect(meetingSrc).toContain('cardTabletSidebar');
+
+    const chatPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ChatPanel.tsx'),
+      'utf8'
+    );
+    expect(chatPanelSrc).toContain('tabletContainer');
+
+    const participantsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsPanelSrc).toContain('tabletContainer');
+
+    const loginSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LoginScreen.tsx'),
+      'utf8'
+    );
+    expect(loginSrc).toContain('maxWidth: 460');
+  });
+
+  it('provides full-screen camera expansion button on camera-on tiles and full-screen camera viewer', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('testID="tile-fullscreen-btn-local"');
+    expect(meetingScreenSrc).toContain('testID={`tile-fullscreen-btn-${p.userId}`}');
+    expect(meetingScreenSrc).toContain('testID="camera-fullscreen-container"');
+    expect(meetingScreenSrc).toContain('testID="toggle-camera-fullscreen-fit"');
+    expect(meetingScreenSrc).toContain('testID="exit-camera-fullscreen-btn"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-branding-btn"');
+    expect(meetingScreenSrc).toContain('testID="branding-modal-image"');
+    expect(meetingScreenSrc).toContain('testID="branding-modal-close-btn"');
+  });
+
+  it('configures iOS/iPadOS ReplayKit Broadcast Upload Extension and enables iOS screen sharing', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const withScreenShare = require('../../konn3ct-mobile/plugins/withScreenShare.js');
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+
+    const iosCfg = withScreenShare.getIosScreenShareConfig(appConfig.expo);
+    expect(iosCfg.appGroupIdentifier).toBe('group.com.konn3ct');
+    expect(iosCfg.extensionBundleIdentifier).toBe('com.konn3ct.BroadcastExtension');
+
+    const extPlist = withScreenShare.buildExtensionInfoPlist({
+      appName: 'Konn3ct',
+      version: '2.0.2',
+      buildNumber: '3',
+      appGroupIdentifier: iosCfg.appGroupIdentifier,
+    });
+    expect(extPlist).toContain('com.apple.broadcast-services-upload');
+    expect(extPlist).toContain('$(PRODUCT_MODULE_NAME).SampleHandler');
+    expect(extPlist).toContain('RPBroadcastProcessModeSampleBuffer');
+    expect(extPlist).toContain('group.com.konn3ct');
+
+    const extEntitlements = withScreenShare.buildExtensionEntitlements(iosCfg.appGroupIdentifier);
+    expect(extEntitlements).toContain('com.apple.security.application-groups');
+    expect(extEntitlements).toContain('group.com.konn3ct');
+
+    const sampleHandlerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/ios-broadcast-extension/SampleHandler.swift'),
+      'utf8'
+    );
+    expect(sampleHandlerSrc).toContain('RPBroadcastSampleHandler');
+    expect(sampleHandlerSrc).toContain('rtc_SSFD');
+    expect(sampleHandlerSrc).toContain('Buffer-Width:');
+    expect(sampleHandlerSrc).toContain('Buffer-Height:');
+    expect(sampleHandlerSrc).toContain('Buffer-Orientation:');
+
+    const socketConnSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/ios-broadcast-extension/SocketConnection.swift'),
+      'utf8'
+    );
+    expect(socketConnSrc).toContain('AF_UNIX');
+    expect(socketConnSrc).toContain('SO_NOSIGPIPE');
+
+    const easExtensions = appConfig.expo.extra?.eas?.build?.experimental?.ios?.appExtensions;
+    expect(Array.isArray(easExtensions)).toBe(true);
+    expect(easExtensions[0].bundleIdentifier).toBe('com.konn3ct.BroadcastExtension');
+    expect(easExtensions[0].entitlements['com.apple.security.application-groups']).toContain('group.com.konn3ct');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('ScreenCapturePickerView');
+    expect(meetingScreenSrc).toContain('NativeModules.ScreenCapturePickerViewManager?.show');
+    expect(meetingScreenSrc).toContain('testID="ios-screencapture-picker"');
+    expect(meetingScreenSrc).toContain('(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission');
+  });
+
+  it('fetches live Paystack publicKey from /api/payments/config instead of hardcoding pk_test_ in DonationPanel', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const donationPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/DonationPanel.tsx'),
+      'utf8'
+    );
+    expect(donationPanelSrc).toContain('/api/payments/config');
+    expect(donationPanelSrc).not.toContain('pk_test_');
+    expect(donationPanelSrc).toContain('useSafeAreaInsets');
+
+    const dashboardApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/dashboard.ts'),
+      'utf8'
+    );
+    expect(dashboardApiSrc).toContain("apiClient.get('/upcoming-meetings')");
+
+    const dashboardScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    expect(dashboardScreenSrc).toContain('fetchUpcomingMeetings()');
+
+    const scheduleScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ScheduleScreen.tsx'),
+      'utf8'
+    );
+    expect(scheduleScreenSrc).toContain('fetchUpcomingMeetings()');
+
+    expect(dashboardApiSrc).toContain("apiClient.get('/ai-summaries')");
+    expect(dashboardScreenSrc).toContain('fetchAiSummaries()');
+
+    const meetingSummarySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingSummaryScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSummarySrc).toContain('fetchAiSummaries');
+    expect(meetingSummarySrc).toContain('insight?.highlights');
+    expect(meetingSummarySrc).toContain('insight?.actionPoints');
+    expect(meetingSummarySrc).toContain('insight?.minutes');
+
+    const { normalizeRecordingItem } = await import('../../konn3ct-mobile/src/api/recordings');
+    const normalizedRec = normalizeRecordingItem({
+      id: 'cmx5zygek0001cz0i92nql6tk',
+      title: 'Standup Meeting - Recording',
+      url: 'https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4',
+      createdAt: '2026-12-02T10:42:32.204Z',
+      playbackUrl: 'https://meet.konn3ct.com/recordings/cmx5zygek0001cz0i92nql6tk',
+      download_url: 'https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4',
+    });
+    expect(normalizedRec.playbackUrl).toBe('https://meet.konn3ct.com/recordings/cmx5zygek0001cz0i92nql6tk');
+    expect(normalizedRec.download_url).toBe('https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4');
+    expect(normalizedRec.startTime).toBe('2026-12-02T10:42:32.204Z');
+
+    const recordingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/RecordingsScreen.tsx'),
+      'utf8'
+    );
+    expect(recordingsScreenSrc).toContain('rec.playbackUrl');
+    expect(recordingsScreenSrc).toContain('rec.download_url');
+
+    const { SUPPORTED_LANGUAGES, isSupportedLangCode, t } = await import('../../konn3ct-mobile/src/config/translations');
+    expect(SUPPORTED_LANGUAGES.length).toBeGreaterThanOrEqual(15);
+    expect(isSupportedLangCode('es')).toBe(true);
+    expect(isSupportedLangCode('yo')).toBe(true);
+    expect(isSupportedLangCode('ha')).toBe(true);
+    expect(isSupportedLangCode('ig')).toBe(true);
+    expect(isSupportedLangCode('ar')).toBe(true);
+    expect(isSupportedLangCode('zh')).toBe(true);
+    expect(t('es', 'settings')).toBe('Configuración');
+    expect(t('yo', 'settings')).toBe('Àwọn Ètò');
+  });
+
+  it('schedules offline 30-minute and 5-minute local meeting reminders and wires push tap navigation', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const {
+      buildReminderSchedule,
+      REMINDER_OFFSETS_MINUTES,
+      REMINDER_ID_PREFIX,
+    } = await import('../../konn3ct-mobile/src/services/MeetingReminderService');
+
+    expect(REMINDER_OFFSETS_MINUTES).toEqual([30, 5]);
+
+    // Fixed reference time: 2026-12-02 10:00:00 local
+    const now = new Date(2026, 11, 2, 10, 0, 0, 0).getTime();
+    const planned = buildReminderSchedule(
+      [
+        {
+          id: 101,
+          title: 'Board Review',
+          roomname: 'Executive Room',
+          roomlink: 'https://meet.konn3ct.com/join/board-review',
+          date: '2026-12-02',
+          time: '11:00', // 60 mins from now -> both 30m (10:30) and 5m (10:55) should schedule
+        },
+        {
+          id: 102,
+          title: 'Quick Standup',
+          roomname: 'Standup',
+          roomlink: 'https://meet.konn3ct.com/join/standup',
+          date: '2026-12-02',
+          time: '10:20', // 20 mins from now -> 30m already passed, only 5m (10:15) should schedule
+        },
+        {
+          id: 103,
+          title: 'Past Meeting',
+          date: '2026-12-02',
+          time: '09:00', // Already in the past -> 0 reminders
+        },
+      ],
+      now
+    );
+
+    expect(planned).toHaveLength(3);
+    expect(planned[0].identifier).toBe(`${REMINDER_ID_PREFIX}102-5m`);
+    expect(planned[0].offsetMinutes).toBe(5);
+    expect(planned[0].data.roomId).toBe('standup');
+
+    expect(planned[1].identifier).toBe(`${REMINDER_ID_PREFIX}101-30m`);
+    expect(planned[1].offsetMinutes).toBe(30);
+    expect(planned[1].data.roomId).toBe('board-review');
+
+    expect(planned[2].identifier).toBe(`${REMINDER_ID_PREFIX}101-5m`);
+    expect(planned[2].offsetMinutes).toBe(5);
+
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'), 'utf8');
+    expect(appSrc).toContain('syncMeetingReminders');
+    expect(appSrc).toContain('addNotificationResponseReceivedListener');
   });
 });

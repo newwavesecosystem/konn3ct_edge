@@ -6,7 +6,7 @@ module.exports = {
     name: APP_NAME,
     slug: 'konn3ct',
     scheme: 'konn3ct',
-    version: '2.0.1',
+    version: '2.0.2',
     orientation: 'portrait',
     icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
@@ -33,7 +33,7 @@ module.exports = {
     },
     android: {
       package: 'com.konn3ct',
-      versionCode: 21,
+      versionCode: 22,
       googleServicesFile: './google-services.json',
       adaptiveIcon: {
         backgroundColor: '#ffffff',
@@ -110,7 +110,24 @@ module.exports = {
     ],
     extra: {
           "eas": {
-            "projectId": "9a37c584-561d-4e54-a152-6b8a32218f2b"
+            "projectId": "9a37c584-561d-4e54-a152-6b8a32218f2b",
+            "build": {
+              "experimental": {
+                "ios": {
+                  "appExtensions": [
+                    {
+                      "targetName": "BroadcastExtension",
+                      "bundleIdentifier": "com.konn3ct.BroadcastExtension",
+                      "entitlements": {
+                        "com.apple.security.application-groups": [
+                          "group.com.konn3ct"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           }
         }
   },

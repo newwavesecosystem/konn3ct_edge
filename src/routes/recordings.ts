@@ -467,7 +467,7 @@ recordingsRouter.patch('/:id', requireAuth, async (req: Request, res: Response) 
   }
 });
 
-import { generateSignedPlaybackUrl } from '../services/s3SignedUrl';
+import { generateSignedPlaybackUrl, sanitizeDownloadFilename } from '../services/s3SignedUrl';
 import { determineRecordingAccess } from '../utils/helpers';
 
 // Secure endpoint to get the actual media URL (Paywall Logic)
@@ -606,14 +606,22 @@ recordingsRouter.get('/:id/details', optionalAuth, async (req: Request, res: Res
 
     const ttl = parseInt(process.env.SIGNED_RECORDING_URL_TTL_SECONDS || '3600', 10);
     let signedUrlExpiresAt: string | null = null;
+    let downloadUrl: string | null = null;
     if (recording.storageKey) {
-      const playbackUrl = await generateSignedPlaybackUrl(recording.storageKey, ttl);
+      const downloadFilename = sanitizeDownloadFilename(recording.title, recording.id);
+      const [playbackUrl, signedDownloadUrl] = await Promise.all([
+        generateSignedPlaybackUrl(recording.storageKey, ttl),
+        generateSignedPlaybackUrl(recording.storageKey, ttl, downloadFilename),
+      ]);
       (recording as any).url = playbackUrl;
+      (recording as any).downloadUrl = signedDownloadUrl;
+      downloadUrl = signedDownloadUrl;
       signedUrlExpiresAt = new Date(Date.now() + ttl * 1000).toISOString();
     }
 
     res.status(200).json({
       recording,
+      downloadUrl,
       chatMessages,
       summary,
       transcriptions,

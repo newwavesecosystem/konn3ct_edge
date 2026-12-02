@@ -696,7 +696,8 @@ async function processAdminCommand(data: any) {
       break;
     }
     case 'end_meeting': {
-      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+      const meetingInstanceId = data.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false);
+      const endedStartedAt = data.startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
       if (meetingInstanceId) {
         await closeActiveMeetingInstance(roomId, meetingInstanceId);
         redis.del(`meeting:${meetingInstanceId}:sessions`).catch((e: any) => logger.warn('Redis del error', e));
@@ -768,7 +769,7 @@ async function processAdminCommand(data: any) {
         })
         .catch((e: unknown) => logger.error("Failed to fetch streams to stop on end_meeting", e));
 
-      generateMeetingSummary(roomId).catch(e => logger.error(e));
+      generateMeetingSummary(roomId, meetingInstanceId, endedStartedAt).catch(e => logger.error(e));
       break;
     }
     case 'change_role': {
@@ -1106,6 +1107,25 @@ async function asyncWithRetry<T>(
 const activeRoomParticipantsCache = new Map<string, { participants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>; expiresAt: number }>();
 const inFlightActiveRoomParticipants = new Map<string, Promise<Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>>>();
 const ACTIVE_PARTICIPANTS_CACHE_TTL_MS = 1500;
+
+/**
+ * Compute pod-local Node.js CPU load percentage from a `process.cpuUsage()` delta.
+ * Unlike `os.loadavg()` (which reports host-wide load across all containers on a shared K8s node),
+ * this measures only this signaling pod's own process CPU and gates overload (>85%) on actual
+ * event-loop lag (>=250ms) so healthy pods never trigger false-positive 503 rejections.
+ */
+export function computeEffectivePodCpuLoad(
+  cpuDelta: { user: number; system: number },
+  elapsedMs: number,
+  loopLagMs: number
+): number {
+  const cpuTimeMs = ((cpuDelta?.user || 0) + (cpuDelta?.system || 0)) / 1000;
+  const rawProcessCpuPct = Math.min((cpuTimeMs / Math.max(elapsedMs, 1)) * 100, 100);
+  if (loopLagMs < 250) {
+    return Math.min(rawProcessCpuPct, 85);
+  }
+  return rawProcessCpuPct;
+}
 
 export function invalidateActiveRoomParticipantsCache(roomId: string) {
   activeRoomParticipantsCache.delete(roomId);
@@ -1800,14 +1820,45 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
   }
 }
 
-async function generateMeetingSummary(
+export async function generateMeetingSummary(
   roomId: string,
   meetingInstanceId?: string | null,
   startedAtMs?: number | null
 ) {
+  let lockAcquired = false;
   try {
-    const transcripts = roomTranscripts.get(roomId);
-    if (!transcripts || transcripts.length === 0) return;
+    // Distributed lock across signaling pods so only ONE pod generates insights per meeting end
+    const summaryLockKey = `room:${roomId}:summary_lock`;
+    const lockRes = await redis.set(summaryLockKey, '1', 'EX', 60, 'NX').catch(() => 'OK');
+    if (!lockRes) {
+      logger.info(`[SUMMARY] Skipping duplicate summary generation for room ${roomId} (already locked by another pod)`);
+      return;
+    }
+    lockAcquired = true;
+
+    // Prefer the canonical cluster-wide Redis transcript list; fall back to pod-local memory if empty
+    let transcripts: Array<{ name: string; text: string; timestamp: number }> = [];
+    try {
+      if (typeof (redis as any).lrange === 'function') {
+        const rawRedisList = await redis.lrange(`room:${roomId}:transcripts`, 0, -1);
+        if (Array.isArray(rawRedisList) && rawRedisList.length > 0) {
+          transcripts = rawRedisList
+            .map((item: string) => {
+              try { return JSON.parse(item); } catch { return null; }
+            })
+            .filter((t: any): t is { name: string; text: string; timestamp: number } =>
+              Boolean(t && typeof t.text === 'string' && typeof t.timestamp === 'number')
+            );
+        }
+      }
+    } catch {
+      // Fall back to in-memory transcripts below
+    }
+
+    if (transcripts.length === 0) {
+      transcripts = roomTranscripts.get(roomId) || [];
+    }
+    if (transcripts.length === 0) return;
 
     const sortedTranscripts = [...transcripts].sort((a, b) => a.timestamp - b.timestamp);
 
@@ -1891,8 +1942,11 @@ async function generateMeetingSummary(
   } catch (error) {
     logger.error(`Failed to generate summary for room ${roomId}:`, error);
   } finally {
-    // Clean up memory
+    // Clean up local memory on every pod; clear shared Redis transcript list only on lock-winning pod
     roomTranscripts.delete(roomId);
+    if (lockAcquired) {
+      await redis.del(`room:${roomId}:transcripts`).catch(() => {});
+    }
   }
 }
 
@@ -2045,25 +2099,31 @@ export function initializeSignaling(server: Server) {
 
   let lastServerLoadBroadcastAt = 0;
   let lastLoopCheckTime = Date.now();
-  // Periodically report CPU load to Redis and Broadcast Degradation (Method 1 & 2)
+  let lastProcessCpuUsage = process.cpuUsage();
+  // Periodically report pod-local CPU load to Redis and Broadcast Degradation (Method 1 & 2)
   setInterval(async () => {
     try {
       const now = Date.now();
-      const loopLagMs = Math.max(0, now - lastLoopCheckTime - 5000);
+      const elapsedMs = Math.max(1, now - lastLoopCheckTime);
+      const loopLagMs = Math.max(0, elapsedMs - 5000);
       lastLoopCheckTime = now;
 
-      const load = os.loadavg()[0]; // 1-minute load average
-      const cpuCount = os.cpus().length;
-      // Convert to a percentage, capping at 100
-      const cpuUsage = Math.min((load / cpuCount) * 100, 100);
+      const cpuDelta = process.cpuUsage(lastProcessCpuUsage);
+      lastProcessCpuUsage = process.cpuUsage();
+      const cpuUsage = computeEffectivePodCpuLoad(cpuDelta, elapsedMs, loopLagMs);
 
-      // Push to Redis for Pre-flight API checks (Method 1)
-      await redis.set(`pod:${POD_ID}:cpu`, cpuUsage);
-      await redis.expire(`pod:${POD_ID}:cpu`, 10);
+      // Push pod-local load to Redis for Pre-flight API checks (both legacy per-pod key and cluster-wide hash)
+      await redis.set(`pod:${POD_ID}:cpu`, cpuUsage.toFixed(1), 'EX', 15);
+      await redis.hset(
+        'signaling:pods:cpu',
+        POD_ID,
+        JSON.stringify({ cpu: Number(cpuUsage.toFixed(1)), loopLagMs, updatedAt: now })
+      );
+      await redis.expire('signaling:pods:cpu', 30);
 
-      logger.info(`pod:${POD_ID}:cpu =>`, cpuUsage);
+      logger.info(`pod:${POD_ID}:cpu => ${cpuUsage.toFixed(1)}% (loopLagMs=${loopLagMs})`);
 
-      // Method 2: Graceful Degradation only if BOTH CPU is high AND this pod's event loop is actually lagging (>250ms),
+      // Method 2: Graceful Degradation only if BOTH pod CPU is high AND this pod's event loop is actually lagging (>250ms),
       // with a 120s cooldown so we don't spam connected clients every 5 seconds on shared K8s worker nodes.
       const maxDegradationLoad = parseInt(process.env.MAX_DEGRADATION_CPU_LOAD || "85", 10);
       if (cpuUsage > maxDegradationLoad && loopLagMs > 250 && (now - lastServerLoadBroadcastAt > 120000)) {
@@ -3895,12 +3955,16 @@ export function initializeSignaling(server: Server) {
       case 'end_meeting':
         if (['host', 'admin', 'co-host'].includes(client.role)) {
           logger.info(`Host/Co-host ${userId} initiated end_meeting for room ${roomId}`);
+          const endMeetingInstanceId = client.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false).catch(() => null);
+          const endMeetingStartedAtMs = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
           redis.publish('signaling:room:broadcast', JSON.stringify({
             roomId,
             command: true,
             action: 'end_meeting',
             userId: client.userId,
-            slug: client.roomSlug
+            slug: client.roomSlug,
+            meetingInstanceId: endMeetingInstanceId,
+            startedAtMs: endMeetingStartedAtMs,
           }));
         }
         break;

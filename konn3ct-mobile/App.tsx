@@ -161,7 +161,7 @@ export type RootStackParamList = {
   MainTabs: undefined;
   Lobby: { roomId: string; meetingToken?: string; signalUrl?: string; micOn?: boolean; cameraOn?: boolean };
   Meeting: { roomId: string; meetingToken?: string; signalUrl?: string; micOn?: boolean; cameraOn?: boolean };
-  MeetingSummary: { roomId: string };
+  MeetingSummary: { roomId: string; insight?: any };
   Streaming: undefined;
   Recordings: undefined;
   Events: undefined;
@@ -329,9 +329,50 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (token) {
-      registerForPushNotificationsAsync();
+    if (!token) return;
+    registerForPushNotificationsAsync();
+
+    // Sync offline 30m & 5m local reminders on login/startup
+    const { fetchUpcomingMeetings } = require('./src/api/dashboard');
+    const { syncMeetingReminders } = require('./src/services/MeetingReminderService');
+    fetchUpcomingMeetings()
+      .then((list: any[]) => syncMeetingReminders(list))
+      .catch(() => {});
+
+    if (Platform.OS === 'web') return;
+    let receivedSub: any;
+    let responseSub: any;
+    try {
+      const Notifications = require('expo-notifications');
+      receivedSub = Notifications.addNotificationReceivedListener((notification: any) => {
+        const data = notification?.request?.content?.data;
+        if (data?.type === 'meeting_invite') {
+          fetchUpcomingMeetings()
+            .then((list: any[]) => syncMeetingReminders(list))
+            .catch(() => {});
+        }
+      });
+
+      responseSub = Notifications.addNotificationResponseReceivedListener((response: any) => {
+        const data = response?.notification?.request?.content?.data;
+        const targetRoomId = typeof data?.roomId === 'string' ? data.roomId.trim() : '';
+        if (
+          targetRoomId &&
+          (data?.type === 'meeting_invite' || data?.type === 'meeting_reminder') &&
+          isNavigationReadyRef.current &&
+          navigationRef.current
+        ) {
+          navigationRef.current.navigate('Lobby', { roomId: targetRoomId });
+        }
+      });
+    } catch {
+      // Ignore in test environments where expo-notifications is stubbed
     }
+
+    return () => {
+      receivedSub?.remove?.();
+      responseSub?.remove?.();
+    };
   }, [token]);
 
   return (

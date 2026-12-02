@@ -66,6 +66,15 @@ export const useAuthStore = create<AuthState>((set) => ({
     });
   },
   logout: () => {
+    // Best-effort unregister push token & clear scheduled offline meeting reminders
+    try {
+      const { apiClient } = require('../api/client');
+      apiClient.delete('/auth/push-token').catch(() => {});
+    } catch {}
+    try {
+      const { cancelAllMeetingReminders } = require('../services/MeetingReminderService');
+      void cancelAllMeetingReminders();
+    } catch {}
     // Clear persisted credentials on explicit logout
     SecureStore.deleteItemAsync('konn3ct_token').catch(() => {});
     SecureStore.deleteItemAsync('konn3ct_user').catch(() => {});

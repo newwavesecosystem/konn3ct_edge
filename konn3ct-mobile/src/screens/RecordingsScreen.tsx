@@ -145,7 +145,7 @@ export default function RecordingsScreen() {
   };
 
   const handlePlay = (rec: RecordingItem) => {
-    const url = rec.playback?.format?.url;
+    const url = toSafeText(rec.playbackUrl ?? rec.playback?.format?.url ?? rec.url, '');
     if (url) {
       Linking.openURL(url).catch(() => Alert.alert('Error', 'Cannot open playback URL'));
     } else {
@@ -154,6 +154,11 @@ export default function RecordingsScreen() {
   };
 
   const handleDownload = (rec: RecordingItem) => {
+    const directDownloadUrl = toSafeText(rec.download_url ?? rec.downloadUrl ?? rec.url, '');
+    if (directDownloadUrl) {
+      Linking.openURL(directDownloadUrl).catch(() => Alert.alert('Error', 'Cannot open download URL'));
+      return;
+    }
     if (!downloadLinks || !downloadLinks.video) {
       Alert.alert('Error', 'Download links not available.');
       return;
@@ -164,7 +169,7 @@ export default function RecordingsScreen() {
   };
 
   const handleShare = (rec: RecordingItem) => {
-    const url = rec.playback?.format?.url;
+    const url = toSafeText(rec.playbackUrl ?? rec.playback?.format?.url ?? rec.url, '');
     if (url) {
       Share.share({ message: `Watch this recording: ${toSafeText(rec.name, 'Recording')}\n${url}` });
     } else {

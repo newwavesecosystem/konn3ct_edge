@@ -204,6 +204,8 @@ interface MeetingState {
   bypassWaitingRoom: boolean;
 
   /** Synchronized timer & adaptive survival states */
+  roomName: string | null;
+  brandingImage: string | null;
   meetingStartedAt: number | null;
   degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected';
   degradationReason: string | null;
@@ -314,6 +316,8 @@ interface MeetingState {
   setConnectionState: (state: ConnectionState) => void;
   setChatLocked: (locked: boolean) => void;
   setRoomSettings: (settings: Partial<{ micLocked: boolean; videoLocked: boolean; chatLocked: boolean; bypassWaitingRoom: boolean }>) => void;
+  setRoomName: (roomName: string | null) => void;
+  setBrandingImage: (brandingImage: string | null) => void;
   setMeetingStartedAt: (ts: number | null) => void;
   setDegradationStage: (
     stage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected',
@@ -394,6 +398,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   bypassWaitingRoom: false,
   screenSharingUserId: null,
   meetingStartedAt: null,
+  roomName: null,
+  brandingImage: null,
   degradationStage: 'normal',
   degradationReason: null,
   catchUpSummary: null,
@@ -731,6 +737,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   setConnectionState: (connectionState) => set({ connectionState }),
   setChatLocked: (chatLocked) => set({ chatLocked }),
   setRoomSettings: (settings) => set((state) => ({ ...state, ...settings })),
+  setRoomName: (roomName) => set({ roomName }),
+  setBrandingImage: (brandingImage) => set({ brandingImage }),
   setMeetingStartedAt: (meetingStartedAt) => set({ meetingStartedAt }),
   setDegradationStage: (degradationStage, degradationReason = null) =>
     set((state) => ({
@@ -824,6 +832,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isHandRaisedLocally: false,
       isLocalUserSpeaking: false,
       screenSharingUserId: null,
+      roomName: null,
+      brandingImage: null,
       meetingStartedAt: null,
       degradationStage: 'normal',
       degradationReason: null,

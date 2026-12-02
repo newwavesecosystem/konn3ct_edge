@@ -27,6 +27,8 @@ export interface RecordingItem {
   participants?: string | number;
   rawSize?: string;
   size?: string;
+  playbackUrl?: string;
+  download_url?: string;
   playback?: {
     format?: RecordingPlaybackFormat;
   };
@@ -58,30 +60,38 @@ export function normalizeRecordingItem(raw: any, index = 0): RecordingItem {
     `rec-${index}`
   );
 
+  const resolvedPlaybackUrl = toSafeText(
+    raw.playbackUrl ?? raw.playback_url ?? raw.playback?.format?.url ?? raw.url ?? raw.video_url,
+    ''
+  );
+  const resolvedDownloadUrl = toSafeText(
+    raw.download_url ?? raw.downloadUrl ?? raw.url ?? raw.video_url,
+    ''
+  );
+
   const rawFormat = raw.playback?.format;
   let normalizedFormat: RecordingPlaybackFormat | undefined;
   if (Array.isArray(rawFormat)) {
     normalizedFormat = rawFormat.find((f: any) => f?.url) || rawFormat[0];
   } else if (rawFormat && typeof rawFormat === 'object') {
     normalizedFormat = rawFormat;
-  } else {
-    const directUrl = toSafeText(raw.url ?? raw.playback_url ?? raw.video_url, '');
-    if (directUrl) {
-      normalizedFormat = { url: directUrl };
-    }
+  } else if (resolvedPlaybackUrl) {
+    normalizedFormat = { url: resolvedPlaybackUrl };
   }
 
   return {
     ...raw,
     recordID: resolvedId || `rec-${index}`,
     name: toSafeText(
-      raw.name ?? raw.title ?? raw.room_name ?? raw.roomname ?? raw.meetingName ?? raw.metadata?.meetingName,
+      raw.name ?? raw.title ?? raw.room?.name ?? raw.room_name ?? raw.roomname ?? raw.meetingName ?? raw.metadata?.meetingName,
       'Recording'
     ),
-    startTime: toSafeText(raw.startTime ?? raw.start_time ?? raw.created_at, ''),
-    endTime: toSafeText(raw.endTime ?? raw.end_time ?? raw.updated_at, ''),
+    startTime: toSafeText(raw.startTime ?? raw.start_time ?? raw.createdAt ?? raw.created_at, ''),
+    endTime: toSafeText(raw.endTime ?? raw.end_time ?? raw.updatedAt ?? raw.updated_at, ''),
     participants: raw.participants ?? raw.participant_count ?? 0,
     size: toSafeText(raw.size ?? raw.rawSize ?? raw.file_size, '0'),
+    playbackUrl: resolvedPlaybackUrl || undefined,
+    download_url: resolvedDownloadUrl || undefined,
     playback: normalizedFormat
       ? { ...raw.playback, format: normalizedFormat }
       : raw.playback,
