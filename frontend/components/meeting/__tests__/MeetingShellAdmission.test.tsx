@@ -239,4 +239,33 @@ describe('MeetingShell Pre-Admission & Waiting Room Flow', () => {
     rerender(<MeetingShell />);
     expect(endMeetingForAll).toHaveBeenCalledOnce();
   });
+
+  it('dynamically renders conference_logo.png when NEXT_PUBLIC_APP_NAME is not konn3ct', () => {
+    const prevAppName = process.env.NEXT_PUBLIC_APP_NAME;
+    process.env.NEXT_PUBLIC_APP_NAME = '1Gov Conference';
+
+    try {
+      mockUseMeeting.mockReturnValue({
+        ...baseMeetingState,
+        webrtcStatus: 'connecting',
+      });
+
+      const { rerender } = render(<MeetingShell />);
+
+      const connectingLogo = screen.getByRole('img', { name: '1Gov Conference' });
+      expect(connectingLogo).toHaveAttribute('src', '/conference_logo.png');
+
+      mockUseMeeting.mockReturnValue({
+        ...baseMeetingState,
+        webrtcStatus: 'connected',
+      });
+      rerender(<MeetingShell />);
+
+      const topBarLogo = screen.getByRole('img', { name: '1Gov Conference' });
+      expect(topBarLogo).toHaveAttribute('src', '/conference_logo.png');
+    } finally {
+      if (prevAppName === undefined) delete process.env.NEXT_PUBLIC_APP_NAME;
+      else process.env.NEXT_PUBLIC_APP_NAME = prevAppName;
+    }
+  });
 });

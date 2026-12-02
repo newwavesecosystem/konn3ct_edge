@@ -21,27 +21,25 @@ import { useNavigation, useRoute } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as LocalAuthentication from 'expo-local-authentication';
 import * as SecureStore from '../store/secureStore';
-import { Fingerprint, Eye, EyeOff, Mail, Lock, Square, CheckSquare, Building2, Smartphone, ShieldCheck } from 'lucide-react-native';
-import Svg, { Path } from 'react-native-svg';
+import { Fingerprint, Eye, EyeOff, Mail, Lock, Building2, Smartphone, ShieldCheck, ArrowLeft } from 'lucide-react-native';
 import { APP_CONFIG, APP_LOGO } from '../config/appConfig';
-
-const { width } = Dimensions.get('window');
+import { AuthBackdrop, AUTH_COLORS } from '../components/auth/AuthBackdrop';
 
 const COLORS = {
-  pageBg: '#ffffff',
-  brandBlue: '#012E89',
+  pageBg: AUTH_COLORS.bgMid,
+  brandBlue: AUTH_COLORS.brandNavy,
   brandBlueDark: '#001D5C',
-  brandGreen: '#207450',
-  textPrimary: '#1a1a1a',
-  textSecondary: '#666666',
-  textMuted: '#a0a0a0',
-  inputBorder: '#e6e6e6',
-  inputFocus: '#207450',
-  dangerBg: '#fef2f2',
-  danger: '#cc505c',
-  successBg: '#f0fdf4',
-  success: '#207450',
-  white: '#ffffff',
+  brandGreen: AUTH_COLORS.brandGreen,
+  textPrimary: AUTH_COLORS.textPrimary,
+  textSecondary: AUTH_COLORS.textSecondary,
+  textMuted: AUTH_COLORS.textMuted,
+  inputBorder: AUTH_COLORS.border,
+  inputFocus: AUTH_COLORS.brandGreen,
+  dangerBg: AUTH_COLORS.dangerBg,
+  danger: AUTH_COLORS.danger,
+  successBg: AUTH_COLORS.successBg,
+  success: AUTH_COLORS.success,
+  white: AUTH_COLORS.white,
 };
 
 export default function LoginScreen() {
@@ -316,28 +314,32 @@ export default function LoginScreen() {
     }
   };
 
+  const handleBack = () => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+    } else {
+      navigation.navigate('Welcome');
+    }
+  };
+
   // ── Render ───────────────────────────────────────────────────────────────────
   return (
     <View style={styles.pageContainer}>
-      {/* Green Wave Header */}
-      <View style={styles.svgContainer}>
-        <Svg width={width} height={280} viewBox={`0 0 ${width} 280`}>
-          <Path
-            fill={COLORS.brandGreen}
-            d={`M0,0 L${width},0 L${width},180 C${width * 0.75},280 ${width * 0.25},120 0,220 Z`}
-          />
-        </Svg>
-      </View>
+      <AuthBackdrop />
 
-      {/* Fixed Header */}
-      <View style={styles.fixedHeader}>
-        <View style={styles.logoContainer}>
-          <Image source={APP_LOGO} style={styles.logo} resizeMode="contain" />
-        </View>
-        <Animated.View style={[styles.titleSection, { opacity: fadeAnim }]}>
-          <Text style={[styles.title, { color: COLORS.white }]}>Sign in</Text>
-          <View style={[styles.titleUnderline, { backgroundColor: COLORS.white }]} />
-        </Animated.View>
+      {/* Minimal Top Navigation Bar */}
+      <View style={[styles.topBar, { paddingTop: Math.max(insets.top + 8, 28) }]}>
+        <TouchableOpacity
+          style={styles.backBtn}
+          onPress={handleBack}
+          activeOpacity={0.75}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          testID="login-back-button"
+        >
+          <ArrowLeft size={20} color={COLORS.textPrimary} strokeWidth={2.2} />
+        </TouchableOpacity>
+        <Image source={APP_LOGO} style={styles.topLogo} resizeMode="contain" />
+        <View style={styles.topBarSpacer} />
       </View>
 
       <KeyboardAwareScrollView
@@ -350,6 +352,15 @@ export default function LoginScreen() {
         scrollEnabled={true}
         extraScrollHeight={Platform.OS === 'ios' ? 60 : 80}
       >
+        <Animated.View style={[styles.headingBlock, { opacity: fadeAnim }]}>
+          <Text style={styles.title}>{twoFAPending ? 'Verify Identity' : 'Welcome back'}</Text>
+          <Text style={styles.subtitle}>
+            {twoFAPending
+              ? 'Complete two-factor verification to access your account.'
+              : `Sign in to your ${APP_CONFIG.APP_NAME} workspace to host or join meetings.`}
+          </Text>
+        </Animated.View>
+
         <Animated.View
           style={[styles.formCard, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}
         >
@@ -580,7 +591,11 @@ export default function LoginScreen() {
               {/* ── Options Row (Forgot Password) ── */}
               <View style={[styles.optionsRow, { justifyContent: 'flex-end' }]}>
                 {APP_CONFIG.SHOW_FORGOT_PASSWORD && (
-                  <TouchableOpacity hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }} testID="forgot-password-link">
+                  <TouchableOpacity
+                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                    onPress={() => navigation.navigate('ForgotPassword', { email: email.trim() })}
+                    testID="forgot-password-link"
+                  >
                     <Text style={styles.forgotText}>Forgot Password?</Text>
                   </TouchableOpacity>
                 )}
@@ -612,35 +627,38 @@ export default function LoginScreen() {
                   <Text style={styles.biometricButtonText}>Login with Biometrics</Text>
                 </TouchableOpacity>
               )}
-
-              {/* ── Sign Up Link ── */}
-              {APP_CONFIG.SHOW_SIGNUP_LINK && (
-                <View style={styles.footerRow}>
-                  <Text style={styles.footerText}>Don't have an Account? </Text>
-                  <TouchableOpacity
-                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                    onPress={() => navigation.navigate('Signup')}
-                    testID="signup-link"
-                  >
-                    <Text style={styles.signUpText}>Sign up</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-
-              {/* ── Guest join link ── */}
-              <View style={styles.footerRow}>
-                <Text style={styles.footerText}>Just want to join a meeting? </Text>
-                <TouchableOpacity
-                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                  onPress={() => navigation.navigate('GuestJoin')}
-                  testID="guest-link"
-                >
-                  <Text style={styles.signUpText}>Join as Guest</Text>
-                </TouchableOpacity>
-              </View>
             </>
           )}
         </Animated.View>
+
+        {/* Secondary Actions cleanly anchored below the centered card */}
+        {!twoFAPending && (
+          <Animated.View style={[styles.belowCardFooter, { opacity: fadeAnim }]}>
+            {APP_CONFIG.SHOW_SIGNUP_LINK && (
+              <View style={styles.footerRow}>
+                <Text style={styles.footerText}>Don't have an Account? </Text>
+                <TouchableOpacity
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  onPress={() => navigation.navigate('Signup')}
+                  testID="signup-link"
+                >
+                  <Text style={styles.signUpText}>Sign up</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            <View style={styles.footerRow}>
+              <Text style={styles.footerText}>Just want to join a meeting? </Text>
+              <TouchableOpacity
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                onPress={() => navigation.navigate('GuestJoin')}
+                testID="guest-link"
+              >
+                <Text style={styles.signUpText}>Join as Guest</Text>
+              </TouchableOpacity>
+            </View>
+          </Animated.View>
+        )}
       </KeyboardAwareScrollView>
     </View>
   );
@@ -648,53 +666,84 @@ export default function LoginScreen() {
 
 const styles = StyleSheet.create({
   pageContainer: { flex: 1, backgroundColor: COLORS.pageBg },
-  svgContainer: { position: 'absolute', top: 0, width: '100%', height: 280 },
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingBottom: 8,
+    zIndex: 10,
+  },
+  backBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: AUTH_COLORS.surface,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  topLogo: { height: 32, width: 120 },
+  topBarSpacer: { width: 40 },
   scrollView: { flex: 1 },
   scrollContent: {
     flexGrow: 1,
     justifyContent: 'center',
-    paddingTop: 200,
-    paddingBottom: 40,
+    paddingTop: 12,
+    paddingBottom: 44,
     paddingHorizontal: 20,
   },
-  fixedHeader: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0,
-    paddingHorizontal: 30,
-    paddingTop: Platform.OS === 'ios' ? 50 : 30,
-    zIndex: 10,
+  headingBlock: {
+    alignItems: 'center',
+    marginBottom: 22,
+    paddingHorizontal: 8,
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
   },
-  logoContainer: { alignItems: 'center', marginTop: 10, marginBottom: 12 },
-  logo: { height: 50, width: 180 },
   formCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 24,
-    paddingHorizontal: 24,
-    paddingTop: 28,
-    paddingBottom: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.08,
-    shadowRadius: 24,
-    elevation: 6,
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
+    backgroundColor: AUTH_COLORS.surface,
+    borderRadius: 22,
+    paddingHorizontal: 20,
+    paddingTop: 24,
+    paddingBottom: 20,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.05,
+    shadowRadius: 14,
+    elevation: 2,
   },
-  titleSection: { marginBottom: 16, alignItems: 'center' },
-  title: { fontSize: 28, fontWeight: '800', color: COLORS.textPrimary, marginBottom: 8 },
-  titleUnderline: { width: 35, height: 4, backgroundColor: COLORS.brandGreen, borderRadius: 2 },
+  belowCardFooter: {
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
+    marginTop: 18,
+    gap: 2,
+  },
+  title: { fontSize: 27, fontWeight: '800', color: COLORS.textPrimary, letterSpacing: -0.5, marginBottom: 6, textAlign: 'center' },
+  subtitle: { fontSize: 13.5, color: COLORS.textSecondary, lineHeight: 20, textAlign: 'center', maxWidth: 300 },
   errorBox: {
     backgroundColor: COLORS.dangerBg,
-    padding: 12, borderRadius: 8, marginBottom: 20,
-    borderLeftWidth: 4, borderLeftColor: COLORS.danger,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.dangerBorder,
+    padding: 12, borderRadius: 12, marginBottom: 16,
   },
-  errorText: { color: COLORS.danger, fontSize: 13 },
+  errorText: { color: COLORS.danger, fontSize: 13, fontWeight: '500' },
   successBox: {
     backgroundColor: COLORS.successBg,
-    padding: 12, borderRadius: 8, marginBottom: 20,
-    borderLeftWidth: 4, borderLeftColor: COLORS.success,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.successBorder,
+    padding: 12, borderRadius: 12, marginBottom: 16,
   },
-  successText: { color: COLORS.success, fontSize: 13 },
+  successText: { color: COLORS.success, fontSize: 13, fontWeight: '600' },
   twoFAHint: {
-    fontSize: 14, color: COLORS.textSecondary,
+    fontSize: 13.5, color: COLORS.textSecondary,
     textAlign: 'center', marginBottom: 20, lineHeight: 20,
   },
   twoFAHeaderRow: {
@@ -710,66 +759,68 @@ const styles = StyleSheet.create({
   methodCard: {
     flexDirection: 'row', alignItems: 'center',
     borderWidth: 1.5, borderColor: COLORS.inputBorder,
-    borderRadius: 14, padding: 16, marginBottom: 14,
-    backgroundColor: COLORS.white,
-    shadowColor: '#000', shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.04, shadowRadius: 6, elevation: 2,
+    borderRadius: 14, padding: 14, marginBottom: 12,
+    backgroundColor: AUTH_COLORS.inputBg,
   },
   methodCardIcon: {
-    width: 48, height: 48, borderRadius: 12,
-    backgroundColor: '#f0fdf4', alignItems: 'center', justifyContent: 'center',
-    marginRight: 14,
+    width: 44, height: 44, borderRadius: 12,
+    backgroundColor: AUTH_COLORS.brandGreenSoft, alignItems: 'center', justifyContent: 'center',
+    marginRight: 12,
   },
   methodCardText: { flex: 1 },
   methodCardTitle: {
-    fontSize: 15, fontWeight: '700', color: COLORS.textPrimary, marginBottom: 3,
+    fontSize: 15, fontWeight: '700', color: COLORS.textPrimary, marginBottom: 2,
   },
   methodCardDesc: {
     fontSize: 12, color: COLORS.textSecondary, lineHeight: 17,
   },
-  fieldContainer: { marginBottom: 24 },
-  label: { color: COLORS.textSecondary, fontWeight: '600', fontSize: 13, marginBottom: 8 },
+  fieldContainer: { marginBottom: 16 },
+  label: { color: COLORS.textPrimary, fontWeight: '600', fontSize: 13, marginBottom: 8 },
   inputWrapper: {
     flexDirection: 'row', alignItems: 'center',
-    borderBottomWidth: 1.5, borderBottomColor: COLORS.inputBorder,
-    paddingVertical: 8,
+    backgroundColor: AUTH_COLORS.inputBg,
+    borderWidth: 1.5, borderColor: COLORS.inputBorder,
+    borderRadius: 14, paddingHorizontal: 14, height: 52,
   },
-  inputWrapperFocused: { borderBottomColor: COLORS.inputFocus },
-  inputIcon: { marginRight: 12 },
-  input: { flex: 1, fontSize: 15, color: COLORS.textPrimary, paddingVertical: 4 },
+  inputWrapperFocused: {
+    backgroundColor: AUTH_COLORS.inputBgFocused,
+    borderColor: COLORS.inputFocus,
+  },
+  inputIcon: { marginRight: 10 },
+  input: { flex: 1, fontSize: 15, color: COLORS.textPrimary, paddingVertical: 0 },
   eyeButton: { padding: 4 },
   optionsRow: {
     flexDirection: 'row', justifyContent: 'space-between',
-    alignItems: 'center', marginBottom: 25,
+    alignItems: 'center', marginBottom: 18,
   },
   rememberBtn: { flexDirection: 'row', alignItems: 'center' },
   rememberText: { marginLeft: 8, fontSize: 13, color: COLORS.textPrimary, fontWeight: '600' },
   forgotText: { fontSize: 13, color: COLORS.brandGreen, fontWeight: '700' },
   loginButton: {
     backgroundColor: COLORS.brandGreen,
-    borderRadius: 12, height: 52,
+    borderRadius: 14, height: 54,
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
     shadowColor: COLORS.brandGreen,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3, shadowRadius: 8,
-    elevation: 5, marginBottom: 16,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.24, shadowRadius: 12,
+    elevation: 4, marginBottom: 12,
   },
   loginButtonDisabled: { opacity: 0.7 },
-  loginButtonText: { color: COLORS.white, fontWeight: '700', fontSize: 16, letterSpacing: 0.5 },
+  loginButtonText: { color: COLORS.white, fontWeight: '700', fontSize: 16, letterSpacing: 0.2 },
   spinner: { marginRight: 10 },
   biometricButton: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-    height: 52, borderRadius: 12, borderWidth: 1.5,
-    borderColor: COLORS.inputBorder, backgroundColor: COLORS.white,
-    marginBottom: 16,
+    height: 52, borderRadius: 14, borderWidth: 1.5,
+    borderColor: COLORS.inputBorder, backgroundColor: AUTH_COLORS.inputBg,
+    marginBottom: 12,
   },
   biometricButtonText: { color: COLORS.brandGreen, fontWeight: '700', fontSize: 15 },
   footerRow: {
     flexDirection: 'row', justifyContent: 'center', alignItems: 'center',
-    marginTop: 8, paddingTop: 10, paddingBottom: 16,
+    marginTop: 6, paddingVertical: 6,
   },
-  footerText: { color: COLORS.textMuted, fontSize: 14 },
+  footerText: { color: COLORS.textSecondary, fontSize: 14 },
   signUpText: { color: COLORS.brandGreen, fontWeight: '700', fontSize: 14 },
-  backToLoginBtn: { alignItems: 'center', paddingVertical: 12 },
+  backToLoginBtn: { alignItems: 'center', paddingVertical: 10 },
   backToLoginText: { color: COLORS.brandGreen, fontWeight: '600', fontSize: 14 },
 });
