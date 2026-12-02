@@ -7,6 +7,7 @@ on:
       - completed
     branches:
       - main
+      - 1gov_stag
       - prod
   workflow_dispatch:
     inputs:
@@ -47,7 +48,7 @@ jobs:
       (
         github.event_name == 'workflow_run' &&
         github.event.workflow_run.event == 'push' &&
-        (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == 'prod') &&
+        (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == '1gov_stag' || github.event.workflow_run.head_branch == 'prod') &&
         github.event.workflow_run.conclusion == 'success'
       )
     runs-on: ubuntu-latest
@@ -97,8 +98,8 @@ jobs:
 
           if [ "${EVENT_NAME}" = "workflow_run" ]; then
             echo "Evaluating automatic post-Quality-Gate deployment for branch=${WR_HEAD_BRANCH}, sha=${WR_HEAD_SHA}, conclusion=${WR_CONCLUSION}, wr_event=${WR_EVENT}, actor=${ACTOR}"
-            if [ "${WR_EVENT}" != "push" ] || [ "${WR_CONCLUSION}" != "success" ] || { [ "${WR_HEAD_BRANCH}" != "prod" ] && [ "${WR_HEAD_BRANCH}" != "main" ]; }; then
-              echo "::error::Automatic deployment requires a passing push-triggered DevSecOps Quality Gate run on main or prod (got event=${WR_EVENT}, branch=${WR_HEAD_BRANCH}, conclusion=${WR_CONCLUSION})."
+            if [ "${WR_EVENT}" != "push" ] || [ "${WR_CONCLUSION}" != "success" ] || { [ "${WR_HEAD_BRANCH}" != "prod" ] && [ "${WR_HEAD_BRANCH}" != "main" ] && [ "${WR_HEAD_BRANCH}" != "1gov_stag" ]; }; then
+              echo "::error::Automatic deployment requires a passing push-triggered DevSecOps Quality Gate run on main, 1gov_stag, or prod (got event=${WR_EVENT}, branch=${WR_HEAD_BRANCH}, conclusion=${WR_CONCLUSION})."
               exit 1
             fi
             if ! printf '%s' "${WR_HEAD_SHA}" | grep -Eq '^[0-9a-f]{40}$'; then
@@ -118,6 +119,8 @@ jobs:
             export REF_NAME="refs/heads/${WR_HEAD_BRANCH}"
             if [ "${WR_HEAD_BRANCH}" = "prod" ]; then
               TARGET_ENV="production"
+            elif [ "${WR_HEAD_BRANCH}" = "1gov_stag" ]; then
+              TARGET_ENV="1gov_stag"
             else
               TARGET_ENV="staging"
             fi
@@ -323,8 +326,8 @@ jobs:
             fi
           fi
 
-          # 6. Require passing 'Enforce Quality & Security' check-run on the exact commit SHA for prod and main
-          if [ "${REF_NAME}" = "refs/heads/prod" ] || [ "${REF_NAME}" = "refs/heads/main" ]; then
+          # 6. Require passing 'Enforce Quality & Security' check-run on the exact commit SHA for prod, main, and 1gov_stag
+          if [ "${REF_NAME}" = "refs/heads/prod" ] || [ "${REF_NAME}" = "refs/heads/main" ] || [ "${REF_NAME}" = "refs/heads/1gov_stag" ]; then
             echo "Verifying 'Enforce Quality & Security' check-run status on commit ${COMMIT_SHA}..."
             CHECK_JSON=$(curl -fsSL \
               -H "Accept: application/vnd.github+json" \
@@ -356,7 +359,7 @@ jobs:
         (
           github.event_name == 'workflow_run' &&
           github.event.workflow_run.event == 'push' &&
-          github.event.workflow_run.head_branch == 'main' &&
+          (github.event.workflow_run.head_branch == 'main' || github.event.workflow_run.head_branch == '1gov_stag') &&
           github.event.workflow_run.conclusion == 'success'
         ) ||
         (
@@ -368,10 +371,11 @@ jobs:
       needs.verify-deployment-gate.outputs.target_env != 'production'
     runs-on: ubuntu-latest
     environment:
-      name: ${{ github.ref == 'refs/heads/1gov_stag' && '1gov_stag' || 'staging' }}
+      name: ${{ needs.verify-deployment-gate.outputs.target_env == '1gov_stag' && '1gov_stag' || 'staging' }}
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
       VERIFIED_SHA: ${{ needs.verify-deployment-gate.outputs.verified_sha }}
+      TARGET_ENV: ${{ needs.verify-deployment-gate.outputs.target_env }}
     steps:
       - name: Checkout verified commit SHA (TOCTOU Protection)
         uses: actions/checkout@v4
@@ -396,13 +400,13 @@ jobs:
         run: docker login registry.digitalocean.com -u ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }} -p ${{ secrets.DIGITALOCEAN_ACCESS_TOKEN }}
 
       - name: Build and Push Backend Docker Image (Staging)
-        if: github.ref != 'refs/heads/1gov_stag'
+        if: needs.verify-deployment-gate.outputs.target_env != '1gov_stag'
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-backend"
           docker build -t $IMAGE_NAME:${VERIFIED_SHA} .
           docker push $IMAGE_NAME:${VERIFIED_SHA}
-          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+          if [ "${TARGET_ENV}" = "staging" ]; then
             docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
             docker push $IMAGE_NAME:staging-latest
           fi
@@ -431,28 +435,28 @@ jobs:
             --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
             -t $IMAGE_NAME:${VERIFIED_SHA} ./frontend
           docker push $IMAGE_NAME:${VERIFIED_SHA}
-          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+          if [ "${TARGET_ENV}" = "staging" ]; then
             docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
             docker push $IMAGE_NAME:staging-latest
-          elif [ "${{ github.ref }}" = "refs/heads/1gov_stag" ]; then
+          elif [ "${TARGET_ENV}" = "1gov_stag" ]; then
             docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:1gov_stag
             docker push $IMAGE_NAME:1gov_stag
           fi
 
       - name: Build and Push Recorder Docker Image (Staging)
-        if: github.ref != 'refs/heads/1gov_stag'
+        if: needs.verify-deployment-gate.outputs.target_env != '1gov_stag'
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-recorder"
           docker build -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
           docker push $IMAGE_NAME:${VERIFIED_SHA}
-          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+          if [ "${TARGET_ENV}" = "staging" ]; then
             docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
             docker push $IMAGE_NAME:staging-latest
           fi
 
       - name: Authenticate with Staging Kubernetes Cluster & Verify Non-Production Context
-        if: github.ref != 'refs/heads/1gov_stag'
+        if: needs.verify-deployment-gate.outputs.target_env != '1gov_stag'
         run: |
           set -euo pipefail
           doctl kubernetes cluster kubeconfig save ${{ secrets.DO_CLUSTER_NAME }}
@@ -467,7 +471,7 @@ jobs:
           fi
 
       - name: Deploy Manifests to Staging Kubernetes (Workloads Only — Zero Secret Mutation)
-        if: github.ref != 'refs/heads/1gov_stag'
+        if: needs.verify-deployment-gate.outputs.target_env != '1gov_stag'
         run: |
           set -euo pipefail
           sed -i "s/__NEXT_PUBLIC_BACKEND_DOMAIN__/${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }}/g" k8s/base/ingress.yaml
