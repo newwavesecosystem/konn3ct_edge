@@ -19,7 +19,7 @@ import { joinRoomKv4 } from './rooms';
 
 // Override via env var for other environments.
 const EDGE_FRONTEND_URL =
-  process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://edge-test.konn3ct.net';
+  process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com';
 
 /**
  * Get a WebRTC connection JWT for the signal server.
@@ -30,6 +30,7 @@ const EDGE_FRONTEND_URL =
 export interface AttendeeTokenResult {
   token: string;
   signalUrl?: string;
+  roomId?: string;
 }
 
 /**
@@ -68,10 +69,11 @@ export async function getAttendeeToken(
       joinData?.url?.match(/[?&]t=([^&]+)/)?.[1];
 
     const signalUrl = joinData?.signalUrl || joinData?.signal_url;
+    const canonicalFromUrl = joinData?.url?.match(/\/meeting\/([^?&/]+)/)?.[1];
 
     if (fallbackToken) {
       console.log('[edgeApi] Got meeting token and signalUrl via main API /kv4/join-room');
-      return { token: fallbackToken, signalUrl };
+      return { token: fallbackToken, signalUrl, roomId: canonicalFromUrl || roomId };
     }
   } catch (e: any) {
     if (e.response?.data?.message) {

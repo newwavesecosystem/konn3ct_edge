@@ -1,13 +1,46 @@
 import { Router, Request, Response } from 'express';
 import OpenAI from 'openai';
+import { GoogleGenAI } from '@google/genai';
 import { db } from '../db';
+import { redis } from '../redis';
 import { logger } from '../logger';
 import { requireAuth } from '../middleware/auth';
 import { roomTranscripts, rooms } from '../signaling/server';
+import { synthesizeSpeechMp3 } from '../services/ttsService';
 
 export const aiRouter = Router();
 
 aiRouter.use(requireAuth);
+
+// --- Live Voice Interpretation TTS (Binary audio/mpeg) ---
+aiRouter.post('/tts', async (req: Request, res: Response) => {
+  try {
+    const { text, targetLanguage, speakerId } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ error: 'Missing text for speech synthesis' });
+    }
+
+    const audioBuffer = await synthesizeSpeechMp3(
+      text,
+      typeof targetLanguage === 'string' ? targetLanguage : 'en',
+      typeof speakerId === 'string' ? speakerId : undefined
+    );
+
+    if (!audioBuffer) {
+      return res.status(502).json({ error: 'Speech synthesis unavailable' });
+    }
+
+    const isWav =
+      audioBuffer.length >= 4 && audioBuffer.subarray(0, 4).toString('ascii') === 'RIFF';
+    res.setHeader('Content-Type', isWav ? 'audio/wav' : 'audio/mpeg');
+    res.setHeader('Content-Length', String(audioBuffer.length));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    return res.status(200).send(audioBuffer);
+  } catch (error: any) {
+    logger.error(`Error synthesizing speech in /api/ai/tts: ${error?.message || error}`);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
 
 // --- 1. Get Transcription ---
 aiRouter.get('/transcription/:roomId', async (req: Request, res: Response) => {
@@ -129,25 +162,41 @@ aiRouter.post('/summary/:roomId', async (req: Request, res: Response) => {
     const fullText = transcriptions.map((t: { content: string }) => t.content).join('\n');
 
     const { generateMeetingSummaryData } = require('../ai/summarizer');
-    const { summary: summaryText, actionItems } = await generateMeetingSummaryData(fullText);
+    const { summary: summaryText, actionItems, minutes, highlights } = await generateMeetingSummaryData(fullText);
 
     if (summaryText === "Summary could not be generated.") {
       return res.status(502).json({ error: 'AI processing failed' });
     }
 
-    // Upsert the summary
-    const summary = await db.meetingSummary.upsert({
-      where: { roomId },
-      update: {
-        actionItems,
-        summary: summaryText
-      },
-      create: {
-        roomId,
-        actionItems,
-        summary: summaryText
-      }
-    });
+    const latestTranscription = transcriptions[transcriptions.length - 1];
+    const existingSummary = latestTranscription?.meetingInstanceId
+      ? await db.meetingSummary.findUnique({ where: { meetingInstanceId: latestTranscription.meetingInstanceId } })
+      : await db.meetingSummary.findFirst({ where: { roomId }, orderBy: { createdAt: 'desc' } });
+
+    const summary = existingSummary
+      ? await db.meetingSummary.update({
+          where: { id: existingSummary.id },
+          data: {
+            actionItems,
+            summary: summaryText,
+            minutes: minutes || null,
+            highlights,
+            title: existingSummary.title || room.name,
+          }
+        })
+      : await db.meetingSummary.create({
+          data: {
+            roomId,
+            meetingInstanceId: latestTranscription?.meetingInstanceId || null,
+            externalMeetingId: latestTranscription?.externalMeetingId || null,
+            title: room.name,
+            actionItems,
+            summary: summaryText,
+            minutes: minutes || null,
+            highlights,
+            endedAt: new Date(),
+          }
+        });
 
     logger.info(`AI Summary generated for room ${roomId}`);
     res.status(200).json(summary);
@@ -168,8 +217,8 @@ aiRouter.post('/chat/:roomSlug', async (req: Request, res: Response) => {
       return res.status(400).json({ error: "Missing question" });
     }
 
-    if (!process.env.OPENAI_API_KEY) {
-      return res.status(500).json({ error: "OpenAI API Key is missing on the server." });
+    if (!process.env.OPENAI_API_KEY && !process.env.GEMINI_API_KEY) {
+      return res.status(500).json({ error: "Neither OpenAI nor Gemini API Key is configured on the server." });
     }
 
     // Verify room access (try by ID first, then fallback to slug)
@@ -209,8 +258,24 @@ aiRouter.post('/chat/:roomSlug', async (req: Request, res: Response) => {
     }
     if (!hasAccess) return res.status(403).json({ error: 'Forbidden' });
 
-    // Fetch live transcript from memory
-    const transcripts = roomTranscripts.get(roomId) || roomTranscripts.get(room.slug) || [];
+    // Fetch live transcript from memory + Redis (so multi-pod signaling servers always see the full transcript)
+    let transcripts = [...(roomTranscripts.get(roomId) || roomTranscripts.get(room.slug) || [])];
+    try {
+      const rawRedis = await redis.lrange(`room:${roomId}:transcripts`, 0, -1).catch(() => [] as string[]);
+      if (rawRedis && rawRedis.length > 0) {
+        const parsedRedis = rawRedis
+          .map((item: string) => {
+            try { return JSON.parse(item); } catch { return null; }
+          })
+          .filter(Boolean);
+        if (parsedRedis.length > transcripts.length) {
+          transcripts = parsedRedis;
+        }
+      }
+    } catch {
+      // Ignore Redis read error and use in-memory transcripts
+    }
+
     const transcriptText = transcripts
       .sort((a, b) => a.timestamp - b.timestamp)
       .map(t => `[${new Date(t.timestamp).toLocaleTimeString()}] ${t.name}: ${t.text}`)
@@ -221,44 +286,102 @@ aiRouter.post('/chat/:roomSlug', async (req: Request, res: Response) => {
     const hostName = (room.owner as any)?.name || 'Unknown Host';
     const requesterName = userName || 'Unknown Participant';
 
-    const openai = new OpenAI({
-      apiKey: process.env.OPENAI_API_KEY,
-    });
+    const systemPrompt = `You are Konn3ct AI, a helpful, polite, and intelligent in-meeting assistant. 
+Your job is to answer the user's question based strictly on the provided meeting transcript and meeting metadata.
+If the answer is not in the transcript or metadata, politely say that you don't have that information.
+If the transcript is completely empty, politely inform the user that nobody has spoken yet or transcription just started.
+Keep your answers clear and well-structured, formatting them with markdown (bullet points, bold text).
 
-    const response = await openai.chat.completions.create({
-      model: "gpt-4o-mini",
-      messages: [
-        {
-          role: "system",
-          content: `You are Konn3ct AI, a helpful, polite, and intelligent in-meeting assistant. 
-          Your job is to answer the user's question based strictly on the provided meeting transcript and meeting metadata.
-          If the answer is not in the transcript or metadata, politely say that you don't have that information.
-          If the transcript is completely empty, politely inform the user that nobody has spoken yet or transcription just started.
-          Keep your answers concise, formatting them with markdown if helpful (bullet points, bold text).
-          
-          Meeting Metadata:
-          - The Host (owner) of this meeting is: ${hostName}.
-          - Current active attendees in the room: ${activeAttendeesCount}.
-          - The user asking you this question is named: ${requesterName}. If the user asks about "me" or "my name", they are referring to ${requesterName}.
+IMPORTANT RULES FOR "HAS MY NAME BEEN MENTIONED?" OR SELF-REFERENCE QUESTIONS:
+- The user asking you this question is named: "${requesterName}" (also check for their first name or last name in spoken dialogue).
+- Do NOT count transcript lines where "${requesterName}" is simply the speaker label prefix (i.e. "[time] ${requesterName}: ...") as someone mentioning their name.
+- Look for places where OTHER participants mentioned "${requesterName}" (or their first/last name) in spoken text, or directly addressed/assigned something to them.
+- If their name WAS mentioned by others, you MUST explain:
+  1. **Who** mentioned them (and the time),
+  2. **What their name was mentioned for** (the specific topic, question asked, feedback, or action item/task assigned), and
+  3. A brief quote or summary of what was said.
+- If nobody else has mentioned their name in the spoken dialogue yet, clearly state that no other participant has mentioned their name so far (and optionally note if they themselves have spoken in the meeting).
 
-          Here is the meeting transcript so far:
-          ---
-          ${transcriptText || "[No transcript available yet. The meeting just started or nobody has spoken.]"}
-          ---
-          `,
-        },
-        {
-          role: "user",
-          content: question,
-        },
-      ],
-      temperature: 0.2,
-    });
+Meeting Metadata:
+- The Host (owner) of this meeting is: ${hostName}.
+- Current active attendees in the room: ${activeAttendeesCount}.
+- The user asking you this question is named: ${requesterName}. If the user asks about "me" or "my name", they are referring to ${requesterName}.
 
-    const answer = response.choices[0]?.message?.content?.trim();
+Here is the meeting transcript so far:
+---
+${transcriptText || "[No transcript available yet. The meeting just started or nobody has spoken.]"}
+---`;
+
+    let answer: string | undefined;
+
+    // 1. Try OpenAI first
+    if (process.env.OPENAI_API_KEY) {
+      try {
+        const openai = new OpenAI({
+          apiKey: process.env.OPENAI_API_KEY,
+          timeout: 8000,
+          maxRetries: 0,
+        });
+
+        const response = await openai.chat.completions.create({
+          model: "gpt-4o-mini",
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: question },
+          ],
+          temperature: 0.2,
+        });
+
+        answer = response.choices[0]?.message?.content?.trim();
+      } catch (openaiErr: any) {
+        logger.warn(`[Konn3ct AI] OpenAI failed (${openaiErr?.status || ''} ${openaiErr?.code || openaiErr?.message}), falling back to Gemini`);
+      }
+    }
+
+    // 2. Fallback to Google Gemini (gemini-2.5-flash)
+    if (!answer && process.env.GEMINI_API_KEY) {
+      try {
+        const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+        const geminiRes = await ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: `${systemPrompt}\n\nUser Question: ${question}`,
+        });
+        answer = geminiRes.text?.trim();
+      } catch (geminiErr: any) {
+        logger.error(`[Konn3ct AI] Gemini fallback failed: ${geminiErr?.message || geminiErr}`);
+      }
+    }
+
+    // 3. Deterministic heuristic fallback if both LLM providers are unavailable/quota-exhausted
+    if (!answer) {
+      if (transcripts.length === 0) {
+        answer = "Nobody has spoken yet or live transcription just started, so there is no meeting transcript to analyze yet.";
+      } else {
+        const qLower = question.toLowerCase();
+        if (qLower.includes("name") && qLower.includes("mention")) {
+          const firstName = requesterName.split(/\s+/)[0]?.toLowerCase() || '';
+          const mentions = transcripts.filter(
+            t => t.name !== requesterName && firstName.length >= 2 && t.text.toLowerCase().includes(firstName)
+          );
+          answer = mentions.length > 0
+            ? `Yes, **${requesterName}** was mentioned ${mentions.length} time(s):\n` +
+              mentions.slice(-5).map(m => `- **${m.name}**: "${m.text}"`).join('\n')
+            : `No, **${requesterName}** has not been mentioned in the transcript so far.`;
+        } else {
+          const recent = transcripts.slice(-12);
+          const speakers = Array.from(new Set(transcripts.map(t => t.name)));
+          answer =
+            `### Meeting Highlights So Far\n` +
+            `- **Active Speakers:** ${speakers.join(', ')}\n` +
+            `- **Recent Discussion:**\n` +
+            recent.map(t => `  - **${t.name}**: ${t.text}`).join('\n');
+        }
+      }
+    }
+
     res.status(200).json({ answer });
   } catch (error: any) {
-    logger.error("Konn3ct AI error:", error);
+    logger.error(`Konn3ct AI error: ${error?.message || error}`);
     res.status(500).json({ error: "Failed to generate AI response" });
   }
 });
@@ -287,8 +410,9 @@ aiRouter.get('/summary/:roomId', async (req: Request, res: Response) => {
     }
     if (!hasAccess) return res.status(403).json({ error: 'Forbidden' });
 
-    const summary = await db.meetingSummary.findUnique({
-      where: { roomId }
+    const summary = await db.meetingSummary.findFirst({
+      where: { roomId },
+      orderBy: { createdAt: 'desc' }
     });
 
     if (!summary) {

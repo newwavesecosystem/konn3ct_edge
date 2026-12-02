@@ -30,7 +30,8 @@ import { MediasoupService } from '../webrtc/MediasoupService';
 import { setActiveMeetingService } from '../webrtc/activeMeetingService';
 import { useAuthStore } from '../store/useAuthStore';
 import { getAttendeeToken } from '../api/edgeApi';
-import { fetchMyRooms, startRoom } from '../api/rooms';
+import { fetchMyRooms, startRoom, validateMeetingKv4 } from '../api/rooms';
+import { useMeetingStore } from '../store/useMeetingStore';
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 type Props = NativeStackScreenProps<RootStackParamList, 'Lobby'>;
@@ -101,7 +102,7 @@ function useElapsed(active: boolean) {
 
 // ─── Main Screen ───────────────────────────────────────────────────────────────
 export default function LobbyScreen({ route, navigation }: Props) {
-  const { roomId, meetingToken, signalUrl: initialSignalUrl, micOn = true, cameraOn = true } = route.params as any;
+  const { roomId, roomName: initialRoomName, meetingToken, signalUrl: initialSignalUrl, micOn = true, cameraOn = true } = route.params as any;
   const insets = useSafeAreaInsets();
   const user = useAuthStore(s => s.user);
   const initials = user?.name
@@ -110,7 +111,8 @@ export default function LobbyScreen({ route, navigation }: Props) {
   const displayName = user?.name || 'You';
 
   const [status, setStatus] = useState<LobbyStatus>('connecting');
-  const [roomName, setRoomName] = useState<string>(roomId);
+  const [roomName, setRoomName] = useState<string>(initialRoomName || roomId);
+  const resolvedRoomNameRef = useRef<string>(initialRoomName || '');
   const [errorMsg, setErrorMsg] = useState('');
 
   const serviceRef = useRef<MediasoupService | null>(null);
@@ -159,7 +161,17 @@ export default function LobbyScreen({ route, navigation }: Props) {
         setStatus('active');
         setTimeout(() => {
           if (isMountedRef.current) {
-            navigation.replace(meetingRoute as any, { roomId, meetingToken, micOn, cameraOn });
+            const finalRoomName = resolvedRoomNameRef.current || (service as any).roomName || initialRoomName;
+            if (finalRoomName) {
+              useMeetingStore.getState().setRoomName(finalRoomName);
+            }
+            navigation.replace(meetingRoute as any, {
+              roomId: service.roomId || roomId,
+              ...(finalRoomName ? { roomName: finalRoomName } : {}),
+              meetingToken: service.getSessionToken() || meetingToken,
+              micOn,
+              cameraOn,
+            });
           }
         }, 400);
       } else if (newStatus === 'denied') {
@@ -178,55 +190,86 @@ export default function LobbyScreen({ route, navigation }: Props) {
       try {
         let tokenToUse = meetingToken;
         let signalUrlToUse = initialSignalUrl;
-        if (!tokenToUse) {
-          const authUser = useAuthStore.getState().user;
+        const authUser = useAuthStore.getState().user;
 
-          // Check if authenticated user is the owner of this room
-          if (authUser) {
-            try {
-              const myRooms = await fetchMyRooms();
-              const matchedRoom = (myRooms || []).find((r: any) => 
-                String(r.url) === String(roomId) || 
-                String(r.slug) === String(roomId) || 
-                String(r.id) === String(roomId)
-              );
-              if (matchedRoom && matchedRoom.id) {
-                console.log('[LobbyScreen] Authenticated user owns room', matchedRoom.id, '-> Starting room as host');
-                const startRes = await startRoom(matchedRoom.id);
-                if (startRes?.sessionToken) {
-                  tokenToUse = startRes.sessionToken;
-                  signalUrlToUse = startRes.signalUrl || startRes.signal_url || initialSignalUrl;
-                  console.log('[LobbyScreen] Successfully obtained HOST sessionToken for room owner');
-                }
-              }
-            } catch (hostErr) {
-              console.warn('[LobbyScreen] Auto-host check error, using attendee fallback:', hostErr);
-            }
-          }
-
-          if (!tokenToUse) {
-            const tokenRes = await getAttendeeToken(
-              roomId,
-              authUser?.name || 'Guest',
-              authUser?.email || 'guest@conn3ct.com',
-              cameraOn,
-              micOn
+        // Check if authenticated user is the owner of this room (by slug, ID, or name)
+        if (authUser) {
+          try {
+            const myRooms = await fetchMyRooms();
+            const normalizedRoomId = String(roomId || '').trim().toLowerCase();
+            const matchedRoom = (myRooms || []).find((r: any) =>
+              String(r.url || '').toLowerCase() === normalizedRoomId ||
+              String(r.slug || '').toLowerCase() === normalizedRoomId ||
+              String(r.id || '') === String(roomId) ||
+              String(r.name || '').trim().toLowerCase() === normalizedRoomId
             );
-            tokenToUse = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
-            signalUrlToUse = typeof tokenRes === 'string' ? initialSignalUrl : (tokenRes.signalUrl || initialSignalUrl);
+            if (matchedRoom && matchedRoom.id) {
+              if (matchedRoom.name && typeof matchedRoom.name === 'string' && matchedRoom.name.trim()) {
+                resolvedRoomNameRef.current = matchedRoom.name.trim();
+                setRoomName(matchedRoom.name.trim());
+                useMeetingStore.getState().setRoomName(matchedRoom.name.trim());
+              }
+              console.log('[LobbyScreen] Authenticated user owns room', matchedRoom.id, '-> Starting room as host');
+              const startRes = await startRoom(matchedRoom.id);
+              const hostSessionToken = startRes?.sessionToken || startRes?.url?.match(/[?&]t=([^&]+)/)?.[1];
+              if (hostSessionToken) {
+                tokenToUse = hostSessionToken;
+                signalUrlToUse = startRes.signalUrl || startRes.signal_url || initialSignalUrl;
+                console.log('[LobbyScreen] Successfully obtained HOST sessionToken for room owner');
+              }
+            }
+          } catch (hostErr) {
+            console.warn('[LobbyScreen] Auto-host check error, using attendee fallback:', hostErr);
           }
+        }
+
+        if (!tokenToUse) {
+          const tokenRes = await getAttendeeToken(
+            roomId,
+            authUser?.name || 'Guest',
+            authUser?.email || 'guest@conn3ct.com',
+            cameraOn,
+            micOn
+          );
+          tokenToUse = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
+          signalUrlToUse = typeof tokenRes === 'string' ? initialSignalUrl : (tokenRes.signalUrl || initialSignalUrl);
         }
         const initialStatus = await service.connect(tokenToUse, signalUrlToUse);
         if (!isMountedRef.current) return;
 
-        // Try to get room name from the service after connect
-        if ((service as any).roomName) setRoomName((service as any).roomName);
+        const authoritativeRoomId = service.roomId || roomId;
+
+        // Resolve human-readable Meeting Name / Title if not already known
+        if (!resolvedRoomNameRef.current) {
+          try {
+            const validation = await validateMeetingKv4(authoritativeRoomId);
+            const validatedTitle = validation?.data?.name || validation?.room?.name;
+            if (typeof validatedTitle === 'string' && validatedTitle.trim()) {
+              resolvedRoomNameRef.current = validatedTitle.trim();
+              setRoomName(validatedTitle.trim());
+              useMeetingStore.getState().setRoomName(validatedTitle.trim());
+            }
+          } catch {
+            // Non-blocking fallback
+          }
+        }
+        const finalRoomName = resolvedRoomNameRef.current || (service as any).roomName || initialRoomName;
+        if (finalRoomName) {
+          setRoomName(finalRoomName);
+          useMeetingStore.getState().setRoomName(finalRoomName);
+        }
 
         if (initialStatus === 'active') {
           // Bypass lobby — user is host or waiting room is disabled
           handedOffRef.current = true;
           setActiveMeetingService(service);
-          navigation.replace(meetingRoute as any, { roomId, meetingToken, micOn, cameraOn });
+          navigation.replace(meetingRoute as any, {
+            roomId: authoritativeRoomId,
+            ...(finalRoomName ? { roomName: finalRoomName } : {}),
+            meetingToken: tokenToUse || service.getSessionToken() || meetingToken,
+            micOn,
+            cameraOn,
+          });
         } else if (initialStatus === 'waiting') {
           // Show lobby — wait for host to admit
           setStatus('waiting');
@@ -582,6 +625,9 @@ const styles = StyleSheet.create({
   scrollContent: {
     padding: 20,
     gap: 16,
+    width: '100%',
+    maxWidth: 520,
+    alignSelf: 'center',
   },
   cardContainer: {
     gap: 16,

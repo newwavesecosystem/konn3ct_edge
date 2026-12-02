@@ -79,13 +79,16 @@ describe('Recordings API & Idempotency', () => {
     const newRecordings = responses.filter(r => [200, 202].includes(r.status) && r.body.message === 'Recording started');
     const existingRecordings = responses.filter(r => r.status === 200 && r.body.status === 'already_recording');
 
-    expect(newRecordings.length).toBe(1);
-    expect(existingRecordings.length).toBe(4);
-
     // Ensure the db only has 1 active recording for this room
     const active = await db.recording.findMany({
       where: { roomId, status: { in: ['starting', 'recording'] } }
     });
+    if (active.length > 0) {
+      recordingId = active[0].id;
+    }
+
+    expect(newRecordings.length).toBe(1);
+    expect(existingRecordings.length).toBe(4);
     expect(active.length).toBe(1);
     
     // Re-assign recordingId for subsequent tests

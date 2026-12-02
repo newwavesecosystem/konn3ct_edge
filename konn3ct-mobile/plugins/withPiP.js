@@ -4,19 +4,34 @@ const path = require('path');
 
 const PIP_MODULE_CODE = `package com.onegov.govmeeting.pip
 
-import android.app.PictureInPictureParams
+import android.content.pm.ActivityInfo
 import android.os.Build
-import android.util.Rational
+import android.os.Handler
+import android.os.Looper
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
-import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.onegov.govmeeting.MainActivity
 
 class PipModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     companion object {
-        var isMeetingActive = false
+        @Volatile var isMeetingActive = false
+        @Volatile var isMuted = false
+        @Volatile var isSuppressingPip = false
         var staticReactContext: ReactApplicationContext? = null
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val clearSuppressionRunnable = Runnable {
+        if (isSuppressingPip) {
+            isSuppressingPip = false
+            val activity = reactContext.currentActivity as? MainActivity ?: return@Runnable
+            activity.runOnUiThread {
+                activity.updatePipActions(isMuted)
+                activity.enterPipFromBackgroundIfNeeded()
+            }
+        }
     }
 
     init {
@@ -29,24 +44,64 @@ class PipModule(private val reactContext: ReactApplicationContext) : ReactContex
 
     @ReactMethod
     fun enterPipMode(width: Int, height: Int) {
-        val activity = reactContext.currentActivity ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(width, height))
-                .build()
-            activity.enterPictureInPictureMode(params)
+        val activity = reactContext.currentActivity as? MainActivity ?: return
+        activity.runOnUiThread {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.isInPictureInPictureMode && !isSuppressingPip) {
+                try {
+                    activity.enterPictureInPictureMode(activity.buildPipParams(isMuted, width, height))
+                } catch (_: Exception) {}
+            }
         }
     }
 
     @ReactMethod
     fun setMeetingActive(active: Boolean) {
         isMeetingActive = active
+        if (!active) {
+            mainHandler.removeCallbacks(clearSuppressionRunnable)
+            isSuppressingPip = false
+        }
+        val activity = reactContext.currentActivity as? MainActivity ?: return
+        activity.runOnUiThread {
+            activity.updatePipActions(isMuted)
+        }
+    }
+
+    @ReactMethod
+    fun updateMuteState(muted: Boolean) {
+        isMuted = muted
+        val activity = reactContext.currentActivity as? MainActivity ?: return
+        activity.runOnUiThread {
+            activity.updatePipActions(muted)
+        }
+    }
+
+    @ReactMethod
+    fun setSuppressPip(suppress: Boolean) {
+        mainHandler.removeCallbacks(clearSuppressionRunnable)
+        isSuppressingPip = suppress
+        if (suppress) {
+            // Native safety auto-reset (8s) so PiP suppression can never remain stuck if JS timers pause during MediaProjection
+            mainHandler.postDelayed(clearSuppressionRunnable, 8000L)
+        }
+        val activity = reactContext.currentActivity as? MainActivity ?: return
+        activity.runOnUiThread {
+            activity.updatePipActions(isMuted)
+            if (!suppress) {
+                activity.enterPipFromBackgroundIfNeeded()
+            }
+        }
+    }
+
+    @ReactMethod
+    fun setOrientation(landscape: Boolean) {
         val activity = reactContext.currentActivity ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val params = PictureInPictureParams.Builder()
-                .setAutoEnterEnabled(active)
-                .build()
-            activity.setPictureInPictureParams(params)
+        activity.runOnUiThread {
+            activity.requestedOrientation = if (landscape) {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
     }
 
@@ -66,6 +121,7 @@ import android.content.Intent
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.bridge.Arguments
 import com.onegov.govmeeting.MainActivity
+import com.onegov.govmeeting.meeting.KonnMeetingForegroundService
 
 class PipActionsReceiver : BroadcastReceiver() {
     companion object {
@@ -76,6 +132,16 @@ class PipActionsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             ACTION_TOGGLE_MUTE -> {
+                // Optimistically flip native mute state so PiP and ongoing call notification update immediately
+                val nextMuted = !PipModule.isMuted
+                PipModule.isMuted = nextMuted
+                KonnMeetingForegroundService.instance?.refreshNotification(nextMuted)
+                (PipModule.staticReactContext?.currentActivity as? MainActivity)?.let { activity ->
+                    activity.runOnUiThread {
+                        activity.updatePipActions(nextMuted)
+                    }
+                }
+
                 PipModule.staticReactContext?.let { reactContext ->
                     val params = Arguments.createMap()
                     params.putString("action", "toggle_mute")
@@ -154,6 +220,7 @@ function addPiPSupport(androidManifest) {
         {
           action: [
             { $: { 'android:name': 'ACTION_TOGGLE_MUTE' } },
+            { $: { 'android:name': 'ACTION_LEAVE' } },
             { $: { 'android:name': 'ACTION_RETURN_TO_APP' } }
           ]
         }
@@ -221,11 +288,15 @@ const withPiPMainActivity = (config) => {
     let content = config.modResults.contents;
 
     const imports = `
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.app.PictureInPictureParams
 import android.app.PendingIntent
 import android.app.RemoteAction
 import android.content.Intent
 import android.graphics.drawable.Icon
+import android.util.Rational
 import com.onegov.govmeeting.pip.PipModule
 import com.onegov.govmeeting.pip.PipActionsReceiver
 import com.facebook.react.modules.core.DeviceEventManagerModule
@@ -235,50 +306,87 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
     }
 
     const overrides = `
+  private val pipHandler = Handler(Looper.getMainLooper())
+  @Volatile private var isActivityResumed: Boolean = false
+
+  fun buildPipParams(isMuted: Boolean, width: Int = 16, height: Int = 9): PictureInPictureParams {
+      val muteIntent = Intent(this, PipActionsReceiver::class.java).apply {
+          action = PipActionsReceiver.ACTION_TOGGLE_MUTE
+      }
+      val muteReqCode = if (isMuted) 103 else 101
+      val mutePendingIntent = PendingIntent.getBroadcast(
+          this, muteReqCode, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+
+      val iconRes = if (isMuted) R.drawable.ic_pip_mic_off else R.drawable.ic_pip_mic_on
+      val title = if (isMuted) "Unmute" else "Mute"
+      val description = if (isMuted) "Unmute microphone" else "Mute microphone"
+
+      val micAction = RemoteAction(
+          Icon.createWithResource(this, iconRes),
+          title,
+          description,
+          mutePendingIntent
+      )
+
+      val leaveIntent = Intent(this, PipActionsReceiver::class.java).apply {
+          action = PipActionsReceiver.ACTION_LEAVE
+      }
+      val leavePendingIntent = PendingIntent.getBroadcast(
+          this, 102, leaveIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+      )
+      val leaveAction = RemoteAction(
+          Icon.createWithResource(this, R.drawable.ic_pip_leave),
+          "Leave",
+          "Leave Meeting",
+          leavePendingIntent
+      )
+
+      val safeW = if (width > 0) width else 16
+      val safeH = if (height > 0) height else 9
+      val builder = PictureInPictureParams.Builder()
+          .setAspectRatio(Rational(safeW, safeH))
+          .setActions(listOf(micAction, leaveAction))
+
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          builder.setAutoEnterEnabled(PipModule.isMeetingActive && !PipModule.isSuppressingPip)
+          builder.setSeamlessResizeEnabled(true)
+      }
+
+      return builder.build()
+  }
+
   fun updatePipActions(isMuted: Boolean) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) {
-          val muteIntent = Intent(this, PipActionsReceiver::class.java).apply {
-              action = PipActionsReceiver.ACTION_TOGGLE_MUTE
-          }
-          val mutePendingIntent = PendingIntent.getBroadcast(
-              this, 101, muteIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-          )
-          
-          val iconRes = if (isMuted) R.drawable.ic_pip_mic_off else R.drawable.ic_pip_mic_on
-          val title = if (isMuted) "Unmute" else "Mute"
-          val description = if (isMuted) "Unmute microphone" else "Mute microphone"
-          
-          val micAction = RemoteAction(
-              Icon.createWithResource(this, iconRes),
-              title,
-              description,
-              mutePendingIntent
-          )
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          try {
+              setPictureInPictureParams(buildPipParams(isMuted))
+          } catch (_: Exception) {}
+      }
+  }
 
-          val leaveIntent = Intent(this, PipActionsReceiver::class.java).apply {
-              action = PipActionsReceiver.ACTION_LEAVE
-          }
-          val leavePendingIntent = PendingIntent.getBroadcast(
-              this, 102, leaveIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-          )
-          val leaveAction = RemoteAction(
-              Icon.createWithResource(this, R.drawable.ic_pip_leave),
-              "Leave",
-              "Leave Meeting",
-              leavePendingIntent
-          )
+  private fun enterPipIfEligible(): Boolean {
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+      if (!PipModule.isMeetingActive || PipModule.isSuppressingPip) return false
+      if (isInPictureInPictureMode || isFinishing || isChangingConfigurations) return false
+      return try {
+          enterPictureInPictureMode(buildPipParams(PipModule.isMuted))
+      } catch (_: Exception) {
+          false
+      }
+  }
 
-          val params = PictureInPictureParams.Builder()
-              .setActions(listOf(micAction, leaveAction))
-              .build()
-          setPictureInPictureParams(params)
+  fun enterPipFromBackgroundIfNeeded() {
+      if (!isActivityResumed && PipModule.isMeetingActive && !PipModule.isSuppressingPip && !isInPictureInPictureMode) {
+          if (!enterPipIfEligible()) {
+              pipHandler.postDelayed({ enterPipIfEligible() }, 80L)
+          }
       }
   }
 
   override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
       super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
       if (isInPictureInPictureMode) {
-          updatePipActions(false)
+          updatePipActions(PipModule.isMuted)
       }
 
       PipModule.staticReactContext?.let { reactContext ->
@@ -287,14 +395,35 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       }
   }
 
+  override fun onResume() {
+      super.onResume()
+      isActivityResumed = true
+      pipHandler.removeCallbacksAndMessages(null)
+      updatePipActions(PipModule.isMuted)
+  }
+
   override fun onUserLeaveHint() {
       super.onUserLeaveHint()
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-          if (PipModule.isMeetingActive) {
-              val params = PictureInPictureParams.Builder().build()
-              enterPictureInPictureMode(params)
+      if (!enterPipIfEligible()) {
+          pipHandler.postDelayed({ enterPipIfEligible() }, 80L)
+      }
+  }
+
+  override fun onPause() {
+      isActivityResumed = false
+      if (PipModule.isMeetingActive && !PipModule.isSuppressingPip && !isInPictureInPictureMode) {
+          if (!enterPipIfEligible()) {
+              pipHandler.postDelayed({ enterPipIfEligible() }, 80L)
           }
       }
+      super.onPause()
+  }
+
+  override fun onStop() {
+      if (PipModule.isMeetingActive && !PipModule.isSuppressingPip && !isInPictureInPictureMode) {
+          enterPipIfEligible()
+      }
+      super.onStop()
   }
 `;
     if (!content.includes('onPictureInPictureModeChanged')) {

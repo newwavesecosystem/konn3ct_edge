@@ -15,9 +15,13 @@ import { useFocusEffect } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
 import { apiClient } from '../api/client';
-import { fetchSchedules, createSchedule, cancelSchedule } from '../api/schedule';
+import { createSchedule, cancelSchedule } from '../api/schedule';
+import { fetchUpcomingMeetings } from '../api/dashboard';
+import { syncMeetingReminders } from '../services/MeetingReminderService';
 import { fetchMyRooms } from '../api/rooms';
 import { useAuthStore } from '../store/useAuthStore';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 type Props = {
   navigation: NativeStackNavigationProp<RootStackParamList, 'MainTabs'>;
@@ -27,6 +31,7 @@ type Props = {
 export default function ScheduleScreen({ navigation, route }: Props) {
   const insets = useSafeAreaInsets();
   const user = useAuthStore(state => state.user);
+  const { lang } = useLanguageStore();
   
   const [meetings, setMeetings] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -72,10 +77,12 @@ export default function ScheduleScreen({ navigation, route }: Props) {
   const fetchData = async () => {
     try {
       const [meetRes, roomsRes] = await Promise.all([
-        fetchSchedules().catch(() => []),
+        fetchUpcomingMeetings().catch(() => []),
         fetchMyRooms().catch(() => [])
       ]);
-      setMeetings(Array.isArray(meetRes) ? meetRes : meetRes?.data || []);
+      const upcomingList = Array.isArray(meetRes) ? meetRes : [];
+      setMeetings(upcomingList);
+      void syncMeetingReminders(upcomingList);
       
       const parsedRooms = Array.isArray(roomsRes) ? roomsRes : roomsRes?.data || [];
       setRooms(parsedRooms);
@@ -301,8 +308,8 @@ export default function ScheduleScreen({ navigation, route }: Props) {
     <SafeAreaView style={styles.container}>
       <View style={styles.header}>
         <View>
-          <Text style={styles.title}>Schedule</Text>
-          <Text style={styles.subtitle}>Manage your upcoming meetings</Text>
+          <Text style={styles.title}>{t(lang, 'schedule')}</Text>
+          <Text style={styles.subtitle}>{t(lang, 'scheduleSubtitle')}</Text>
         </View>
         <TouchableOpacity 
           style={styles.fab}
@@ -326,8 +333,8 @@ export default function ScheduleScreen({ navigation, route }: Props) {
           ListEmptyComponent={
             <View style={styles.emptyState}>
               <Calendar size={48} color="#cbd5e1" />
-              <Text style={styles.emptyTitle}>No Upcoming Meetings</Text>
-              <Text style={styles.emptySubtitle}>Tap the + button to schedule your first session.</Text>
+              <Text style={styles.emptyTitle}>{t(lang, 'noUpcomingMeetings')}</Text>
+              <Text style={styles.emptySubtitle}>{t(lang, 'tapPlusToSchedule')}</Text>
             </View>
           }
         />

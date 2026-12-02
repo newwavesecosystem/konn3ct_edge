@@ -22,10 +22,12 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
-import { apiClient } from '../api/client';
-import { fetchDashboardStats, fetchTodayMeetings, DashboardStats, TodayMeeting } from '../api/dashboard';
-import { fetchSchedules } from '../api/schedule';
+import { apiClient, IS_DEV } from '../api/client';
+import { fetchDashboardStats, fetchTodayMeetings, fetchUpcomingMeetings, fetchAiSummaries, DashboardStats, TodayMeeting, AiSummaryInsight } from '../api/dashboard';
+import { syncMeetingReminders } from '../services/MeetingReminderService';
 import { createRoom, fetchMyRooms, fetchMyRoomsData, startRoom, joinRoomKv4, validateMeetingKv4 } from '../api/rooms';
+import { fetchProfile } from '../api/profile';
+import { isFreePlanUser } from '../api/payments';
 import { getAttendeeToken } from '../api/edgeApi';
 import { SIGNAL_SERVER_DOMAIN as SIGNAL_DOMAIN } from '../webrtc/MediasoupService';
 import { useAuthStore } from '../store/useAuthStore';
@@ -52,10 +54,10 @@ import {
 } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
-
-const IS_DEV = (process.env.EXPO_PUBLIC_API_URL || 'https://dev.konn3ct.ng/api/app').includes('dev.konn3ct.ng');
 
 // Brand colors matching dashboard design system
 const COLORS = {
@@ -125,6 +127,7 @@ export default function DashboardScreen({ navigation }: Props) {
   const [isCreating, setIsCreating] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
   const [joinStatus, setJoinStatus] = useState('Join Room');
+  const [joinError, setJoinError] = useState('');
   const [showJoinInput, setShowJoinInput] = useState(false);
   const [joinRoomId, setJoinRoomId] = useState('');
   const [joinMicOn, setJoinMicOn] = useState(true);
@@ -141,7 +144,9 @@ export default function DashboardScreen({ navigation }: Props) {
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const user = useAuthStore((s) => s.user);
+  const updateUser = useAuthStore((s) => s.updateUser);
   const logout = useAuthStore((s) => s.logout);
+  const { lang } = useLanguageStore();
 
   // Animations
   const headerFade = useRef(new Animated.Value(0)).current;
@@ -198,25 +203,33 @@ export default function DashboardScreen({ navigation }: Props) {
 
   const loadData = async () => {
     try {
-      const [summariesRes, schedRes, statsRes, todayRes, roomsRes] = await Promise.all([
+      const [summariesRes, upcomingRes, statsRes, todayRes, roomsRes, profileRes] = await Promise.all([
         // === PRODUCTION ENDPOINTS (PRESERVED) ===
-        apiClient.get('/ai/summaries').catch(() => ({ data: [] })),
-        fetchSchedules().catch(() => []),
+        fetchAiSummaries().catch(() => []),
+        fetchUpcomingMeetings().catch(() => []),
         
         // === DEV ENDPOINTS (NEW) ===
         fetchDashboardStats(),
         fetchTodayMeetings(),
         fetchMyRoomsData().catch(() => ({ rooms: [], total_rooms: 0, max_rooms: 0 })),
+        fetchProfile().catch(() => null),
       ]);
-      setPastRooms(summariesRes.data.slice(0, 3));
-      const schedulesArray = Array.isArray(schedRes) ? schedRes : schedRes?.data || [];
-      const now = new Date().getTime();
-      const futureSchedules = schedulesArray.filter((m: any) => {
-        const meetingTime = new Date(m.time || m.start_time || m.startTime || m.date).getTime();
-        // Keep it if it's in the future, or if parsing failed
-        return isNaN(meetingTime) || meetingTime >= now;
-      });
-      setUpcoming(futureSchedules);
+      if (profileRes) {
+        const profPlan = profileRes.user_plan?.id ?? profileRes.user?.plan ?? profileRes.plan;
+        const profSub = profileRes.user?.subscription ?? profileRes.subscription;
+        const profUserPlan = profileRes.user_plan;
+        if (profPlan !== undefined || profUserPlan !== undefined || profSub !== undefined) {
+          updateUser({
+            ...(profPlan !== undefined ? { plan: profPlan } : {}),
+            ...(profSub !== undefined ? { subscription: profSub } : {}),
+            ...(profUserPlan !== undefined ? { user_plan: profUserPlan } : {}),
+          });
+        }
+      }
+      setPastRooms(Array.isArray(summariesRes) ? summariesRes.slice(0, 5) : []);
+      const upcomingArray = Array.isArray(upcomingRes) ? upcomingRes : [];
+      setUpcoming(upcomingArray);
+      void syncMeetingReminders(upcomingArray);
       
       const adjustedStats = statsRes ? { ...statsRes } : { rooms: 0, upcoming_meetings: 0, streaming: 0, recordings: 0 };
       if (roomsRes && typeof roomsRes === 'object' && 'total_rooms' in roomsRes) {
@@ -257,52 +270,120 @@ export default function DashboardScreen({ navigation }: Props) {
   };
 
   const handleJoin = async () => {
-    const roomId = joinRoomId.trim();
+    const rawInput = joinRoomId.trim();
+    const roomId = rawInput.includes('/')
+      ? (rawInput.split('/').filter(Boolean).pop()?.split('?')[0]?.trim() || rawInput)
+      : rawInput;
+
     if (!roomId) {
-      Alert.alert("Error", "Please enter a valid Room ID.");
+      setJoinError('Please enter a valid Room ID.');
       return;
     }
 
+    setJoinError('');
     Keyboard.dismiss();
     setIsJoining(true);
 
     try {
+      // Step 0: Check if the authenticated user owns this room (by URL slug, ID, or room name)
+      // If so, start the room as Host directly so the owner doesn't fail validation or get stuck in waiting room
+      try {
+        const myRooms = await fetchMyRooms();
+        const normalizedInput = roomId.toLowerCase();
+        const ownedRoom = (myRooms || []).find(
+          (r: any) =>
+            String(r.url || '').toLowerCase() === normalizedInput ||
+            String(r.slug || '').toLowerCase() === normalizedInput ||
+            String(r.id || '') === roomId ||
+            String(r.name || '').trim().toLowerCase() === normalizedInput
+        );
+        if (ownedRoom && ownedRoom.id) {
+          setJoinStatus('Starting your room...');
+          const startRes = await startRoom(ownedRoom.id);
+          const hostToken = startRes?.sessionToken || startRes?.url?.match(/[?&]t=([^&]+)/)?.[1];
+          const hostSignalUrl = startRes?.signalUrl || startRes?.signal_url;
+          const resolvedOwnerSlug = ownedRoom.url || ownedRoom.slug || String(ownedRoom.id);
+          if (hostToken) {
+            setShowJoinInput(false);
+            setJoinRoomId('');
+            setJoinError('');
+            setJoinStatus('Join Room');
+            setIsJoining(false);
+            navigation.navigate('Meeting', {
+              roomId: resolvedOwnerSlug,
+              meetingToken: hostToken,
+              signalUrl: hostSignalUrl,
+              micOn: joinMicOn,
+              cameraOn: joinCameraOn,
+            });
+            return;
+          }
+        }
+      } catch (ownerCheckErr) {
+        console.warn('[JOIN] Owner room check skipped:', ownerCheckErr);
+      }
+
       // Step 1: Validate the room exists (case-insensitive on REST API)
       setJoinStatus('Validating room...');
       const validation = await validateMeetingKv4(roomId);
       console.log('[JOIN] validateMeetingKv4 response:', JSON.stringify(validation, null, 2));
-      if (!validation.success) {
+      if (!validation?.success) {
         console.warn('[JOIN] Room not found. Full response:', validation);
-        Alert.alert('Room Not Found', 'No room found with that ID. Please check and try again.');
+        setJoinError(
+          validation?.message ||
+          'No room found with that ID. Please check the Room ID shown on the host\'s screen and try again.'
+        );
         setIsJoining(false);
         setJoinStatus('Join Room');
         return;
       }
 
-      // Step 2: Get an ATTENDEE token via the Edge frontend API
-      // This calls /api/prejoin → /api/join which force-locks role to "attendee",
-      // ensuring the signal server puts the user in the waiting room.
+      // Use canonical room slug from validation response if provided
+      const canonicalRoomId =
+        validation?.room?.url ||
+        validation?.room?.slug ||
+        validation?.data?.url ||
+        validation?.data?.slug ||
+        roomId;
+
+      // Step 2: Get an ATTENDEE token via the Edge/main API
       setJoinStatus('Connecting...');
       const tokenRes = await getAttendeeToken(
-        roomId,
+        canonicalRoomId,
         user?.name || 'Guest',
-        user?.email || 'guest@conn3ct.com'
+        user?.email || 'guest@conn3ct.com',
+        joinCameraOn,
+        joinMicOn
       );
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
       const signalUrl = typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl;
+      const resolvedRoomId =
+        (typeof tokenRes !== 'string' && tokenRes.roomId) || canonicalRoomId;
 
       // Step 3: Navigate to lobby — LobbyScreen handles the WebSocket
       // connection and waiting room UI, including error states (404, host not ready).
       setShowJoinInput(false);
       setJoinRoomId('');
+      setJoinError('');
       setJoinStatus('Join Room');
       setIsJoining(false);
-      navigation.navigate('Lobby', { roomId, meetingToken, signalUrl, micOn: joinMicOn, cameraOn: joinCameraOn });
+      navigation.navigate('Lobby', {
+        roomId: resolvedRoomId,
+        meetingToken,
+        signalUrl,
+        micOn: joinMicOn,
+        cameraOn: joinCameraOn,
+      });
       return;
     } catch (e: any) {
       console.error('Join failed:', e.response?.data || e.message);
-      Alert.alert('Join Failed', e.response?.data?.message || 'Could not connect. Check the Room ID and try again.');
+      const errMessage =
+        e.response?.data?.message ||
+        e.response?.data?.error ||
+        e.message ||
+        'Could not connect. Check the Room ID and try again.';
+      setJoinError(errMessage);
     }
 
     setIsJoining(false);
@@ -418,16 +499,13 @@ export default function DashboardScreen({ navigation }: Props) {
               <Text style={styles.avatarBadgeText}>2</Text>
             </View>
           </TouchableOpacity>
-          <Text style={styles.stickyHeaderName}>Hi, {firstName.toUpperCase()}</Text>
+          <Text style={styles.stickyHeaderName}>{t(lang, 'hi')}, {firstName.toUpperCase()}</Text>
         </View>
 
         <View style={styles.stickyHeaderRight}>
           {APP_CONFIG.SHOW_NOTIFICATIONS && (
             <TouchableOpacity style={styles.iconBtn} activeOpacity={0.7} onPress={() => (navigation.navigate as any)('Notifications')}>
               <Bell color={COLORS.textPrimary} size={24} />
-              <View style={styles.notificationBadge}>
-                <Text style={styles.notificationBadgeText}>20</Text>
-              </View>
             </TouchableOpacity>
           )}
         </View>
@@ -446,7 +524,7 @@ export default function DashboardScreen({ navigation }: Props) {
           ]}
         >
           <Text style={styles.headerSubtitle}>
-            Here's what's happening with your meetings today.
+            {t(lang, 'happeningToday')}
           </Text>
         </Animated.View>
 
@@ -471,7 +549,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Video color={COLORS.brandGreen} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.rooms || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Total Rooms</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'totalRooms')}</Text>
             </View>
 
             {/* Upcoming */}
@@ -480,7 +558,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Calendar color={COLORS.amber} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.upcoming_meetings || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Upcoming/Today</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'upcomingToday')}</Text>
             </View>
 
             {/* Streaming */}
@@ -489,7 +567,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Radio color={COLORS.brandBlue} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.streaming || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Streaming</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'streaming')}</Text>
             </View>
 
             {/* Recordings */}
@@ -498,7 +576,7 @@ export default function DashboardScreen({ navigation }: Props) {
                 <Film color={COLORS.danger} size={20} />
               </View>
               <Text style={styles.dashboardStatValue}>{dashboardStats?.recordings || 0}</Text>
-              <Text style={styles.dashboardStatLabel}>Recordings</Text>
+              <Text style={styles.dashboardStatLabel}>{t(lang, 'recordings')}</Text>
             </View>
           </ScrollView>
         </Animated.View>
@@ -523,22 +601,25 @@ export default function DashboardScreen({ navigation }: Props) {
             <View style={styles.instantMeetingContent}>
               <View style={styles.instantMeetingHeader}>
                 <Video color={COLORS.white} size={22} />
-                <Text style={styles.instantMeetingTitle}>Instant Meeting</Text>
+                <Text style={styles.instantMeetingTitle}>{t(lang, 'instantMeeting')}</Text>
               </View>
               <Text style={styles.instantMeetingSubtitle}>
-                Connect and manage your meetings instantly.
+                {t(lang, 'instantMeetingDesc')}
               </Text>
 
               <View style={styles.meetingButtonRow}>
                 <TouchableOpacity
                   style={styles.joinButton}
-                  onPress={() => setShowJoinInput(true)}
+                  onPress={() => {
+                    setJoinError('');
+                    setShowJoinInput(true);
+                  }}
                   activeOpacity={0.85}
                   testID="join-meeting-btn"
                 >
                   <View style={styles.joinIconBox} />
                   <Text style={styles.joinButtonText}>
-                    Join
+                    {t(lang, 'join')}
                   </Text>
                 </TouchableOpacity>
 
@@ -554,7 +635,7 @@ export default function DashboardScreen({ navigation }: Props) {
                   ) : (
                     <>
                       <Video color={COLORS.white} size={18} />
-                      <Text style={styles.hostButtonText}>Host</Text>
+                      <Text style={styles.hostButtonText}>{t(lang, 'host')}</Text>
                     </>
                   )}
                 </TouchableOpacity>
@@ -567,11 +648,11 @@ export default function DashboardScreen({ navigation }: Props) {
                 testID="schedule-meeting-btn"
               >
                 <Calendar color={COLORS.white} size={18} />
-                <Text style={styles.scheduleButtonText}>Schedule for later</Text>
+                <Text style={styles.scheduleButtonText}>{t(lang, 'scheduleForLater')}</Text>
               </TouchableOpacity>
 
               <View style={styles.pmiSection}>
-                <Text style={styles.pmiLabel}>PERSONAL MEETING ID</Text>
+                <Text style={styles.pmiLabel}>{t(lang, 'personalMeetingId')}</Text>
                 <View style={styles.pmiBox}>
                   <Text
                     style={styles.pmiText}
@@ -602,6 +683,7 @@ export default function DashboardScreen({ navigation }: Props) {
               Keyboard.dismiss();
               setShowJoinInput(false);
               setJoinRoomId('');
+              setJoinError('');
             }
           }}
         >
@@ -617,103 +699,112 @@ export default function DashboardScreen({ navigation }: Props) {
                 Keyboard.dismiss();
                 setShowJoinInput(false);
                 setJoinRoomId('');
+                setJoinError('');
               }
             }}>
               <View style={RNStyleSheet.absoluteFill} />
             </TouchableWithoutFeedback>
 
-            {/* Sheet card — sits at the bottom, moves above keyboard */}
-            <TouchableWithoutFeedback>
-              <View style={styles.modalContent}>
-                <View style={styles.modalHandle} />
+            {/* Sheet card — sits at the bottom, moves above keyboard (no TouchableWithoutFeedback wrapper so iOS child buttons receive taps directly) */}
+            <View style={styles.modalContent}>
+              <View style={styles.modalHandle} />
 
-                <View style={styles.modalHeader}>
-                  <Text style={styles.modalTitle}>Join Meeting</Text>
-                  <TouchableOpacity
-                    onPress={() => {
-                      if (!isJoining) {
-                        Keyboard.dismiss();
-                        setShowJoinInput(false);
-                        setJoinRoomId('');
-                      }
-                    }}
-                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                  >
-                    <X color={COLORS.textMuted} size={24} />
-                  </TouchableOpacity>
-                </View>
-
-                <Text style={styles.modalSubtitle}>
-                  Enter the Room ID exactly as shown on the host's screen.{' '}
-                  <Text style={{ fontStyle: 'italic' }}>Room IDs are case-sensitive.</Text>
-                </Text>
-
-                <TextInput
-                  style={[styles.modalInput, isJoining && { opacity: 0.5 }]}
-                  placeholder="e.g. general-meeting"
-                  placeholderTextColor={COLORS.textMuted}
-                  value={joinRoomId}
-                  onChangeText={setJoinRoomId}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  editable={!isJoining}
-                  onSubmitEditing={handleJoin}
-                  returnKeyType="go"
-                  testID="join-room-id-input"
-                />
-
-                <View style={styles.togglesContainer}>
-                  <TouchableOpacity
-                    style={[styles.toggleButton, joinMicOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
-                    onPress={() => setJoinMicOn(!joinMicOn)}
-                    activeOpacity={0.7}
-                  >
-                    {joinMicOn ? <Mic color={COLORS.white} size={20} /> : <MicOff color={COLORS.textMuted} size={20} />}
-                    <Text style={[styles.toggleButtonText, joinMicOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
-                      {joinMicOn ? 'Mic On' : 'Mic Off'}
-                    </Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.toggleButton, joinCameraOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
-                    onPress={() => setJoinCameraOn(!joinCameraOn)}
-                    activeOpacity={0.7}
-                  >
-                    {joinCameraOn ? <Video color={COLORS.white} size={20} /> : <VideoOff color={COLORS.textMuted} size={20} />}
-                    <Text style={[styles.toggleButtonText, joinCameraOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
-                      {joinCameraOn ? 'Camera On' : 'Camera Off'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalTitle}>Join Meeting</Text>
                 <TouchableOpacity
-                  style={styles.modalJoinBtn}
-                  onPress={handleJoin}
-                  activeOpacity={0.85}
-                  disabled={isJoining}
-                  testID="join-room-submit-btn"
+                  onPress={() => {
+                    if (!isJoining) {
+                      Keyboard.dismiss();
+                      setShowJoinInput(false);
+                      setJoinRoomId('');
+                      setJoinError('');
+                    }
+                  }}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                 >
-                  {isJoining ? (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                      <ActivityIndicator color="#fff" size="small" />
-                      <Text style={[styles.modalJoinBtnText, { fontSize: 13 }]}>{joinStatus}</Text>
-                    </View>
-                  ) : (
-                    <Text style={styles.modalJoinBtnText}>{joinStatus}</Text>
-                  )}
+                  <X color={COLORS.textMuted} size={24} />
+                </TouchableOpacity>
+              </View>
+
+              <Text style={styles.modalSubtitle}>
+                Enter the Room ID exactly as shown on the host's screen.{' '}
+                <Text style={{ fontStyle: 'italic' }}>Room IDs are case-sensitive.</Text>
+              </Text>
+
+              {joinError ? (
+                <View style={styles.modalErrorBox} testID="join-room-error-box">
+                  <Text style={styles.modalErrorText}>{joinError}</Text>
+                </View>
+              ) : null}
+
+              <TextInput
+                style={[styles.modalInput, isJoining && { opacity: 0.5 }, joinError ? { borderColor: COLORS.danger, marginBottom: 16 } : null]}
+                placeholder="e.g. general-meeting"
+                placeholderTextColor={COLORS.textMuted}
+                value={joinRoomId}
+                onChangeText={(text) => {
+                  setJoinRoomId(text);
+                  if (joinError) setJoinError('');
+                }}
+                autoCapitalize="none"
+                autoCorrect={false}
+                editable={!isJoining}
+                onSubmitEditing={handleJoin}
+                returnKeyType="go"
+                testID="join-room-id-input"
+              />
+
+              <View style={styles.togglesContainer}>
+                <TouchableOpacity
+                  style={[styles.toggleButton, joinMicOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
+                  onPress={() => setJoinMicOn(!joinMicOn)}
+                  activeOpacity={0.7}
+                >
+                  {joinMicOn ? <Mic color={COLORS.white} size={20} /> : <MicOff color={COLORS.textMuted} size={20} />}
+                  <Text style={[styles.toggleButtonText, joinMicOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
+                    {joinMicOn ? 'Mic On' : 'Mic Off'}
+                  </Text>
                 </TouchableOpacity>
 
-                <Text style={styles.modalHint}>
-                  💡 The host must tap Host and be in the meeting first.
-                </Text>
+                <TouchableOpacity
+                  style={[styles.toggleButton, joinCameraOn ? styles.toggleButtonActive : styles.toggleButtonInactive]}
+                  onPress={() => setJoinCameraOn(!joinCameraOn)}
+                  activeOpacity={0.7}
+                >
+                  {joinCameraOn ? <Video color={COLORS.white} size={20} /> : <VideoOff color={COLORS.textMuted} size={20} />}
+                  <Text style={[styles.toggleButtonText, joinCameraOn ? styles.toggleButtonTextActive : styles.toggleButtonTextInactive]}>
+                    {joinCameraOn ? 'Camera On' : 'Camera Off'}
+                  </Text>
+                </TouchableOpacity>
               </View>
-            </TouchableWithoutFeedback>
+
+              <TouchableOpacity
+                style={styles.modalJoinBtn}
+                onPress={handleJoin}
+                activeOpacity={0.85}
+                disabled={isJoining}
+                testID="join-room-submit-btn"
+              >
+                {isJoining ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <ActivityIndicator color="#fff" size="small" />
+                    <Text style={[styles.modalJoinBtnText, { fontSize: 13 }]}>{joinStatus}</Text>
+                  </View>
+                ) : (
+                  <Text style={styles.modalJoinBtnText}>{joinStatus}</Text>
+                )}
+              </TouchableOpacity>
+
+              <Text style={styles.modalHint}>
+                💡 The host must tap Host and be in the meeting first.
+              </Text>
+            </View>
           </Animated.View>
         </Modal>
 
 
         {/* ===== PREMIUM PLANS PROMO ===== */}
-        {APP_CONFIG.SHOW_PREMIUM_PROMO && (
+        {APP_CONFIG.SHOW_PREMIUM_PROMO && isFreePlanUser(user) && (
         <Animated.View
           style={[{
             opacity: sectionFade,
@@ -725,7 +816,8 @@ export default function DashboardScreen({ navigation }: Props) {
           <TouchableOpacity 
             style={styles.premiumCardContainer} 
             activeOpacity={0.9}
-            onPress={() => { /* Handle Navigation to Plans/Billing */ }}
+            onPress={() => navigation.navigate('Payments')}
+            testID="upgrade-to-pro-btn"
           >
             <LinearGradient
               colors={[COLORS.brandBlue, COLORS.brandBlueDark]}
@@ -779,7 +871,7 @@ export default function DashboardScreen({ navigation }: Props) {
           <View style={styles.sectionHeader}>
             <View style={styles.sectionTitleRow}>
               <Clock color={COLORS.amber} size={20} />
-              <Text style={styles.sectionTitle}>Today's Meetings</Text>
+              <Text style={styles.sectionTitle}>{t(lang, 'todaysMeetings')}</Text>
             </View>
           </View>
 
@@ -791,9 +883,9 @@ export default function DashboardScreen({ navigation }: Props) {
           ) : todayMeetings.length === 0 ? (
             <View style={styles.emptyStateCard}>
               <Clock color={COLORS.textMuted} size={32} />
-              <Text style={styles.emptyStateTitle}>No meetings today</Text>
+              <Text style={styles.emptyStateTitle}>{t(lang, 'noMeetingsToday')}</Text>
               <Text style={styles.emptyStateText}>
-                Your schedule is clear for the rest of the day.
+                {t(lang, 'scheduleClear')}
               </Text>
             </View>
           ) : (
@@ -870,7 +962,7 @@ export default function DashboardScreen({ navigation }: Props) {
           <View style={styles.sectionHeader}>
             <View style={styles.sectionTitleRow}>
               <Calendar color={COLORS.brandGreen} size={20} />
-              <Text style={styles.sectionTitle}>Upcoming Meetings</Text>
+              <Text style={styles.sectionTitle}>{t(lang, 'upcomingMeetings')}</Text>
             </View>
           </View>
 
@@ -883,9 +975,9 @@ export default function DashboardScreen({ navigation }: Props) {
           ) : upcoming.length === 0 ? (
             <View style={styles.emptyStateCard}>
               <Calendar color={COLORS.textMuted} size={32} />
-              <Text style={styles.emptyStateTitle}>No upcoming meetings</Text>
+              <Text style={styles.emptyStateTitle}>{t(lang, 'noUpcomingMeetings')}</Text>
               <Text style={styles.emptyStateText}>
-                Schedule a meeting or join one to get started.
+                {t(lang, 'scheduleOrJoin')}
               </Text>
             </View>
           ) : (
@@ -976,32 +1068,54 @@ export default function DashboardScreen({ navigation }: Props) {
               </Text>
             </View>
           ) : (
-            pastRooms.map((room, i) => (
-              <TouchableOpacity
-                key={i}
-                style={styles.aiCard}
-                onPress={() => navigation.navigate('MeetingSummary', { roomId: room.roomId })}
-                activeOpacity={0.7}
-              >
-                <View style={styles.aiCardLeft}>
-                  <View style={styles.aiIconContainer}>
-                    <Sparkles color={COLORS.brandGreen} size={18} />
+            pastRooms.map((room: AiSummaryInsight, i) => {
+              const dateStr = room.generatedAt || room.createdAt || room.startedAt;
+              let formattedDate = '';
+              if (dateStr) {
+                const parsed = new Date(dateStr);
+                if (!isNaN(parsed.getTime())) {
+                  formattedDate = parsed.toLocaleDateString('en-US', {
+                    month: 'short',
+                    day: 'numeric',
+                  });
+                }
+              }
+              const subtitleText = [formattedDate, room.roomId || room.roomSlug]
+                .filter(Boolean)
+                .join(' • ');
+
+              return (
+                <TouchableOpacity
+                  key={room.id || i}
+                  style={styles.aiCard}
+                  onPress={() =>
+                    navigation.navigate('MeetingSummary', {
+                      roomId: room.roomId,
+                      insight: room,
+                    })
+                  }
+                  activeOpacity={0.7}
+                >
+                  <View style={styles.aiCardLeft}>
+                    <View style={styles.aiIconContainer}>
+                      <Sparkles color={COLORS.brandGreen} size={18} />
+                    </View>
+                    <View style={styles.aiCardInfo}>
+                      <Text style={styles.aiCardTitle} numberOfLines={1}>
+                        {room.title || room.roomName || room.roomId}
+                      </Text>
+                      <Text style={styles.aiCardSubtitle} numberOfLines={1}>
+                        {subtitleText}
+                      </Text>
+                    </View>
                   </View>
-                  <View style={styles.aiCardInfo}>
-                    <Text style={styles.aiCardTitle} numberOfLines={1}>
-                      {room.roomName}
-                    </Text>
-                    <Text style={styles.aiCardSubtitle} numberOfLines={1}>
-                      {room.roomSlug}
-                    </Text>
+                  <View style={styles.aiBadge}>
+                    <Text style={styles.aiBadgeText}>AI</Text>
+                    <ArrowRight color={COLORS.brandGreen} size={12} style={{ marginLeft: 4 }} />
                   </View>
-                </View>
-                <View style={styles.aiBadge}>
-                  <Text style={styles.aiBadgeText}>AI</Text>
-                  <ArrowRight color={COLORS.brandGreen} size={12} style={{ marginLeft: 4 }} />
-                </View>
-              </TouchableOpacity>
-            ))
+                </TouchableOpacity>
+              );
+            })
           )}
         </Animated.View>
         )}
@@ -1338,6 +1452,21 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: COLORS.textSecondary,
     marginBottom: 20,
+  },
+  modalErrorBox: {
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: 'rgba(204, 80, 92, 0.35)',
+    borderRadius: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    marginBottom: 14,
+  },
+  modalErrorText: {
+    color: COLORS.danger,
+    fontSize: 13,
+    fontWeight: '600',
+    lineHeight: 18,
   },
   modalInput: {
     backgroundColor: COLORS.pageBg,

@@ -3,34 +3,74 @@ import { View, Text, StyleSheet, ScrollView, ActivityIndicator } from 'react-nat
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
-import { Brain, FileText, CheckCircle } from 'lucide-react-native';
-import { apiClient } from '../api/client';
+import { Brain, FileText, CheckCircle, Sparkles, Clock } from 'lucide-react-native';
+import { fetchAiSummaries, AiSummaryInsight } from '../api/dashboard';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'MeetingSummary'>;
 
-export function MeetingSummaryScreen({ route, navigation }: Props) {
-  const { roomId } = route.params;
-  const [summary, setSummary] = useState<any>(null);
-  const [transcriptions, setTranscriptions] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+function formatMarkdownText(raw?: string | null): string {
+  if (!raw) return '';
+  return raw
+    .replace(/^###\s+/gm, '')
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .trim();
+}
+
+export function MeetingSummaryScreen({ route }: Props) {
+  const { roomId, insight: passedInsight } = route.params;
+  const [insight, setInsight] = useState<AiSummaryInsight | null>(passedInsight ?? null);
+  const [isLoading, setIsLoading] = useState(!passedInsight);
 
   useEffect(() => {
-    Promise.all([
-      apiClient.get(`/ai/summary/${roomId}`).then(res => res.data).catch(() => null),
-      apiClient.get(`/ai/transcription/${roomId}`).then(res => res.data).catch(() => [])
-    ]).then(([s, t]) => {
-      setSummary(s);
-      setTranscriptions(t);
+    if (passedInsight) {
+      setInsight(passedInsight);
       setIsLoading(false);
-    });
-  }, [roomId]);
-
-  let actionItems: string[] = [];
-  try {
-    if (summary?.actionItems) {
-      actionItems = JSON.parse(summary.actionItems);
+      return;
     }
-  } catch (e) {}
+
+    let cancelled = false;
+    fetchAiSummaries()
+      .then((list) => {
+        if (cancelled) return;
+        const matched = list.find((item) => item.roomId === roomId) || list[0] || null;
+        setInsight(matched);
+      })
+      .catch(() => {
+        if (!cancelled) setInsight(null);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [roomId, passedInsight]);
+
+  let actionPoints: string[] = [];
+  if (Array.isArray(insight?.actionPoints)) {
+    actionPoints = insight.actionPoints;
+  } else if (typeof (insight as any)?.actionItems === 'string') {
+    try {
+      const parsed = JSON.parse((insight as any).actionItems);
+      if (Array.isArray(parsed)) actionPoints = parsed;
+    } catch {}
+  }
+
+  const highlights: string[] = Array.isArray(insight?.highlights) ? insight.highlights : [];
+  const summaryText = formatMarkdownText(insight?.summary);
+  const minutesText = formatMarkdownText(insight?.minutes);
+
+  const dateSource = insight?.generatedAt || insight?.createdAt || insight?.startedAt;
+  const formattedDate = dateSource && !isNaN(new Date(dateSource).getTime())
+    ? new Date(dateSource).toLocaleString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+    : '';
 
   if (isLoading) {
     return (
@@ -41,30 +81,58 @@ export function MeetingSummaryScreen({ route, navigation }: Props) {
   }
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={styles.container} edges={['bottom']}>
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        
+        {/* Meeting Title Header */}
+        <View style={styles.headerCard}>
+          <Text style={styles.meetingTitle}>
+            {insight?.title || insight?.roomName || roomId}
+          </Text>
+          {formattedDate ? (
+            <View style={styles.metaRow}>
+              <Clock color="#94a3b8" size={13} />
+              <Text style={styles.metaText}>{formattedDate}</Text>
+            </View>
+          ) : null}
+        </View>
+
         {/* AI Summary Section */}
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
-            <Brain color="#3b82f6" size={24} />
+            <Brain color="#3b82f6" size={22} />
             <Text style={styles.sectionTitle}>AI Summary</Text>
           </View>
-          {summary ? (
-            <Text style={styles.summaryText}>{summary.summary}</Text>
+          {summaryText ? (
+            <Text style={styles.summaryText}>{summaryText}</Text>
           ) : (
             <Text style={styles.emptyText}>No summary available.</Text>
           )}
         </View>
 
-        {/* Action Items Section */}
+        {/* Key Highlights Section */}
+        {highlights.length > 0 && (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <Sparkles color="#a855f7" size={22} />
+              <Text style={styles.sectionTitle}>Key Highlights</Text>
+            </View>
+            {highlights.map((item, i) => (
+              <View key={i} style={styles.bulletRow}>
+                <View style={styles.bulletDot} />
+                <Text style={styles.actionItemText}>{item}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {/* Action Points Section */}
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
-            <CheckCircle color="#10b981" size={24} />
+            <CheckCircle color="#10b981" size={22} />
             <Text style={styles.sectionTitle}>Action Items</Text>
           </View>
-          {actionItems.length > 0 ? (
-            actionItems.map((item, i) => (
+          {actionPoints.length > 0 ? (
+            actionPoints.map((item, i) => (
               <View key={i} style={styles.actionItem}>
                 <View style={styles.checkbox} />
                 <Text style={styles.actionItemText}>{item}</Text>
@@ -75,23 +143,16 @@ export function MeetingSummaryScreen({ route, navigation }: Props) {
           )}
         </View>
 
-        {/* Transcript Section */}
-        <View style={styles.section}>
-          <View style={styles.sectionHeader}>
-            <FileText color="#f59e0b" size={24} />
-            <Text style={styles.sectionTitle}>Full Transcript</Text>
+        {/* Meeting Minutes Section */}
+        {minutesText ? (
+          <View style={styles.section}>
+            <View style={styles.sectionHeader}>
+              <FileText color="#f59e0b" size={22} />
+              <Text style={styles.sectionTitle}>Meeting Minutes</Text>
+            </View>
+            <Text style={styles.summaryText}>{minutesText}</Text>
           </View>
-          {transcriptions.length > 0 ? (
-            transcriptions.map((t, i) => (
-              <View key={i} style={styles.transcriptItem}>
-                <Text style={styles.transcriptText}>{t.content}</Text>
-              </View>
-            ))
-          ) : (
-            <Text style={styles.emptyText}>No transcript available.</Text>
-          )}
-        </View>
-
+        ) : null}
       </ScrollView>
     </SafeAreaView>
   );
@@ -112,6 +173,29 @@ const styles = StyleSheet.create({
     padding: 16,
     paddingBottom: 40,
   },
+  headerCard: {
+    backgroundColor: '#1e293b',
+    borderRadius: 16,
+    padding: 16,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  meetingTitle: {
+    color: '#ffffff',
+    fontSize: 20,
+    fontWeight: '700',
+    marginBottom: 6,
+  },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  metaText: {
+    color: '#94a3b8',
+    fontSize: 13,
+  },
   section: {
     backgroundColor: '#1e293b',
     borderRadius: 16,
@@ -125,18 +209,34 @@ const styles = StyleSheet.create({
   },
   sectionTitle: {
     color: 'white',
-    fontSize: 18,
+    fontSize: 17,
     fontWeight: 'bold',
     marginLeft: 8,
   },
   summaryText: {
     color: '#cbd5e1',
-    fontSize: 15,
-    lineHeight: 24,
+    fontSize: 14,
+    lineHeight: 22,
   },
   emptyText: {
     color: '#64748b',
     fontStyle: 'italic',
+  },
+  bulletRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    marginBottom: 8,
+    backgroundColor: 'rgba(0,0,0,0.2)',
+    padding: 12,
+    borderRadius: 8,
+  },
+  bulletDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#a855f7',
+    marginRight: 10,
+    marginTop: 7,
   },
   actionItem: {
     flexDirection: 'row',
@@ -151,7 +251,7 @@ const styles = StyleSheet.create({
     height: 18,
     borderRadius: 4,
     borderWidth: 2,
-    borderColor: '#334155',
+    borderColor: '#10b981',
     marginRight: 10,
     marginTop: 2,
   },
@@ -159,15 +259,6 @@ const styles = StyleSheet.create({
     color: '#cbd5e1',
     flex: 1,
     fontSize: 14,
+    lineHeight: 20,
   },
-  transcriptItem: {
-    marginBottom: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#334155',
-    paddingBottom: 12,
-  },
-  transcriptText: {
-    color: '#94a3b8',
-    fontSize: 14,
-  }
 });

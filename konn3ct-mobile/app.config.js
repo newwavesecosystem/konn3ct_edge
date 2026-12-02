@@ -1,35 +1,43 @@
 // Gov Conference — dedicated branch (gov1_mobile)
-const APP_NAME = 'Gov Conference';
+const APP_NAME = 'Konn3ct';
 
 module.exports = {
   expo: {
     name: APP_NAME,
     slug: 'konn3ct',
-    version: '1.0.0',
+    scheme: 'konn3ct',
+    version: '2.0.3',
     orientation: 'portrait',
-    icon: './assets/icon.png',
+    icon: './assets/konn3ct-icon.png',
     userInterfaceStyle: 'light',
     splash: {
-      image: './assets/splash.png',
+      image: './assets/konn3ct-splash.jpeg',
       resizeMode: 'cover',
-      backgroundColor: '#023c69',
+      backgroundColor: '#ffffff',
     },
     ios: {
+      icon: './assets/konn3ct-icon.png',
       supportsTablet: true,
-      bundleIdentifier: 'com.onegov.govmeeting',
+      bundleIdentifier: 'com.konn3ct',
       buildNumber: '3',
+      associatedDomains: [
+        'applinks:meet.konn3ct.com',
+        'applinks:meet.konn3ct.net',
+      ],
       infoPlist: {
+        ITSAppUsesNonExemptEncryption: false,
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
         NSPhotoLibraryUsageDescription: `Allow ${APP_NAME} to access your photo library to upload event images.`,
       },
     },
     android: {
-      package: 'com.onegov.govmeeting',
-      versionCode: 3,
+      package: 'com.konn3ct',
+      versionCode: 23,
+      googleServicesFile: './google-services.json',
       adaptiveIcon: {
-        backgroundColor: '#0a5c36',
-        foregroundImage: './assets/adaptive-icon.png',
+        backgroundColor: '#ffffff',
+        foregroundImage: './assets/konn3ct-icon.png',
       },
       permissions: [
         'CAMERA',
@@ -37,16 +45,30 @@ module.exports = {
         'MODIFY_AUDIO_SETTINGS',
         'VIBRATE',
         'RECEIVE_BOOT_COMPLETED',
+        'POST_NOTIFICATIONS',
         'READ_EXTERNAL_STORAGE',
         'WRITE_EXTERNAL_STORAGE',
         'FOREGROUND_SERVICE',
         'FOREGROUND_SERVICE_MEDIA_PROJECTION',
         'FOREGROUND_SERVICE_MICROPHONE',
       ],
+      intentFilters: [
+        {
+          action: 'VIEW',
+          autoVerify: true,
+          data: [
+            { scheme: 'https', host: 'meet.konn3ct.com', pathPrefix: '/join' },
+            { scheme: 'https', host: 'meet.konn3ct.com', pathPrefix: '/meeting' },
+            { scheme: 'https', host: 'meet.konn3ct.net', pathPrefix: '/join' },
+            { scheme: 'https', host: 'meet.konn3ct.net', pathPrefix: '/meeting' },
+          ],
+          category: ['BROWSABLE', 'DEFAULT'],
+        },
+      ],
       predictiveBackGestureEnabled: false,
     },
     web: {
-      favicon: './assets/favicon.png',
+      favicon: './assets/konn3ct-icon.png',
     },
     plugins: [
       [
@@ -71,14 +93,41 @@ module.exports = {
         },
       ],
       './plugins/withPiP',
+      './plugins/withDeepLinks',
       './plugins/withScreenShare',
       './plugins/withMeetingService',
       './plugins/withNotificationSound',
+      './plugins/withFirebase',
       'expo-audio',
+      [
+        'expo-splash-screen',
+        {
+          image: './assets/konn3ct-splash.png',
+          backgroundColor: '#ffffff',
+          imageWidth: 260,
+        },
+      ],
     ],
     extra: {
           "eas": {
-            "projectId": "9a37c584-561d-4e54-a152-6b8a32218f2b"
+            "projectId": "9a37c584-561d-4e54-a152-6b8a32218f2b",
+            "build": {
+              "experimental": {
+                "ios": {
+                  "appExtensions": [
+                    {
+                      "targetName": "BroadcastExtension",
+                      "bundleIdentifier": "com.konn3ct.BroadcastExtension",
+                      "entitlements": {
+                        "com.apple.security.application-groups": [
+                          "group.com.konn3ct"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           }
         }
   },

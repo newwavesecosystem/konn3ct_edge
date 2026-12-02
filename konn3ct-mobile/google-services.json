@@ -1,0 +1,67 @@
+{
+  "project_info": {
+    "project_number": "54051227914",
+    "project_id": "konn3ct-chat",
+    "storage_bucket": "konn3ct-chat.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:54051227914:android:f35295569f8c78fc6492f3",
+        "android_client_info": {
+          "package_name": "com.konn3ct"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD564g7P7bh7p2ZiE13PhRuuukDSQ1OZs0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:54051227914:android:7192e68f4a77ff016492f3",
+        "android_client_info": {
+          "package_name": "com.konn3ct.chat"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD564g7P7bh7p2ZiE13PhRuuukDSQ1OZs0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:54051227914:android:892d7e1a282ae1856492f3",
+        "android_client_info": {
+          "package_name": "com.onegov.govmeeting"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyD564g7P7bh7p2ZiE13PhRuuukDSQ1OZs0"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

@@ -8,6 +8,10 @@ import {
   Platform,
   Modal,
   Pressable,
+  TextInput,
+  Alert,
+  ActivityIndicator,
+  KeyboardAvoidingView,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -18,11 +22,15 @@ import {
   MonitorSmartphone,
   ChevronDown,
   Check,
+  Trash2,
+  AlertTriangle,
 } from 'lucide-react-native';
 import { useLanguageStore } from '../store/useLanguageStore';
-import { t } from '../config/translations';
+import { t, SUPPORTED_LANGUAGES } from '../config/translations';
 import { useNavigation } from '@react-navigation/native';
 import { APP_CONFIG } from '../config/appConfig';
+import { useAuthStore } from '../store/useAuthStore';
+import { deleteAccount } from '../api/profile';
 
 const COLORS = {
   pageBg: '#f4f6f9',
@@ -32,27 +40,58 @@ const COLORS = {
   textPrimary: '#0f172a',
   textMuted: '#64748b',
   border: '#e2e8f0',
+  danger: '#ef4444',
 };
 
 const THEMES = [
-  { id: 'light', title: 'Light', desc: 'A bright, clean interface.', icon: SunMedium },
-  { id: 'dark', title: 'Dark', desc: 'Easy on the eyes, great for night.', icon: Moon },
-  { id: 'system', title: 'System', desc: 'Adapts to your device settings.', icon: MonitorSmartphone },
+  { id: 'light', titleKey: 'light', descKey: 'light_desc', icon: SunMedium },
+  { id: 'dark', titleKey: 'dark', descKey: 'dark_desc', icon: Moon },
+  { id: 'system', titleKey: 'system', descKey: 'system_desc', icon: MonitorSmartphone },
 ];
 
-const LANGUAGES = [
-  { id: 'en', label: 'English', native: 'English' },
-  { id: 'fr', label: 'French', native: 'Français' },
-  { id: 'sw', label: 'Swahili', native: 'Kiswahili' },
-];
+const LANGUAGES = SUPPORTED_LANGUAGES;
 
 export default function SettingsScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { user, logout } = useAuthStore();
   const [activeTheme, setActiveTheme] = useState('system');
   const [langPickerVisible, setLangPickerVisible] = useState(false);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(false);
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const { lang, setLang } = useLanguageStore();
   const activeLanguage = LANGUAGES.find((l) => l.id === lang) ?? LANGUAGES[0];
+  const email = user?.email || 'user@example.com';
+
+  const handleOpenDeleteModal = () => {
+    setDeleteConfirmText('');
+    setDeleteModalVisible(true);
+  };
+
+  const submitDeleteAccount = async () => {
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      Alert.alert('Confirmation Required', 'Please type DELETE to confirm permanent account deletion.');
+      return;
+    }
+    setIsDeletingAccount(true);
+    try {
+      await deleteAccount({ email });
+      setDeleteModalVisible(false);
+      setDeleteConfirmText('');
+      Alert.alert(
+        t(lang, 'account_deleted'),
+        t(lang, 'account_deleted_desc'),
+        [{ text: 'OK', onPress: () => logout() }],
+        { cancelable: false }
+      );
+      logout();
+    } catch (e: any) {
+      Alert.alert('Error', e?.message || 'Failed to delete account. Please try again.');
+    } finally {
+      setIsDeletingAccount(false);
+    }
+  };
 
   return (
     <View style={styles.container}>
@@ -130,17 +169,148 @@ export default function SettingsScreen() {
                         </View>
                       </View>
                       <Text style={[styles.themeTitle, isSelected && styles.themeTitleActive]}>
-                        {theme.title}
+                        {t(lang, theme.titleKey)}
                       </Text>
-                      <Text style={styles.themeDesc}>{theme.desc}</Text>
+                      <Text style={styles.themeDesc}>{t(lang, theme.descKey)}</Text>
                     </TouchableOpacity>
                   );
                 })}
               </View>
             </View>
           )}
+
+          {/* Danger Zone / Account Deletion (Apple Guideline 5.1.1(v)) */}
+          <Text style={[styles.sectionTitle, { color: COLORS.danger, marginTop: 8 }]}>{t(lang, 'danger_zone')}</Text>
+          <View testID="settings-delete-account-card" style={[styles.card, { borderColor: 'rgba(239,68,68,0.25)' }]}>
+            <View style={styles.cardHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.cardTitle, { color: COLORS.danger }]}>{t(lang, 'delete_account')}</Text>
+                <Text style={styles.cardDesc}>{t(lang, 'delete_account_desc')}</Text>
+              </View>
+            </View>
+            <TouchableOpacity
+              testID="settings-delete-account-btn"
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 8,
+                backgroundColor: COLORS.danger,
+                borderRadius: 12,
+                height: 48,
+                paddingHorizontal: 16,
+              }}
+              activeOpacity={0.8}
+              onPress={handleOpenDeleteModal}
+            >
+              <Trash2 size={18} color="#ffffff" />
+              <Text style={{ color: '#ffffff', fontSize: 15, fontWeight: '700' }}>
+                {t(lang, 'delete_account')}
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
       </ScrollView>
+
+      {/* ===== DELETE ACCOUNT CONFIRMATION MODAL ===== */}
+      <Modal
+        visible={deleteModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setDeleteModalVisible(false)}
+      >
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
+          <Pressable style={styles.langOverlay} onPress={() => !isDeletingAccount && setDeleteModalVisible(false)}>
+            <Pressable
+              testID="settings-delete-account-modal"
+              style={[styles.langSheet, { paddingBottom: Math.max(insets.bottom, 24) }]}
+              onPress={() => {}}
+            >
+              <View style={styles.langHandle} />
+              <Text style={[styles.langSheetTitle, { color: COLORS.danger }]}>{t(lang, 'delete_account')}</Text>
+
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'flex-start',
+                  backgroundColor: '#fef2f2',
+                  borderColor: '#fecaca',
+                  borderWidth: 1,
+                  borderRadius: 12,
+                  padding: 14,
+                  marginTop: 8,
+                  marginBottom: 16,
+                  gap: 10,
+                }}
+              >
+                <AlertTriangle color={COLORS.danger} size={22} style={{ marginTop: 2 }} />
+                <Text style={{ flex: 1, fontSize: 13, lineHeight: 19, color: '#991b1b', fontWeight: '500' }}>
+                  {t(lang, 'delete_account_warning')}
+                </Text>
+              </View>
+
+              <Text style={{ fontSize: 12, fontWeight: '600', color: COLORS.textMuted, marginBottom: 6 }}>
+                {t(lang, 'type_delete_to_confirm')} ({email})
+              </Text>
+              <TextInput
+                testID="settings-delete-account-confirm-input"
+                style={{
+                  height: 48,
+                  backgroundColor: '#f8fafc',
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: COLORS.border,
+                  paddingHorizontal: 16,
+                  marginBottom: 16,
+                  color: COLORS.textPrimary,
+                  fontSize: 15,
+                  fontWeight: '600',
+                }}
+                value={deleteConfirmText}
+                onChangeText={setDeleteConfirmText}
+                placeholder="DELETE"
+                placeholderTextColor={COLORS.textMuted}
+                autoCapitalize="characters"
+                autoCorrect={false}
+              />
+
+              <TouchableOpacity
+                testID="settings-confirm-delete-account-btn"
+                style={{
+                  height: 52,
+                  borderRadius: 14,
+                  backgroundColor: COLORS.danger,
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  marginBottom: 10,
+                  opacity: deleteConfirmText.trim().toUpperCase() === 'DELETE' && !isDeletingAccount ? 1 : 0.5,
+                }}
+                activeOpacity={0.8}
+                disabled={deleteConfirmText.trim().toUpperCase() !== 'DELETE' || isDeletingAccount}
+                onPress={submitDeleteAccount}
+              >
+                {isDeletingAccount ? (
+                  <ActivityIndicator color="#ffffff" />
+                ) : (
+                  <Text style={{ fontSize: 15, fontWeight: '700', color: '#ffffff' }}>
+                    {t(lang, 'permanently_delete_account')}
+                  </Text>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                testID="settings-cancel-delete-account-btn"
+                style={styles.langCancelBtn}
+                activeOpacity={0.8}
+                disabled={isDeletingAccount}
+                onPress={() => setDeleteModalVisible(false)}
+              >
+                <Text style={styles.langCancelText}>{t(lang, 'cancel')}</Text>
+              </TouchableOpacity>
+            </Pressable>
+          </Pressable>
+        </KeyboardAvoidingView>
+      </Modal>
 
       {/* ===== LANGUAGE PICKER BOTTOM SHEET ===== */}
       <Modal
@@ -156,7 +326,11 @@ export default function SettingsScreen() {
             <Text style={styles.langSheetTitle}>{t(lang, 'select_language')}</Text>
             <Text style={styles.langSheetSubtitle}>{t(lang, 'language_desc')}</Text>
 
-            <View style={styles.langList}>
+            <ScrollView
+              style={{ maxHeight: 380 }}
+              contentContainerStyle={styles.langList}
+              showsVerticalScrollIndicator={true}
+            >
               {LANGUAGES.map((option) => {
                 const isSelected = activeLanguage.id === option.id;
                 return (
@@ -165,7 +339,7 @@ export default function SettingsScreen() {
                     style={[styles.langRow, isSelected && styles.langRowActive]}
                     activeOpacity={0.7}
                     onPress={() => {
-                      setLang(option.id as any);
+                      setLang(option.id);
                       setLangPickerVisible(false);
                     }}
                   >
@@ -190,7 +364,7 @@ export default function SettingsScreen() {
                   </TouchableOpacity>
                 );
               })}
-            </View>
+            </ScrollView>
 
             <TouchableOpacity
               style={styles.langCancelBtn}

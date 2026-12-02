@@ -5,6 +5,8 @@ import Svg, { Path } from 'react-native-svg';
 import { Home, Calendar, User, MoreHorizontal, Video, Layers } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 
 const { width } = Dimensions.get('window');
 
@@ -16,11 +18,12 @@ const COLORS = {
   background: '#f4f6f9',
 };
 
-const CustomTabBar = ({ state, descriptors, navigation }: BottomTabBarProps) => {
+const CustomTabBar = ({ state, navigation }: BottomTabBarProps) => {
   const center = width / 2;
   const insets = useSafeAreaInsets();
+  const { lang } = useLanguageStore();
   const safeBottom = Platform.OS === 'android' ? Math.max(insets.bottom, 24) : insets.bottom;
-  
+
   // Base height of the nav bar before safe area
   const BASE_HEIGHT = 90;
   // Total height including the bottom safe area
@@ -43,17 +46,13 @@ const CustomTabBar = ({ state, descriptors, navigation }: BottomTabBarProps) => 
     `;
   };
 
-  // The 5 tabs: Home, Schedule, Center (FAB), Profile, More
-  // In the navigator state, we only have Home, Schedule, Profile.
-  // We'll map them explicitly to control layout.
-  
   const handlePress = (routeName: string) => {
     navigation.navigate(routeName);
   };
 
   const getIcon = (routeName: string, isFocused: boolean) => {
     const color = isFocused ? COLORS.brandGreen : COLORS.inactive;
-    switch(routeName) {
+    switch (routeName) {
       case 'Addons': return <Layers color={color} size={24} />;
       case 'Events': return <Calendar color={color} size={24} />;
       case 'Rooms': return <Video color={color} size={24} />;
@@ -64,12 +63,12 @@ const CustomTabBar = ({ state, descriptors, navigation }: BottomTabBarProps) => 
   };
 
   const getLabel = (routeName: string) => {
-    switch(routeName) {
-      case 'Addons': return 'Add ons';
-      case 'Events': return 'Events';
-      case 'Rooms': return 'Rooms';
-      case 'Profile': return 'Profile';
-      case 'More': return 'More';
+    switch (routeName) {
+      case 'Addons': return t(lang, 'addons');
+      case 'Events': return t(lang, 'events');
+      case 'Rooms': return t(lang, 'rooms');
+      case 'Profile': return t(lang, 'profile');
+      case 'More': return t(lang, 'more');
       default: return routeName;
     }
   };
@@ -100,8 +99,8 @@ const CustomTabBar = ({ state, descriptors, navigation }: BottomTabBarProps) => 
       {/* SVG Background with Cutout */}
       <View style={[styles.svgContainer, { height: barHeight }]}>
         <Svg width={width} height={barHeight} viewBox={`0 0 ${width} ${barHeight}`}>
-          <Path 
-            d={getPath()} 
+          <Path
+            d={getPath()}
             fill={COLORS.surface}
             stroke="#e2e8f0"
             strokeWidth="1.5"
@@ -133,7 +132,6 @@ const CustomTabBar = ({ state, descriptors, navigation }: BottomTabBarProps) => 
           {renderTab('More')}
         </View>
       </View>
-
     </View>
   );
 };
@@ -144,7 +142,6 @@ const styles = StyleSheet.create({
     bottom: 0,
     width: '100%',
     backgroundColor: 'transparent',
-    // shadow for Android
     elevation: 10,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: -8 },
@@ -156,7 +153,6 @@ const styles = StyleSheet.create({
     bottom: 0,
     left: 0,
     right: 0,
-    // Add shadow drop specifically to the SVG shape on iOS
     shadowColor: '#000',
     shadowOffset: { width: 0, height: -4 },
     shadowOpacity: 0.08,
@@ -172,7 +168,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   centerContainer: {
-    width: 80, // Space for the cutout
+    width: 80,
   },
   tabButton: {
     flex: 1,

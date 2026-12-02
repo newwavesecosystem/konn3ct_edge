@@ -152,4 +152,158 @@ describe('VideoProcessor (Always-On Interceptor)', () => {
     expect(mockCanvas.width).toBe(960);
     expect(mockCanvas.height).toBe(720);
   });
+
+  it('should fallback to setTimeout in background when document is hidden (minimized tab)', () => {
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+
+      const setTimeoutSpy = vi.spyOn(global, 'setTimeout');
+      const processor = new VideoProcessor();
+      processor.setMode('none');
+      processor.startProcessing(mockStream as any);
+
+      // Verify setTimeout was used instead of requestAnimationFrame for scheduling
+      expect(setTimeoutSpy).toHaveBeenCalled();
+
+      // Fast-forward timer to run processFrame
+      vi.advanceTimersByTime(50);
+      expect(mockCtx.drawImage).toHaveBeenCalled();
+
+      processor.stopProcessing();
+    } finally {
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+      vi.useRealTimers();
+    }
+  });
+
+  it('should use push-driven WebCodecs pipeline (MediaStreamTrackProcessor + MediaStreamTrackGenerator) when available on Chromium', async () => {
+    const mockCloseIn = vi.fn();
+    const mockCloseOut = vi.fn();
+    const writtenFrames: any[] = [];
+    let readCount = 0;
+
+    const fakeInputFrame = {
+      displayWidth: 1920,
+      displayHeight: 1080,
+      timestamp: 123456,
+      close: mockCloseIn,
+    };
+
+    const mockReader = {
+      read: vi.fn().mockImplementation(async () => {
+        readCount++;
+        if (readCount === 1) {
+          return { value: fakeInputFrame, done: false };
+        }
+        return { value: undefined, done: true };
+      }),
+      cancel: vi.fn().mockResolvedValue(undefined),
+      releaseLock: vi.fn(),
+    };
+
+    const mockWriter = {
+      write: vi.fn().mockImplementation(async (frame: any) => {
+        writtenFrames.push(frame);
+      }),
+      close: vi.fn().mockResolvedValue(undefined),
+      releaseLock: vi.fn(),
+    };
+
+    const MockProcessor = vi.fn().mockImplementation(function () {
+      return { readable: { getReader: () => mockReader } };
+    });
+    const MockGenerator = vi.fn().mockImplementation(function () {
+      return {
+        kind: 'video',
+        id: 'webcodecs-generated-track',
+        writable: { getWriter: () => mockWriter },
+        stop: vi.fn(),
+      };
+    });
+    const MockVideoFrame = vi.fn().mockImplementation(function (canvas: any, init: any) {
+      return { canvas, timestamp: init?.timestamp, close: mockCloseOut };
+    });
+
+    (window as any).MediaStreamTrackProcessor = MockProcessor;
+    (window as any).MediaStreamTrackGenerator = MockGenerator;
+    (window as any).VideoFrame = MockVideoFrame;
+
+    try {
+      const processor = new VideoProcessor();
+      processor.setMode('none');
+      const outStream = processor.startProcessing(mockStream as any);
+
+      expect(processor.getPipelineMode()).toBe('webcodecs');
+      expect(MockProcessor).toHaveBeenCalledTimes(1);
+      expect(MockGenerator).toHaveBeenCalledWith({ kind: 'video' });
+      expect(outStream.getVideoTracks()[0].id).toBe('webcodecs-generated-track');
+      // Detached <video>.play and canvas.captureStream should NOT be used in WebCodecs mode
+      expect(mockVideoElement.play).not.toHaveBeenCalled();
+      expect(mockCanvas.captureStream).not.toHaveBeenCalled();
+
+      // Wait for async WebCodecs loop tick to process the incoming VideoFrame
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(mockCanvas.width).toBe(1280);
+      expect(mockCanvas.height).toBe(720);
+      expect(mockCtx.drawImage).toHaveBeenCalledWith(fakeInputFrame, 0, 0, 1280, 720);
+      expect(writtenFrames.length).toBe(1);
+      expect(writtenFrames[0].timestamp).toBe(123456);
+      expect(mockCloseIn).toHaveBeenCalledTimes(1);
+      expect(mockCloseOut).toHaveBeenCalledTimes(1);
+
+      processor.stopProcessing();
+    } finally {
+      delete (window as any).MediaStreamTrackProcessor;
+      delete (window as any).MediaStreamTrackGenerator;
+      delete (window as any).VideoFrame;
+    }
+  });
+
+  it('should use Web Worker ticker in Safari/Firefox fallback when document is hidden and terminate it on stop', () => {
+    let workerInstance: any = null;
+    const MockWorker = vi.fn().mockImplementation(function () {
+      workerInstance = {
+        onmessage: null as any,
+        postMessage: vi.fn(),
+        terminate: vi.fn(),
+      };
+      return workerInstance;
+    });
+
+    const origWorker = (global as any).Worker;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+
+    (global as any).Worker = MockWorker;
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:mock-worker');
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+
+      const processor = new VideoProcessor();
+      processor.setMode('none');
+      processor.startProcessing(mockStream as any);
+
+      expect(processor.getPipelineMode()).toBe('canvas');
+      expect(MockWorker).toHaveBeenCalledWith('blob:mock-worker');
+      expect(workerInstance.postMessage).toHaveBeenCalledWith('start');
+
+      // Simulate worker tick firing in background tab
+      workerInstance.onmessage({ data: 'tick' });
+      expect(mockCtx.drawImage).toHaveBeenCalled();
+
+      processor.stopProcessing();
+      expect(workerInstance.postMessage).toHaveBeenCalledWith('stop');
+      expect(workerInstance.terminate).toHaveBeenCalledTimes(1);
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:mock-worker');
+    } finally {
+      Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+      (global as any).Worker = origWorker;
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
+    }
+  });
 });

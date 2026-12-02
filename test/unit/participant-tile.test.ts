@@ -47,5 +47,41 @@ describe('getEffectiveVideoState', () => {
     const participant = { isCameraOn: true, videoTrack: undefined } as Participant;
     expect(getEffectiveVideoState(participant)).toBe('stalled');
   });
+
+  it('renders Reconnecting..., Transcript Mode, and Weak Link badges on ParticipantTile', () => {
+    const baseParticipant: Participant = {
+      id: 'p-1',
+      userId: 'u-1',
+      name: 'Ada Lovelace',
+      role: 'attendee',
+      isMuted: true,
+      isCameraOn: false,
+      isScreenSharing: false,
+      isHandRaised: false,
+      isSpeaking: false,
+      networkQuality: 'good',
+    };
+
+    const { rerender } = render(
+      React.createElement(ParticipantTile, {
+        participant: { ...baseParticipant, networkQuality: 'reconnecting', degradationMode: 'reconnecting' },
+      })
+    );
+    expect(screen.getByText('Reconnecting...')).toBeDefined();
+
+    rerender(
+      React.createElement(ParticipantTile, {
+        participant: { ...baseParticipant, networkQuality: 'poor', degradationMode: 'transcript_only' },
+      })
+    );
+    expect(screen.getByText('Transcript Mode')).toBeDefined();
+
+    rerender(
+      React.createElement(ParticipantTile, {
+        participant: { ...baseParticipant, networkQuality: 'poor', degradationMode: 'audio_only' },
+      })
+    );
+    expect(screen.getByText('Weak Link')).toBeDefined();
+  });
 });
 

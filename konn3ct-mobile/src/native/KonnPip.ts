@@ -24,7 +24,7 @@ const PipService = {
 
   /**
    * Tell the native side whether a meeting is currently in progress.
-   * When true, pressing Home will auto-enter PiP mode (like Google Meet).
+   * When true, pressing Home or switching to another app will auto-enter PiP mode.
    */
   setMeetingActive(active: boolean): void {
     if (KonnPip) {
@@ -58,6 +58,25 @@ const PipService = {
   updateMuteState(isMuted: boolean): void {
     if (KonnPip && KonnPip.updateMuteState) {
       KonnPip.updateMuteState(isMuted);
+    }
+  },
+
+  /**
+   * Temporarily suppress auto-PiP when launching system permission dialogs
+   * (e.g. MediaProjection screen-share prompt) so the dialog isn't shrunk into PiP.
+   */
+  setSuppressPip(suppress: boolean): void {
+    if (KonnPip && KonnPip.setSuppressPip) {
+      KonnPip.setSuppressPip(suppress);
+    }
+  },
+
+  /**
+   * Lock screen orientation to landscape (when true) or restore portrait (when false).
+   */
+  setOrientation(landscape: boolean): void {
+    if (KonnPip && KonnPip.setOrientation) {
+      KonnPip.setOrientation(landscape);
     }
   },
 

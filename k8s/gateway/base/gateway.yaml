@@ -1,0 +1,49 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: konn3ct-gateway
+  namespace: default
+  labels:
+    app.kubernetes.io/name: konn3ct-gateway
+    app.kubernetes.io/component: edge-gateway
+    app.kubernetes.io/part-of: conn3ct-meeting
+spec:
+  gatewayClassName: cilium
+  infrastructure:
+    annotations:
+      # Restrict DigitalOcean LoadBalancer ingress to Cloudflare IPv4 edge ranges only
+      service.beta.kubernetes.io/do-loadbalancer-allow-rules: "cidr:173.245.48.0/20,cidr:103.21.244.0/22,cidr:103.22.200.0/22,cidr:103.31.4.0/22,cidr:141.101.64.0/18,cidr:108.162.192.0/18,cidr:190.93.240.0/20,cidr:188.114.96.0/20,cidr:197.234.240.0/22,cidr:198.41.128.0/17,cidr:162.158.0.0/15,cidr:104.16.0.0/13,cidr:104.24.0.0/14,cidr:172.64.0.0/13,cidr:131.0.72.0/22"
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      hostname: "*.konn3ct.com"
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https-backend
+      protocol: HTTPS
+      port: 443
+      hostname: "meetingapi.konn3ct.com"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: konn3ct-edge-tls
+            namespace: default
+      allowedRoutes:
+        namespaces:
+          from: Same
+    - name: https-frontend
+      protocol: HTTPS
+      port: 443
+      hostname: "meet.konn3ct.com"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: konn3ct-edge-tls
+            namespace: default
+      allowedRoutes:
+        namespaces:
+          from: Same

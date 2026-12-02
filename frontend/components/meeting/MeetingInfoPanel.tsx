@@ -2,10 +2,23 @@
 
 import React, { useState } from "react";
 import { useMeeting } from "@/lib/meeting-context";
-import { Copy, Check, Link2, Clock, Users, Shield, Radio, Gift } from "lucide-react";
+import { getVisibleHumanParticipants } from "@/lib/participants";
+import { Copy, Check, Link2, Clock, Users, Shield, Radio, Gift, Timer } from "lucide-react";
 
 export function MeetingInfoPanel() {
-  const { meetingInfo, participants, meetingDuration, totalDonations, currentUser, roomFeatureFlags, roomSettings } = useMeeting();
+  const { 
+    meetingInfo, 
+    participants, 
+    meetingDuration, 
+    userDuration,
+    totalDonations, 
+    donationsByCurrency,
+    currentUser, 
+    roomFeatureFlags, 
+    roomSettings,
+    isRecording,
+    recordingStatus
+  } = useMeeting();
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -20,9 +33,25 @@ export function MeetingInfoPanel() {
   const formatDuration = (seconds: number) => {
     const h = Math.floor(seconds / 3600);
     const m = Math.floor((seconds % 3600) / 60);
+    const s = seconds % 60;
     if (h > 0) return `${h}h ${m}m`;
-    return `${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
   };
+
+  const formatCurrencyAmount = (amount: number, currency: string) => {
+    const upper = (currency || "NGN").toUpperCase();
+    const symbol = upper === "NGN" ? "₦" : upper === "USD" ? "$" : `${upper} `;
+    const formatted = Number(amount || 0).toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
+    return `${symbol}${formatted}`;
+  };
+
+  const donationEntries = Object.entries(donationsByCurrency || {}).filter(
+    ([, val]) => Number(val) > 0
+  );
 
   return (
     <div className="flex flex-col h-full">
@@ -75,23 +104,34 @@ export function MeetingInfoPanel() {
         <div className="grid grid-cols-2 gap-3">
           <InfoStat
             icon={<Clock className="w-4 h-4" />}
-            label="Duration"
+            label="Meeting Duration"
             value={formatDuration(meetingDuration)}
+          />
+          <InfoStat
+            icon={<Timer className="w-4 h-4" />}
+            label="Your Time"
+            value={formatDuration(userDuration)}
           />
           <InfoStat
             icon={<Users className="w-4 h-4" />}
             label="Participants"
-            value={`${participants.length}/${meetingInfo.maxParticipants}`}
+            value={`${getVisibleHumanParticipants(participants).length}/${meetingInfo.maxParticipants}`}
           />
           <InfoStat
             icon={<Shield className="w-4 h-4" />}
             label="Waiting Room"
-            value={(meetingInfo.isWaitingRoomEnabled && !roomSettings?.bypassWaitingRoom) ? "Enabled" : "Disabled"}
+            value={
+              (roomSettings?.bypassWaitingRoom !== undefined
+                ? !roomSettings.bypassWaitingRoom
+                : meetingInfo.isWaitingRoomEnabled)
+                ? "Enabled"
+                : "Disabled"
+            }
           />
           <InfoStat
             icon={<Radio className="w-4 h-4" />}
             label="Recording"
-            value={meetingInfo.isRecording ? "Active" : "Off"}
+            value={isRecording || recordingStatus === 'recording' ? "ON" : (recordingStatus === 'starting' ? "Starting..." : (recordingStatus === 'processing' ? "Processing..." : "OFF"))}
           />
         </div>
 
@@ -115,9 +155,19 @@ export function MeetingInfoPanel() {
             >
               <Gift className="w-3.5 h-3.5" /> Total Donations
             </p>
-            <p className="text-xl font-bold text-brand-green">
-              ${totalDonations.toFixed(2)}
-            </p>
+            {donationEntries.length > 0 ? (
+              <div className="flex flex-col gap-1" data-testid="total-donations-display">
+                {donationEntries.map(([curr, amt]) => (
+                  <p key={curr} className="text-xl font-bold text-brand-green">
+                    {formatCurrencyAmount(Number(amt), curr)}
+                  </p>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xl font-bold text-brand-green" data-testid="total-donations-display">
+                {formatCurrencyAmount(Number(totalDonations || 0), "NGN")}
+              </p>
+            )}
           </div>
         )}
 

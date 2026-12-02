@@ -1,0 +1,23 @@
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-cloudflare
+spec:
+  acme:
+    # Let's Encrypt Production ACME v2 endpoint
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email: admin@konn3ct.net
+    privateKeySecretRef:
+      name: letsencrypt-cloudflare-account-key
+    solvers:
+      - dns01:
+          cloudflare:
+            # References the out-of-band Secret created in the 'cert-manager' namespace.
+            # Never commit the raw Cloudflare API token to Git or GitHub Actions.
+            apiTokenSecretRef:
+              name: cloudflare-dns-api-token
+              key: api-token
+        selector:
+          dnsZones:
+            - "konn3ct.com"
+            - "konn3ct.net"

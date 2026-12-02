@@ -5,6 +5,7 @@ import { useMeetingTheme, type MeetingTheme } from "@/lib/meeting-theme-context"
 import { useMeeting } from "@/lib/meeting-context";
 import { useMeetingDevicePreferences } from "@/lib/meeting-device-preferences";
 import { useVirtualBackgrounds } from "@/hooks/use-virtual-backgrounds";
+import { AUTO_DETECT_LANGUAGE_HINT, SPOKEN_LANGUAGE_OPTIONS, TRANSLATION_LANGUAGE_OPTIONS } from "@/lib/caption-languages";
 import type { GridOverflowMode } from "@/lib/types/meeting";
 import {
   Speaker,
@@ -55,6 +56,10 @@ export function SettingsPanel() {
     handleVbSelect,
     translationLanguage,
     setTranslationLanguage,
+    spokenLanguage,
+    setSpokenLanguage,
+    isVoiceTranslationEnabled,
+    setIsVoiceTranslationEnabled,
     captionSize,
     setCaptionSize,
     outputVolume,
@@ -363,23 +368,40 @@ export function SettingsPanel() {
                   className="w-full accent-brand-green"
                 />
               </div>
+              <div>
+                <SettingsSelect
+                  icon={<Mic className="w-4 h-4" />}
+                  label="My Spoken Language"
+                  options={SPOKEN_LANGUAGE_OPTIONS}
+                  value={spokenLanguage}
+                  onChange={(val) => setSpokenLanguage(val)}
+                />
+                <p className="text-[11px] mt-1.5 leading-relaxed" style={{ color: "var(--mt-text-muted)" }}>
+                  {AUTO_DETECT_LANGUAGE_HINT}
+                </p>
+              </div>
               <SettingsSelect
                 icon={<Globe className="w-4 h-4" />}
-                label="Caption Translation"
-                options={[
-                  { value: "original", label: "Original Language" },
-                  { value: "en", label: "English" },
-                  { value: "fr", label: "French" },
-                  { value: "es", label: "Spanish" },
-                  { value: "de", label: "German" },
-                  { value: "zh", label: "Chinese" },
-                  { value: "yo", label: "Yoruba" },
-                  { value: "ha", label: "Hausa" },
-                  { value: "ig", label: "Igbo" }
-                ]}
+                label="Translate Captions & Speech To"
+                options={TRANSLATION_LANGUAGE_OPTIONS}
                 value={translationLanguage}
                 onChange={(val) => setTranslationLanguage(val)}
               />
+              <div className="pt-1 pb-2">
+                <SettingsToggle
+                  label="Translate to Speech (Live Voice Interpreter)"
+                  checked={isVoiceTranslationEnabled}
+                  onChange={(enabled) => {
+                    setIsVoiceTranslationEnabled(enabled);
+                    if (enabled && (!translationLanguage || translationLanguage === "original")) {
+                      setTranslationLanguage("en");
+                    }
+                  }}
+                />
+                <p className="text-[11px] mt-1 leading-relaxed" style={{ color: "var(--mt-text-muted)" }}>
+                  Speaks translated captions aloud in your selected language and softly lowers the speaker&apos;s original audio while interpreting.
+                </p>
+              </div>
             </>
           )}
           <SettingsToggle 

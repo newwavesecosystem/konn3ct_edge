@@ -14,6 +14,44 @@ const redis = new Redis(redisUrl, {
 });
 redis.on("error", () => {});
 
+let clusterCpuCache: { minCpu: number | null; expiresAt: number } | null = null;
+const CLUSTER_CPU_CACHE_TTL_MS = 2000;
+const POD_CPU_STALE_MS = 15000;
+
+async function getClusterMinSignalingCpu(): Promise<number | null> {
+  const now = Date.now();
+  if (process.env.NODE_ENV !== "test" && clusterCpuCache && clusterCpuCache.expiresAt > now) {
+    return clusterCpuCache.minCpu;
+  }
+
+  if (typeof (redis as any).hgetall !== "function") {
+    return null;
+  }
+
+  const podsMap = await (redis as any).hgetall("signaling:pods:cpu");
+  if (!podsMap || typeof podsMap !== "object") {
+    return null;
+  }
+
+  const activeLoads: number[] = [];
+  for (const raw of Object.values(podsMap)) {
+    try {
+      const parsed = JSON.parse(raw as string);
+      const cpu = typeof parsed?.cpu === "number" ? parsed.cpu : parseFloat(String(parsed?.cpu));
+      const updatedAt = typeof parsed?.updatedAt === "number" ? parsed.updatedAt : 0;
+      if (!Number.isNaN(cpu) && (now - updatedAt <= POD_CPU_STALE_MS)) {
+        activeLoads.push(cpu);
+      }
+    } catch {
+      // Ignore malformed entries
+    }
+  }
+
+  const minCpu = activeLoads.length > 0 ? Math.min(...activeLoads) : null;
+  clusterCpuCache = { minCpu, expiresAt: now + CLUSTER_CPU_CACHE_TTL_MS };
+  return minCpu;
+}
+
 export async function POST(request: NextRequest) {
   if (!process.env.JWT_SECRET) {
     return NextResponse.json({ error: 'Server misconfiguration' }, { status: 500 });
@@ -37,6 +75,7 @@ export async function POST(request: NextRequest) {
     let finalName = "Guest";
     let finalRole = isBot ? "bot" : "attendee";
     let finalIsMobile = false;
+    let isDashboardUser = false;
 
     if (isBot) {
       const botToken = request.nextUrl.searchParams.get('botToken') || request.headers.get('Authorization')?.split(' ')[1];
@@ -68,7 +107,6 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ error: 'Expired or malformed bot token' }, { status: 401 });
       }
     } else {
-      let isDashboardUser = false;
       const authCookie = request.headers.get("cookie");
       if (authCookie) {
         try {
@@ -113,8 +151,12 @@ export async function POST(request: NextRequest) {
             if (sessionData.userId) finalUserId = sessionData.userId;
           }
         } catch (err) {
-          console.error("JWT Verification failed", err);
-          return NextResponse.json({ error: "Session expired or invalid" }, { status: 403 });
+          if (isDashboardUser) {
+            console.warn("Expired or invalid prejoin sessionToken ignored for authenticated dashboard user");
+          } else {
+            console.error("JWT Verification failed", err);
+            return NextResponse.json({ error: "Session expired or invalid" }, { status: 403 });
+          }
         }
       }
     }
@@ -123,6 +165,7 @@ export async function POST(request: NextRequest) {
     // Fetch the room record to check accessPin and guestJoinAllowed.
     // We call the backend REST API instead of Prisma directly (Next.js is a separate process).
     let fetchedRoomLimits: any = {};
+    let canonicalRoomId = roomId;
     try {
       const backendUrl = process.env.BACKEND_URL || "http://localhost:3000";
       // Use the internal rooms slug endpoint — requires a service-level auth header
@@ -138,8 +181,17 @@ export async function POST(request: NextRequest) {
         },
       });
 
+      if (roomRes.status === 404) {
+        return NextResponse.json(
+          { error: "Meeting room not found" },
+          { status: 404 }
+        );
+      }
+
       if (roomRes.ok) {
         const room = await roomRes.json() as {
+          slug?: string;
+          ownerId?: string;
           accessPin?: string | null;
           guestJoinAllowed?: boolean;
           mode?: string;
@@ -150,10 +202,23 @@ export async function POST(request: NextRequest) {
           captionsEnabled?: boolean;
           donationsEnabled?: boolean;
           virtualBackgroundEnabled?: boolean;
+          isWaitingRoomEnabled?: boolean;
+          recordingSetting?: 'off' | 'free' | 'paid';
           logoutUrl?: string | null;
+          brandingImage?: string | null;
+          meetingMaxDuration?: number | null;
         };
 
+        if (room.slug) {
+          canonicalRoomId = room.slug;
+        }
+
+        if (room.ownerId && isDashboardUser && room.ownerId === finalUserId) {
+          finalRole = "host";
+        }
+
         fetchedRoomLimits = {
+          mode: room.mode ?? 'meeting',
           maxParticipants: room.maxParticipants ?? 100,
           maxWebinarAudience: room.maxWebinarAudience ?? 1000,
           maxActiveCameras: room.maxActiveCameras ?? 15,
@@ -161,7 +226,11 @@ export async function POST(request: NextRequest) {
           captionsEnabled: room.captionsEnabled ?? true,
           donationsEnabled: room.donationsEnabled ?? true,
           virtualBackgroundEnabled: room.virtualBackgroundEnabled ?? true,
+          isWaitingRoomEnabled: room.isWaitingRoomEnabled ?? true,
+          recordingSetting: room.recordingSetting ?? 'off',
           logoutUrl: room.logoutUrl ?? null,
+          brandingImage: room.brandingImage ?? null,
+          meetingMaxDuration: room.meetingMaxDuration ?? null,
         };
 
         // 1. Enforce access PIN (timing-safe comparison)
@@ -191,12 +260,22 @@ export async function POST(request: NextRequest) {
 
     // ── Redis capacity pre-flight check ────────────────────────────────────────
     try {
-      const mappedPod = await redis.get(`room:${roomId}:pod`);
-      if (mappedPod) {
+      const maxRejectionLoad = parseFloat(process.env.MAX_REJECTION_CPU_LOAD || "90");
+      const mappedPod = await redis.get(`room:${canonicalRoomId}:pod`);
+
+      // Prefer cluster-wide signaling pod load: only reject with 503 if EVERY active signaling pod is overloaded.
+      const clusterMinCpu = await getClusterMinSignalingCpu();
+      if (clusterMinCpu !== null) {
+        if (clusterMinCpu > maxRejectionLoad) {
+          return NextResponse.json({
+            error: "This meeting is currently at maximum capacity (Server Overload). Please wait for someone to leave."
+          }, { status: 503 });
+        }
+      } else if (mappedPod) {
+        // Fallback for older signaling pods that only publish per-pod `pod:<id>:cpu`
         const cpuStr = await redis.get(`pod:${mappedPod}:cpu`);
         if (cpuStr) {
           const cpuUsage = parseFloat(cpuStr);
-          const maxRejectionLoad = parseFloat(process.env.MAX_REJECTION_CPU_LOAD || "90");
           if (cpuUsage > maxRejectionLoad) {
             return NextResponse.json({
               error: "This meeting is currently at maximum capacity (Server Overload). Please wait for someone to leave."
@@ -213,7 +292,7 @@ export async function POST(request: NextRequest) {
       email: finalEmail,
       name: finalName,
       role: finalRole,
-      roomId: roomId,
+      roomId: canonicalRoomId,
       isBot: !!isBot,
       isMobile: finalIsMobile,
       ...fetchedRoomLimits
@@ -226,15 +305,32 @@ export async function POST(request: NextRequest) {
         if (sessionData.action) payload.action = sessionData.action;
         if (sessionData.ownerEmail) payload.ownerEmail = sessionData.ownerEmail;
         if (sessionData.roomName) payload.roomName = sessionData.roomName;
-        if (sessionData.isWaitingRoomEnabled !== undefined) payload.isWaitingRoomEnabled = sessionData.isWaitingRoomEnabled;
-        if (sessionData.logoutUrl) payload.logoutUrl = sessionData.logoutUrl;
+        if (sessionData.mode && !payload.mode) payload.mode = sessionData.mode;
+        if (sessionData.isWaitingRoomEnabled !== undefined && payload.isWaitingRoomEnabled === undefined) payload.isWaitingRoomEnabled = sessionData.isWaitingRoomEnabled;
+        if (sessionData.recordingSetting !== undefined && !payload.recordingSetting) payload.recordingSetting = sessionData.recordingSetting;
+        if (sessionData.logoutUrl && !payload.logoutUrl) payload.logoutUrl = sessionData.logoutUrl;
+        if (sessionData.brandingImage !== undefined && !payload.brandingImage) payload.brandingImage = sessionData.brandingImage;
+        if (sessionData.meetingMaxDuration !== undefined && !payload.meetingMaxDuration) payload.meetingMaxDuration = sessionData.meetingMaxDuration;
       } catch (e) {
         // Already verified above — ignore
       }
     }
 
-    const token = jwt.sign(payload, process.env.JWT_SECRET!, { expiresIn: "24h" });
-    return NextResponse.json({ token });
+
+    const token = jwt.sign(payload, process.env.JWT_SECRET!, { expiresIn: "12h" });
+    const refreshedSessionToken = jwt.sign(
+      {
+        userId: finalUserId,
+        roomId: canonicalRoomId,
+        name: finalName,
+        email: finalEmail,
+        role: finalRole,
+        isMobile: !!finalIsMobile,
+      },
+      process.env.JWT_SECRET!,
+      { expiresIn: "12h" }
+    );
+    return NextResponse.json({ token, refreshedSessionToken });
   } catch (error) {
     console.error("Token generation error:", error);
     return NextResponse.json(

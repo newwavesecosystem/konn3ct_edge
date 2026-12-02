@@ -49,6 +49,7 @@ export interface Participant {
   isCameraOn: boolean;
   isScreenSharing: boolean;
   isHandRaised: boolean;
+  handRaisedAt?: number | null;
   isSpeaking: boolean;
   joinedAt: string;
   videoTrack?: MediaStreamTrack | null;
@@ -57,6 +58,9 @@ export interface Participant {
   screenAudioTrack?: MediaStreamTrack | null; // Dedicated screen share audio track
   
   // Stream identifiers
+  audioProducerId?: string;
+  audioConsumerId?: string;
+  audioTrackId?: string;
   cameraProducerId?: string;
   cameraConsumerId?: string;
   cameraTrackId?: string;
@@ -69,6 +73,7 @@ export interface Participant {
 
   isConnecting?: boolean;
   networkQuality?: import('../webrtc').NetworkQualityLabel;
+  degradationMode?: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected' | 'reconnecting';
   isMobile?: boolean;
   isBot?: boolean;
   isRecorder?: boolean;
@@ -104,6 +109,7 @@ export interface CaptionMessage {
   userId: string;
   name: string;
   text: string;
+  originalText?: string;
   isFinal: boolean;
   timestamp: number;
 }
@@ -144,9 +150,12 @@ export interface MeetingInfo {
   meetingLink: string;
   accessCode?: string;
   isRecording: boolean;
+  recordingSetting?: 'off' | 'free' | 'paid';
   isWaitingRoomEnabled: boolean;
   participantCount: number;
   maxParticipants: number;
+  brandingImage?: string | null;
+  meetingMaxDuration?: number | null;
 }
 
 export interface DocNote {

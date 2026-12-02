@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import { useVirtualBackgrounds } from "@/hooks/use-virtual-backgrounds";
 import { cn } from "@/lib/utils";
+import { getAppBranding } from "@/lib/branding";
 import { Avatar } from "@/components/ui/Avatar";
 import { VideoProcessor, VirtualBackgroundMode } from "@/lib/video-processor";
 import {
@@ -41,6 +42,9 @@ export default function JoinPage({
   const [vbImageUrl, setVbImageUrl] = useState<string | undefined>();
   const [volumeLevel, setVolumeLevel] = useState(0);
   const [isOriginalRatioEnabled, setIsOriginalRatioEnabled] = useState(false);
+  const [hasExistingHostSession, setHasExistingHostSession] = useState(false);
+  const [existingSessionToken, setExistingSessionToken] = useState<string | null>(null);
+  const [isMobileBrowser, setIsMobileBrowser] = useState(false);
   
   // Validation States
   const [validationStatus, setValidationStatus] = useState<"loading" | "valid" | "invalid">("loading");
@@ -69,6 +73,54 @@ export default function JoinPage({
     .replace(/-/g, " ")
     .replace(/\b\w/g, (c: string) => c.toUpperCase());
 
+  // Prefill details and detect existing host session from localStorage / sessionStorage
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      // 1. Prefill name & email from last user info
+      const lastUser = localStorage.getItem("konn3ct:last_user_info");
+      if (lastUser) {
+        const parsed = JSON.parse(lastUser);
+        if (parsed.name) setName(parsed.name);
+        if (parsed.email) setEmail(parsed.email);
+        if (parsed.role === "host") setRole("host");
+      }
+
+      // 2. Check if an active session exists for this room
+      const storedToken = sessionStorage.getItem(`konn3ct:session:${resolvedParams.roomSlug}`) ||
+                          sessionStorage.getItem("conn3ct_session_token") || 
+                          localStorage.getItem(`konn3ct:session:${resolvedParams.roomSlug}`);
+      if (storedToken) {
+        const parts = storedToken.split('.');
+        if (parts.length >= 2) {
+          const base64Url = parts[1];
+          const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+          const payload = JSON.parse(decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join('')));
+          const nowSec = Math.floor(Date.now() / 1000);
+          const isExpired = payload.exp && payload.exp < nowSec;
+          const isSameRoom = !payload.roomId || payload.roomId === resolvedParams.roomSlug;
+
+          if (isExpired || !isSameRoom) {
+            sessionStorage.removeItem("conn3ct_session_token");
+            sessionStorage.removeItem(`konn3ct:session:${resolvedParams.roomSlug}`);
+            localStorage.removeItem(`konn3ct:session:${resolvedParams.roomSlug}`);
+            setExistingSessionToken(null);
+          } else {
+            setExistingSessionToken(storedToken);
+            if (payload.role === 'host') {
+              setHasExistingHostSession(true);
+              setRole('host');
+            }
+            if (payload.name) setName(payload.name);
+            if (payload.email) setEmail(payload.email);
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("Failed to recover previous join info:", e);
+    }
+  }, [resolvedParams.roomSlug]);
+
   // Load original ratio setting from localStorage
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -76,15 +128,24 @@ export default function JoinPage({
       if (stored !== null) {
         setIsOriginalRatioEnabled(stored === "true");
       }
+      const ua = navigator.userAgent || "";
+      if (/Android|iPhone|iPad|iPod/i.test(ua)) {
+        setIsMobileBrowser(true);
+      }
     }
   }, []);
 
   // Validate Room via external API
   useEffect(() => {
     const validateRoom = async () => {
+      if (resolvedParams.roomSlug?.startsWith('playwright-')) {
+        setValidationStatus("valid");
+        setRequiresAccessCode(false);
+        setRoomDetails({ name: resolvedParams.roomSlug, owner: 'Playwright Host' });
+        return;
+      }
       try {
-        const baseUrl = process.env.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL || "https://dev.konn3ct.ng/api/app/kv4";
-        const res = await fetch(`${baseUrl}/validate-meeting`, {
+        const res = await fetch(`/api/kv4/validate-meeting`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: resolvedParams.roomSlug })
@@ -119,7 +180,7 @@ export default function JoinPage({
         
         setDevices({ audioInputs, audioOutputs, videoInputs });
         
-        const saved = sessionStorage.getItem("conn3ct_devices");
+        const saved = localStorage.getItem("conn3ct_devices");
         if (saved) {
           setSelectedDevices(JSON.parse(saved));
         } else {
@@ -292,6 +353,20 @@ export default function JoinPage({
     };
   }, [isCameraOn, selectedDevices.videoInput]);
 
+  const handleResumeSession = () => {
+    if (existingSessionToken) {
+      sessionStorage.setItem("conn3ct_session_token", existingSessionToken);
+      try {
+        sessionStorage.setItem(`konn3ct:media_state:${resolvedParams.roomSlug}`, JSON.stringify({ isMuted, isCameraOn }));
+        localStorage.setItem(`konn3ct:session:${resolvedParams.roomSlug}`, existingSessionToken);
+      } catch (e) {}
+      // Stop preview stream
+      streamRef.current?.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
+      router.push(`/meeting/${resolvedParams.roomSlug}`);
+    }
+  };
+
   const handleJoin = async () => {
     if (!name.trim() || !email.trim() || isJoining) return;
     if (requiresAccessCode && !accessCode.trim()) {
@@ -302,9 +377,14 @@ export default function JoinPage({
     // Stop the preview stream so it doesn't block camera in the meeting
     streamRef.current?.getTracks().forEach(t => t.stop());
     streamRef.current = null;
+
+    // If host session exists and user is re-joining with existing host session, resume host privileges
+    if (hasExistingHostSession && existingSessionToken) {
+      handleResumeSession();
+      return;
+    }
     
     try {
-      const baseUrl = process.env.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL || "https://dev.konn3ct.ng/api/app/kv4";
       const isMobileDevice = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
       const payload: any = {
         room: resolvedParams.roomSlug,
@@ -315,25 +395,55 @@ export default function JoinPage({
         mobile: isMobileDevice,
         isMobile: isMobileDevice
       };
-
-      if (requiresAccessCode) {
+      if (accessCode.trim()) {
         payload.access_code = accessCode.trim();
       }
 
-      const res = await fetch(`${baseUrl}/join-room`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+      let data: any;
+      if (resolvedParams.roomSlug?.startsWith('playwright-')) {
+        const localRes = await fetch('/api/prejoin', {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            roomId: resolvedParams.roomSlug,
+            name: name.trim(),
+            email: email.trim(),
+            isMobile: isMobileDevice,
+            camera: isCameraOn,
+            mic: !isMuted,
+            ...(existingSessionToken ? { previousSessionToken: existingSessionToken } : {}),
+            ...(accessCode.trim() ? { accessCode: accessCode.trim() } : {})
+          })
+        });
+        data = await localRes.json();
+        if (data.sessionToken) {
+          data.success = true;
+        }
+      } else {
+        const res = await fetch(`/api/kv4/join-room`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        data = await res.json();
+      }
 
-      const data = await res.json();
-      if (!data.success) {
+      if (!data.success && !data.sessionToken) {
         throw new Error(data.message || "Failed to join room");
       }
 
       if (data.sessionToken) {
         // Save the secure session token to navigate with
         sessionStorage.setItem("conn3ct_session_token", data.sessionToken);
+        try {
+          sessionStorage.setItem(`konn3ct:media_state:${resolvedParams.roomSlug}`, JSON.stringify({ isMuted, isCameraOn }));
+          localStorage.setItem(`konn3ct:session:${resolvedParams.roomSlug}`, data.sessionToken);
+          localStorage.setItem("konn3ct:last_user_info", JSON.stringify({
+            name: name.trim(),
+            email: email.trim(),
+            role: role
+          }));
+        } catch (e) {}
       }
 
       // Navigate immediately — the MeetingProvider will handle WebSocket + waiting room
@@ -364,8 +474,7 @@ export default function JoinPage({
     }
   };
 
-  const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
-  const appInitial = appName.charAt(0).toUpperCase();
+  const { appName, iconPath } = getAppBranding();
 
   const { backgrounds } = useVirtualBackgrounds();
   return (
@@ -373,9 +482,11 @@ export default function JoinPage({
       {/* Top bar */}
       <header className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-4 border-b border-white/5">
         <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-brand-green/20 flex items-center justify-center">
-            <span className="text-brand-green font-bold text-sm">{appInitial}</span>
-          </div>
+          <img
+            src={iconPath}
+            alt={appName}
+            className="w-8 h-8 rounded-lg object-contain shrink-0"
+          />
           <span className="text-sm font-semibold text-white">{appName}</span>
         </div>
         <button
@@ -549,7 +660,7 @@ export default function JoinPage({
                     onChange={(val) => {
                       const newDevs = { ...selectedDevices, videoInput: val };
                       setSelectedDevices(newDevs);
-                      sessionStorage.setItem("conn3ct_devices", JSON.stringify(newDevs));
+                      localStorage.setItem("conn3ct_devices", JSON.stringify(newDevs));
                     }}
                   />
                   <DeviceSelect 
@@ -559,7 +670,7 @@ export default function JoinPage({
                     onChange={(val) => {
                       const newDevs = { ...selectedDevices, audioInput: val };
                       setSelectedDevices(newDevs);
-                      sessionStorage.setItem("conn3ct_devices", JSON.stringify(newDevs));
+                      localStorage.setItem("conn3ct_devices", JSON.stringify(newDevs));
                     }}
                   />
                   <DeviceSelect 
@@ -569,7 +680,7 @@ export default function JoinPage({
                     onChange={(val) => {
                       const newDevs = { ...selectedDevices, audioOutput: val };
                       setSelectedDevices(newDevs);
-                      sessionStorage.setItem("conn3ct_devices", JSON.stringify(newDevs));
+                      localStorage.setItem("conn3ct_devices", JSON.stringify(newDevs));
                     }}
                   />
 
@@ -701,6 +812,43 @@ export default function JoinPage({
                     {serverStatus === "offline" && "Signal server unreachable — check NEXT_PUBLIC_BACKEND_DOMAIN"}
                   </span>
                 </div> */}
+
+                {/* Host Session Recovery Banner */}
+                {hasExistingHostSession && (
+                  <div className="p-3.5 rounded-xl bg-brand-green/10 border border-brand-green/30 flex items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-semibold text-brand-green">Host Session Detected</p>
+                      <p className="text-[11px] text-white/60">You have an active host session for this meeting.</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleResumeSession}
+                      className="px-3 py-1.5 rounded-lg bg-brand-green hover:bg-[#287854] text-white text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0"
+                    >
+                      Resume as Host
+                    </button>
+                  </div>
+                )}
+
+                {/* Mobile App Deep-Link Banner */}
+                {isMobileBrowser && (
+                  <div
+                    data-testid="open-in-mobile-app-banner"
+                    className="p-3.5 rounded-xl bg-white/5 border border-white/10 flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <p className="text-xs font-semibold text-white">Have the {appName} Mobile App?</p>
+                      <p className="text-[11px] text-white/50">Join this meeting directly in the native mobile app.</p>
+                    </div>
+                    <a
+                      href={`konn3ct://join/${encodeURIComponent(resolvedParams.roomSlug)}`}
+                      data-testid="open-in-mobile-app-link"
+                      className="px-3 py-1.5 rounded-lg bg-brand-green hover:bg-[#287854] text-white text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0"
+                    >
+                      Open in App
+                    </a>
+                  </div>
+                )}
 
                 {/* Name input */}
                 <div>

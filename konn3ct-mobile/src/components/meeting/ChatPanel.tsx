@@ -4,13 +4,14 @@ import {
   StyleSheet, Platform, Image, Alert, Linking, Animated,
   Keyboard, ActivityIndicator, Modal, FlatList
 } from 'react-native';
-import { useMeetingStore } from '../../store/useMeetingStore';
+import { useMeetingStore, isSystemParticipant } from '../../store/useMeetingStore';
 import { MediasoupService } from '../../webrtc/MediasoupService';
-import { Smile, Paperclip, Send, Download, Lock, ChevronDown, Search, X } from 'lucide-react-native';
+import { Smile, Paperclip, Send, Download, Lock, ChevronDown, Search, X, Trash2 } from 'lucide-react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useResponsiveLayout } from '../../hooks/useResponsiveLayout';
 import { ImagePreviewModal, ImagePreviewData, isPreviewableImage } from './ImagePreviewModal';
 
 interface ChatPanelProps {
@@ -84,7 +85,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
   }, []);
 
   const otherParticipants = participants
-    .filter(p => p.userId !== currentUserId)
+    .filter(p => p.userId !== currentUserId && !isSystemParticipant(p))
     .map(p => ({ ...p, routingId: p.participantId || p.userId }));
 
   const filteredParticipants = recipientSearch.trim()
@@ -128,7 +129,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
         return;
       }
       setIsUploading(true);
-      const res = await fetch("https://edge.konn3ct.net/api/upload", {
+      const edgeUploadBase = (process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL || 'https://meet.konn3ct.com').replace(/\/$/, '');
+      const res = await fetch(`${edgeUploadBase}/api/upload`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ filename: file.name, contentType: file.mimeType || 'application/octet-stream', fileSize: file.size }),
@@ -174,14 +176,45 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
     setShowImagePreview(true);
   };
 
+  const { isTablet } = useResponsiveLayout();
+
   return (
-    <Animated.View style={[styles.container, { paddingBottom: keyboardHeightAnim }]}>
+    <Animated.View
+      style={[
+        styles.container,
+        isTablet && styles.tabletContainer,
+        { paddingBottom: keyboardHeightAnim },
+      ]}
+    >
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>Meeting Chat</Text>
-        <TouchableOpacity onPress={() => setActivePane('none')} style={styles.closeBtn}>
-          <Text style={styles.closeText}>✕</Text>
-        </TouchableOpacity>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+          {isPrivilegedRole && messages.length > 0 && (
+            <TouchableOpacity
+              onPress={() => {
+                Alert.alert('Clear Chat', 'Clear all chat messages for everyone?', [
+                  { text: 'Cancel', style: 'cancel' },
+                  {
+                    text: 'Clear All',
+                    style: 'destructive',
+                    onPress: () => {
+                      useMeetingStore.getState().clearChatMessages();
+                      service?.clearChat();
+                    }
+                  }
+                ]);
+              }}
+              style={styles.closeBtn}
+              testID="clear-chat-btn"
+            >
+              <Trash2 size={18} color={tokens.danger} />
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity onPress={() => setActivePane('none')} style={styles.closeBtn}>
+            <Text style={styles.closeText}>✕</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* Messages */}
@@ -410,6 +443,16 @@ const getStyles = (t: any) => StyleSheet.create({
     borderTopLeftRadius: 24, borderTopRightRadius: 24,
     shadowColor: '#000', shadowOffset: { width: 0, height: -5 },
     shadowOpacity: t.shadowOpacity, shadowRadius: 10, elevation: 10, zIndex: 100,
+  },
+  tabletContainer: {
+    left: undefined,
+    right: 16,
+    bottom: 92,
+    width: 400,
+    height: '76%',
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: t.border,
   },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 16, borderBottomWidth: 1, borderBottomColor: t.border },
   title: { color: t.textPrimary, fontSize: 18, fontWeight: 'bold' },

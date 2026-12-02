@@ -15,29 +15,27 @@ import {
 } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { apiClient } from '../api/client';
-import { Mail, Lock, User, Phone, CheckCircle, Eye, EyeOff } from 'lucide-react-native';
-import Svg, { Path } from 'react-native-svg';
+import { unmarkAccountDeleted } from '../api/profile';
+import { Mail, Lock, User, Phone, CheckCircle, Eye, EyeOff, ArrowLeft } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
-import { APP_LOGO } from '../config/appConfig';
-import { APP_CONFIG } from '../config/appConfig';
-
-const { width } = Dimensions.get('window');
+import { APP_LOGO, APP_CONFIG } from '../config/appConfig';
+import { AuthBackdrop, AUTH_COLORS } from '../components/auth/AuthBackdrop';
 
 const COLORS = {
-  pageBg: '#ffffff',
-  brandBlue: '#012E89',
-  brandGreen: '#207450',
-  textPrimary: '#1a1a1a',
-  textSecondary: '#666666',
-  textMuted: '#a0a0a0',
-  inputBorder: '#e6e6e6',
-  inputFocus: '#207450',
-  dangerBg: '#fef2f2',
-  danger: '#cc505c',
-  successBg: '#f0fdf4',
-  success: '#207450',
-  white: '#ffffff',
+  pageBg: AUTH_COLORS.bgMid,
+  brandBlue: AUTH_COLORS.brandNavy,
+  brandGreen: AUTH_COLORS.brandGreen,
+  textPrimary: AUTH_COLORS.textPrimary,
+  textSecondary: AUTH_COLORS.textSecondary,
+  textMuted: AUTH_COLORS.textMuted,
+  inputBorder: AUTH_COLORS.border,
+  inputFocus: AUTH_COLORS.brandGreen,
+  dangerBg: AUTH_COLORS.dangerBg,
+  danger: AUTH_COLORS.danger,
+  successBg: AUTH_COLORS.successBg,
+  success: AUTH_COLORS.success,
+  white: AUTH_COLORS.white,
 };
 
 // Detects server-side SMTP failures (account created but email couldn't be sent)
@@ -111,6 +109,7 @@ function RegisterStep({
       });
 
       const resData = response.data;
+      await unmarkAccountDeleted(email);
       if (resData.success) {
         // Full success — go to email verification step
         onSuccess(email);
@@ -151,30 +150,31 @@ function RegisterStep({
     focused === field && styles.inputWrapperFocused,
   ];
 
+  const handleBack = () => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+    } else {
+      navigation.navigate('Welcome');
+    }
+  };
+
   return (
     <View style={styles.pageContainer}>
-      <View style={styles.svgContainer}>
-        <Svg width={width} height={280} viewBox={`0 0 ${width} 280`}>
-          <Path
-            fill={COLORS.brandGreen}
-            d={`M0,0 L${width},0 L${width},180 C${width * 0.75},280 ${width * 0.25},120 0,220 Z`}
-          />
-        </Svg>
-      </View>
+      <AuthBackdrop />
 
-      {/* Fixed Header */}
-      <View style={styles.fixedHeader}>
-        <View style={styles.logoContainer}>
-          <Image
-            source={APP_LOGO}
-            style={styles.logo}
-            resizeMode="contain"
-          />
-        </View>
-        <Animated.View style={[styles.titleSection, { opacity: fadeAnim }]}>
-          <Text style={[styles.title, { color: COLORS.white }]}>Sign up</Text>
-          <View style={[styles.titleUnderline, { backgroundColor: COLORS.white }]} />
-        </Animated.View>
+      {/* Minimal Top Navigation Bar */}
+      <View style={[styles.topBar, { paddingTop: Math.max(insets.top + 8, 28) }]}>
+        <TouchableOpacity
+          style={styles.backBtn}
+          onPress={handleBack}
+          activeOpacity={0.75}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          testID="signup-back-button"
+        >
+          <ArrowLeft size={20} color={COLORS.textPrimary} strokeWidth={2.2} />
+        </TouchableOpacity>
+        <Image source={APP_LOGO} style={styles.topLogo} resizeMode="contain" />
+        <View style={styles.topBarSpacer} />
       </View>
 
       <KeyboardAwareScrollView
@@ -186,6 +186,13 @@ function RegisterStep({
         scrollEnabled={true}
         extraScrollHeight={Platform.OS === 'ios' ? 60 : 80}
       >
+          <Animated.View style={[styles.headingBlock, { opacity: fadeAnim }]}>
+            <Text style={styles.title}>Create account</Text>
+            <Text style={styles.subtitle}>
+              Join {APP_CONFIG.APP_NAME} to host meetings, manage rooms, and collaborate anywhere.
+            </Text>
+          </Animated.View>
+
           <Animated.View
             style={[
               styles.formCard,
@@ -391,6 +398,7 @@ function VerifyStep({
       });
 
       const resData = response.data;
+      await unmarkAccountDeleted(email);
       if (resData.success) {
         setSuccess('Account verified successfully!');
         setTimeout(() => onVerified(), 1200);
@@ -411,27 +419,12 @@ function VerifyStep({
 
   return (
     <View style={styles.pageContainer}>
-      <View style={styles.svgContainer}>
-        <Svg width={width} height={280} viewBox={`0 0 ${width} 280`}>
-          <Path
-            fill={COLORS.brandGreen}
-            d={`M0,0 L${width},0 L${width},180 C${width * 0.75},280 ${width * 0.25},120 0,220 Z`}
-          />
-        </Svg>
-      </View>
+      <AuthBackdrop />
 
-      <View style={styles.fixedHeader}>
-        <View style={styles.logoContainer}>
-          <Image
-            source={APP_LOGO}
-            style={styles.logo}
-            resizeMode="contain"
-          />
-        </View>
-        <Animated.View style={[styles.titleSection, { opacity: fadeAnim }]}>
-          <Text style={[styles.title, { color: COLORS.white }]}>Verify Email</Text>
-          <View style={[styles.titleUnderline, { backgroundColor: COLORS.white }]} />
-        </Animated.View>
+      <View style={[styles.topBar, { paddingTop: Math.max(insets.top + 8, 28) }]}>
+        <View style={styles.topBarSpacer} />
+        <Image source={APP_LOGO} style={styles.topLogo} resizeMode="contain" />
+        <View style={styles.topBarSpacer} />
       </View>
 
       <ScrollView
@@ -443,13 +436,12 @@ function VerifyStep({
         <Animated.View style={[styles.formCard, { opacity: fadeAnim }]}>
           {/* Icon */}
           <View style={styles.verifyIconWrapper}>
-            <CheckCircle color={COLORS.brandGreen} size={64} strokeWidth={1.5} />
+            <CheckCircle color={COLORS.brandGreen} size={56} strokeWidth={1.6} />
           </View>
 
           <View style={[styles.titleSection, { alignItems: 'center' }]}>
             <Text style={styles.title}>Verify Your Email</Text>
-            <View style={[styles.titleUnderline, { alignSelf: 'center' }]} />
-            <Text style={[styles.subtitle, { textAlign: 'center', marginTop: 12 }]}>
+            <Text style={[styles.subtitle, { textAlign: 'center', marginTop: 6 }]}>
               We sent a verification code to{'\n'}
               <Text style={{ color: COLORS.brandGreen, fontWeight: '700' }}>{emailphone}</Text>
             </Text>
@@ -538,51 +530,63 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: COLORS.pageBg,
   },
-  svgContainer: {
-    position: 'absolute',
-    top: 0,
-    width: '100%',
-    height: 280,
-  },
-  fixedHeader: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    paddingHorizontal: 30,
-    paddingTop: Platform.OS === 'ios' ? 50 : 30,
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingBottom: 8,
     zIndex: 10,
+  },
+  backBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: AUTH_COLORS.surface,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  topLogo: {
+    height: 32,
+    width: 120,
+  },
+  topBarSpacer: {
+    width: 40,
   },
   scrollView: {
     flex: 1,
   },
   scrollContent: {
     flexGrow: 1,
-    justifyContent: 'center',
-    paddingTop: 200,
-    paddingBottom: 40,
+    paddingTop: 14,
+    paddingBottom: 36,
     paddingHorizontal: 20,
   },
-  logoContainer: {
-    alignItems: 'center',
-    marginTop: 10,
-    marginBottom: 12,
-  },
-  logo: {
-    height: 50,
-    width: 180,
+  headingBlock: {
+    marginBottom: 18,
+    paddingHorizontal: 2,
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
   },
   formCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 24,
-    paddingHorizontal: 24,
-    paddingTop: 28,
-    paddingBottom: 8,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.08,
-    shadowRadius: 24,
-    elevation: 6,
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
+    backgroundColor: AUTH_COLORS.surface,
+    borderRadius: 22,
+    paddingHorizontal: 20,
+    paddingTop: 22,
+    paddingBottom: 12,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.04,
+    shadowRadius: 12,
+    elevation: 2,
   },
   titleSection: {
     marginBottom: 16,
@@ -592,39 +596,34 @@ const styles = StyleSheet.create({
     fontSize: 26,
     fontWeight: '800',
     color: COLORS.textPrimary,
-    marginBottom: 8,
-  },
-  titleUnderline: {
-    width: 35,
-    height: 4,
-    backgroundColor: COLORS.brandGreen,
-    borderRadius: 2,
-    marginBottom: 8,
+    letterSpacing: -0.5,
+    marginBottom: 4,
   },
   subtitle: {
-    fontSize: 13,
+    fontSize: 13.5,
     color: COLORS.textSecondary,
     lineHeight: 20,
   },
   errorBox: {
     backgroundColor: COLORS.dangerBg,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.dangerBorder,
     padding: 12,
-    borderRadius: 8,
+    borderRadius: 12,
     marginBottom: 16,
-    borderLeftWidth: 4,
-    borderLeftColor: COLORS.danger,
   },
   errorText: {
     color: COLORS.danger,
     fontSize: 13,
+    fontWeight: '500',
   },
   successBox: {
     backgroundColor: COLORS.successBg,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.successBorder,
     padding: 12,
-    borderRadius: 8,
+    borderRadius: 12,
     marginBottom: 16,
-    borderLeftWidth: 4,
-    borderLeftColor: COLORS.success,
   },
   successText: {
     color: COLORS.success,
@@ -635,32 +634,36 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   fieldContainer: {
-    marginBottom: 18,
+    marginBottom: 14,
   },
   label: {
-    color: COLORS.textSecondary,
+    color: COLORS.textPrimary,
     fontWeight: '600',
-    fontSize: 12,
+    fontSize: 12.5,
     marginBottom: 6,
   },
   inputWrapper: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderBottomWidth: 1.5,
-    borderBottomColor: COLORS.inputBorder,
-    paddingVertical: 8,
+    backgroundColor: AUTH_COLORS.inputBg,
+    borderWidth: 1.5,
+    borderColor: COLORS.inputBorder,
+    borderRadius: 14,
+    paddingHorizontal: 12,
+    height: 50,
   },
   inputWrapperFocused: {
-    borderBottomColor: COLORS.inputFocus,
+    backgroundColor: AUTH_COLORS.inputBgFocused,
+    borderColor: COLORS.inputFocus,
   },
   inputIcon: {
-    marginRight: 10,
+    marginRight: 8,
   },
   input: {
     flex: 1,
-    fontSize: 14,
+    fontSize: 14.5,
     color: COLORS.textPrimary,
-    paddingVertical: 2,
+    paddingVertical: 0,
   },
   eyeIcon: {
     padding: 4,
@@ -673,18 +676,18 @@ const styles = StyleSheet.create({
   },
   primaryButton: {
     backgroundColor: COLORS.brandGreen,
-    borderRadius: 12,
-    height: 52,
+    borderRadius: 14,
+    height: 54,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: COLORS.brandGreen,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 5,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.24,
+    shadowRadius: 12,
+    elevation: 4,
     marginTop: 8,
-    marginBottom: 16,
+    marginBottom: 12,
   },
   buttonDisabled: {
     opacity: 0.7,
@@ -693,7 +696,7 @@ const styles = StyleSheet.create({
     color: COLORS.white,
     fontWeight: '700',
     fontSize: 16,
-    letterSpacing: 0.5,
+    letterSpacing: 0.2,
   },
   spinner: {
     marginRight: 10,
@@ -702,11 +705,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'center',
     alignItems: 'center',
-    paddingTop: 16,
+    paddingTop: 12,
     paddingBottom: 8,
   },
   footerText: {
-    color: COLORS.textMuted,
+    color: COLORS.textSecondary,
     fontSize: 14,
   },
   linkText: {
@@ -716,6 +719,6 @@ const styles = StyleSheet.create({
   },
   verifyIconWrapper: {
     alignItems: 'center',
-    marginBottom: 24,
+    marginBottom: 16,
   },
 });

@@ -1,95 +1,177 @@
+import { startRecordingSupervisor } from './supervisor';
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage, Server } from 'http';
 import { URL } from 'url';
 import jwt from 'jsonwebtoken';
 import { logger } from '../logger';
 import { db } from '../db';
-import { getOrCreateRouter, closeRouter, createWebRtcTransport, connectTransport, createProducer, createConsumerWithCallback, resumeConsumer, pauseConsumer, closeProducer, closeTransport, setupAudioObserver, cleanupAudioObserver, getProducer, requestConsumerKeyFrame, restartIce, handleTranscriptionMute } from '../media/sfu';
+// In local dev, use embedded LocalMediaController to avoid Redis RPC round-trip issues.
+// In production, use RedisMediaController for multi-pod architecture.
+import { localMediaController } from '../services/LocalMediaController';
+import { redisMediaController } from '../services/RedisMediaController';
+import 'dotenv/config';
+const mediaController = (process.env.USE_LOCAL_MEDIA === 'true' || !process.env.POD_ID) ? localMediaController : redisMediaController;
+console.log('>>> [MEDIA_CONTROLLER_SELECTED]:', mediaController === localMediaController ? 'LOCAL_MEDIA_CONTROLLER' : 'REDIS_MEDIA_CONTROLLER', 'USE_LOCAL_MEDIA:', process.env.USE_LOCAL_MEDIA, 'POD_ID:', process.env.POD_ID);
 import os from 'os';
-import Redis from 'ioredis';
+import { redis, duplicateRedis } from '../redis';
 import crypto from 'crypto';
-import { generateMeetingSummaryData } from '../ai/summarizer';
+import { generateMeetingSummaryData, generateCatchUpSummary } from '../ai/summarizer';
+import { translateToMultipleLanguages } from '../services/translationService';
 import { transcriberEvents } from '../media/transcriber';
 import { launchRecorderBot } from '../services/recorderLauncher';
 import { getOrLoadRoomHistory, appendChatToCache, refreshPollsCache, refreshQaCache, refreshNoteCache, invalidateRoomHistoryCache } from './historyCache';
 import { monitorEventLoopDelay, PerformanceObserver } from 'perf_hooks';
+import { LARGE_ROOM_CONFIG, LargeRoomMode, LargeRoomSettings, validateLargeRoomConfig } from '../config/largeRoom';
+import {
+  isLargeRoomMode,
+  canParticipantPublishAudio,
+  canParticipantPublishVideo,
+  canParticipantShareScreen,
+  canPromoteParticipantToSpeaker,
+  getLargeRoomCapacityState,
+} from '../helpers/largeRoomHelpers';
+import { 
+  canParticipantShareScreenAdvanced,
+  setScreenSharePolicyMode,
+  setParticipantScreenSharePermissionCommand,
+  getParticipantIdentityKey,
+  getRoomPermissions,
+  getParticipantScreenSharePermission
+} from '../helpers/roomPermissions';
+import {
+  AdmissionRecord,
+  SessionLease,
+  generateResumeToken,
+  hashResumeToken,
+  rotateResumeToken,
+  verifyResumeToken,
+  getActiveMeetingInstanceId,
+  getOrCreateMeetingStartedAt,
+  closeActiveMeetingInstance,
+  setMeetingAdmission,
+  getMeetingAdmission,
+  updateMeetingAdmissionRole,
+  acquireSessionLease,
+  releaseSessionLease,
+  getSessionLease,
+  getMeetingInstanceSettings,
+  setMeetingInstanceWaitingRoom,
+} from '../helpers/sessionResumption';
+import { setRecordingControlState } from '../helpers/recordingControl';
 
 // --- Event Loop & GC Telemetry ---
-const eventLoopMonitor = monitorEventLoopDelay({ resolution: 10 });
-eventLoopMonitor.enable();
+if (process.env.NODE_ENV !== 'test') {
+  const eventLoopMonitor = monitorEventLoopDelay({ resolution: 10 });
+  eventLoopMonitor.enable();
 
-setInterval(() => {
-  logger.info(`[Telemetry] Event Loop Delay: Mean=${(eventLoopMonitor.mean / 1e6).toFixed(2)}ms, P50=${(eventLoopMonitor.percentile(50) / 1e6).toFixed(2)}ms, P95=${(eventLoopMonitor.percentile(95) / 1e6).toFixed(2)}ms, P99=${(eventLoopMonitor.percentile(99) / 1e6).toFixed(2)}ms, Max=${(eventLoopMonitor.max / 1e6).toFixed(2)}ms`);
-  eventLoopMonitor.reset();
-}, 5000);
+  const elInterval = setInterval(() => {
+    logger.info(`[Telemetry] Event Loop Delay: Mean=${(eventLoopMonitor.mean / 1e6).toFixed(2)}ms, P50=${(eventLoopMonitor.percentile(50) / 1e6).toFixed(2)}ms, P95=${(eventLoopMonitor.percentile(95) / 1e6).toFixed(2)}ms, P99=${(eventLoopMonitor.percentile(99) / 1e6).toFixed(2)}ms, Max=${(eventLoopMonitor.max / 1e6).toFixed(2)}ms`);
+    eventLoopMonitor.reset();
+  }, 5000);
+  elInterval.unref();
 
-const gcObserver = new PerformanceObserver((list) => {
-  for (const entry of list.getEntries()) {
-    logger.info(`[Telemetry] GC Pause: ${entry.duration.toFixed(2)}ms`);
+  const gcObserver = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) {
+      // Only log significant GC pauses (>= 50ms) at info level to avoid GC->log->GC feedback loops
+      if (entry.duration >= 50) {
+        logger.info(`[Telemetry] GC Pause: ${entry.duration.toFixed(2)}ms`);
+      }
+    }
+  });
+  try {
+    gcObserver.observe({ entryTypes: ['gc'] });
+  } catch (e) {
+    // Ignore if gc is not supported
   }
-});
-try {
-  gcObserver.observe({ entryTypes: ['gc'] });
-} catch (e) {
-  // Ignore if gc is not supported
 }
 
 const consumeBursts = new Map<string, number[]>();
 
-setInterval(() => {
-  for (const [burstRoomId, timestamps] of consumeBursts.entries()) {
-    if (timestamps.length === 0) continue;
-    
-    // Sort timestamps to ensure chronologial order
-    timestamps.sort((a, b) => a - b);
-    
-    const firstTime = timestamps[0];
-    const distribution = { '0-10ms': 0, '10-20ms': 0, '20-30ms': 0, '30-40ms': 0, '40-50ms': 0, '50ms+': 0 };
-    for (const t of timestamps) {
-      const diff = t - firstTime;
-      if (diff <= 10) distribution['0-10ms']++;
-      else if (diff <= 20) distribution['10-20ms']++;
-      else if (diff <= 30) distribution['20-30ms']++;
-      else if (diff <= 40) distribution['30-40ms']++;
-      else if (diff <= 50) distribution['40-50ms']++;
-      else distribution['50ms+']++;
+if (process.env.NODE_ENV !== 'test') {
+  const burstInterval = setInterval(() => {
+    for (const [burstRoomId, timestamps] of consumeBursts.entries()) {
+      if (timestamps.length === 0) continue;
+      
+      // Sort timestamps to ensure chronologial order
+      timestamps.sort((a, b) => a - b);
+      
+      const firstTime = timestamps[0];
+      const distribution = { '0-10ms': 0, '10-20ms': 0, '20-30ms': 0, '30-40ms': 0, '40-50ms': 0, '50ms+': 0 };
+      for (const t of timestamps) {
+        const diff = t - firstTime;
+        if (diff <= 10) distribution['0-10ms']++;
+        else if (diff <= 20) distribution['10-20ms']++;
+        else if (diff <= 30) distribution['20-30ms']++;
+        else if (diff <= 40) distribution['30-40ms']++;
+        else if (diff <= 50) distribution['40-50ms']++;
+        else distribution['50ms+']++;
+      }
+      
+      logger.info(`[Telemetry] WebSocket Burst for room ${burstRoomId}: Total consumes=${timestamps.length}, Distribution=${JSON.stringify(distribution)}`);
     }
-    
-    logger.info(`[Telemetry] WebSocket Burst for room ${burstRoomId}: Total consumes=${timestamps.length}, Distribution=${JSON.stringify(distribution)}`);
-  }
-  consumeBursts.clear();
-}, 5000);
-// ----------------------------------
-if (!process.env.JWT_SECRET && process.env.NODE_ENV === 'production') {
-  throw new Error('[FATAL] JWT_SECRET must be set in production');
+    consumeBursts.clear();
+  }, 5000);
+  burstInterval.unref();
 }
-if (!process.env.TURN_SECRET && process.env.NODE_ENV === 'production') {
-  throw new Error('[FATAL] TURN_SECRET must be set in production');
-}
+import { validateSecurityConfig, getJwtSecret, getTurnSecret } from '../config/security';
+import { generateTurnCredentials, checkTurnRefreshRateLimit } from '../services/TurnCredentialService';
 
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-export const redis = new Redis(redisUrl, {
-  retryStrategy: (times) => {
-    if (process.env.NODE_ENV !== 'production') return null;
-    return Math.min(times * 50, 2000);
-  },
-  maxRetriesPerRequest: 1
-});
+// Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
+validateSecurityConfig();
 
-redis.on("error", (e) => logger.error('Redis connection error', e));
+redis.on("error", (e: any) => logger.error('Redis connection error', e));
 
-const redisSubscriber = new Redis(redisUrl, {
-  retryStrategy: (times) => {
-    if (process.env.NODE_ENV !== 'production') return null;
-    return Math.min(times * 50, 2000);
-  },
-  maxRetriesPerRequest: 1
-});
-redisSubscriber.on("error", (e) => logger.error('Redis connection error', e));
+const PING_RATE_LIMIT_SCRIPT = `
+local senderKey = KEYS[1]
+local targetKey = KEYS[2]
+local nowMs = tonumber(ARGV[1])
 
-redisSubscriber.subscribe('recorder:completed').catch(e => logger.error('Failed to subscribe to recorder:completed', e));
-redisSubscriber.subscribe('streamer:status').catch(e => logger.error('Failed to subscribe to streamer:status', e));
-redisSubscriber.on('message', async (channel, message) => {
+local targetLastPing = redis.call('GET', targetKey)
+if targetLastPing then
+    local remaining = 10000 - (nowMs - tonumber(targetLastPing))
+    if remaining > 0 then
+        return { 0, 'TARGET_COOLDOWN', remaining, -1 }
+    end
+end
+
+local count = redis.call('INCR', senderKey)
+if count == 1 then
+    redis.call('EXPIRE', senderKey, 60)
+end
+
+if count > 10 then
+    return { 0, 'SENDER_MINUTE_LIMIT', -1, count }
+end
+
+redis.call('SET', targetKey, nowMs, 'PX', 10000)
+return { 1, 'ALLOWED', -1, count }
+`;
+
+const COMPARE_AND_DELETE_SCRIPT = `
+local sessionKey = KEYS[1]
+local connectionId = ARGV[1]
+local sessionGen = ARGV[2]
+
+local current = redis.call('GET', sessionKey)
+if not current then return 0 end
+
+local data = cjson.decode(current)
+if data.connectionId == connectionId and tostring(data.sessionGeneration) == tostring(sessionGen) then
+    redis.call('DEL', sessionKey)
+    return 1
+end
+return 0
+`;
+
+const redisSubscriber = duplicateRedis(redis);
+redisSubscriber.on("error", (e: any) => logger.error('Redis subscriber connection error', e));
+
+redisSubscriber.subscribe('recorder:completed').catch((e: any) => logger.error('Failed to subscribe to recorder:completed', e));
+redisSubscriber.subscribe('streamer:status').catch((e: any) => logger.error('Failed to subscribe to streamer:status', e));
+redisSubscriber.subscribe(`signaling:targeted:${process.env.POD_ID || 'pod-1'}`).catch((e: any) => logger.error('Failed to subscribe to targeted signaling', e));
+redisSubscriber.subscribe('signaling:room:broadcast').catch((e: any) => logger.error('Failed to subscribe to signaling:room:broadcast', e));
+
+redisSubscriber.on('message', async (channel: string, message: string) => {
   if (channel === 'recorder:completed') {
     try {
       const data = JSON.parse(message);
@@ -120,17 +202,10 @@ redisSubscriber.on('message', async (channel, message) => {
         logger.info(`Saved recording ${data.recordingUrl} to DB for room ${data.roomId}`);
       }
       
-      // Notify active users in the room that recording is fully ready
-      const clients = rooms.get(data.roomId);
-      if (clients) {
-        const payload = JSON.stringify({ type: 'recording_ready', url: data.recordingUrl });
-        for (const client of clients.values()) {
-          if (client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(payload);
-          }
-        }
-        logger.info(`Recording completed for room ${data.roomId}`);
-      }
+      // Notify active users in the room that recording has stopped and is fully ready
+      broadcastToRoom(data.roomId, { type: 'recording_stopped', recordingId: data.recordingId, url: data.recordingUrl });
+      broadcastToRoom(data.roomId, { type: 'recording_ready', url: data.recordingUrl });
+      logger.info(`Recording completed for room ${data.roomId}`);
     } catch (e) {
       logger.error('Failed to process recorder:completed message', e);
     }
@@ -149,6 +224,72 @@ redisSubscriber.on('message', async (channel, message) => {
       }
     } catch (e) {
       logger.error('Failed to process streamer:status message', e);
+    }
+  } else if (channel.startsWith('signaling:targeted:')) {
+    try {
+      const data = JSON.parse(message);
+      if (data.type === 'PARTICIPANT_PING') {
+        const { roomId, targetIdentityKey, targetSessionGeneration, pingId, senderRole, senderDisplayName, sentAt, expiresAt } = data;
+        const roomClients = rooms.get(roomId);
+        if (roomClients) {
+          // Find the client with this identityKey
+          let targetClient: Client | undefined;
+          for (const c of roomClients.values()) {
+            if (getParticipantIdentityKey(c.userId) === targetIdentityKey) {
+              targetClient = c;
+              break;
+            }
+          }
+          if (targetClient && targetClient.sessionGeneration === targetSessionGeneration && targetClient.ws.readyState === WebSocket.OPEN) {
+            targetClient.ws.send(JSON.stringify({
+              type: 'PARTICIPANT_PING',
+              pingId,
+              roomId,
+              senderRole,
+              senderDisplayName,
+              sentAt
+            }));
+          } else {
+            logger.warn(`Stale or offline target session for ping ${pingId}`);
+          }
+        }
+      } else if (data.type === 'PING_STATUS') {
+        const { roomId, senderIdentityKey, pingId, status } = data;
+        const roomClients = rooms.get(roomId);
+        if (roomClients) {
+          for (const c of roomClients.values()) {
+            if (getParticipantIdentityKey(c.userId) === senderIdentityKey && c.ws.readyState === WebSocket.OPEN) {
+              c.ws.send(JSON.stringify({
+                type: 'PING_STATUS',
+                pingId,
+                status
+              }));
+              break;
+            }
+          }
+        }
+      }
+    } catch(e) {
+      logger.error('Failed to process targeted message', e);
+    }
+  } else if (channel === 'signaling:room:broadcast') {
+    try {
+      const data = JSON.parse(message);
+      if (data.message?.type === 'room_settings_updated' && data.message.settings) {
+        roomSettingsMap.set(data.roomId, data.message.settings);
+      }
+      // We use internalBroadcastToRoom so we don't re-publish to redis.
+      if (data.command) {
+        processAdminCommand(data);
+      } else if (data.isHostOnly) {
+        internalBroadcastToHosts(data.roomId, data.message);
+      } else if (data.targetUserId) {
+        internalSendPrivateMessage(data.roomId, data.targetUserId, data.message);
+      } else {
+        internalBroadcastToRoom(data.roomId, data.message, data.excludeParticipantId);
+      }
+    } catch(e) {
+      logger.error('Failed to process room broadcast message', e);
     }
   }
 });
@@ -171,6 +312,14 @@ interface Client {
   videoSuspendedReason?: 'network';
   isCameraOn?: boolean;
   isMuted: boolean;
+  isHandRaised?: boolean;
+  handRaisedAt?: number | null;
+  meetingInstanceId?: string;
+  resumeToken?: string;
+  sessionGeneration?: number;
+  admissionGeneration?: number;
+  sessionStateVersion?: number;
+  connectionId?: string;
   maxActiveCameras?: number;
   preempted?: boolean;
   maxParticipants?: number;
@@ -179,17 +328,725 @@ interface Client {
   cleanupStarted?: boolean;
   participantId: string;
   micExemption?: boolean;
+  lastPingAt?: number;
+  lastPongAt?: number;
 }
 
 export const rooms = new Map<string, Map<string, Client>>();
-const roomProducers = new Map<string, Array<{ producerId: string, userId: string, participantId: string, name: string, kind: string, appData?: Record<string, any> }>>();
+
 const disconnectTimeouts = new Map<string, NodeJS.Timeout>();
 const consumerOwners = new Map<string, Client>();
 const roomECinema = new Map<string, string | null>();
 const roomECinemaState = new Map<string, { action: 'play' | 'pause', time: number, serverTime: number }>();
 export const roomTranscripts = new Map<string, Array<{ name: string, text: string, timestamp: number }>>();
 const roomAdmissions = new Map<string, Set<string>>();
+
+export const MAX_GLOBAL_PINNED_PARTICIPANTS = 6;
+
+interface PinnedParticipantEntry {
+  userId: string;
+  participantId: string;
+  pinnedAt: number;
+  pinnedBy: string;
+}
+
+const roomPinnedCache = new Map<string, PinnedParticipantEntry[]>();
+
+async function getPinnedParticipants(roomId: string): Promise<PinnedParticipantEntry[]> {
+  try {
+    const raw = await redis.get(`room:${roomId}:pinned`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        roomPinnedCache.set(roomId, parsed);
+        return parsed;
+      }
+    }
+  } catch (e) {
+    logger.warn(`[Pin] Failed to read pinned participants for room ${roomId}:`, e);
+  }
+  return roomPinnedCache.get(roomId) || [];
+}
+
+async function setPinnedParticipants(roomId: string, list: PinnedParticipantEntry[]): Promise<void> {
+  const trimmed = list.slice(0, MAX_GLOBAL_PINNED_PARTICIPANTS);
+  roomPinnedCache.set(roomId, trimmed);
+  try {
+    if (trimmed.length === 0) {
+      await redis.del(`room:${roomId}:pinned`);
+    } else {
+      await redis.set(`room:${roomId}:pinned`, JSON.stringify(trimmed), 'EX', 86400);
+    }
+  } catch (e) {
+    logger.warn(`[Pin] Failed to persist pinned participants for room ${roomId}:`, e);
+  }
+}
+
+async function prunePinnedParticipant(roomId: string, userId?: string, participantId?: string): Promise<void> {
+  if (!userId && !participantId) return;
+  const current = await getPinnedParticipants(roomId);
+  if (current.length === 0) return;
+  const next = current.filter(
+    (entry) =>
+      !(
+        (participantId && entry.participantId === participantId) ||
+        (userId && entry.userId === userId)
+      )
+  );
+  if (next.length !== current.length) {
+    await setPinnedParticipants(roomId, next);
+    broadcastToRoom(roomId, {
+      type: 'pinned_participants_updated',
+      pinnedParticipants: next,
+      action: 'auto_unpin',
+      targetUserId: userId,
+      targetParticipantId: participantId,
+    });
+  }
+}
 const sfuConsumeMismatchLogged = new Set<string>();
+const clientAdaptationEpochs = new Map<string, number>();
+
+/**
+ * Clean up all media state for a participant (transports, producers, consumers).
+ * Safe to call multiple times.
+ */
+async function cleanupParticipantMedia(client: Client, roomId: string) {
+  // Close all transports owned by this client
+  for (const tId of client.transports) {
+    try {
+      mediaController.closeTransport(tId, roomId);
+    } catch (e) {
+      logger.warn(`[cleanupParticipantMedia] Failed to close transport ${tId}`, e);
+    }
+  }
+  client.transports = [];
+
+  // Remove all producers belonging to this client from the room's producer list
+  await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId);
+
+  // Remove all consumer references owned by this client
+  for (const [consumerId, owner] of consumerOwners.entries()) {
+    if (owner === client) {
+      consumerOwners.delete(consumerId);
+    }
+  }
+
+  logger.info(`[cleanupParticipantMedia] Cleaned up media state for user ${client.userId} (participant ${client.participantId}) in room ${roomId}`);
+}
+
+async function processAdminCommand(data: any) {
+  const { roomId, action, userId, slug } = data;
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+
+  switch (action) {
+    case 'admit_user': {
+      const identityKey = getParticipantIdentityKey(userId);
+      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, true);
+      let nextAdmissionGen = 1;
+      let nextStateVer = 1;
+      const plainResumeToken = generateResumeToken();
+
+      if (meetingInstanceId) {
+        const existingAdm = await getMeetingAdmission(meetingInstanceId, identityKey);
+        nextAdmissionGen = (existingAdm?.admissionGeneration || 0) + 1;
+        nextStateVer = Math.max(existingAdm?.sessionStateVersion || 0, 0) + 1;
+
+        const admissionRec: AdmissionRecord = {
+          status: 'ACTIVE',
+          admittedAt: Date.now(),
+          admittedBy: data.sourceUserId || 'host',
+          admissionGeneration: nextAdmissionGen,
+          sessionStateVersion: nextStateVer,
+          tokenHash: hashResumeToken(plainResumeToken),
+          role: existingAdm?.role || 'attendee',
+          name: existingAdm?.name || 'Guest',
+          userId
+        };
+        await setMeetingAdmission(meetingInstanceId, identityKey, admissionRec);
+      }
+
+      // Find current waiting client(s) for this identity
+      const matchingWaitingClients = Array.from(roomClients.values()).filter(
+        c => (c.userId === userId || c.participantId === data.participantId || getParticipantIdentityKey(c.userId) === identityKey) && c.status === 'waiting'
+      );
+
+      // Select authoritative target (prefer specified participantId or most recent connection)
+      const targetClient = (data.participantId ? roomClients.get(data.participantId) : null) || matchingWaitingClients.pop();
+
+      // Clean up / fence out any other stale waiting sockets for this identity
+      for (const staleClient of matchingWaitingClients) {
+        if (staleClient !== targetClient) {
+          try {
+            staleClient.ws.close();
+            roomClients.delete(staleClient.participantId);
+          } catch(e){}
+        }
+      }
+
+      if (targetClient && targetClient.status === 'waiting') {
+        targetClient.status = 'active';
+        targetClient.admissionGeneration = nextAdmissionGen;
+        targetClient.sessionStateVersion = nextStateVer;
+        targetClient.resumeToken = plainResumeToken;
+        targetClient.meetingInstanceId = meetingInstanceId || undefined;
+
+        if (meetingInstanceId) {
+          const leaseRes = await acquireSessionLease(meetingInstanceId, identityKey, POD_ID, targetClient.connectionId || '', nextAdmissionGen);
+          if (leaseRes.session) {
+            targetClient.sessionGeneration = leaseRes.session.sessionGeneration;
+          }
+        }
+
+        const meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, true);
+
+        targetClient.ws.send(JSON.stringify({ 
+          type: 'session_status', 
+          status: 'active', 
+          recovered: false, 
+          userId: targetClient.userId, 
+          participantId: targetClient.participantId,
+          name: targetClient.name, 
+          role: targetClient.role,
+          meetingStartedAt: meetingStartedAt || undefined,
+          meetingInstanceId: meetingInstanceId || '',
+          resumeToken: plainResumeToken,
+          sessionGeneration: targetClient.sessionGeneration || 1,
+          admissionGeneration: nextAdmissionGen,
+          sessionStateVersion: nextStateVer
+        }));
+        
+        if (slug) await executeSyncRoomStateToRedis(roomId, slug);
+        broadcastToRoom(roomId, { 
+          type: 'user_joined', 
+          userId: targetClient.userId, 
+          participantId: targetClient.participantId, 
+          name: targetClient.name, 
+          role: targetClient.role, 
+          isMuted: targetClient.isMuted 
+        }, targetClient.participantId);
+        broadcastRoomState(roomId);
+        sendRoomHistoryAndState(targetClient);
+      }
+      break;
+    }
+    case 'deny_user': {
+      const identityKey = getParticipantIdentityKey(userId);
+      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+      if (meetingInstanceId) {
+        const existingAdm = await getMeetingAdmission(meetingInstanceId, identityKey);
+        const nextAdmissionGen = (existingAdm?.admissionGeneration || 0) + 1;
+        const nextStateVer = (existingAdm?.sessionStateVersion || 0) + 1;
+        await setMeetingAdmission(meetingInstanceId, identityKey, {
+          status: 'REMOVED',
+          admittedAt: Date.now(),
+          admittedBy: data.sourceUserId || 'host',
+          admissionGeneration: nextAdmissionGen,
+          sessionStateVersion: nextStateVer,
+          role: existingAdm?.role || 'attendee',
+          name: existingAdm?.name || 'Guest',
+          userId
+        });
+      }
+
+      for (const targetClient of roomClients.values()) {
+        if (targetClient.userId === userId && targetClient.status === 'waiting') {
+          targetClient.status = 'waiting';
+          targetClient.ws.send(JSON.stringify({ 
+            type: 'session_status', 
+            recovered: false, 
+            status: 'denied',
+            meetingInstanceId: meetingInstanceId || '',
+            sessionStateVersion: 999999
+          }));
+          targetClient.ws.close();
+          if (meetingInstanceId) await redis.hdel(`meeting:${meetingInstanceId}:sessions`, identityKey);
+          const kickTimeoutKey = `${targetClient.participantId}:${roomId}`;
+          if (disconnectTimeouts.has(kickTimeoutKey)) {
+            clearTimeout(disconnectTimeouts.get(kickTimeoutKey)!);
+            disconnectTimeouts.delete(kickTimeoutKey);
+          }
+          await removeRoomProducersByPredicate(roomId, (p: any) => p.userId === userId || p.participantId === targetClient.participantId);
+          const allRedisKick = await redis.hgetall(`room:${roomId}:participants`);
+          const toDelKick: string[] = [targetClient.participantId];
+          for (const [pId, pJson] of Object.entries(allRedisKick || {})) {
+            try {
+              const p = JSON.parse(pJson as string);
+              if (p.userId === userId || p.participantId === targetClient.participantId) toDelKick.push(pId);
+            } catch (e) {}
+          }
+          await redis.hdel(`room:${roomId}:participants`, ...toDelKick);
+          if (targetClient.roomSlug) await executeSyncRoomStateToRedis(roomId, targetClient.roomSlug);
+          broadcastRoomState(roomId);
+          roomClients.delete(targetClient.participantId);
+          await cleanupParticipantMedia(targetClient, roomId);
+          broadcastToHosts(roomId, { type: 'waiting_room_denied', userId: targetClient.userId });
+        }
+      }
+      break;
+    }
+    case 'kick_user': {
+      const identityKey = getParticipantIdentityKey(userId);
+      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+      if (meetingInstanceId) {
+        const existingAdm = await getMeetingAdmission(meetingInstanceId, identityKey);
+        const nextAdmissionGen = (existingAdm?.admissionGeneration || 0) + 1;
+        const nextStateVer = (existingAdm?.sessionStateVersion || 0) + 1;
+        await setMeetingAdmission(meetingInstanceId, identityKey, {
+          status: 'REMOVED',
+          admittedAt: Date.now(),
+          admittedBy: data.sourceUserId || 'host',
+          admissionGeneration: nextAdmissionGen,
+          sessionStateVersion: nextStateVer,
+          role: existingAdm?.role || 'attendee',
+          name: existingAdm?.name || 'Guest',
+          userId
+        });
+      }
+
+      for (const targetClient of roomClients.values()) {
+        if (targetClient.userId === userId && targetClient.role !== 'host') {
+          roomClients.delete(targetClient.participantId);
+          await cleanupParticipantMedia(targetClient, roomId);
+          await prunePinnedParticipant(roomId, userId, targetClient.participantId);
+          broadcastToRoom(roomId, { type: 'user_left', userId, participantId: targetClient.participantId });
+          targetClient.ws.send(JSON.stringify({ 
+            type: 'session_status', 
+            recovered: false, 
+            status: 'kicked',
+            meetingInstanceId: meetingInstanceId || '',
+            sessionStateVersion: 999999
+          }));
+          targetClient.ws.close();
+          if (meetingInstanceId) await redis.hdel(`meeting:${meetingInstanceId}:sessions`, identityKey);
+          const kickTimeoutKey = `${targetClient.participantId}:${roomId}`;
+          if (disconnectTimeouts.has(kickTimeoutKey)) {
+            clearTimeout(disconnectTimeouts.get(kickTimeoutKey)!);
+            disconnectTimeouts.delete(kickTimeoutKey);
+          }
+          await removeRoomProducersByPredicate(roomId, (p: any) => p.userId === userId || p.participantId === targetClient.participantId);
+          const allRedisKick = await redis.hgetall(`room:${roomId}:participants`);
+          const toDelKick: string[] = [targetClient.participantId];
+          for (const [pId, pJson] of Object.entries(allRedisKick || {})) {
+            try {
+              const p = JSON.parse(pJson as string);
+              if (p.userId === userId || p.participantId === targetClient.participantId) toDelKick.push(pId);
+            } catch (e) {}
+          }
+          await redis.hdel(`room:${roomId}:participants`, ...toDelKick);
+          if (targetClient.roomSlug) await executeSyncRoomStateToRedis(roomId, targetClient.roomSlug);
+          broadcastRoomState(roomId);
+        }
+      }
+      break;
+    }
+    case 'move_to_waiting': {
+      const identityKey = getParticipantIdentityKey(userId);
+      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+      let nextAdmissionGen = 1;
+      let nextStateVer = 1;
+      if (meetingInstanceId) {
+        const existingAdm = await getMeetingAdmission(meetingInstanceId, identityKey);
+        nextAdmissionGen = (existingAdm?.admissionGeneration || 0) + 1;
+        nextStateVer = (existingAdm?.sessionStateVersion || 0) + 1;
+        await setMeetingAdmission(meetingInstanceId, identityKey, {
+          status: 'WAITING',
+          admittedAt: Date.now(),
+          admittedBy: data.sourceUserId || 'host',
+          admissionGeneration: nextAdmissionGen,
+          sessionStateVersion: nextStateVer,
+          role: existingAdm?.role || 'attendee',
+          name: existingAdm?.name || 'Guest',
+          userId
+        });
+      }
+
+      for (const targetClient of roomClients.values()) {
+        if (targetClient.userId === userId && targetClient.role !== 'host') {
+          targetClient.status = 'waiting';
+          targetClient.admissionGeneration = nextAdmissionGen;
+          targetClient.sessionStateVersion = nextStateVer;
+          targetClient.resumeToken = undefined;
+          await cleanupParticipantMedia(targetClient, roomId);
+          targetClient.ws.send(JSON.stringify({ 
+            type: 'session_status', 
+            recovered: false, 
+            status: 'waiting',
+            meetingInstanceId: meetingInstanceId || '',
+            admissionGeneration: nextAdmissionGen,
+            sessionStateVersion: nextStateVer
+          }));
+          if (meetingInstanceId) await redis.hdel(`meeting:${meetingInstanceId}:sessions`, identityKey);
+          await removeRoomProducersByPredicate(roomId, (p: any) => p.userId === userId || p.participantId === targetClient.participantId);
+          const allRedisWait = await redis.hgetall(`room:${roomId}:participants`);
+          const toDelWait: string[] = [targetClient.participantId];
+          for (const [pId, pJson] of Object.entries(allRedisWait || {})) {
+            try {
+              const p = JSON.parse(pJson as string);
+              if (p.userId === userId || p.participantId === targetClient.participantId) toDelWait.push(pId);
+            } catch (e) {}
+          }
+          await redis.hdel(`room:${roomId}:participants`, ...toDelWait);
+          if (targetClient.roomSlug) await executeSyncRoomStateToRedis(roomId, targetClient.roomSlug);
+          broadcastToRoom(roomId, { type: 'user_left', userId, participantId: targetClient.participantId }, targetClient.participantId);
+          broadcastRoomState(roomId);
+        }
+      }
+      break;
+    }
+    case 'end_meeting': {
+      const meetingInstanceId = data.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false);
+      const endedStartedAt = data.startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+      if (meetingInstanceId) {
+        await closeActiveMeetingInstance(roomId, meetingInstanceId);
+        redis.del(`meeting:${meetingInstanceId}:sessions`).catch((e: any) => logger.warn('Redis del error', e));
+        redis.del(`meeting:${meetingInstanceId}:admissions`).catch((e: any) => logger.warn('Redis del error', e));
+        redis.del(`meeting:${meetingInstanceId}:settings`).catch((e: any) => logger.warn('Redis del error', e));
+      }
+      rooms.delete(roomId);
+      cleanupRoomData(roomId);
+      redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
+      redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+      redis.del(`room:${roomId}:pinned`).catch((e: any) => logger.warn('Redis del error', e));
+      roomPinnedCache.delete(roomId);
+      if (slug) redis.del(`room:${slug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+      roomAdmissions.delete(roomId);
+      mediaController.cleanupAudioObserver(roomId);
+      if (slug) redis.del(`room:${slug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
+      if (slug) executeSyncRoomStateToRedis(roomId, slug);
+      
+      mediaController.closeRouter(roomId);
+      roomSettingsMap.delete(roomId);
+
+      for (const [id, c] of roomClients.entries()) {
+        try {
+          c.ws.send(JSON.stringify({ type: 'session_status', recovered: false, status: 'ended', sessionStateVersion: 999999 }));
+        } catch(e) {}
+        
+        if (disconnectTimeouts.has(`${c.participantId}:${roomId}`)) {
+          clearTimeout(disconnectTimeouts.get(`${c.participantId}:${roomId}`)!);
+          disconnectTimeouts.delete(`${c.participantId}:${roomId}`);
+        }
+        if (disconnectTimeouts.has(`${c.userId}:${roomId}`)) {
+          clearTimeout(disconnectTimeouts.get(`${c.userId}:${roomId}`)!);
+          disconnectTimeouts.delete(`${c.userId}:${roomId}`);
+        }
+
+        cleanupParticipantMedia(c, roomId).catch(e => logger.warn('cleanupParticipantMedia on end_meeting', e));
+        try { c.ws.close(); } catch(e) {}
+      }
+      
+      // Stop and finalize active recording
+      try {
+        const activeRec = await db.recording.findFirst({
+          where: {
+            OR: [
+              { roomId },
+              { room: { slug: roomId } }
+            ],
+            status: { in: ['starting', 'recording'] }
+          },
+          orderBy: { createdAt: 'desc' }
+        });
+        if (activeRec) {
+          await setRecordingControlState(activeRec.id, 'STOP_REQUESTED', 'ANY');
+          await db.recording.updateMany({
+            where: { id: activeRec.id, status: { in: ['starting', 'recording'] } },
+            data: { status: 'stopping', endedAt: new Date() }
+          });
+          redis.publish(`recorder:stop:${activeRec.id}`, JSON.stringify({ reason: 'meeting_ended', recordingId: activeRec.id })).catch((e: any) => logger.error("Failed to stop recording on end_meeting", e));
+        }
+      } catch (recErr) {
+        logger.error('Error stopping recording on end_meeting', recErr);
+      }
+      
+      db.liveStream.findMany({ where: { roomId, status: { in: ['live', 'processing'] } } })
+        .then((streams: { id: string }[]) => {
+          for (const stream of streams) {
+            redis.publish(`streamer:stop:${stream.id}`, 'stop').catch((e: unknown) => logger.error(`Failed to stop stream ${stream.id}`, e));
+          }
+        })
+        .catch((e: unknown) => logger.error("Failed to fetch streams to stop on end_meeting", e));
+
+      generateMeetingSummary(roomId, meetingInstanceId, endedStartedAt).catch(e => logger.error(e));
+      break;
+    }
+    case 'change_role': {
+      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+      for (const targetClient of roomClients.values()) {
+        if ((targetClient.userId === data.userId || targetClient.participantId === data.userId) && data.newRole && targetClient.userId !== data.sourceUserId) {
+          if (meetingInstanceId) {
+            const identityKey = getParticipantIdentityKey(targetClient.userId);
+            const roleRes = await updateMeetingAdmissionRole(meetingInstanceId, identityKey, data.newRole);
+            if (!roleRes.success) {
+              logger.warn(`Failed to update admission role for ${targetClient.userId}: ${roleRes.reason}`);
+              continue;
+            }
+          }
+          targetClient.role = data.newRole;
+          logger.info(`Host ${data.sourceUserId} changed role of ${targetClient.userId} (${targetClient.participantId}) to ${data.newRole}`);
+          broadcastToRoom(roomId, { 
+            type: 'role_changed', 
+            userId: targetClient.userId, 
+            participantId: targetClient.participantId,
+            role: targetClient.role 
+          });
+          if (data.slug) {
+            await executeSyncRoomStateToRedis(roomId, data.slug);
+          }
+          broadcastRoomState(roomId);
+        }
+      }
+      break;
+    }
+    case 'force_mute': {
+      const broadcastForceMute = async (predicate: (c: Client) => boolean) => {
+        for (const [id, c] of roomClients.entries()) {
+          if (c.status === 'active' && predicate(c)) {
+            c.ws.send(JSON.stringify({ type: 'force_mute', reason: 'host_action' }));
+          }
+        }
+      };
+
+      if (data.userId) {
+        broadcastForceMute(c => c.userId === data.userId);
+      } else if (data.target === 'all') {
+        broadcastForceMute(c => c.userId !== data.sourceUserId);
+      } else if (data.target === 'all_except_hosts') {
+        broadcastForceMute(c => c.userId !== data.sourceUserId && c.role !== 'host');
+      } else if (data.target === 'all_except_presenters') {
+        const activeProducers = await getRoomProducers(roomId);
+        const screenSharerUserIds = new Set<string>();
+        const screenSharerParticipantIds = new Set<string>();
+        for (const p of activeProducers) {
+          const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
+          if (isScreen) {
+            if (p.userId) screenSharerUserIds.add(p.userId);
+            if (p.participantId) screenSharerParticipantIds.add(p.participantId);
+          }
+        }
+        await broadcastForceMute(c =>
+          c.role !== 'bot' &&
+          c.role !== 'recorder' &&
+          !screenSharerUserIds.has(c.userId) &&
+          !screenSharerParticipantIds.has(c.participantId)
+        );
+      }
+      break;
+    }
+    case 'lower_hand': {
+      let changed = false;
+      let slugToSync: string | undefined;
+      for (const [, c] of roomClients.entries()) {
+        if (
+          c.status === 'active' &&
+          c.isHandRaised &&
+          ((data.targetParticipantId && c.participantId === data.targetParticipantId) ||
+            (data.targetUserId && c.userId === data.targetUserId))
+        ) {
+          c.isHandRaised = false;
+          c.handRaisedAt = null;
+          slugToSync = c.roomSlug;
+          changed = true;
+          broadcastToRoom(roomId, {
+            type: 'hand_raise',
+            actionType: 'hand_raise',
+            roomId,
+            userId: c.userId,
+            participantId: c.participantId,
+            senderParticipantId: c.participantId,
+            isHandRaised: false,
+            handRaisedAt: null,
+            loweredByHost: true,
+            broadcastAt: new Date().toISOString()
+          });
+        }
+      }
+      if (changed && slugToSync) {
+        syncRoomStateToRedis(roomId, slugToSync);
+      }
+      break;
+    }
+    case 'lower_all_hands': {
+      let changed = false;
+      let slugToSync: string | undefined;
+      for (const [, c] of roomClients.entries()) {
+        if (c.status === 'active' && c.isHandRaised) {
+          c.isHandRaised = false;
+          c.handRaisedAt = null;
+          slugToSync = c.roomSlug;
+          changed = true;
+          broadcastToRoom(roomId, {
+            type: 'hand_raise',
+            actionType: 'hand_raise',
+            roomId,
+            userId: c.userId,
+            participantId: c.participantId,
+            senderParticipantId: c.participantId,
+            isHandRaised: false,
+            handRaisedAt: null,
+            loweredByHost: true,
+            broadcastAt: new Date().toISOString()
+          });
+        }
+      }
+      if (changed && slugToSync) {
+        syncRoomStateToRedis(roomId, slugToSync);
+      }
+      break;
+    }
+    case 'ask_to_unmute': {
+      for (const [id, c] of roomClients.entries()) {
+        if (c.status === 'active' && c.userId === data.userId) {
+          c.micExemption = true;
+          c.ws.send(JSON.stringify({ type: 'ask_to_unmute', hostName: data.hostName || 'The host' }));
+          break;
+        }
+      }
+      break;
+    }
+    case 'force_video_off': {
+      const broadcastForceVideoOff = async (predicate: (c: Client) => boolean) => {
+        for (const [id, c] of roomClients.entries()) {
+          if (c.status === 'active' && predicate(c)) {
+            c.ws.send(JSON.stringify({ type: 'force_video_off', reason: 'host_action' }));
+          }
+        }
+      };
+
+      if (data.userId) {
+        broadcastForceVideoOff(c => c.userId === data.userId);
+      } else if (data.target === 'all') {
+        broadcastForceVideoOff(c => c.userId !== data.sourceUserId);
+      } else if (data.target === 'all_except_hosts') {
+        broadcastForceVideoOff(c => c.role !== 'host' && c.role !== 'co-host');
+      } else {
+        broadcastForceVideoOff(c => c.role !== 'host');
+      }
+      break;
+    }
+    case 'stop_all_participant_screen_shares': {
+      let stoppedCount = 0;
+      const producersObj = await redis.hgetall(`room:${roomId}:producers`);
+      for (const [pid, pStr] of Object.entries(producersObj)) {
+          const p = JSON.parse(pStr as string);
+          const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
+          if (isScreen) {
+              const ownerClient = roomClients?.get(p.participantId) || Array.from(roomClients?.values() || []).find(c => c.userId === p.userId);
+              const authoritativeRole = ownerClient?.role || p.role || 'attendee';
+              if (authoritativeRole !== 'host' && authoritativeRole !== 'co-host' && authoritativeRole !== 'admin') {
+                  try { await mediaController.closeProducer(pid, roomId); } catch(e){}
+                  await redis.hdel(`room:${roomId}:producers`, pid);
+                  stoppedCount++;
+                  broadcastToRoom(roomId, {
+                    type: 'screen_share_stopped',
+                    actionType: 'screen_share_stopped',
+                    producerId: pid,
+                    participantId: p.participantId,
+                    userId: p.userId
+                  });
+                  logger.info(`[AUDIT] SCREEN_SHARE_STOPPED_BY_HOST | Room: ${roomId} | Target: ${p.userId} (${authoritativeRole}) | Producer: ${pid}`);
+              }
+          }
+      }
+      logger.info(`[AUDIT] ALL_NON_HOST_SCREEN_SHARES_STOPPED | Room: ${roomId} | Stopped: ${stoppedCount}`);
+      
+      const hostClient = Array.from(roomClients.values()).find(c => c.userId === data.sourceUserId);
+      if (hostClient) {
+        hostClient.ws.send(JSON.stringify({ type: 'stop_all_participant_screen_shares_result', stoppedCount }));
+      }
+      break;
+    }
+    case 'admit_all': {
+      const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+      if (!currentSettings.bypassWaitingRoom) {
+        roomSettingsMap.set(roomId, { ...currentSettings, bypassWaitingRoom: true });
+      }
+      const meetingInstanceId = await getActiveMeetingInstanceId(roomId, true);
+      for (const [id, c] of roomClients.entries()) {
+        if (c.status === 'waiting') {
+          const identityKey = getParticipantIdentityKey(c.userId);
+          const plainResumeToken = generateResumeToken();
+          let nextAdmissionGen = 1;
+          let nextStateVer = 1;
+          if (meetingInstanceId) {
+            const existingAdm = await getMeetingAdmission(meetingInstanceId, identityKey);
+            nextAdmissionGen = (existingAdm?.admissionGeneration || 0) + 1;
+            nextStateVer = Math.max(existingAdm?.sessionStateVersion || 0, 0) + 1;
+
+            const admissionRec: AdmissionRecord = {
+              status: 'ACTIVE',
+              admittedAt: Date.now(),
+              admittedBy: data.sourceUserId || 'host',
+              admissionGeneration: nextAdmissionGen,
+              sessionStateVersion: nextStateVer,
+              tokenHash: hashResumeToken(plainResumeToken),
+              role: c.role || 'attendee',
+              name: c.name || 'Guest',
+              userId: c.userId
+            };
+            await setMeetingAdmission(meetingInstanceId, identityKey, admissionRec);
+            await acquireSessionLease(meetingInstanceId, identityKey, POD_ID, c.connectionId || '', nextAdmissionGen);
+          }
+
+          c.status = 'active';
+          c.admissionGeneration = nextAdmissionGen;
+          c.sessionStateVersion = nextStateVer;
+          c.resumeToken = plainResumeToken;
+          c.meetingInstanceId = meetingInstanceId || undefined;
+
+          const meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, true);
+
+          c.ws.send(JSON.stringify({ 
+            type: 'session_status', 
+            status: 'active', 
+            recovered: false, 
+            userId: c.userId, 
+            participantId: c.participantId,
+            name: c.name, 
+            role: c.role,
+            meetingStartedAt: meetingStartedAt || undefined,
+            meetingInstanceId: meetingInstanceId || '',
+            resumeToken: plainResumeToken,
+            sessionGeneration: c.sessionGeneration || 1,
+            admissionGeneration: nextAdmissionGen,
+            sessionStateVersion: nextStateVer
+          }));
+          broadcastToRoom(roomId, {
+            type: 'user_joined',
+            userId: c.userId,
+            participantId: c.participantId,
+            name: c.name,
+            role: c.role,
+            isMobile: c.isMobile,
+            isMuted: c.isMuted
+          });
+          sendRoomHistoryAndState(c);
+        }
+      }
+      if (slug) await executeSyncRoomStateToRedis(roomId, slug);
+      broadcastToHosts(roomId, { type: 'waiting_room_admitted_all' });
+      broadcastRoomState(roomId);
+      break;
+    }
+    case 'deny_all': {
+      let deniedAny = false;
+      for (const [id, c] of Array.from(roomClients.entries())) {
+        if (c.status === 'waiting') {
+          c.ws.send(JSON.stringify({ type: 'error', message: 'You have been denied entry to this room.' }));
+          c.ws.close();
+          roomClients.delete(id);
+          deniedAny = true;
+        }
+      }
+      if (deniedAny) {
+        broadcastToHosts(roomId, { type: 'waiting_room_denied_all' });
+      }
+      break;
+    }
+  }
+}
 
 async function cleanupRoomData(roomId: string) {
   try {
@@ -215,6 +1072,10 @@ async function cleanupRoomData(roomId: string) {
 
     // 3. Clear Redis cache so new sessions don't load old history
     await invalidateRoomHistoryCache(roomId);
+    
+    // Clear screen share permission keys
+    await redis.del(`room:${roomId}:permissions`);
+    await redis.del(`room:${roomId}:participantPermissions`);
 
     // 4. Clear memory state for eCinema
     roomECinema.delete(roomId);
@@ -243,33 +1104,218 @@ async function asyncWithRetry<T>(
     }
   }
 }
-export function getActiveRoomParticipants(roomId: string) {
-  const activeParticipants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }> = [];
-  const roomClients = rooms.get(roomId);
-  if (roomClients) {
-    for (const client of roomClients.values()) {
-      if (client.status === 'active') {
-        activeParticipants.push({
-          userId: client.userId,
-          participantId: client.participantId,
-          name: client.name,
-          role: client.role,
-          isMobile: client.isMobile,
-          isCameraOn: client.isCameraOn,
-          isMuted: client.isMuted,
-          audioOnlyMode: client.audioOnlyMode,
-          videoSuspendedReason: client.videoSuspendedReason
-        });
+const activeRoomParticipantsCache = new Map<string, { participants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>; expiresAt: number }>();
+const inFlightActiveRoomParticipants = new Map<string, Promise<Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }>>>();
+const ACTIVE_PARTICIPANTS_CACHE_TTL_MS = 1500;
+
+/**
+ * Compute pod-local Node.js CPU load percentage from a `process.cpuUsage()` delta.
+ * Unlike `os.loadavg()` (which reports host-wide load across all containers on a shared K8s node),
+ * this measures only this signaling pod's own process CPU and gates overload (>85%) on actual
+ * event-loop lag (>=250ms) so healthy pods never trigger false-positive 503 rejections.
+ */
+export function computeEffectivePodCpuLoad(
+  cpuDelta: { user: number; system: number },
+  elapsedMs: number,
+  loopLagMs: number
+): number {
+  const cpuTimeMs = ((cpuDelta?.user || 0) + (cpuDelta?.system || 0)) / 1000;
+  const rawProcessCpuPct = Math.min((cpuTimeMs / Math.max(elapsedMs, 1)) * 100, 100);
+  if (loopLagMs < 250) {
+    return Math.min(rawProcessCpuPct, 85);
+  }
+  return rawProcessCpuPct;
+}
+
+export function invalidateActiveRoomParticipantsCache(roomId: string) {
+  activeRoomParticipantsCache.delete(roomId);
+}
+
+export async function getActiveRoomParticipants(roomId: string, options?: { throwOnError?: boolean }) {
+  const nowCheck = Date.now();
+  const cachedRoster = activeRoomParticipantsCache.get(roomId);
+  if (cachedRoster && cachedRoster.expiresAt > nowCheck && cachedRoster.participants.length > 50) {
+    return cachedRoster.participants;
+  }
+
+  // Coalesce concurrent Redis fetches for the same room to prevent cache-stampede HGETALL storms
+  const existingFlight = inFlightActiveRoomParticipants.get(roomId);
+  if (existingFlight) {
+    try {
+      return await existingFlight;
+    } catch (e) {
+      if (options?.throwOnError) throw e;
+      return [];
+    }
+  }
+
+  const fetchPromise = (async () => {
+    const activeParticipants: Array<{ userId: string, participantId: string, name: string, role: string, isMobile: boolean, isCameraOn?: boolean, isMuted: boolean, audioOnlyMode?: boolean, videoSuspendedReason?: 'network' }> = [];
+    const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+    const globalParticipantsHash = await redis.hgetall(`room:${roomId}:participants`);
+
+    // If no active meeting instance exists, only return currently connected active local clients
+    if (!meetingInstanceId) {
+      const localClients = rooms.get(roomId);
+      if (localClients && localClients.size > 0) {
+        for (const c of localClients.values()) {
+          if (c.status === 'active' && c.ws.readyState === WebSocket.OPEN) {
+            activeParticipants.push({
+              userId: c.userId,
+              participantId: c.participantId,
+              name: c.name,
+              role: c.role,
+              isMobile: c.isMobile,
+              isCameraOn: c.isCameraOn,
+              isMuted: c.isMuted
+            });
+          }
+        }
+      }
+      return activeParticipants;
+    }
+
+    // Fetch active session leases and durable admissions in this meeting instance
+    const activeSessions = await redis.hgetall(`meeting:${meetingInstanceId}:sessions`);
+    const admissionsHash = await redis.hgetall(`meeting:${meetingInstanceId}:admissions`);
+    const activeIdentityKeys = new Set<string>();
+    const staleSessionKeys: string[] = [];
+    const nowMs = Date.now();
+    for (const [idKey] of Object.entries(activeSessions || {})) {
+      let isAdmissionValid = true;
+      const admStr = admissionsHash?.[idKey];
+      if (admStr) {
+        try {
+          const adm = JSON.parse(admStr as string);
+          if (adm.status === 'LEFT' || adm.status === 'REMOVED' || adm.status === 'WAITING' || adm.status === 'DENIED') {
+            isAdmissionValid = false;
+          } else if (adm.disconnectedAt && (nowMs - adm.disconnectedAt > 30000)) {
+            isAdmissionValid = false;
+          }
+        } catch (e) {}
+      }
+      if (isAdmissionValid) {
+        activeIdentityKeys.add(idKey);
+      } else {
+        staleSessionKeys.push(idKey);
+      }
+    }
+    if (staleSessionKeys.length > 0) {
+      await redis.hdel(`meeting:${meetingInstanceId}:sessions`, ...staleSessionKeys);
+    }
+    const localClients = rooms.get(roomId);
+    const toDelete: string[] = [];
+    const seenUserIds = new Set<string>();
+    const seenParticipantIds = new Set<string>();
+
+    // Sort or prioritize local active clients first so most recent active connection wins
+    const entries = Object.entries(globalParticipantsHash || {});
+    entries.sort(([pIdA], [pIdB]) => {
+      const lcA = localClients?.get(pIdA);
+      const isLocalA = (lcA?.status === 'active' && lcA?.ws.readyState === WebSocket.OPEN) ? 1 : 0;
+      const lcB = localClients?.get(pIdB);
+      const isLocalB = (lcB?.status === 'active' && lcB?.ws.readyState === WebSocket.OPEN) ? 1 : 0;
+      return isLocalB - isLocalA;
+    });
+
+    for (const [pId, pStr] of entries) {
+      try {
+        const p = JSON.parse(pStr as string);
+        const idKey = getParticipantIdentityKey(p.userId);
+        const lc = localClients?.get(p.participantId);
+        const isLocalActive = !!(lc && lc.status === 'active' && lc.ws.readyState === WebSocket.OPEN);
+        const isRecentlySynced = typeof p.syncedAt === 'number' && (nowMs - p.syncedAt < 90000);
+
+        if ((activeIdentityKeys.has(idKey) || isLocalActive || isRecentlySynced) && !seenUserIds.has(p.userId) && !seenParticipantIds.has(p.participantId)) {
+          seenUserIds.add(p.userId);
+          seenParticipantIds.add(p.participantId);
+          activeParticipants.push(p);
+        } else {
+          // Stale ghost participant from previous connection / ungraceful disconnect
+          toDelete.push(pId);
+        }
+      } catch (e) {
+        toDelete.push(pId);
+      }
+    }
+
+    if (toDelete.length > 0) {
+      await redis.hdel(`room:${roomId}:participants`, ...toDelete);
+      const deletedPidSet = new Set(toDelete);
+      await removeRoomProducersByPredicate(roomId, (p: any) => deletedPidSet.has(p.participantId));
+      logger.info(`[PRESENCE] Purged ${toDelete.length} stale ghost participants from room ${roomId}`);
+    }
+
+    activeRoomParticipantsCache.set(roomId, {
+      participants: activeParticipants,
+      expiresAt: Date.now() + ACTIVE_PARTICIPANTS_CACHE_TTL_MS,
+    });
+
+    return activeParticipants;
+  })();
+
+  inFlightActiveRoomParticipants.set(roomId, fetchPromise);
+  try {
+    return await fetchPromise;
+  } catch (e) {
+    logger.error('Failed to get active room participants from Redis', e);
+    if (options?.throwOnError) throw e;
+    return [];
+  } finally {
+    inFlightActiveRoomParticipants.delete(roomId);
+  }
+}
+
+/**
+ * O(1)-first check for whether a room has zero active human participants globally.
+ * Avoids full Redis HGETALL scans on every leave/disconnect and NEVER returns true
+ * on a transient Redis error (preventing false room wipes during Redis restarts).
+ */
+export async function isRoomGloballyEmpty(roomId: string): Promise<boolean> {
+  const localClients = rooms.get(roomId);
+  if (localClients && localClients.size > 0) {
+    for (const c of localClients.values()) {
+      if (
+        c.status === 'active' &&
+        c.ws.readyState === WebSocket.OPEN &&
+        c.role !== 'recorder' &&
+        !c.role?.includes('recorder') &&
+        c.role !== 'bot' &&
+        !c.name?.toLowerCase().includes('recorder')
+      ) {
+        return false;
       }
     }
   }
-  return activeParticipants;
+
+  try {
+    if (typeof (redis as any).hlen === 'function') {
+      const totalCount = await (redis as any).hlen(`room:${roomId}:participants`);
+      if (typeof totalCount === 'number' && totalCount > 5) {
+        return false;
+      }
+    }
+  } catch (e) {
+    logger.warn(`[PRESENCE] Redis hlen failed while checking if room ${roomId} is empty; assuming non-empty.`, e);
+    return false;
+  }
+
+  try {
+    const activeParticipants = await getActiveRoomParticipants(roomId, { throwOnError: true });
+    const activeHumans = activeParticipants.filter(
+      p => p.role !== 'recorder' && !p.role?.includes('recorder') && p.role !== 'bot' && !(p as any).isBot && !(p as any).isRecorder && !p.name?.toLowerCase().includes('recorder')
+    );
+    return activeHumans.length === 0;
+  } catch (e) {
+    logger.warn(`[PRESENCE] Redis error while checking if room ${roomId} is empty; assuming non-empty.`, e);
+    return false;
+  }
 }
 
 
 
 
-export interface RoomSettings {
+export interface RoomSettings extends LargeRoomSettings {
   micLocked: boolean;
   videoLocked: boolean;
   chatLocked: boolean;
@@ -281,22 +1327,245 @@ export interface RoomSettings {
   networkWindowSize?: number;
   networkMonitorIntervalMs?: number;
 }
+
+export function getDefaultRoomSettings(): RoomSettings {
+  return {
+    micLocked: false,
+    videoLocked: false,
+    chatLocked: false,
+    bypassWaitingRoom: false,
+    ...validateLargeRoomConfig({}),
+  };
+}
 export const roomSettingsMap = new Map<string, RoomSettings>();
+
+export const LARGE_ROSTER_BROADCAST_THRESHOLD = 500;
+
+export function buildParticipantsListPayload(roomId: string, activeParticipants: any[], includeParticipantId?: string) {
+  const totalParticipantCount = activeParticipants.length;
+  if (totalParticipantCount < LARGE_ROSTER_BROADCAST_THRESHOLD) {
+    return {
+      type: 'participants_list',
+      participants: activeParticipants,
+      totalParticipantCount,
+      audienceCount: 0,
+      isLargeRoomRosterTruncated: false,
+    };
+  }
+
+  const settings = roomSettingsMap.get(roomId);
+  const promotedSet = new Set(settings?.promotedSpeakers || []);
+  const requestSet = new Set(settings?.speakerRequests || []);
+
+  const prioritized: any[] = [];
+  const seenIds = new Set<string>();
+
+  for (const p of activeParticipants) {
+    const pid = p.participantId || p.id;
+    const isPriority =
+      ['host', 'co-host', 'admin', 'presenter', 'speaker'].includes(p.role) ||
+      promotedSet.has(pid) ||
+      promotedSet.has(p.userId) ||
+      requestSet.has(pid) ||
+      requestSet.has(p.userId) ||
+      !p.isMuted ||
+      !!p.isCameraOn ||
+      !!p.isHandRaised ||
+      (includeParticipantId && pid === includeParticipantId);
+
+    if (isPriority) {
+      prioritized.push(p);
+      seenIds.add(pid);
+    }
+  }
+
+  for (const p of activeParticipants) {
+    if (prioritized.length >= 100) break;
+    const pid = p.participantId || p.id;
+    if (!seenIds.has(pid)) {
+      prioritized.push(p);
+      seenIds.add(pid);
+    }
+  }
+
+  return {
+    type: 'participants_list',
+    participants: prioritized,
+    totalParticipantCount,
+    audienceCount: Math.max(0, totalParticipantCount - prioritized.length),
+    isLargeRoomRosterTruncated: true,
+  };
+}
+
+const roomStateDebounceTimers = new Map<string, NodeJS.Timeout>();
+
+export function broadcastRoomState(roomId: string) {
+  if (roomStateDebounceTimers.has(roomId)) return;
+
+  const timer = setTimeout(async () => {
+    roomStateDebounceTimers.delete(roomId);
+    const activeParticipants = await getActiveRoomParticipants(roomId);
+    logger.info(`[PRESENCE] Broadcasting authoritative room state for ${roomId}. Participants: ${activeParticipants.length}`);
+    const payload = buildParticipantsListPayload(roomId, activeParticipants);
+    logger.info(`[PRESENCE] Broadcasting authoritative room state for ${roomId}. Participants: ${activeParticipants.length} (sent=${payload.participants.length}, truncated=${payload.isLargeRoomRosterTruncated})`);
+    broadcastToRoom(roomId, payload);
+  }, 1000);
+
+  roomStateDebounceTimers.set(roomId, timer);
+}
+
+export function broadcastToRoom(roomId: string, message: any, excludeParticipantId?: string) {
+  const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
+    roomId,
+    message,
+    excludeParticipantId,
+    isHostOnly: false
+  }));
+  if (pub && typeof (pub as any).catch === 'function') {
+    (pub as any).catch((e: any) => logger.error(`Failed to broadcastToRoom for ${roomId}`, e));
+  }
+}
+
+export function internalBroadcastToRoom(roomId: string, message: any, excludeParticipantId?: string) {
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+
+  const payload = JSON.stringify(message);
+  const clientsArr = Array.from(roomClients.entries());
+  const CHUNK_SIZE = 500;
+  
+  let currentIndex = 0;
+  
+  function processChunk() {
+    const end = Math.min(currentIndex + CHUNK_SIZE, clientsArr.length);
+    for (let i = currentIndex; i < end; i++) {
+      const [id, client] = clientsArr[i];
+      if (id !== excludeParticipantId && client.status === 'active' && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(payload);
+      }
+    }
+    
+    currentIndex = end;
+    if (currentIndex < clientsArr.length) {
+      setImmediate(processChunk);
+    }
+  }
+  
+  processChunk();
+}
+
+export function broadcastToHosts(roomId: string, message: any) {
+  const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
+    roomId,
+    message,
+    isHostOnly: true
+  }));
+  if (pub && typeof (pub as any).catch === 'function') {
+    (pub as any).catch((e: any) => logger.error(`Failed to broadcastToHosts for ${roomId}`, e));
+  }
+}
+
+export function internalBroadcastToHosts(roomId: string, message: any) {
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+
+  const payload = JSON.stringify(message);
+  const clientsArr = Array.from(roomClients.entries());
+  const CHUNK_SIZE = 500;
+  let sentToHost = false;
+  let currentIndex = 0;
+
+  function processChunk() {
+    const end = Math.min(currentIndex + CHUNK_SIZE, clientsArr.length);
+    for (let i = currentIndex; i < end; i++) {
+      const [id, client] = clientsArr[i];
+      if ((client.role === 'host' || client.role === 'co-host') && client.ws.readyState === WebSocket.OPEN) {
+        client.ws.send(payload);
+        logger.info(`Sent waiting_room_request to host/co-host ${client.userId}`);
+        sentToHost = true;
+      }
+    }
+    
+    currentIndex = end;
+    if (currentIndex < clientsArr.length) {
+      setImmediate(processChunk);
+    } else if (!sentToHost) {
+      logger.warn(`Tried to broadcast to hosts in room ${roomId}, but no active hosts or co-hosts were found!`);
+    }
+  }
+  
+  processChunk();
+}
+
+export function findClientInRoom(roomId: string, targetIdentifier: string): Client | undefined {
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return undefined;
+
+  // 1. Direct map key lookup (fast path)
+  const byKey = roomClients.get(targetIdentifier);
+  if (byKey) return byKey;
+
+  // 2. Search by participantId, userId, or identityKey
+  const targetIdentityKey = getParticipantIdentityKey(targetIdentifier);
+  for (const client of roomClients.values()) {
+    if (
+      client.participantId === targetIdentifier ||
+      client.userId === targetIdentifier ||
+      getParticipantIdentityKey(client.userId) === targetIdentityKey
+    ) {
+      return client;
+    }
+  }
+
+  return undefined;
+}
+
+export function internalSendPrivateMessage(roomId: string, targetIdentifier: string, message: any): boolean {
+  const targetClient = findClientInRoom(roomId, targetIdentifier);
+  if (targetClient && targetClient.ws.readyState === WebSocket.OPEN) {
+    targetClient.ws.send(JSON.stringify(message));
+    logger.info(`[CHAT] Delivered private chat message to target ${targetIdentifier} (userId: ${targetClient.userId}, participantId: ${targetClient.participantId}) in room ${roomId}`);
+    return true;
+  }
+  return false;
+}
+
+export function sendPrivateChatMessage(roomId: string, targetIdentifier: string, message: any) {
+  // 1. Deliver locally if target is connected to this pod
+  internalSendPrivateMessage(roomId, targetIdentifier, message);
+
+  // 2. Publish to Redis so all other pods in cluster also attempt delivery
+  redis.publish('signaling:room:broadcast', JSON.stringify({
+    roomId,
+    targetUserId: targetIdentifier,
+    message
+  })).catch((e: any) => logger.error('Failed to publish private chat message to Redis', e));
+}
+
 
 export async function sendRoomHistoryAndState(client: Client) {
   const { ws, roomId, roomCreatedDate, participantId, userId } = client;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
   try {
-    const activeParticipants = getActiveRoomParticipants(roomId);
-    ws.send(JSON.stringify({ type: 'participants_list', participants: activeParticipants }));
+    const meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, false);
+    if (meetingStartedAt && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'meeting_started_at', meetingStartedAt }));
+    }
+
+    const activeParticipants = await getActiveRoomParticipants(roomId);
+    ws.send(JSON.stringify(buildParticipantsListPayload(roomId, activeParticipants, participantId)));
 
     const history = await getOrLoadRoomHistory(roomId, roomCreatedDate, participantId, userId);
     
     if (ws.readyState === WebSocket.OPEN && history) {
-      // Filter chat history for private messages intended for this user
+      // Filter chat history for private messages intended for or sent by this user
       const filteredChatHistory = history.chatHistory.filter((msg: any) => {
-        return !msg.isPrivate || msg.targetUserId === participantId || msg.userId === userId;
+        return !msg.isPrivate || 
+          msg.targetUserId === participantId || 
+          msg.targetUserId === userId || 
+          msg.userId === userId ||
+          msg.senderParticipantId === participantId;
       });
       
       ws.send(JSON.stringify({ type: 'chat_history', messages: filteredChatHistory }));
@@ -313,20 +1582,51 @@ export async function sendRoomHistoryAndState(client: Client) {
     }
 
     if (ws.readyState === WebSocket.OPEN) {
-      const eCinemaLink = roomECinema.get(roomId);
+      const pinnedParticipants = await getPinnedParticipants(roomId);
+      if (pinnedParticipants.length > 0) {
+        ws.send(JSON.stringify({
+          type: 'pinned_participants_updated',
+          pinnedParticipants,
+        }));
+      }
+    }
+
+    if (ws.readyState === WebSocket.OPEN) {
+      let eCinemaLink = roomECinema.get(roomId);
+      if (!eCinemaLink) {
+        eCinemaLink = await redis.get(`room:${roomId}:ecinema:link`) || null;
+        if (eCinemaLink) roomECinema.set(roomId, eCinemaLink);
+      }
+
       if (eCinemaLink) {
         ws.send(JSON.stringify({ type: 'ecinema_update', link: eCinemaLink }));
         
-        const eState = roomECinemaState.get(roomId);
+        let eState = roomECinemaState.get(roomId);
+        if (!eState) {
+          const rawState = await redis.get(`room:${roomId}:ecinema:state`);
+          if (rawState) {
+            try {
+              eState = JSON.parse(rawState);
+              if (eState) roomECinemaState.set(roomId, eState);
+            } catch (e) {}
+          }
+        }
+
         if (eState) {
           let currentTime = eState.time;
           if (eState.action === 'play') {
             currentTime += (Date.now() - eState.serverTime) / 1000;
           }
+          ws.send(JSON.stringify({ type: 'ecinema_action', action: eState.action, time: currentTime }));
+          
           // Send a delayed action to ensure the player has time to load
           setTimeout(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'ecinema_action', action: eState.action, time: currentTime }));
+            if (ws.readyState === WebSocket.OPEN && eState) {
+              let liveTime = eState.time;
+              if (eState.action === 'play') {
+                liveTime += (Date.now() - eState.serverTime) / 1000;
+              }
+              ws.send(JSON.stringify({ type: 'ecinema_action', action: eState.action, time: liveTime }));
             }
           }, 2000);
         }
@@ -338,142 +1638,508 @@ export async function sendRoomHistoryAndState(client: Client) {
 }
 
 const syncRoomTimeouts = new Map<string, NodeJS.Timeout>();
+const syncRoomInFlight = new Set<string>();
+const syncRoomPendingSlug = new Map<string, string>();
+const lastRoomStalePruneAt = new Map<string, number>();
+const ROOM_STALE_PRUNE_INTERVAL_MS = 30000;
 
 export function syncRoomStateToRedis(roomId: string, roomSlug: string) {
   const existingTimeout = syncRoomTimeouts.get(roomId);
   if (existingTimeout) clearTimeout(existingTimeout);
   
-  const timeout = setTimeout(() => {
-    executeSyncRoomStateToRedis(roomId, roomSlug);
+  const timeout = setTimeout(async () => {
     syncRoomTimeouts.delete(roomId);
+    executeSyncRoomStateToRedis(roomId, roomSlug);
   }, 1000); // 1 second debounce
   
   syncRoomTimeouts.set(roomId, timeout);
 }
 
 async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
+  if (syncRoomInFlight.has(roomId)) {
+    syncRoomPendingSlug.set(roomId, roomSlug);
+    return;
+  }
+  syncRoomInFlight.add(roomId);
   try {
-    const clients = rooms.get(roomId);
-    if (!clients || clients.size === 0) {
-      await redis.del(`room:${roomSlug}:participants`);
-      return;
+    const pendingSyncTimeout = syncRoomTimeouts.get(roomId);
+    if (pendingSyncTimeout) {
+      clearTimeout(pendingSyncTimeout);
+      syncRoomTimeouts.delete(roomId);
     }
+    const clients = rooms.get(roomId);
+    const localCount = clients?.size || 0;
+    const isLargeLocalRoom = localCount > 50;
+    if (!isLargeLocalRoom) {
+      invalidateActiveRoomParticipantsCache(roomId);
+    }
+    const meetingInstanceId = await getActiveMeetingInstanceId(roomId, false);
+    const nowMs = Date.now();
+    const lastPrune = lastRoomStalePruneAt.get(roomId) || 0;
+    const shouldRunFullPrune = !isLargeLocalRoom || (nowMs - lastPrune >= ROOM_STALE_PRUNE_INTERVAL_MS);
+    let globalParticipantsHash: Record<string, string> | null = null;
     
-    const participants = [];
-    for (const client of clients.values()) {
-      if (client.status === 'active') {
-        participants.push({
-          userId: client.userId,
-          name: client.name,
-          email: client.email,
-          role: client.role,
-          isMobile: client.isMobile
-        });
+    // First, sync local clients to the global hash without destructively wiping active remote pods' entries
+    if (clients && clients.size > 0) {
+      for (const [pId, c] of clients.entries()) {
+        if ((c.ws.readyState === WebSocket.CLOSED || c.ws.readyState === WebSocket.CLOSING) && !disconnectTimeouts.has(`${pId}:${roomId}`)) {
+          clients.delete(pId);
+        }
+      }
+      const activeParticipantIds = new Set(
+        Array.from(clients.values())
+          .filter(c => c.status === 'active' && c.ws.readyState === WebSocket.OPEN)
+          .map(c => c.participantId)
+      );
+
+      // Write all pod-local active participants FIRST (pipelined/parallel) so remote pods never read an empty hash
+      const hsetEntries: Record<string, string> = {};
+      for (const client of clients.values()) {
+        if (client.status === 'active' && client.ws.readyState === WebSocket.OPEN) {
+          const pData = {
+            userId: client.userId,
+            name: client.name,
+            email: client.email,
+            role: client.role,
+            isMobile: client.isMobile,
+            participantId: client.participantId,
+            isMuted: client.isMuted,
+            isCameraOn: client.isCameraOn,
+            isHandRaised: !!client.isHandRaised,
+            handRaisedAt: client.handRaisedAt ?? null,
+            podId: POD_ID,
+            syncedAt: nowMs
+          };
+          hsetEntries[client.participantId] = JSON.stringify(pData);
+        }
+      }
+      const hsetKeys = Object.keys(hsetEntries);
+      if (hsetKeys.length > 0) {
+        if (typeof (redis as any).pipeline === 'function') {
+          const pipe = (redis as any).pipeline();
+          for (const [k, v] of Object.entries(hsetEntries)) {
+            pipe.hset(`room:${roomId}:participants`, k, v);
+          }
+          pipe.expire(`room:${roomId}:participants`, 86400);
+          await pipe.exec();
+        } else {
+          await Promise.all(
+            Object.entries(hsetEntries).map(([k, v]) =>
+              redis.hset(`room:${roomId}:participants`, k, v)
+            )
+          );
+          await redis.expire(`room:${roomId}:participants`, 86400);
+        }
+      }
+
+      // Throttle full HGETALL stale pruning on large rooms to once every 30s to prevent O(N^2) Redis/V8 memory spikes
+      if (shouldRunFullPrune) {
+        lastRoomStalePruneAt.set(roomId, nowMs);
+        let activeIdentityKeys: Set<string> | null = null;
+        if (meetingInstanceId) {
+          const activeSessions = await redis.hgetall(`meeting:${meetingInstanceId}:sessions`);
+          const admissionsHash = await redis.hgetall(`meeting:${meetingInstanceId}:admissions`);
+          activeIdentityKeys = new Set<string>();
+          for (const [idKey] of Object.entries(activeSessions || {})) {
+            let isValid = true;
+            const admStr = admissionsHash?.[idKey];
+            if (admStr) {
+              try {
+                const adm = JSON.parse(admStr as string);
+                if (adm.status === 'LEFT' || adm.status === 'REMOVED' || adm.status === 'WAITING' || adm.status === 'DENIED') {
+                  isValid = false;
+                } else if (adm.disconnectedAt && (nowMs - adm.disconnectedAt > 30000)) {
+                  isValid = false;
+                }
+              } catch (e) {}
+            }
+            if (isValid) activeIdentityKeys.add(idKey);
+          }
+        }
+
+        // Prune only stale entries that belong to THIS pod (and are no longer active locally)
+        // or remote entries whose session lease is gone AND whose syncedAt is older than 90s grace.
+        const fetchedParticipantsHash: Record<string, string> = (await redis.hgetall(`room:${roomId}:participants`)) || {};
+        globalParticipantsHash = fetchedParticipantsHash;
+        const staleToDelete: string[] = [];
+        for (const [pId, pJson] of Object.entries(fetchedParticipantsHash)) {
+          try {
+            const parsed = JSON.parse(pJson as string);
+            const idKey = getParticipantIdentityKey(parsed.userId);
+            const isLocalActive = activeParticipantIds.has(pId);
+            const hasActiveSession = activeIdentityKeys ? activeIdentityKeys.has(idKey) : false;
+            const isOwnedByThisPod = !parsed.podId || parsed.podId === POD_ID;
+            const isStaleRemote = typeof parsed.syncedAt === 'number' ? (nowMs - parsed.syncedAt > 90000) : true;
+
+            if (!isLocalActive && !hasActiveSession && (isOwnedByThisPod || isStaleRemote)) {
+              staleToDelete.push(pId);
+            }
+          } catch (e) {
+            staleToDelete.push(pId);
+          }
+        }
+        if (staleToDelete.length > 0) {
+          await redis.hdel(`room:${roomId}:participants`, ...staleToDelete);
+          for (const staleId of staleToDelete) {
+            delete fetchedParticipantsHash[staleId];
+          }
+        }
       }
     }
-    
-    if (participants.length > 0) {
-      await redis.set(`room:${roomSlug}:participants`, JSON.stringify(participants), "EX", 86400); // 24 hours expiry
-    } else {
-      await redis.del(`room:${roomSlug}:participants`);
+
+    // Re-build the legacy slug-based list only for small/medium rooms (<= 500 participants)
+    // to avoid serializing multi-megabyte JSON blobs on every sync in large rooms.
+    if (shouldRunFullPrune) {
+      if (!globalParticipantsHash) {
+        const hlenCount = typeof (redis as any).hlen === 'function'
+          ? await (redis as any).hlen(`room:${roomId}:participants`)
+          : 0;
+        if (typeof hlenCount !== 'number' || hlenCount <= LARGE_ROSTER_BROADCAST_THRESHOLD) {
+          globalParticipantsHash = (await redis.hgetall(`room:${roomId}:participants`)) || {};
+        }
+      }
+      if (globalParticipantsHash) {
+        const values = Object.values(globalParticipantsHash);
+        if (values.length > 0 && values.length <= LARGE_ROSTER_BROADCAST_THRESHOLD) {
+          const allParticipants = values.map((v: any) => JSON.parse(v as string));
+          await redis.set(`room:${roomSlug}:participants`, JSON.stringify(allParticipants), "EX", 86400);
+        } else if (values.length === 0) {
+          await redis.del(`room:${roomSlug}:participants`);
+        }
+      }
     }
   } catch (e) {
     logger.error('Failed to sync room state to Redis', e);
+  } finally {
+    syncRoomInFlight.delete(roomId);
+    const nextSlug = syncRoomPendingSlug.get(roomId);
+    if (nextSlug !== undefined) {
+      syncRoomPendingSlug.delete(roomId);
+      syncRoomStateToRedis(roomId, nextSlug);
+    }
   }
 }
 
-async function generateMeetingSummary(roomId: string) {
+export async function generateMeetingSummary(
+  roomId: string,
+  meetingInstanceId?: string | null,
+  startedAtMs?: number | null
+) {
+  let lockAcquired = false;
   try {
-    const transcripts = roomTranscripts.get(roomId);
-    if (!transcripts || transcripts.length === 0) return;
+    // Distributed lock across signaling pods so only ONE pod generates insights per meeting end
+    const summaryLockKey = `room:${roomId}:summary_lock`;
+    const lockRes = await redis.set(summaryLockKey, '1', 'EX', 60, 'NX').catch(() => 'OK');
+    if (!lockRes) {
+      logger.info(`[SUMMARY] Skipping duplicate summary generation for room ${roomId} (already locked by another pod)`);
+      return;
+    }
+    lockAcquired = true;
+
+    // Prefer the canonical cluster-wide Redis transcript list; fall back to pod-local memory if empty
+    let transcripts: Array<{ name: string; text: string; timestamp: number }> = [];
+    try {
+      if (typeof (redis as any).lrange === 'function') {
+        const rawRedisList = await redis.lrange(`room:${roomId}:transcripts`, 0, -1);
+        if (Array.isArray(rawRedisList) && rawRedisList.length > 0) {
+          transcripts = rawRedisList
+            .map((item: string) => {
+              try { return JSON.parse(item); } catch { return null; }
+            })
+            .filter((t: any): t is { name: string; text: string; timestamp: number } =>
+              Boolean(t && typeof t.text === 'string' && typeof t.timestamp === 'number')
+            );
+        }
+      }
+    } catch {
+      // Fall back to in-memory transcripts below
+    }
+
+    if (transcripts.length === 0) {
+      transcripts = roomTranscripts.get(roomId) || [];
+    }
+    if (transcripts.length === 0) return;
+
+    const sortedTranscripts = [...transcripts].sort((a, b) => a.timestamp - b.timestamp);
 
     // Combine transcripts into one big text block
-    const fullText = transcripts
-      .sort((a, b) => a.timestamp - b.timestamp)
+    const fullText = sortedTranscripts
       .map(t => `[${new Date(t.timestamp).toLocaleTimeString()}] ${t.name}: ${t.text}`)
       .join('\n');
+
+    const resolvedInstanceId = meetingInstanceId || await getActiveMeetingInstanceId(roomId, false).catch(() => null);
+    let externalMeetingId: string | null = null;
+    try {
+      externalMeetingId = await redis.get(`room:${roomId}:externalMeetingId`);
+    } catch {
+      // Ignore Redis read error
+    }
+
+    const room = await db.room.findUnique({
+      where: { id: roomId },
+      select: { name: true }
+    }).catch(() => null);
+
+    const resolvedStartedAtMs = startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+    const startedAt = resolvedStartedAtMs
+      ? new Date(resolvedStartedAtMs)
+      : sortedTranscripts[0]?.timestamp
+        ? new Date(sortedTranscripts[0].timestamp)
+        : null;
+    const endedAt = new Date();
 
     // Save full transcript to DB
     await db.transcription.create({
       data: {
         roomId,
+        meetingInstanceId: resolvedInstanceId || null,
+        externalMeetingId: externalMeetingId || null,
         content: fullText,
       }
     });
 
-    const { summary: summaryText, actionItems } = await generateMeetingSummaryData(fullText);
+    const { summary: summaryText, actionItems, minutes, highlights } = await generateMeetingSummaryData(fullText);
 
     if (summaryText !== "Summary could not be generated.") {
-      await db.meetingSummary.upsert({
-        where: { roomId },
-        update: { summary: summaryText, actionItems: actionItems },
-        create: { roomId, summary: summaryText, actionItems: actionItems },
-      });
-      logger.info(`AI Summary auto-generated for room ${roomId}`);
+      const summaryData = {
+        roomId,
+        meetingInstanceId: resolvedInstanceId || null,
+        externalMeetingId: externalMeetingId || null,
+        title: room?.name || null,
+        startedAt,
+        endedAt,
+        summary: summaryText,
+        actionItems,
+        minutes: minutes || null,
+        highlights,
+      };
+
+      if (resolvedInstanceId) {
+        await db.meetingSummary.upsert({
+          where: { meetingInstanceId: resolvedInstanceId },
+          update: {
+            summary: summaryText,
+            actionItems,
+            minutes: minutes || null,
+            highlights,
+            endedAt,
+            ...(externalMeetingId ? { externalMeetingId } : {}),
+            ...(room?.name ? { title: room.name } : {}),
+          },
+          create: summaryData,
+        });
+      } else {
+        await db.meetingSummary.create({
+          data: summaryData,
+        });
+      }
+      logger.info(`AI Summary, minutes, and highlights auto-generated for room ${roomId}${resolvedInstanceId ? ` (instance ${resolvedInstanceId})` : ''}`);
+    }
+
+    if (externalMeetingId) {
+      await redis.del(`room:${roomId}:externalMeetingId`).catch(() => {});
     }
   } catch (error) {
     logger.error(`Failed to generate summary for room ${roomId}:`, error);
   } finally {
-    // Clean up memory
+    // Clean up local memory on every pod; clear shared Redis transcript list only on lock-winning pod
     roomTranscripts.delete(roomId);
+    if (lockAcquired) {
+      await redis.del(`room:${roomId}:transcripts`).catch(() => {});
+    }
   }
 }
 
+export async function getRoomProducers(roomId: string): Promise<any[]> {
+  const data = await redis.hgetall(`room:${roomId}:producers`);
+  return Object.values(data).map(pStr => JSON.parse(pStr as string));
+}
+
+export async function removeRoomProducersByPredicate(roomId: string, predicate: (p: any) => boolean) {
+  const data = await redis.hgetall(`room:${roomId}:producers`);
+  const toDelete: string[] = [];
+  for (const [pid, pStr] of Object.entries(data)) {
+    if (predicate(JSON.parse(pStr as string))) toDelete.push(pid);
+  }
+  if (toDelete.length > 0) await redis.hdel(`room:${roomId}:producers`, ...toDelete);
+}
+
 export function initializeSignaling(server: Server) {
+  startRecordingSupervisor();
   const wss = new WebSocketServer({ noServer: true });
 
-  transcriberEvents.on('caption', (data) => {
+  mediaController.on('producerClose', (data) => {
+    const { consumerId, producerId, appData } = data;
+    const client = consumerOwners.get(consumerId);
+    if (client && client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(JSON.stringify({
+        type: 'producer_closed',
+        producerId,
+        consumerId,
+        appData
+      }));
+    }
+    consumerOwners.delete(consumerId);
+  });
+
+  mediaController.on('activeSpeaker', async (data) => {
+    const { roomId, producerIds } = data;
+    const activeUsers = new Set<string>();
+    const activeParticipantIds = new Set<string>();
+    const allProducers = await getRoomProducers(roomId);
+    for (const pid of producerIds) {
+      const prod = allProducers.find(p => p.producerId === pid);
+      if (prod) {
+        activeUsers.add(prod.userId);
+        activeParticipantIds.add(prod.participantId);
+      }
+    }
+    internalBroadcastToRoom(roomId, {
+      type: 'active_speaker',
+      userIds: Array.from(activeUsers),
+      participantIds: Array.from(activeParticipantIds)
+    });
+  });
+
+  const recentCaptionEvents = new Map<string, number>();
+  const lastInterimTranslationAt = new Map<string, number>();
+
+  mediaController.on('caption', async (data) => {
     const { roomId, userId, name, text, isFinal, lang } = data;
-    logger.info(`[SIGNALING] Broadcasting caption to room ${roomId} for user ${userId}: "${text}"`);
+    if (!text || !roomId) return;
+    // When using RedisMediaController, every pod receives media:events:caption; only process if this pod hosts the room
+    if (mediaController === redisMediaController && !rooms.has(roomId)) return;
+
+    // Suppress duplicate caption events for the same user & text within 2s on this pod
+    const nowMs = Date.now();
+    const localDedupeKey = `${roomId}:${userId}:${isFinal ? 'F' : 'I'}:${text.trim().toLowerCase()}`;
+    const prevSeen = recentCaptionEvents.get(localDedupeKey);
+    if (prevSeen && (nowMs - prevSeen) < 2000) {
+      return;
+    }
+    recentCaptionEvents.set(localDedupeKey, nowMs);
+    if (recentCaptionEvents.size > 500) {
+      for (const [k, ts] of recentCaptionEvents.entries()) {
+        if (nowMs - ts > 5000) recentCaptionEvents.delete(k);
+      }
+    }
     
+    const detectedLang = (lang || 'en').toLowerCase().split('-')[0];
+    let translations: Record<string, string> = {};
+
+    // 1. Translate on server for active room languages requested by participants (cached in Redis)
+    // Translate all final captions and throttled interim captions (every 400ms per speaker) for real-time translated subtitles
+    try {
+      const speakerKey = `${roomId}:${userId}`;
+      const lastInterimTs = lastInterimTranslationAt.get(speakerKey) || 0;
+      const shouldTranslate = isFinal || (nowMs - lastInterimTs >= 400);
+      if (shouldTranslate) {
+        const activeLangs = await redis.smembers(`room:${roomId}:active_languages`).catch(() => []);
+        const targetSet = new Set<string>(activeLangs || []);
+        // Always ensure English translation is computed when a non-English speaker talks (for English listeners & AI transcript)
+        if (detectedLang !== 'en') {
+          targetSet.add('en');
+        }
+        const langsToTranslate = Array.from(targetSet);
+        if (langsToTranslate.length > 0) {
+          if (!isFinal) lastInterimTranslationAt.set(speakerKey, nowMs);
+          translations = await translateToMultipleLanguages(text, langsToTranslate, detectedLang);
+        }
+      }
+    } catch (err) {
+      logger.warn(`[SIGNALING] Error computing caption translations for room ${roomId}:`, err);
+    }
+
     if (isFinal) {
+      const enSuffix =
+        detectedLang !== 'en' && translations['en'] && translations['en'] !== text
+          ? ` [EN: ${translations['en']}]`
+          : '';
+      const transcriptEntry = {
+        userId,
+        name,
+        text: `${text}${enSuffix}`,
+        timestamp: Date.now()
+      };
+
+      // Deduplicate transcript storage across signaling pods using a short Redis lock
+      const dedupeKey = `caption:dedupe:${roomId}:${userId}:${Buffer.from(text).toString('base64').slice(0, 32)}`;
+      const isFirstPod = await redis.set(dedupeKey, '1', 'EX', 5, 'NX').catch(() => 'OK');
+      if (isFirstPod) {
+        // Persist to Redis meeting transcript list for AI summarization & live notes
+        await redis.rpush(`room:${roomId}:transcripts`, JSON.stringify(transcriptEntry)).catch(() => {});
+        await redis.expire(`room:${roomId}:transcripts`, 172800).catch(() => {}); // 48-hour retention
+      }
+
+      // In-memory backup
       if (!roomTranscripts.has(roomId)) {
         roomTranscripts.set(roomId, []);
       }
-      roomTranscripts.get(roomId)!.push({
-        name,
-        text,
-        timestamp: Date.now()
-      });
+      roomTranscripts.get(roomId)!.push(transcriptEntry);
     }
 
-    broadcastToRoom(roomId, {
+    const captionPayload = {
       type: 'caption',
       userId,
       name,
       text,
-      isFinal,
-      lang
-    });
+      isFinal: !!isFinal,
+      lang: detectedLang,
+      translations
+    };
+
+    if (mediaController === localMediaController) {
+      // LocalMediaController only fires on the local pod, so broadcast cluster-wide via signaling:room:broadcast
+      broadcastToRoom(roomId, captionPayload);
+    } else {
+      // RedisMediaController already delivered media:events:caption to every pod; broadcast directly to local clients
+      internalBroadcastToRoom(roomId, captionPayload);
+    }
   });
 
-  // Periodically report CPU load to Redis and Broadcast Degradation (Method 1 & 2)
+  let lastServerLoadBroadcastAt = 0;
+  let lastLoopCheckTime = Date.now();
+  let lastProcessCpuUsage = process.cpuUsage();
+  // Periodically report pod-local CPU load to Redis and Broadcast Degradation (Method 1 & 2)
   setInterval(async () => {
     try {
-      const load = os.loadavg()[0]; // 1-minute load average
-      const cpuCount = os.cpus().length;
-      // Convert to a percentage, capping at 100
-      const cpuUsage = Math.min((load / cpuCount) * 100, 100);
+      const now = Date.now();
+      const elapsedMs = Math.max(1, now - lastLoopCheckTime);
+      const loopLagMs = Math.max(0, elapsedMs - 5000);
+      lastLoopCheckTime = now;
 
-      // Push to Redis for Pre-flight API checks (Method 1)
-      await redis.set(`pod:${POD_ID}:cpu`, cpuUsage);
-      await redis.expire(`pod:${POD_ID}:cpu`, 10);
+      const cpuDelta = process.cpuUsage(lastProcessCpuUsage);
+      lastProcessCpuUsage = process.cpuUsage();
+      const cpuUsage = computeEffectivePodCpuLoad(cpuDelta, elapsedMs, loopLagMs);
 
-      logger.info(`pod:${POD_ID}:cpu =>`, cpuUsage)
+      // Push pod-local load to Redis for Pre-flight API checks (both legacy per-pod key and cluster-wide hash)
+      await redis.set(`pod:${POD_ID}:cpu`, cpuUsage.toFixed(1), 'EX', 15);
+      await redis.hset(
+        'signaling:pods:cpu',
+        POD_ID,
+        JSON.stringify({ cpu: Number(cpuUsage.toFixed(1)), loopLagMs, updatedAt: now })
+      );
+      await redis.expire('signaling:pods:cpu', 30);
 
-      // Method 2: Graceful Degradation if load is too high
-      // If CPU is > MAX_DEGRADATION_CPU_LOAD (default 85%), tell all connected clients to optimize video feeds
+      logger.info(`pod:${POD_ID}:cpu => ${cpuUsage.toFixed(1)}% (loopLagMs=${loopLagMs})`);
+
+      // Method 2: Graceful Degradation only if BOTH pod CPU is high AND this pod's event loop is actually lagging (>250ms),
+      // with a 120s cooldown so we don't spam connected clients every 5 seconds on shared K8s worker nodes.
       const maxDegradationLoad = parseInt(process.env.MAX_DEGRADATION_CPU_LOAD || "85", 10);
-      if (cpuUsage > maxDegradationLoad) {
+      if (cpuUsage > maxDegradationLoad && loopLagMs > 250 && (now - lastServerLoadBroadcastAt > 120000)) {
+        lastServerLoadBroadcastAt = now;
         for (const roomId of rooms.keys()) {
-          logger.warn("CPU LOAD IS HIGH!!!", cpuUsage)
-          broadcastToRoom(roomId, { type: 'server_load_high' });
+          logger.warn("CPU LOAD & EVENT LOOP LAG HIGH!!!", { cpuUsage, loopLagMs });
+          internalBroadcastToRoom(roomId, { type: 'server_load_high' });
         }
       }
     } catch (e) {
       logger.error('Failed to update CPU load', e);
     }
   }, 5000);
+
+  const roomLookupCache = new Map<string, { room: any; expiresAt: number }>();
+  const ROOM_LOOKUP_CACHE_TTL_MS = 10000;
 
   server.on('upgrade', async (request: IncomingMessage, socket, head) => {
     try {
@@ -495,33 +2161,98 @@ export function initializeSignaling(server: Server) {
         return;
       }
 
-      const secret = process.env.JWT_SECRET || 'fallback-secret-key';
-      const decoded = jwt.verify(token, secret) as { userId: string; email: string; name: string; role?: string };
+      const secret = getJwtSecret();
+      const decoded = jwt.verify(token, secret) as { userId: string; email: string; name: string; role?: string; roomId?: string };
 
-      // Verify room exists
-      const room = await db.room.findUnique({ where: { slug: roomSlug } });
-      if (!room) {
-        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      if (decoded.roomId && decoded.roomId.toLowerCase() !== roomSlug.toLowerCase()) {
+        logger.warn(`Token roomId (${decoded.roomId}) does not match requested room (${roomSlug})`);
+        socket.write('HTTP/1.1 403 Forbidden\r\nX-Conn3ct-Error: Room Mismatch\r\n\r\n');
         socket.destroy();
         return;
       }
 
-      if (!roomSettingsMap.has(room.id)) {
+      // Verify room exists (with 10s in-memory cache to prevent 3,000-join Postgres connection pool stampedes)
+      let room: any = null;
+      const normalizedRoomSlug = roomSlug.toLowerCase();
+      const cachedRoom = roomLookupCache.get(normalizedRoomSlug);
+      if (cachedRoom && cachedRoom.expiresAt > Date.now()) {
+        room = cachedRoom.room;
+      } else {
+        room = await db.room.findUnique({ where: { slug: roomSlug } });
+        if (!room && typeof (db.room as any).findFirst === 'function') {
+          room = await db.room.findFirst({ where: { slug: { equals: roomSlug, mode: 'insensitive' } } });
+        }
+        if (room) {
+          roomLookupCache.set(normalizedRoomSlug, { room, expiresAt: Date.now() + ROOM_LOOKUP_CACHE_TTL_MS });
+        }
+      }
+      if (!room) {
+        logger.warn(`[Signaling] WebSocket upgrade rejected (404 Room Not Found) for roomSlug="${roomSlug}"`);
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const canonicalSlug = room.slug || roomSlug;
+
+      {
+        const existingSettings = roomSettingsMap.get(room.id);
+        const largeConfig = validateLargeRoomConfig({
+          largeRoomMode: (room.largeRoomMode as LargeRoomMode) || 'standard',
+          largeRoomEnabled: room.largeRoomEnabled,
+          maxActiveVideoPublishers: room.maxActiveVideoPublishers,
+          maxActiveAudioPublishers: room.maxActiveAudioPublishers,
+          maxScreenShares: room.maxScreenShares,
+          maxViewersPerRelayRouter: room.maxViewersPerRelayRouter,
+          relayProvisionThresholdPercent: room.relayProvisionThresholdPercent,
+          promotedSpeakers: existingSettings?.promotedSpeakers,
+          speakerRequests: existingSettings?.speakerRequests,
+        });
+
+        const initialBypass = room.isWaitingRoomEnabled !== undefined ? !room.isWaitingRoomEnabled : false;
+
         roomSettingsMap.set(room.id, {
-          micLocked: false,
-          videoLocked: false,
-          chatLocked: false,
-          bypassWaitingRoom: false,
+          micLocked: existingSettings?.micLocked ?? false,
+          videoLocked: existingSettings?.videoLocked ?? false,
+          chatLocked: existingSettings?.chatLocked ?? false,
+          bypassWaitingRoom: existingSettings?.bypassWaitingRoom ?? initialBypass,
           networkDetectionEnabled: room.networkDetectionEnabled,
           poorNetworkRttMs: room.poorNetworkRttMs,
           poorNetworkLossPercent: room.poorNetworkLossPercent,
           poorNetworkJitterMs: room.poorNetworkJitterMs,
           networkWindowSize: room.networkWindowSize,
           networkMonitorIntervalMs: room.networkMonitorIntervalMs,
+          ...largeConfig,
+        });
+      }
+      /*
+        const largeConfig = validateLargeRoomConfig({
+          largeRoomMode: (room.largeRoomMode as LargeRoomMode) || 'standard',
+          largeRoomEnabled: room.largeRoomEnabled,
+          maxActiveVideoPublishers: room.maxActiveVideoPublishers,
+          maxActiveAudioPublishers: room.maxActiveAudioPublishers,
+          maxScreenShares: room.maxScreenShares,
+          maxViewersPerRelayRouter: room.maxViewersPerRelayRouter,
+          relayProvisionThresholdPercent: room.relayProvisionThresholdPercent,
+        });
+
+        const initialBypass = room.isWaitingRoomEnabled !== undefined ? !room.isWaitingRoomEnabled : false;
+
+        roomSettingsMap.set(room.id, {
+          micLocked: false,
+          videoLocked: false,
+          chatLocked: false,
+          bypassWaitingRoom: initialBypass,
+          networkDetectionEnabled: room.networkDetectionEnabled,
+          poorNetworkRttMs: room.poorNetworkRttMs,
+          poorNetworkLossPercent: room.poorNetworkLossPercent,
+          poorNetworkJitterMs: room.poorNetworkJitterMs,
+          networkWindowSize: room.networkWindowSize,
+          networkMonitorIntervalMs: room.networkMonitorIntervalMs,
+          ...largeConfig,
         });
       }
 
-      // Extract role directly from the JWT token (set by the frontend API)
+      */ // Extract role directly from the JWT token (set by the frontend API)
       let role = decoded.role || 'audience';
       if (room.ownerId === decoded.userId) {
         role = 'host';
@@ -537,7 +2268,7 @@ export function initializeSignaling(server: Server) {
         role = 'co-host';
       } else {
         try {
-          const redisParticipantsStr = await redis.get(`room:${roomSlug}:participants`);
+          const redisParticipantsStr = await redis.get(`room:${canonicalSlug}:participants`);
           if (redisParticipantsStr) {
             const redisParticipants = JSON.parse(redisParticipantsStr);
             const existingInRedis = redisParticipants.find((p: any) => p.userId === decoded.userId);
@@ -585,7 +2316,7 @@ export function initializeSignaling(server: Server) {
         }
 
         // Clean up stale WebRTC state from the old connection before terminating
-        cleanupParticipantMedia(existingClient, room.id);
+        await cleanupParticipantMedia(existingClient, room.id);
 
         try {
           existingClient.ws.terminate();
@@ -599,14 +2330,14 @@ export function initializeSignaling(server: Server) {
           name: decoded.name || 'Guest',
           roomId: room.id,
           roomName: room.name,
-          roomSlug,
+          roomSlug: canonicalSlug,
           role,
           participantId: participantIdParam,
           isWaitingRoomEnabled: room.isWaitingRoomEnabled,
           isMobile,
           userAgent,
           maxActiveCameras: room.maxActiveCameras ?? 15,
-          maxParticipants: maxParticipants,
+          maxParticipants: limit,
         });
       });
     } catch (error) {
@@ -617,69 +2348,255 @@ export function initializeSignaling(server: Server) {
   });
 
   wss.on('connection', async (ws: WebSocket, request: IncomingMessage, clientData: any) => {
+    // Buffer any incoming messages during the async connection handshake
+    const earlyMessages: (Buffer | string)[] = [];
+    let isClientInitialized = false;
+    let isWsClosedDuringHandshake = false;
+    ws.once('close', () => {
+      if (!isClientInitialized) {
+        isWsClosedDuringHandshake = true;
+      }
+    });
+
+    const onIncomingWsMessage = async (message: Buffer | string) => {
+      let data: any;
+      try {
+        data = JSON.parse(message.toString());
+        logger.debug(`SERVER WS RECEIVED RAW MESSAGE: ${data.type}`);
+      } catch (e) {
+        logger.warn('Failed to parse websocket message', { error: e });
+        return;
+      }
+      try {
+        if (Buffer.byteLength(typeof message === 'string' ? message : message) > 65536) {
+          logger.warn(`User ${userId} sent oversized WS message (>64KB), ignoring.`);
+          return;
+        }
+        try {
+          await handleMessage(client, data);
+        } catch (handleError) {
+          logger.error(`Error handling message of type ${data.type}:`, handleError);
+          // Only send error back if it's a request expecting a response
+          if (data.type === 'getRouterRtpCapabilities' || data.type === 'createWebRtcTransport' || data.type === 'connectWebRtcTransport' || data.type === 'produce') {
+            ws.send(JSON.stringify({ type: 'error', message: 'Internal server error while handling media request.', requestId: data.requestId }));
+          }
+        }
+      } catch (error) {
+        logger.warn('Failed to parse WS message', error);
+      }
+    };
+
+    let messageQueue: Promise<void> = Promise.resolve();
+    const enqueueWsMessage = (msg: Buffer | string) => {
+      messageQueue = messageQueue.then(() => onIncomingWsMessage(msg)).catch((err) => {
+        logger.error('Unhandled error in sequential WS message queue:', err);
+      });
+    };
+
+    ws.on('message', (msg: Buffer | string) => {
+      if (!isClientInitialized) {
+        earlyMessages.push(msg);
+      } else {
+        enqueueWsMessage(msg);
+      }
+    });
     const { userId, email, name, roomId, roomName, roomSlug, role, isWaitingRoomEnabled, isMobile, participantId, userAgent } = clientData;
 
     logger.info(`User Connected [${roomId}]: participantId=${participantId}, userId=${userId}, agent="${userAgent}", isMobile=${isMobile}`);
 
-    const roomSettings = roomSettingsMap.get(clientData.roomId);
-    const bypassWaitingRoom = roomSettings?.bypassWaitingRoom === true;
-    const hasBeenAdmitted = roomAdmissions.get(roomId)?.has(userId) === true;
+    const identityKey = getParticipantIdentityKey(userId);
+    const meetingInstanceId = await getActiveMeetingInstanceId(roomId, true);
+    const instanceSettings = meetingInstanceId 
+      ? await getMeetingInstanceSettings(meetingInstanceId, isWaitingRoomEnabled ?? true)
+      : { waitingRoomEnabled: isWaitingRoomEnabled ?? true, settingsVersion: 1 };
+
+    const isWaitingRoomActive =
+      instanceSettings.waitingRoomEnabled &&
+      roomSettingsMap.get(roomId)?.bypassWaitingRoom !== true;
+    const isHostOrBot = role === 'host' || role === 'bot' || role === 'recorder';
+
+    let admission = meetingInstanceId ? await getMeetingAdmission(meetingInstanceId, identityKey) : null;
     
-    // Determine initial status
-    const initialStatus = (isWaitingRoomEnabled && !bypassWaitingRoom && !hasBeenAdmitted && role !== 'host' && role !== 'bot') ? 'waiting' : 'active';
+    // Determine initial status based on durable meeting instance admission and authoritative settings
+    let initialStatus: 'waiting' | 'active' | 'denied' = 'waiting';
+    let isRecovered = false;
+
+    if (isHostOrBot) {
+      initialStatus = 'active';
+      if (admission?.status === 'ACTIVE') {
+        isRecovered = true;
+      }
+    } else if (admission?.status === 'ACTIVE') {
+      initialStatus = 'active';
+      isRecovered = true;
+    } else if (admission?.status === 'REMOVED') {
+      initialStatus = 'denied';
+    } else if (admission?.status === 'LEFT' || !admission) {
+      initialStatus = isWaitingRoomActive ? 'waiting' : 'active';
+    } else if (!isWaitingRoomActive) {
+      initialStatus = 'active';
+    } else {
+      initialStatus = 'waiting';
+    }
+
     const isBot = role === 'bot' || role === 'recorder' || name?.toLowerCase().includes('bot');
-    const client: Client = { ws, userId, participantId, email, name, roomId, roomSlug, role, status: initialStatus, transports: [], isMobile, maxActiveCameras: clientData.maxActiveCameras, maxParticipants: clientData.maxParticipants, roomCreatedDate: clientData.roomCreatedDate, isCameraOn: false, isMuted: true, isBot };
+    const clientConnectionId = crypto.randomUUID();
+    let clientSessionGen = 1;
+    let clientAdmissionGen = admission?.admissionGeneration || 1;
+    let clientStateVer = admission?.sessionStateVersion || 1;
+    let plainResumeToken: string | undefined;
+
+    if (initialStatus === 'active' && meetingInstanceId) {
+      if (!admission || admission.status !== 'ACTIVE') {
+        plainResumeToken = generateResumeToken();
+        admission = {
+          status: 'ACTIVE',
+          admittedAt: Date.now(),
+          admittedBy: role === 'host' ? 'host' : 'room_policy',
+          admissionGeneration: 1,
+          sessionStateVersion: 1,
+          tokenHash: hashResumeToken(plainResumeToken),
+          role,
+          name,
+          userId
+        };
+        await setMeetingAdmission(meetingInstanceId, identityKey, admission);
+      } else {
+        delete admission.disconnectedAt;
+        plainResumeToken = rotateResumeToken(admission);
+        await setMeetingAdmission(meetingInstanceId, identityKey, admission);
+      }
+
+      const leaseRes = await acquireSessionLease(meetingInstanceId, identityKey, POD_ID, clientConnectionId, admission.admissionGeneration);
+      if (leaseRes.success && leaseRes.session) {
+        clientSessionGen = leaseRes.session.sessionGeneration;
+        clientAdmissionGen = leaseRes.session.admissionGeneration;
+        clientStateVer = leaseRes.session.sessionStateVersion;
+      }
+    } else if (initialStatus === 'waiting' && meetingInstanceId) { if (admission) { admission.sessionStateVersion = (admission.sessionStateVersion || 1) + 1; clientStateVer = admission.sessionStateVersion; await setMeetingAdmission(meetingInstanceId, identityKey, admission); }
+      if (!admission) {
+        admission = {
+          status: 'WAITING',
+          admittedAt: Date.now(),
+          admittedBy: 'pending_host',
+          admissionGeneration: 1,
+          sessionStateVersion: 1,
+          role,
+          name,
+          userId
+        };
+        await setMeetingAdmission(meetingInstanceId, identityKey, admission);
+      }
+    }
+
+    const client: Client = { 
+      ws, userId, participantId, email, name, roomId, roomSlug, role, 
+      status: initialStatus === 'denied' ? 'waiting' : initialStatus, 
+      transports: [], isMobile, maxActiveCameras: clientData.maxActiveCameras, 
+      maxParticipants: clientData.maxParticipants, roomCreatedDate: clientData.roomCreatedDate, 
+      isCameraOn: false, isMuted: true, isBot,
+      connectionId: clientConnectionId,
+      meetingInstanceId: meetingInstanceId || undefined,
+      resumeToken: plainResumeToken,
+      sessionGeneration: clientSessionGen,
+      admissionGeneration: clientAdmissionGen,
+      sessionStateVersion: clientStateVer
+    };
+
+    if (initialStatus === 'denied') {
+      ws.send(JSON.stringify({ 
+        type: 'session_status', 
+        recovered: false, 
+        status: 'kicked', 
+        meetingInstanceId: meetingInstanceId || '',
+        sessionStateVersion: 999999 
+      }));
+      ws.close();
+      return;
+    }
 
     if (!rooms.has(roomId)) {
       rooms.set(roomId, new Map());
-      // Register this room to this specific Pod in Redis for NGINX scaling awareness
-      redis.set(`room:${roomSlug}:pod`, POD_ID).catch(e => logger.warn('Redis set error', e));
-      redis.expire(`room:${roomSlug}:pod`, 86400).catch(e => logger.warn('Redis expire error', e)); // 24h safety net
+      redis.set(`room:${roomSlug}:pod`, POD_ID).catch((e: any) => logger.warn('Redis set error', e));
+      redis.expire(`room:${roomSlug}:pod`, 86400).catch((e: any) => logger.warn('Redis expire error', e));
 
       // Setup audio observer for talking indicators
-      setupAudioObserver(roomId, (producerIds) => {
-        // Map producer IDs to user IDs
-        const activeUsers = new Set<string>();
-        const activeParticipantIds = new Set<string>();
-        const allProducers = roomProducers.get(roomId) || [];
-        for (const pid of producerIds) {
-          const prod = allProducers.find(p => p.producerId === pid);
-          if (prod) {
-            activeUsers.add(prod.userId);
-            activeParticipantIds.add(prod.participantId);
-          }
+      mediaController.setupAudioObserver(roomId).catch((e: any) => logger.error('Failed to setup audio observer', e));
+    }
+
+    const roomClientsMap = rooms.get(roomId)!;
+    for (const [oldPid, oldClient] of roomClientsMap.entries()) {
+      if (oldPid !== participantId && oldClient.userId === userId) {
+        oldClient.preempted = true;
+        const oldTimeoutKey = `${oldPid}:${roomId}`;
+        if (disconnectTimeouts.has(oldTimeoutKey)) {
+          clearTimeout(disconnectTimeouts.get(oldTimeoutKey)!);
+          disconnectTimeouts.delete(oldTimeoutKey);
         }
-        
-        broadcastToRoom(roomId, {
-          type: 'active_speaker',
-          userIds: Array.from(activeUsers),
-          participantIds: Array.from(activeParticipantIds)
-        });
-      }).catch(e => logger.error('Failed to setup audio observer', e));
+        roomClientsMap.delete(oldPid);
+        cleanupParticipantMedia(oldClient, roomId).catch(() => {});
+        redis.hdel(`room:${roomId}:participants`, oldPid).catch(() => {});
+        try {
+          if (oldClient.ws.readyState === WebSocket.OPEN) oldClient.ws.terminate();
+        } catch (e) {}
+      }
     }
-
-    // Check if there's an existing client in the room that was already admitted
-    const existingClient = rooms.get(roomId)!.get(participantId);
-    if (existingClient && existingClient.status === 'active') {
-      client.status = 'active';
+    const existingClient = roomClientsMap.get(participantId);
+    if (existingClient && typeof existingClient.isMuted === 'boolean') {
+      client.isMuted = existingClient.isMuted;
     }
-
-    if (client.status === 'active') {
-      let admissions = roomAdmissions.get(roomId);
-      if (!admissions) { admissions = new Set(); roomAdmissions.set(roomId, admissions); }
-      admissions.add(userId);
-    }
-
     rooms.get(roomId)!.set(participantId, client);
+
+    const identityKeyForSession = getParticipantIdentityKey(userId);
+    redis.set(
+      `room:${roomId}:participantSessions:${identityKeyForSession}`, 
+      JSON.stringify({
+        signalingPodId: POD_ID,
+        connectionId: client.connectionId,
+        sessionGeneration: client.sessionGeneration,
+        connectedAt: Date.now()
+      })
+    ).catch((e: any) => logger.warn('Failed to set participant session', e));
+    redis.expire(`room:${roomId}:participantSessions:${identityKeyForSession}`, 86400).catch(() => {});
 
     if (disconnectTimeouts.has(`${participantId}:${roomId}`)) {
       clearTimeout(disconnectTimeouts.get(`${participantId}:${roomId}`)!);
       disconnectTimeouts.delete(`${participantId}:${roomId}`);
       logger.info(`Participant ${participantId} (User ${userId}) reconnected to room ${roomId} during grace period`);
+      if (client.status === 'active') {
+        broadcastToRoom(roomId, {
+          type: 'network_quality',
+          userId,
+          participantId,
+          quality: 'good',
+          degradationMode: 'normal',
+        }, participantId);
+      }
 
-      // Clean up stale WebRTC state from the previous connection
+      const [roomPerms, userPerm, allParticipantPerms] = await Promise.all([
+        getRoomPermissions(roomId),
+        getParticipantScreenSharePermission(roomId, identityKey),
+        redis.hgetall(`room:${roomId}:participantPermissions`)
+      ]);
+
+      const permissionsPayload = {
+        screenSharePolicyMode: roomPerms.screenSharePolicyMode,
+        participantScreenSharingEnabled: roomPerms.participantScreenSharingEnabled,
+        coHostScreenSharingEnabled: roomPerms.coHostScreenSharingEnabled,
+        screenSharePolicyVersion: roomPerms.screenSharePolicyVersion,
+        localScreenSharePermission: userPerm,
+        allParticipantPermissions: allParticipantPerms || {}
+      };
+
+      let meetingStartedAt: number | null = null;
+      if (client.status === 'active') {
+        meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, true);
+      } else {
+        meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, false);
+      }
+
       if (existingClient) {
-        cleanupParticipantMedia(existingClient, roomId);
+        await cleanupParticipantMedia(existingClient, roomId);
       }
 
       ws.send(JSON.stringify({ 
@@ -687,36 +2604,111 @@ export function initializeSignaling(server: Server) {
         recovered: true, 
         status: client.status,
         userId: client.userId,
+        participantId: client.participantId,
         name: client.name,
         role: client.role,
         roomName,
-        maxParticipants: client.maxParticipants
+        isWaitingRoomEnabled: isWaitingRoomActive,
+        meetingStartedAt: meetingStartedAt || undefined,
+        meetingInstanceId: meetingInstanceId || '',
+        resumeToken: plainResumeToken,
+        sessionGeneration: client.sessionGeneration,
+        admissionGeneration: client.admissionGeneration,
+        sessionStateVersion: client.sessionStateVersion,
+        mediaState: 'reset',
+        maxParticipants: client.maxParticipants,
+        permissions: permissionsPayload
       }));
+      // Immediately register this participant in Redis and debounce the full room sync
+      const pJoinData = {
+        userId: client.userId,
+        name: client.name,
+        email: client.email,
+        role: client.role,
+        isMobile: client.isMobile,
+        participantId: client.participantId,
+        isMuted: client.isMuted,
+        isCameraOn: client.isCameraOn,
+        podId: POD_ID,
+        syncedAt: Date.now()
+      };
+      if (client.status === 'active') {
+        await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pJoinData));
+      }
+      invalidateActiveRoomParticipantsCache(roomId);
+      syncRoomStateToRedis(roomId, roomSlug);
       broadcastRoomState(roomId);
     } else {
       logger.info(`User ${userId} (${role}) joined room ${roomId} with status ${client.status}`);
+      if (existingClient) {
+        await cleanupParticipantMedia(existingClient, roomId);
+      }
 
-      // Pre-warm the router NOW so it is ready when the client asks for routerCapabilities.
+      let meetingStartedAt: number | null = null;
       if (client.status === 'active') {
         try {
-          await getOrCreateRouter(roomId);
+          await mediaController.getOrCreateRouter(roomId);
+          mediaController.setupAudioObserver(roomId).catch(e => logger.error('Failed to setup audio observer on active join', e));
+          meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, true);
         } catch (e) {
           logger.error('Failed to pre-warm router on join', e);
         }
+      } else {
+        meetingStartedAt = await getOrCreateMeetingStartedAt(roomId, false);
       }
+
+      const [roomPerms, userPerm, allParticipantPerms] = await Promise.all([
+        getRoomPermissions(roomId),
+        getParticipantScreenSharePermission(roomId, identityKey),
+        redis.hgetall(`room:${roomId}:participantPermissions`)
+      ]);
+
+      const permissionsPayload = {
+        screenSharePolicyMode: roomPerms.screenSharePolicyMode,
+        participantScreenSharingEnabled: roomPerms.participantScreenSharingEnabled,
+        coHostScreenSharingEnabled: roomPerms.coHostScreenSharingEnabled,
+        screenSharePolicyVersion: roomPerms.screenSharePolicyVersion,
+        localScreenSharePermission: userPerm,
+        allParticipantPermissions: allParticipantPerms || {}
+      };
 
       ws.send(JSON.stringify({ 
         type: 'session_status', 
-        recovered: false, 
+        recovered: isRecovered,
+        mediaState: 'reset',
         status: client.status,
         userId: client.userId,
+        participantId: client.participantId,
         name: client.name,
         role: client.role,
         roomName,
-        maxParticipants: client.maxParticipants
+        isWaitingRoomEnabled: isWaitingRoomActive,
+        meetingStartedAt: meetingStartedAt || undefined,
+        meetingInstanceId: meetingInstanceId || '',
+        resumeToken: plainResumeToken,
+        sessionGeneration: client.sessionGeneration,
+        admissionGeneration: client.admissionGeneration,
+        sessionStateVersion: client.sessionStateVersion,
+        maxParticipants: client.maxParticipants,
+        permissions: permissionsPayload
       }));
 
       if (client.status === 'active') {
+        const pJoinData = {
+          userId: client.userId,
+          name: client.name,
+          email: client.email,
+          role: client.role,
+          isMobile: client.isMobile,
+          participantId: client.participantId,
+          isMuted: client.isMuted,
+          isCameraOn: client.isCameraOn,
+          podId: POD_ID,
+          syncedAt: Date.now()
+        };
+        await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pJoinData));
+        invalidateActiveRoomParticipantsCache(roomId);
+        syncRoomStateToRedis(roomId, roomSlug);
         broadcastToRoom(roomId, {
           type: 'user_joined',
           userId,
@@ -727,8 +2719,6 @@ export function initializeSignaling(server: Server) {
           isMuted: client.isMuted
         });
         broadcastRoomState(roomId);
-        
-        syncRoomStateToRedis(roomId, roomSlug);
 
         // Send existing waiting users to the host that just joined
         if (client.role === 'host') {
@@ -745,11 +2735,12 @@ export function initializeSignaling(server: Server) {
             }
           }
         }
-      } else {
-        // Send a request to hosts for admission
+      } else if (client.status === 'waiting' && admission?.status !== 'ACTIVE') {
+        // Send a request to hosts for admission only if genuinely waiting (not resolving resume)
         broadcastToHosts(roomId, {
           type: 'waiting_room_request',
           userId,
+          participantId: client.participantId,
           name,
         });
       }
@@ -762,28 +2753,19 @@ export function initializeSignaling(server: Server) {
       });
     }
 
-    ws.on('message', async (message: Buffer | string) => {
-      try {
-        if (Buffer.byteLength(typeof message === 'string' ? message : message) > 65536) {
-          logger.warn(`User ${userId} sent oversized WS message (>64KB), ignoring.`);
-          return;
-        }
-        const data = JSON.parse(message.toString());
-        try {
-          await handleMessage(client, data);
-        } catch (handleError) {
-          logger.error(`Error handling message of type ${data.type}:`, handleError);
-          // Only send error back if it's a request expecting a response
-          if (data.type === 'getRouterRtpCapabilities' || data.type === 'createWebRtcTransport' || data.type === 'connectWebRtcTransport' || data.type === 'produce') {
-            ws.send(JSON.stringify({ type: 'error', message: 'Internal server error while handling media request.' }));
-          }
-        }
-      } catch (error) {
-        logger.warn('Failed to parse WS message', error);
-      }
-    });
+    isClientInitialized = true;
+    while (earlyMessages.length > 0) {
+      const earlyMsg = earlyMessages.shift()!;
+      enqueueWsMessage(earlyMsg);
+    }
 
-    ws.on('close', () => {
+    const registerWsClose = (fn: () => void) => {
+      ws.on('close', fn);
+      if (isWsClosedDuringHandshake || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        fn();
+      }
+    };
+    registerWsClose(() => {
       if (client.preempted) {
         logger.info(`[CLEANUP] client_cleanup_ignored_preempted for user ${userId}`);
         return;
@@ -803,19 +2785,40 @@ export function initializeSignaling(server: Server) {
         return;
       }
 
-      logger.info(`User ${userId} disconnected from room ${roomId}. Starting 30s grace period...`);
+      const VISIBLE_PRESENCE_DISCONNECT_GRACE_MS = 10000;
+      const graceExpiresAt = new Date(Date.now() + VISIBLE_PRESENCE_DISCONNECT_GRACE_MS).toISOString();
+      logger.info(`[CLEANUP] client_disconnect_grace_started for user ${userId}. gracePeriodMs: ${VISIBLE_PRESENCE_DISCONNECT_GRACE_MS}, graceExpiresAt: ${graceExpiresAt}`);
+      if (client.status === 'active') {
+        broadcastToRoom(roomId, {
+          type: 'network_quality',
+          userId,
+          participantId,
+          quality: 'reconnecting',
+          degradationMode: 'reconnecting',
+        }, participantId);
+      }
 
-      // IMMEDAITELY clean up Mediasoup transports for this connection.
-      // If the client reconnects, they will create new WebRTC transports anyway.
-      // This prevents orphaned ports from causing "UDP connection failed" errors.
-      client.transports.forEach(tId => {
-        try {
-          closeTransport(tId);
-        } catch (e) {
-          logger.warn(`Failed to close transport ${tId}`, e);
-        }
-      });
-      client.transports = [];
+      const closingSessionGen = client.sessionGeneration || 1;
+      const closingConnId = client.connectionId || '';
+      const closingParticipantId = participantId;
+      const closingMeetingInstanceId = client.meetingInstanceId;
+      const identityKey = getParticipantIdentityKey(userId);
+
+      // Record disconnectedAt on admission record for 60s resumption tracking ONLY if this is the current active session
+      if (closingMeetingInstanceId) {
+        getSessionLease(closingMeetingInstanceId, identityKey).then(currentLease => {
+          if (!currentLease || (currentLease.connectionId === closingConnId && currentLease.sessionGeneration === closingSessionGen)) {
+            getMeetingAdmission(closingMeetingInstanceId, identityKey).then(adm => {
+              if (adm && adm.status === 'ACTIVE') {
+                adm.disconnectedAt = Date.now();
+                setMeetingAdmission(closingMeetingInstanceId, identityKey, adm).catch(e => logger.warn('Failed to update disconnectedAt', e));
+              }
+            }).catch(e => logger.warn('Failed to get admission on close', e));
+          } else {
+            logger.info(`[CLEANUP] Stale disconnect close: user ${userId} has already resumed with newer session generation ${currentLease.sessionGeneration} (closing: ${closingSessionGen})`);
+          }
+        }).catch(() => {});
+      }
 
       // Clean up consumer owners to prevent invalid ownership spam
       for (const [consumerId, owner] of consumerOwners.entries()) {
@@ -824,42 +2827,138 @@ export function initializeSignaling(server: Server) {
         }
       }
 
-      const gracePeriodMs = 30000;
-      const graceExpiresAt = new Date(Date.now() + gracePeriodMs).toISOString();
-      logger.info(`[CLEANUP] client_disconnect_grace_started for user ${userId}. gracePeriodMs: ${gracePeriodMs}, graceExpiresAt: ${graceExpiresAt}`);
-
-      const timeout = setTimeout(() => {
-        logger.info(`Participant ${participantId} (User ${userId}) grace period expired. Cleaning up session.`);
+      const timeout = setTimeout(async () => {
+        logger.info(`Participant ${closingParticipantId} (User ${userId}) visible presence grace expired. Cleaning up visible presence.`);
+        await prunePinnedParticipant(roomId, userId, closingParticipantId);
         logger.info(`[CLEANUP] client_cleanup_completed for user ${userId} in room ${roomId}`);
+
+        if (closingMeetingInstanceId && closingSessionGen) {
+          const released = await releaseSessionLease(
+            closingMeetingInstanceId,
+            identityKey,
+            closingConnId,
+            closingSessionGen
+          );
+          if (!released) {
+            logger.info(`[CLEANUP] Disconnect cleanup for ${userId} ignored: session generation ${closingSessionGen} superseded by newer session.`);
+            const rcSuperseded = rooms.get(roomId);
+            const currentForPid = rcSuperseded?.get(closingParticipantId);
+            if (!currentForPid || currentForPid.connectionId === closingConnId || currentForPid.ws.readyState === WebSocket.CLOSED || currentForPid.ws.readyState === WebSocket.CLOSING) {
+              rcSuperseded?.delete(closingParticipantId);
+              client.transports.forEach(tId => {
+                try { mediaController.closeTransport(tId, roomId); } catch (e) {}
+              });
+              client.transports = [];
+              await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === closingParticipantId);
+              await redis.hdel(`room:${roomId}:participants`, closingParticipantId);
+            }
+            disconnectTimeouts.delete(`${closingParticipantId}:${roomId}`);
+            return;
+          }
+        }
+
         const roomClients = rooms.get(roomId);
         if (roomClients) {
-          roomClients.delete(participantId);
+          const currentRoomClient = roomClients.get(closingParticipantId);
+          if (currentRoomClient && currentRoomClient.connectionId && currentRoomClient.connectionId !== closingConnId) {
+            logger.info(`[CLEANUP] Disconnect cleanup for ${userId} ignored: local room client replaced by connection ${currentRoomClient.connectionId}`);
+            disconnectTimeouts.delete(`${closingParticipantId}:${roomId}`);
+            return;
+          }
+
+          roomClients.delete(closingParticipantId);
+          
+          // Close transports on expiry
+          client.transports.forEach(tId => {
+            try {
+              mediaController.closeTransport(tId, roomId);
+            } catch (e) {
+              logger.warn(`Failed to close transport ${tId}`, e);
+            }
+          });
+          client.transports = [];
+
+          // 1. Remove their producers globally
+          await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === closingParticipantId);
+          
+          // 2. O(1) removal of leaving participant from global participants hash (avoids O(N^2) HGETALL storms)
+          await redis.hdel(`room:${roomId}:participants`, closingParticipantId).catch((e: any) => logger.warn('Redis hdel error on disconnect', e));
+
+          // 3. Clean up local maps if local room is empty
           if (roomClients.size === 0) {
             rooms.delete(roomId);
             cleanupRoomData(roomId);
-            roomProducers.delete(roomId); // Clean up producers array when room empties
-            roomAdmissions.delete(roomId);
-            cleanupAudioObserver(roomId); // Clean up talking indicator
-            closeRouter(roomId); // Prevent Mediasoup Router memory leaks
-            redis.del(`room:${roomSlug}:pod`).catch(e => logger.warn('Redis del error', e));
-            syncRoomStateToRedis(roomId, roomSlug);
-            generateMeetingSummary(roomId).catch(e => logger.error(`Error triggering summary for room ${roomId}`, e));
-          } else {
-            // Remove their producers from the array
-            const producers = roomProducers.get(roomId) || [];
-            roomProducers.set(roomId, producers.filter(p => p.participantId !== participantId));
+          }
 
-            broadcastToRoom(roomId, {
-              type: 'user_left',
-              userId,
-              participantId
-            });
-            broadcastRoomState(roomId);
-            syncRoomStateToRedis(roomId, roomSlug);
+          // 4. Schedule debounced sync to Redis instead of synchronous full-room HGETALL per disconnect
+          syncRoomStateToRedis(roomId, roomSlug);
+
+          // 5. O(1)-first check if GLOBAL room is empty of human participants (never true on Redis error)
+          const isGloballyEmpty = await isRoomGloballyEmpty(roomId);
+
+          if (isGloballyEmpty) {
+            logger.info(`Room ${roomId} is globally empty after disconnect timeout. Closing meeting instance and wiping room state.`);
+            try {
+              const recToStop = await db.recording.findFirst({
+                where: {
+                  OR: [
+                    { roomId },
+                    { room: { slug: roomId } },
+                    { room: { slug: roomSlug } }
+                  ],
+                  status: { in: ['starting', 'recording'] }
+                },
+                orderBy: { createdAt: 'desc' }
+              });
+              if (recToStop) {
+                await setRecordingControlState(recToStop.id, 'STOP_REQUESTED', 'ANY');
+                await db.recording.updateMany({
+                  where: { id: recToStop.id, status: { in: ['starting', 'recording'] } },
+                  data: { status: 'stopping', endedAt: new Date() }
+                });
+                redis.publish(`recorder:stop:${recToStop.id}`, JSON.stringify({ reason: 'room_empty', recordingId: recToStop.id })).catch((e: any) => logger.error("Failed to stop recording on room empty", e));
+              }
+            } catch(recErr) {
+              logger.error("Error auto-stopping recording on room empty", recErr);
+            }
+            const endedInstanceId = client.meetingInstanceId;
+            const endedStartedAt = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+            await closeActiveMeetingInstance(roomId, endedInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
+            await redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${roomSlug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
+            mediaController.cleanupAudioObserver(roomId); // Clean up talking indicator
+            mediaController.closeRouter(roomId); // Prevent Mediasoup Router memory leaks
+            await redis.del(`room:${roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
+            generateMeetingSummary(roomId, endedInstanceId, endedStartedAt).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
+          } else {
+            let userStillActive = false;
+            if (closingMeetingInstanceId) {
+              try {
+                const currentLease = await getSessionLease(closingMeetingInstanceId, identityKey);
+                if (currentLease && currentLease.sessionGeneration > closingSessionGen) {
+                  userStillActive = true;
+                  logger.info(`[CLEANUP] Suppressing user_left broadcast for ${userId}: active lease generation ${currentLease.sessionGeneration} > closing ${closingSessionGen}`);
+                }
+              } catch (e) {
+                logger.warn('Error checking session lease before user_left', e);
+              }
+            }
+
+            if (!userStillActive) {
+              const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
+                roomId,
+                message: { type: 'user_left', userId, participantId }
+              }));
+              if (pub && typeof (pub as any).catch === 'function') {
+                (pub as any).catch((e: any) => logger.warn('Failed to publish user_left on disconnect', e));
+              }
+              broadcastRoomState(roomId);
+            }
           }
         }
-        disconnectTimeouts.delete(`${participantId}:${roomId}`);
-      }, gracePeriodMs);
+        disconnectTimeouts.delete(`${closingParticipantId}:${roomId}`);
+      }, VISIBLE_PRESENCE_DISCONNECT_GRACE_MS);
 
       disconnectTimeouts.set(`${participantId}:${roomId}`, timeout);
     });
@@ -969,43 +3068,19 @@ export function initializeSignaling(server: Server) {
     }));
   }
 
-  /**
-   * Idempotent cleanup of all WebRTC media state for a participant.
-   * Closes transports, removes producers and consumer references.
-   * Safe to call multiple times.
-   */
-  function cleanupParticipantMedia(client: Client, roomId: string) {
-    // Close all transports owned by this client
-    for (const tId of client.transports) {
-      try {
-        closeTransport(tId);
-      } catch (e) {
-        logger.warn(`[cleanupParticipantMedia] Failed to close transport ${tId}`, e);
-      }
-    }
-    client.transports = [];
-
-    // Remove all producers belonging to this client from the room's producer list
-    const producers = roomProducers.get(roomId);
-    if (producers) {
-      roomProducers.set(roomId, producers.filter(p => p.participantId !== client.participantId));
-    }
-
-    // Remove all consumer references owned by this client
-    for (const [consumerId, owner] of consumerOwners.entries()) {
-      if (owner === client) {
-        consumerOwners.delete(consumerId);
-      }
-    }
-
-    logger.info(`[cleanupParticipantMedia] Cleaned up media state for user ${client.userId} (participant ${client.participantId}) in room ${roomId}`);
-  }
-
   async function handleMessage(client: Client, data: any) {
     const { roomId, userId } = client;
 
     // If client is in waiting room, they can only send basic messages
-    if (client.status === 'waiting' && data.type !== 'chat') {
+    if (
+      client.status === 'waiting' &&
+      data.type !== 'chat' &&
+      data.type !== 'ping' &&
+      data.type !== 'resume_session' &&
+      data.type !== 'leave_meeting' &&
+      data.type !== 'refresh_turn_credentials' &&
+      data.type !== 'refreshTurnCredentials'
+    ) {
       logger.warn(`User ${userId} attempted ${data.type} while in waiting room`);
       return;
     }
@@ -1043,167 +3118,361 @@ export function initializeSignaling(server: Server) {
     }
 
     switch (data.type) {
-      case 'admit_user':
-        if (client.role === 'host') {
-          for (const targetClient of rooms.get(roomId)?.values() || []) {
-            if (targetClient.userId === data.userId && targetClient.status === 'waiting') {
-              targetClient.status = 'active';
-              targetClient.ws.send(JSON.stringify({ type: 'session_status', status: 'active', recovered: false, userId: targetClient.userId, name: targetClient.name, role: targetClient.role }));
-              
-              // Re-fetch admissions set since the client object may be recreated
-              let updatedAdmissions = roomAdmissions.get(roomId);
-              if (!updatedAdmissions) { updatedAdmissions = new Set(); roomAdmissions.set(roomId, updatedAdmissions); }
-              updatedAdmissions.add(targetClient.userId);
+      case 'resume_session': {
+        const { meetingInstanceId, resumeToken, lastSessionGeneration } = data;
+        const identityKey = getParticipantIdentityKey(client.userId);
+        const instanceSettings = meetingInstanceId 
+          ? await getMeetingInstanceSettings(meetingInstanceId, true)
+          : { waitingRoomEnabled: true, settingsVersion: 1 };
+        const isWaitingRoomActive =
+      instanceSettings.waitingRoomEnabled &&
+      roomSettingsMap.get(roomId)?.bypassWaitingRoom !== true;
+        const isHostOrBot = client.role === 'host' || client.role === 'bot' || client.role === 'recorder';
 
-              broadcastToRoom(roomId, { type: 'user_joined', userId: targetClient.userId, participantId: targetClient.participantId, name: targetClient.name, role: targetClient.role, isMuted: targetClient.isMuted }, targetClient.participantId);
-              broadcastRoomState(roomId);
-              sendRoomHistoryAndState(targetClient);
-              syncRoomStateToRedis(roomId, client.roomSlug);
-            }
+        if (!meetingInstanceId || !resumeToken) {
+          const fallbackStatus = (isHostOrBot || !isWaitingRoomActive) ? 'active' : 'waiting';
+          client.ws.send(JSON.stringify({ 
+            type: 'session_status', 
+            status: fallbackStatus, 
+            recovered: false,
+            reason: 'INVALID_RESUME_CREDENTIALS', 
+            meetingInstanceId: meetingInstanceId || '',
+            sessionStateVersion: client.sessionStateVersion 
+          }));
+          break;
+        }
+
+        const adm = await getMeetingAdmission(meetingInstanceId, identityKey);
+        if (!adm || adm.status !== 'ACTIVE' || !verifyResumeToken(adm, resumeToken)) {
+          logger.warn(`[WebRTC] Resume unrecovered for user ${client.userId}: invalid token or not active (status=${adm?.status})`);
+          
+          let fallbackStatus: 'active' | 'waiting' | 'denied' = 'active';
+          if (adm?.status === 'REMOVED' && !isHostOrBot) {
+            fallbackStatus = 'denied';
+          } else if (adm?.status === 'LEFT' && !isHostOrBot) {
+            fallbackStatus = isWaitingRoomActive ? 'waiting' : 'active';
+          } else if (adm?.status === 'WAITING' && !isHostOrBot) {
+            fallbackStatus = 'waiting';
+          } else if (isHostOrBot || !isWaitingRoomActive) {
+            fallbackStatus = 'active';
+          } else {
+            fallbackStatus = 'waiting';
           }
+
+          client.ws.send(JSON.stringify({ 
+            type: 'session_status', 
+            status: fallbackStatus, 
+            recovered: false,
+            meetingInstanceId,
+            admissionGeneration: adm?.admissionGeneration || 1,
+            sessionStateVersion: (adm?.sessionStateVersion || 0) + 1
+          }));
+          break;
+        }
+
+        // If this socket was already recovered and activated during the initial connection handshake, skip duplicate lease rotation and session_status
+        if (client.status === 'active' && client.meetingInstanceId === meetingInstanceId && client.resumeToken && client.sessionGeneration && (!lastSessionGeneration || client.sessionGeneration > lastSessionGeneration)) {
+          logger.info(`[WebRTC] Skipping duplicate resume_session for already-recovered active socket (user=${client.userId}, gen=${client.sessionGeneration})`);
+          break;
+        }
+
+        // Clear disconnectedAt and rotate resume token with bounded 60s retry overlap window
+        delete adm.disconnectedAt;
+        const newResumeToken = rotateResumeToken(adm);
+        await setMeetingAdmission(meetingInstanceId, identityKey, adm);
+
+        const leaseResult = await acquireSessionLease(meetingInstanceId, identityKey, POD_ID, client.connectionId || '', adm.admissionGeneration);
+        if (!leaseResult.success) {
+          logger.warn(`[WebRTC] Failed to acquire session lease for resume: ${leaseResult.reason}`);
+          break;
+        }
+
+        client.status = 'active';
+        client.meetingInstanceId = meetingInstanceId;
+        client.sessionGeneration = leaseResult.session!.sessionGeneration;
+        client.admissionGeneration = leaseResult.session!.admissionGeneration;
+        client.sessionStateVersion = leaseResult.session!.sessionStateVersion;
+        client.resumeToken = newResumeToken;
+
+        const [roomPerms, userPerm, meetingStartedAt] = await Promise.all([
+          getRoomPermissions(roomId),
+          getParticipantScreenSharePermission(roomId, identityKey),
+          getOrCreateMeetingStartedAt(roomId, false)
+        ]);
+
+        client.ws.send(JSON.stringify({
+          type: 'session_status',
+          recovered: true,
+          ...(client.transports.length === 0 ? { mediaState: 'reset' } : {}),
+          status: 'active',
+          userId: client.userId,
+          participantId: client.participantId,
+          name: client.name,
+          role: client.role,
+          roomName: client.roomSlug,
+          meetingStartedAt: meetingStartedAt || undefined,
+          meetingInstanceId,
+          resumeToken: newResumeToken,
+          sessionGeneration: client.sessionGeneration,
+          admissionGeneration: client.admissionGeneration,
+          sessionStateVersion: client.sessionStateVersion,
+          permissions: {
+            screenSharePolicyMode: roomPerms.screenSharePolicyMode,
+            participantScreenSharingEnabled: roomPerms.participantScreenSharingEnabled,
+            coHostScreenSharingEnabled: roomPerms.coHostScreenSharingEnabled,
+            screenSharePolicyVersion: roomPerms.screenSharePolicyVersion,
+            localScreenSharePermission: userPerm
+          }
+        }));
+        break;
+      }
+
+      case 'move_to_waiting':
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'move_to_waiting',
+            userId: data.userId,
+            slug: client.roomSlug
+          }));
+        }
+        break;
+
+      case 'admit_user':
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'admit_user',
+            userId: data.userId,
+            slug: client.roomSlug
+          }));
         }
         break;
 
       case 'deny_user':
-        if (client.role === 'host') {
-          for (const targetClient of rooms.get(roomId)?.values() || []) {
-            if (targetClient.userId === data.userId && targetClient.status === 'waiting') {
-              targetClient.ws.send(JSON.stringify({ type: 'session_status', recovered: false, status: 'denied' }));
-              targetClient.ws.close();
-              rooms.get(roomId)?.delete(targetClient.participantId);
-              // Notify all other hosts that this user was denied
-              broadcastToHosts(roomId, {
-                type: 'waiting_room_denied',
-                userId: data.userId,
-              });
-            }
-          }
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'deny_user',
+            userId: data.userId
+          }));
         }
         break;
 
       case 'kick_user':
-        if (client.role === 'host') {
-          for (const targetClient of rooms.get(roomId)?.values() || []) {
-            // Don't allow kicking other hosts (or maybe we should? for now let's say only attendees)
-            if (targetClient.userId === data.userId && targetClient.role !== 'host') {
-              // Remove first so the close handler skips grace period
-              rooms.get(roomId)?.delete(targetClient.participantId);
-              const producers = roomProducers.get(roomId) || [];
-              roomProducers.set(roomId, producers.filter(p => p.userId !== data.userId));
-              broadcastToRoom(roomId, { type: 'user_left', userId: data.userId, participantId: targetClient.participantId });
-              targetClient.ws.send(JSON.stringify({ type: 'session_status', recovered: false, status: 'kicked' }));
-              targetClient.ws.close();
-            }
-          }
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'kick_user',
+            userId: data.userId
+          }));
         }
         break;
 
+      case 'ping_participant': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          client.ws.send(JSON.stringify({ type: 'PING_STATUS', pingId: data.pingId || 'unknown', status: 'DENIED' }));
+          break;
+        }
+
+        // Validate target is in the room currently (or via Redis)
+        const targetUserId = data.targetUserId;
+        if (!targetUserId) break;
+
+        const senderIdentityKey = getParticipantIdentityKey(client.userId);
+        const targetIdentityKey = getParticipantIdentityKey(targetUserId);
+
+        // Rate Limiting
+        const nowMs = Date.now();
+        const rateResult = await redis.eval(
+          PING_RATE_LIMIT_SCRIPT,
+          2,
+          `rate:ping:${roomId}:${senderIdentityKey}:total`,
+          `rate:ping:${roomId}:${senderIdentityKey}:${targetIdentityKey}`,
+          nowMs.toString()
+        ) as [number, string, number, number];
+
+        if (rateResult[0] === 0) {
+          client.ws.send(JSON.stringify({ type: 'PING_STATUS', pingId: data.pingId || 'unknown', status: 'RATE_LIMITED' }));
+          break;
+        }
+
+        const targetSessionStr = await redis.get(`room:${roomId}:participantSessions:${targetIdentityKey}`);
+        if (!targetSessionStr) {
+          client.ws.send(JSON.stringify({ type: 'PING_STATUS', pingId: data.pingId || 'unknown', status: 'NOT_REACHABLE' }));
+          break;
+        }
+
+        const targetSession = JSON.parse(targetSessionStr);
+        const pingId = crypto.randomUUID();
+        const expiresAt = nowMs + 10000;
+
+        await redis.set(`ping:${pingId}`, JSON.stringify({
+          roomId,
+          senderIdentityKey,
+          targetIdentityKey,
+          targetSessionGeneration: targetSession.sessionGeneration,
+          sentAt: nowMs,
+          expiresAt,
+          status: 'SENT'
+        }), 'PX', 10000);
+
+        try {
+          await db.auditLog.create({
+            data: {
+              action: 'PARTICIPANT_PING_SENT',
+              userId: client.userId,
+              roomId: client.roomId,
+              details: JSON.stringify({ pingId, targetIdentityKey, targetPodId: targetSession.signalingPodId })
+            }
+          });
+        } catch(e) {}
+
+        client.ws.send(JSON.stringify({ type: 'PING_STATUS', pingId: data.clientPingId || pingId, status: 'SENT', serverPingId: pingId }));
+
+        redis.publish(`signaling:targeted:${targetSession.signalingPodId}`, JSON.stringify({
+          type: 'PARTICIPANT_PING',
+          pingId,
+          roomId,
+          targetIdentityKey,
+          targetSessionGeneration: targetSession.sessionGeneration,
+          senderRole: client.role,
+          senderDisplayName: client.name,
+          sentAt: nowMs,
+          expiresAt
+        }));
+
+        break;
+      }
+
+      case 'ping_delivery_ack': {
+        const pingId = data.pingId;
+        const pingRecordStr = await redis.get(`ping:${pingId}`);
+        if (!pingRecordStr) break;
+
+        const pingRecord = JSON.parse(pingRecordStr);
+        const senderIdentityKey = getParticipantIdentityKey(client.userId);
+        
+        if (pingRecord.targetIdentityKey !== senderIdentityKey) break;
+        if (pingRecord.roomId !== roomId) break;
+        if (pingRecord.status !== 'SENT') break; // idempotent
+        
+        const nowMs = Date.now();
+        if (nowMs > pingRecord.expiresAt) break;
+
+        pingRecord.status = 'DELIVERED';
+        await redis.set(`ping:${pingId}`, JSON.stringify(pingRecord), 'PX', Math.max(1, pingRecord.expiresAt - nowMs));
+
+        try {
+          await db.auditLog.create({
+            data: {
+              action: 'PARTICIPANT_PING_DELIVERED',
+              userId: client.userId,
+              roomId: client.roomId,
+              details: JSON.stringify({ 
+                pingId, 
+                visualShown: data.visualShown, 
+                audioAttempted: data.audioAttempted, 
+                audioPlayed: data.audioPlayed, 
+                audioBlocked: data.audioBlocked,
+                deliveryLatencyMs: nowMs - pingRecord.sentAt
+              })
+            }
+          });
+        } catch(e) {}
+
+        const senderSessionStr = await redis.get(`room:${roomId}:participantSessions:${pingRecord.senderIdentityKey}`);
+        if (senderSessionStr) {
+          const senderSession = JSON.parse(senderSessionStr);
+          redis.publish(`signaling:targeted:${senderSession.signalingPodId}`, JSON.stringify({
+            type: 'PING_STATUS',
+            pingId,
+            roomId,
+            senderIdentityKey: pingRecord.senderIdentityKey,
+            status: 'DELIVERED'
+          }));
+        }
+        break;
+      }
+
       case 'change_role':
         if (client.role === 'host') {
-          for (const targetClient of rooms.get(roomId)?.values() || []) {
-            if (targetClient.userId === data.userId && data.newRole && data.userId !== client.userId) {
-              targetClient.role = data.newRole;
-              logger.info(`Host ${userId} changed role of ${data.userId} to ${data.newRole}`);
-              broadcastToRoom(roomId, { 
-                type: 'role_changed', 
-                userId: targetClient.userId, 
-                participantId: targetClient.participantId,
-                role: targetClient.role 
-              });
-              broadcastRoomState(roomId);
-              syncRoomStateToRedis(roomId, client.roomSlug);
-            }
-          }
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'change_role',
+            userId: data.userId,
+            newRole: data.newRole,
+            sourceUserId: client.userId,
+            slug: client.roomSlug
+          }));
         }
         break;
 
       case 'force_mute':
         if (client.role === 'host' || client.role === 'co-host') {
-          const roomClients = rooms.get(roomId);
-          if (!roomClients) break;
-
-          const broadcastForceMute = (predicate: (c: Client) => boolean, type: 'force_mute' | 'force_video_off' = 'force_mute') => {
-            for (const [id, c] of roomClients.entries()) {
-              if (c.status === 'active' && predicate(c)) {
-                c.ws.send(JSON.stringify({ type, reason: 'host_action' }));
-              }
-            }
-          };
-
-          if (data.userId) {
-            broadcastForceMute(c => c.userId === data.userId);
-          } else if (data.target === 'all') {
-            broadcastForceMute(c => c.userId !== userId);
-          } else if (data.target === 'all_except_hosts') {
-            broadcastForceMute(c => c.role !== 'host' && c.role !== 'co-host');
-          } else if (data.target === 'all_except_presenters') {
-            const presenters = new Set(
-              (roomProducers.get(roomId) || [])
-                .filter(p => p.appData?.source === 'screen')
-                .map(p => p.userId)
-            );
-            broadcastForceMute(c => c.userId !== userId && !presenters.has(c.userId));
-          } else {
-            broadcastForceMute(c => c.role !== 'host');
-          }
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'force_mute',
+            userId: data.userId,
+            target: data.target,
+            sourceUserId: client.userId
+          }));
         }
         break;
 
       case 'ask_to_unmute':
         if (client.role === 'host' || client.role === 'co-host') {
-          const roomClients = rooms.get(roomId);
-          if (!roomClients) break;
-          for (const [id, c] of roomClients.entries()) {
-            if (c.status === 'active' && c.userId === data.userId) {
-              c.micExemption = true;
-              c.ws.send(JSON.stringify({ type: 'ask_to_unmute', hostName: client.name }));
-            }
-          }
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'ask_to_unmute',
+            userId: data.userId,
+            hostName: client.name
+          }));
         }
         break;
 
       case 'force_video_off':
         if (client.role === 'host' || client.role === 'co-host') {
-          const roomClients = rooms.get(roomId);
-          if (!roomClients) break;
-
-          const broadcastForceVideoOff = (predicate: (c: Client) => boolean) => {
-            for (const [id, c] of roomClients.entries()) {
-              if (c.status === 'active' && predicate(c)) {
-                c.ws.send(JSON.stringify({ type: 'force_video_off', reason: 'host_action' }));
-              }
-            }
-          };
-
-          if (data.userId) {
-            broadcastForceVideoOff(c => c.userId === data.userId);
-          } else if (data.target === 'all') {
-            broadcastForceVideoOff(c => c.userId !== userId);
-          } else if (data.target === 'all_except_hosts') {
-            broadcastForceVideoOff(c => c.role !== 'host' && c.role !== 'co-host');
-          } else if (data.target === 'all_except_presenters') {
-            const presenters = new Set(
-              (roomProducers.get(roomId) || [])
-                .filter(p => p.appData?.source === 'screen')
-                .map(p => p.userId)
-            );
-            broadcastForceVideoOff(c => c.userId !== userId && !presenters.has(c.userId));
-          } else {
-            broadcastForceVideoOff(c => c.role !== 'host');
-          }
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'force_video_off',
+            userId: data.userId,
+            target: data.target,
+            sourceUserId: client.userId
+          }));
         }
         break;
 
       case 'update_room_settings':
         if (client.role === 'host' || client.role === 'co-host') {
-          const currentSettings = roomSettingsMap.get(roomId) || { micLocked: false, videoLocked: false, chatLocked: false, bypassWaitingRoom: false };
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
           const d = data.settings || {};
           const newSettings = { ...currentSettings };
           
           if (d.micLocked !== undefined) newSettings.micLocked = d.micLocked;
           if (d.videoLocked !== undefined) newSettings.videoLocked = d.videoLocked;
           if (d.chatLocked !== undefined) newSettings.chatLocked = d.chatLocked;
-          if (d.bypassWaitingRoom !== undefined) newSettings.bypassWaitingRoom = d.bypassWaitingRoom;
+          const waitingRoomEnabled = d.waitingRoomEnabled !== undefined 
+            ? d.waitingRoomEnabled 
+            : (d.bypassWaitingRoom !== undefined ? !d.bypassWaitingRoom : undefined);
+
+          if (waitingRoomEnabled !== undefined) {
+            newSettings.bypassWaitingRoom = !waitingRoomEnabled;
+            const meetingInstanceId = await getActiveMeetingInstanceId(roomId, true);
+            if (meetingInstanceId) {
+              const updated = await setMeetingInstanceWaitingRoom(meetingInstanceId, waitingRoomEnabled, client.userId);
+              (newSettings as any).settingsVersion = updated.settingsVersion;
+              (newSettings as any).waitingRoomEnabled = updated.waitingRoomEnabled;
+            }
+          }
           
           if (d.networkDetectionEnabled !== undefined) newSettings.networkDetectionEnabled = d.networkDetectionEnabled;
           if (d.poorNetworkRttMs !== undefined) {
@@ -1272,83 +3541,434 @@ export function initializeSignaling(server: Server) {
         }
         break;
 
+      case 'set_screen_share_policy': {
+        if (!['host', 'co-host', 'admin'].includes(client.role)) {
+           client.ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized' }));
+           return;
+        }
+        const { mode, stopExistingShares } = data;
+        const newVersion = await setScreenSharePolicyMode(roomId, mode);
+
+        logger.info(`[AUDIT] SCREEN_SHARE_POLICY_CHANGED | Room: ${roomId} | Actor: ${userId} (${client.role}) | Mode: ${mode} | Version: ${newVersion}`);
+        
+        broadcastToRoom(roomId, {
+          type: 'screen_share_policy_changed',
+          mode,
+          version: newVersion
+        });
+
+        if (stopExistingShares) {
+           // Iterate all producers and stop screen shares of attendees / non-hosts
+           const producersObj = await redis.hgetall(`room:${roomId}:producers`);
+           const roomClients = rooms.get(roomId);
+           for (const [pid, pStr] of Object.entries(producersObj)) {
+               const p = JSON.parse(pStr as string);
+               const isScreen = p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen');
+               if (isScreen) {
+                   const ownerClient = roomClients?.get(p.participantId) || Array.from(roomClients?.values() || []).find(c => c.userId === p.userId);
+                   const authoritativeRole = ownerClient?.role || p.role || 'attendee';
+                   if (authoritativeRole !== 'host' && authoritativeRole !== 'co-host' && authoritativeRole !== 'admin') {
+                       try { await mediaController.closeProducer(pid, roomId); } catch(e){}
+                       await redis.hdel(`room:${roomId}:producers`, pid);
+                       broadcastToRoom(roomId, {
+                         type: 'screen_share_stopped',
+                         actionType: 'screen_share_stopped',
+                         producerId: pid,
+                         participantId: p.participantId,
+                         userId: p.userId
+                       });
+                       logger.info(`[AUDIT] SCREEN_SHARE_STOPPED_BY_HOST | Room: ${roomId} | Actor: ${userId} | Target: ${p.userId} (${authoritativeRole}) | Producer: ${pid}`);
+                   }
+               }
+           }
+        }
+        break;
+      }
+
+      case 'set_participant_screen_share_permission': {
+        if (!['host', 'co-host', 'admin'].includes(client.role)) {
+           return;
+        }
+        const { targetParticipantId, permission } = data; // permission: 'DEFAULT' | 'ALLOW' | 'BLOCK'
+        if (!targetParticipantId) return;
+
+        const targetClient = findClientInRoom(roomId, targetParticipantId);
+        const authoritativeUserId = targetClient?.userId || targetParticipantId;
+        const identityKey = getParticipantIdentityKey(authoritativeUserId);
+        const targetPartId = targetClient?.participantId || targetParticipantId;
+
+        const newVersion = await setParticipantScreenSharePermissionCommand(roomId, identityKey, permission);
+
+        logger.info(`[AUDIT] PARTICIPANT_SCREEN_SHARE_PERMISSION_CHANGED | Room: ${roomId} | Actor: ${userId} | TargetParticipant: ${targetPartId} | TargetIdentity: ${identityKey} | Permission: ${permission} | Version: ${newVersion}`);
+
+        broadcastToRoom(roomId, {
+          type: 'participant_screen_share_permission_changed',
+          targetUserId: authoritativeUserId,
+          targetParticipantId: targetPartId,
+          permission,
+          version: newVersion
+        });
+        
+        if (permission === 'BLOCK') {
+          // Immediately stop current shares
+          const producersObj = await redis.hgetall(`room:${roomId}:producers`);
+          for (const [pid, pStr] of Object.entries(producersObj)) {
+              const p = JSON.parse(pStr as string);
+              if ((p.participantId === targetPartId || p.userId === authoritativeUserId) && p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen')) {
+                  try { await mediaController.closeProducer(pid, roomId); } catch(e){}
+                  await redis.hdel(`room:${roomId}:producers`, pid);
+                  broadcastToRoom(roomId, {
+                    type: 'screen_share_stopped',
+                    actionType: 'screen_share_stopped',
+                    producerId: pid,
+                    participantId: p.participantId,
+                    userId: p.userId
+                  });
+                  logger.info(`[AUDIT] SCREEN_SHARE_STOPPED_BY_HOST | Room: ${roomId} | Actor: ${userId} | Target: ${p.userId} | Producer: ${pid}`);
+              }
+          }
+        }
+        break;
+      }
+
+      case 'stop_participant_screen_share': {
+        if (!['host', 'co-host', 'admin'].includes(client.role)) {
+           return;
+        }
+        const { targetParticipantId } = data;
+        if (!targetParticipantId) return;
+
+        const targetClient = findClientInRoom(roomId, targetParticipantId);
+        const authoritativeUserId = targetClient?.userId || targetParticipantId;
+        const targetPartId = targetClient?.participantId || targetParticipantId;
+
+        let stoppedCount = 0;
+        const producersObj = await redis.hgetall(`room:${roomId}:producers`);
+        for (const [pid, pStr] of Object.entries(producersObj)) {
+            const p = JSON.parse(pStr as string);
+            if ((p.participantId === targetPartId || p.userId === authoritativeUserId) && p.kind === 'video' && (p.appData?.source === 'screen' || p.source === 'screen')) {
+                try { await mediaController.closeProducer(pid, roomId); } catch(e){}
+                await redis.hdel(`room:${roomId}:producers`, pid);
+                stoppedCount++;
+                broadcastToRoom(roomId, {
+                  type: 'screen_share_stopped',
+                  actionType: 'screen_share_stopped',
+                  producerId: pid,
+                  participantId: p.participantId,
+                  userId: p.userId
+                });
+                logger.info(`[AUDIT] SCREEN_SHARE_STOPPED_BY_HOST | Room: ${roomId} | Actor: ${userId} | Target: ${p.userId} | Producer: ${pid}`);
+            }
+        }
+        client.ws.send(JSON.stringify({ type: 'stop_participant_screen_share_result', targetParticipantId, stoppedCount }));
+        break;
+      }
+
+      case 'stop_all_participant_screen_shares': {
+        if (!['host', 'co-host', 'admin'].includes(client.role)) return;
+        redis.publish('signaling:room:broadcast', JSON.stringify({
+          roomId,
+          command: true,
+          action: 'stop_all_participant_screen_shares',
+          sourceUserId: client.userId
+        }));
+        break;
+      }
+
+      case 'update_large_room_settings': {
+        if (['host', 'co-host', 'admin'].includes(client.role)) {
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const updatedConfig = validateLargeRoomConfig({
+            ...currentSettings,
+            ...data.settings,
+          });
+
+          const newSettings: RoomSettings = {
+            ...currentSettings,
+            ...updatedConfig,
+          };
+
+          roomSettingsMap.set(roomId, newSettings);
+
+          db.room.update({
+            where: { id: roomId },
+            data: {
+              largeRoomMode: newSettings.largeRoomMode,
+              largeRoomEnabled: newSettings.largeRoomEnabled,
+              maxActiveVideoPublishers: newSettings.maxActiveVideoPublishers,
+              maxActiveAudioPublishers: newSettings.maxActiveAudioPublishers,
+              maxScreenShares: newSettings.maxScreenShares,
+              maxViewersPerRelayRouter: newSettings.maxViewersPerRelayRouter,
+              relayProvisionThresholdPercent: newSettings.relayProvisionThresholdPercent,
+            }
+          }).catch((e: any) => logger.error("Failed to persist large room settings", e));
+
+          logger.info(JSON.stringify({
+            event: newSettings.largeRoomEnabled ? 'large_room_mode_enabled' : 'large_room_mode_disabled',
+            roomId,
+            participantId: client.participantId,
+            userRole: client.role,
+            largeRoomMode: newSettings.largeRoomMode,
+            maxActiveVideoPublishers: newSettings.maxActiveVideoPublishers,
+            maxActiveAudioPublishers: newSettings.maxActiveAudioPublishers,
+            maxScreenShares: newSettings.maxScreenShares,
+          }));
+
+          logger.info(JSON.stringify({
+            event: 'large_room_mode_updated',
+            roomId,
+            participantId: client.participantId,
+            userRole: client.role,
+            largeRoomMode: newSettings.largeRoomMode,
+            settings: newSettings,
+          }));
+
+          broadcastToRoom(roomId, {
+            type: 'large_room_settings_updated',
+            settings: newSettings,
+            updatedBy: client.name
+          });
+        } else {
+          logger.warn(`large_room_settings_update_rejected: User ${client.userId} (${client.role}) attempted to update large room settings in ${roomId}`);
+        }
+        break;
+      }
+
+      case 'speaker_promotion_requested': {
+        const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+        const speakerRequests = Array.from(new Set([...(currentSettings.speakerRequests || []), client.participantId]));
+        const updatedSettings: RoomSettings = { ...currentSettings, speakerRequests };
+        roomSettingsMap.set(roomId, updatedSettings);
+
+        logger.info(JSON.stringify({
+          event: 'large_room_speaker_request_created',
+          roomId,
+          participantId: client.participantId,
+          userRole: client.role,
+          largeRoomMode: currentSettings.largeRoomMode,
+        }));
+
+        broadcastToHosts(roomId, {
+          type: 'speaker_promotion_requested',
+          participantId: client.participantId,
+          userId: client.userId,
+          name: client.name,
+        });
+        break;
+      }
+
+      case 'speaker_promotion_approved': {
+        if (canPromoteParticipantToSpeaker(client.role, data.targetParticipantId, roomSettingsMap.get(roomId) || getDefaultRoomSettings())) {
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const targetId = data.targetParticipantId;
+          const promotedSpeakers = Array.from(new Set([...(currentSettings.promotedSpeakers || []), targetId]));
+          const speakerRequests = (currentSettings.speakerRequests || []).filter((id) => id !== targetId);
+
+          const updatedSettings: RoomSettings = { ...currentSettings, promotedSpeakers, speakerRequests };
+          roomSettingsMap.set(roomId, updatedSettings);
+
+          logger.info(JSON.stringify({
+            event: 'large_room_speaker_request_approved',
+            roomId,
+            participantId: client.participantId,
+            targetParticipantId: targetId,
+            userRole: client.role,
+            largeRoomMode: currentSettings.largeRoomMode,
+          }));
+
+          broadcastToRoom(roomId, {
+            type: 'speaker_promotion_approved',
+            targetParticipantId: targetId,
+            approvedBy: client.name,
+          });
+        }
+        break;
+      }
+
+      case 'speaker_promotion_rejected': {
+        if (canPromoteParticipantToSpeaker(client.role, data.targetParticipantId, roomSettingsMap.get(roomId) || getDefaultRoomSettings())) {
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const targetId = data.targetParticipantId;
+          const speakerRequests = (currentSettings.speakerRequests || []).filter((id) => id !== targetId);
+
+          const updatedSettings: RoomSettings = { ...currentSettings, speakerRequests };
+          roomSettingsMap.set(roomId, updatedSettings);
+
+          logger.info(JSON.stringify({
+            event: 'large_room_speaker_request_rejected',
+            roomId,
+            participantId: client.participantId,
+            targetParticipantId: targetId,
+            userRole: client.role,
+            largeRoomMode: currentSettings.largeRoomMode,
+            reason: 'host_rejected',
+          }));
+
+          broadcastToRoom(roomId, {
+            type: 'speaker_promotion_rejected',
+            targetParticipantId: targetId,
+            rejectedBy: client.name,
+          });
+        }
+        break;
+      }
+
+      case 'speaker_demoted': {
+        if (canPromoteParticipantToSpeaker(client.role, data.targetParticipantId, roomSettingsMap.get(roomId) || getDefaultRoomSettings())) {
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const targetId = data.targetParticipantId;
+          const promotedSpeakers = (currentSettings.promotedSpeakers || []).filter((id) => id !== targetId);
+
+          const updatedSettings: RoomSettings = { ...currentSettings, promotedSpeakers };
+          roomSettingsMap.set(roomId, updatedSettings);
+
+          logger.info(JSON.stringify({
+            event: 'speaker_demoted',
+            roomId,
+            participantId: client.participantId,
+            targetParticipantId: targetId,
+            userRole: client.role,
+            largeRoomMode: currentSettings.largeRoomMode,
+          }));
+
+          broadcastToRoom(roomId, {
+            type: 'speaker_demoted',
+            targetParticipantId: targetId,
+            demotedBy: client.name,
+          });
+        }
+        break;
+      }
+
       case 'leave_meeting':
-        logger.info(`User ${userId} explicitly left room ${roomId}. Skipping grace period.`);
+        logger.info(`User ${userId} explicitly left room ${roomId}. Skipping grace period and invalidating session resumption.`);
+        if (client.meetingInstanceId) {
+          const identityKey = getParticipantIdentityKey(client.userId);
+          await releaseSessionLease(client.meetingInstanceId, identityKey, client.connectionId || '', client.sessionGeneration || 1);
+          await redis.hdel(`meeting:${client.meetingInstanceId}:sessions`, identityKey);
+          const adm = await getMeetingAdmission(client.meetingInstanceId, identityKey);
+          if (adm) {
+            adm.status = 'LEFT';
+            adm.tokenHash = '';
+            adm.previousTokenHash = undefined;
+            adm.admissionGeneration = (adm.admissionGeneration || 0) + 1;
+            await setMeetingAdmission(client.meetingInstanceId, identityKey, adm);
+          }
+        }
         const rc = rooms.get(roomId);
         if (rc) {
           rc.delete(client.participantId);
+          for (const [pid, c] of rc.entries()) {
+            if (c.userId === client.userId) {
+              rc.delete(pid);
+              const tKey = `${pid}:${roomId}`;
+              if (disconnectTimeouts.has(tKey)) {
+                clearTimeout(disconnectTimeouts.get(tKey)!);
+                disconnectTimeouts.delete(tKey);
+              }
+            }
+          }
+          await removeRoomProducersByPredicate(roomId, (p: any) => p.userId === client.userId || p.participantId === client.participantId);
+          // 1. Remove their producers globally
+          const oldProducers = await getRoomProducers(roomId);
+        for (const p of oldProducers) {
+          if (p.participantId === client.participantId || p.userId === userId) {
+            try { await mediaController.closeProducer(p.producerId, roomId); } catch (_) {}
+            broadcastToRoom(roomId, { type: 'producer_closed', producerId: p.producerId, appData: p.appData }, client.participantId);
+          }
+        }
+        await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId || p.userId === userId);
+        if (data.type === 'reset_webrtc_state' && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', requestId: data.requestId }));
+        }
+
+          // 2. O(1) removal of leaving participant from global participants hash (avoids O(N^2) HGETALL storms)
+          await redis.hdel(`room:${roomId}:participants`, client.participantId).catch((e: any) => logger.warn('Redis hdel error on explicit leave', e));
+
+          // 3. Clean up local maps if local room is empty
           if (rc.size === 0) {
             rooms.delete(roomId);
             cleanupRoomData(roomId);
-            roomProducers.delete(roomId);
             roomAdmissions.delete(roomId);
-            cleanupAudioObserver(roomId);
-            redis.del(`room:${client.roomSlug}:pod`).catch(e => logger.warn('Redis del error', e));
-            syncRoomStateToRedis(roomId, client.roomSlug);
-            generateMeetingSummary(roomId).catch(e => logger.error(`Error triggering summary for room ${roomId}`, e));
+          }
+
+          // 4. Schedule debounced sync to Redis instead of synchronous full-room HGETALL per leave
+          syncRoomStateToRedis(roomId, client.roomSlug);
+
+          // 5. O(1)-first check if GLOBAL room is empty of human participants (never true on Redis error)
+          const isGloballyEmpty = await isRoomGloballyEmpty(roomId);
+
+          if (isGloballyEmpty) {
+            logger.info(`Room ${roomId} is globally empty after explicit leave. Closing meeting instance and wiping room state.`);
+            try {
+              const recToStop = await db.recording.findFirst({
+                where: {
+                  OR: [
+                    { roomId },
+                    { room: { slug: roomId } },
+                    { room: { slug: client.roomSlug } }
+                  ],
+                  status: { in: ['starting', 'recording'] }
+                },
+                orderBy: { createdAt: 'desc' }
+              });
+              if (recToStop) {
+                await setRecordingControlState(recToStop.id, 'STOP_REQUESTED', 'ANY');
+                await db.recording.updateMany({
+                  where: { id: recToStop.id, status: { in: ['starting', 'recording'] } },
+                  data: { status: 'stopping', endedAt: new Date() }
+                });
+                redis.publish(`recorder:stop:${recToStop.id}`, JSON.stringify({ reason: 'room_empty', recordingId: recToStop.id })).catch((e: any) => logger.error("Failed to stop recording on explicit leave empty room", e));
+              }
+            } catch(recErr) {
+              logger.error("Error auto-stopping recording on explicit leave empty room", recErr);
+            }
+            const endedInstanceId = client.meetingInstanceId;
+            const endedStartedAt = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+            await closeActiveMeetingInstance(roomId, endedInstanceId).catch((e: any) => logger.warn('closeActiveMeetingInstance error', e));
+            await redis.del(`room:${roomId}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${client.roomSlug}:participants`).catch((e: any) => logger.warn('Redis del error', e));
+            await redis.del(`room:${roomId}:producers`).catch((e: any) => logger.warn('Redis del error', e));
+            mediaController.cleanupAudioObserver(roomId);
+            mediaController.closeRouter(roomId);
+            await redis.del(`room:${client.roomSlug}:pod`).catch((e: any) => logger.warn('Redis del error', e));
+            generateMeetingSummary(roomId, endedInstanceId, endedStartedAt).catch((e: any) => logger.error(`Error triggering summary for room ${roomId}`, e));
           } else {
-            const producers = roomProducers.get(roomId) || [];
-            roomProducers.set(roomId, producers.filter(p => p.participantId !== client.participantId));
-            broadcastToRoom(roomId, { type: 'user_left', userId, participantId: client.participantId });
-            syncRoomStateToRedis(roomId, client.roomSlug);
+            const pub = redis.publish('signaling:room:broadcast', JSON.stringify({
+              roomId,
+              message: { type: 'user_left', userId, participantId: client.participantId }
+            }));
+            if (pub && typeof (pub as any).catch === 'function') {
+              (pub as any).catch((e: any) => logger.warn('Failed to publish user_left on explicit leave', e));
+            }
           }
         }
         // If there's an existing disconnect timeout, clear it so it doesn't fire later
-        if (disconnectTimeouts.has(`${userId}:${roomId}`)) {
-          clearTimeout(disconnectTimeouts.get(`${userId}:${roomId}`)!);
-          disconnectTimeouts.delete(`${userId}:${roomId}`);
+        if (disconnectTimeouts.has(`${client.participantId}:${roomId}`)) {
+          clearTimeout(disconnectTimeouts.get(`${client.participantId}:${roomId}`)!);
+          disconnectTimeouts.delete(`${client.participantId}:${roomId}`);
         }
+        broadcastRoomState(roomId);
         try { client.ws.close(); } catch(e) { logger.warn('ws.close() error on leave_meeting', e); }
         break;
 
       case 'end_meeting':
-        if (client.role === 'host') {
-          logger.info(`Host ${userId} ended the meeting in room ${roomId}`);
-          const roomClients = rooms.get(roomId);
-          if (roomClients) {
-            // Immediately destroy the room to prevent 30s grace periods on close
-            rooms.delete(roomId);
-            cleanupRoomData(roomId);
-            roomProducers.delete(roomId);
-            roomAdmissions.delete(roomId);
-            cleanupAudioObserver(roomId);
-            redis.del(`room:${client.roomSlug}:pod`).catch(e => logger.warn('Redis del error', e));
-            syncRoomStateToRedis(roomId, client.roomSlug);
-            
-            closeRouter(roomId);
-            roomSettingsMap.delete(roomId);
-
-            for (const [id, c] of roomClients.entries()) {
-              if (c.userId !== userId) { // Don't send 'ended' to the host that just ended it
-                c.ws.send(JSON.stringify({ type: 'session_status', recovered: false, status: 'ended' }));
-              }
-              
-              if (disconnectTimeouts.has(`${c.userId}:${roomId}`)) {
-                clearTimeout(disconnectTimeouts.get(`${c.userId}:${roomId}`)!);
-                disconnectTimeouts.delete(`${c.userId}:${roomId}`);
-              }
-              c.ws.close();
-            }
-          }
-          
-          // Stop any active recordings
-          const reason = 'meeting_ended';
-          redis.publish(`recorder:stop:${roomId}`, JSON.stringify({ reason })).catch(e => logger.error("Failed to stop recording on end_meeting", e));
-          
-          // Stop any active streams
-          db.liveStream.findMany({ where: { roomId, status: { in: ['live', 'processing'] } } })
-            .then((streams: { id: string }[]) => {
-              for (const stream of streams) {
-                redis.publish(`streamer:stop:${stream.id}`, 'stop').catch((e: unknown) => logger.error(`Failed to stop stream ${stream.id}`, e));
-              }
-            })
-            .catch((e: unknown) => logger.error("Failed to fetch streams to stop on end_meeting", e));
-
-          // Fire off AI Summary generation in the background
-          generateMeetingSummary(roomId).catch(e => logger.error(e));
-          // The socket close handlers will trigger full room cleanup
+        if (['host', 'admin', 'co-host'].includes(client.role)) {
+          logger.info(`Host/Co-host ${userId} initiated end_meeting for room ${roomId}`);
+          const endMeetingInstanceId = client.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false).catch(() => null);
+          const endMeetingStartedAtMs = await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'end_meeting',
+            userId: client.userId,
+            slug: client.roomSlug,
+            meetingInstanceId: endMeetingInstanceId,
+            startedAtMs: endMeetingStartedAtMs,
+          }));
         }
         break;
+
 
       case 'chat':
         try {
@@ -1388,6 +4008,7 @@ export function initializeSignaling(server: Server) {
             timestamp: createdAt.toISOString(),
             broadcastAt: createdAt.toISOString(),
             isPrivate: !!data.targetUserId,
+            targetUserId: data.targetUserId || null,
             fileUrl: data.fileUrl || null,
             id: serverEventId
           };
@@ -1397,13 +4018,7 @@ export function initializeSignaling(server: Server) {
           }
 
           if (data.targetUserId) {
-            const roomClients = rooms.get(roomId);
-            if (roomClients) {
-              const targetClient = roomClients.get(data.targetUserId);
-              if (targetClient && targetClient.ws.readyState === WebSocket.OPEN) {
-                targetClient.ws.send(JSON.stringify(msgPayload));
-              }
-            }
+            sendPrivateChatMessage(roomId, data.targetUserId, msgPayload);
           } else {
             broadcastToRoom(roomId, msgPayload, client.participantId);
           }
@@ -1493,6 +4108,92 @@ export function initializeSignaling(server: Server) {
         broadcastToRoom(roomId, {
           type: 'network_quality',
           userId,
+          participantId: client.participantId,
+          quality: data.quality,
+          degradationMode: data.degradationMode || undefined
+        }, client.participantId);
+        break;
+
+      case 'query_participants': {
+        try {
+          const search = typeof data.search === 'string' ? data.search.trim().toLowerCase() : '';
+          const roleFilter = typeof data.roleFilter === 'string' ? data.roleFilter : 'all';
+          const offset = Math.max(0, Number(data.offset) || 0);
+          const limit = Math.min(200, Math.max(10, Number(data.limit) || 50));
+
+          const activeParticipants = await getActiveRoomParticipants(roomId);
+          let filtered = activeParticipants;
+
+          if (search) {
+            filtered = filtered.filter((p: any) =>
+              (p.name || '').toLowerCase().includes(search) ||
+              (p.email || '').toLowerCase().includes(search) ||
+              (p.role || '').toLowerCase().includes(search)
+            );
+          }
+
+          if (roleFilter === 'speakers') {
+            filtered = filtered.filter((p: any) =>
+              ['host', 'co-host', 'admin', 'presenter', 'speaker'].includes(p.role) || !p.isMuted || p.isCameraOn
+            );
+          } else if (roleFilter === 'audience') {
+            filtered = filtered.filter((p: any) =>
+              !['host', 'co-host', 'admin', 'presenter', 'speaker'].includes(p.role) && p.isMuted && !p.isCameraOn
+            );
+          }
+
+          const pageItems = filtered.slice(offset, offset + limit);
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({
+              type: 'participants_query_result',
+              participants: pageItems,
+              totalCount: activeParticipants.length,
+              filteredCount: filtered.length,
+              offset,
+              limit,
+              search,
+            }));
+          }
+        } catch (err) {
+          logger.error('Failed to query participants', err);
+        }
+        break;
+      }
+
+      case 'request_catchup_summary': {
+        try {
+          const sinceTimestamp = Number(data.sinceTimestamp) || (Date.now() - 120000);
+          const awayDurationSec = Math.max(1, Math.round((Date.now() - sinceTimestamp) / 1000));
+
+          let entries = (roomTranscripts.get(roomId) || []).filter(t => t.timestamp >= sinceTimestamp);
+          if (entries.length === 0) {
+            const rawRedisList = typeof (redis as any).lrange === 'function' ? await redis.lrange(`room:${roomId}:transcripts`, 0, -1).catch(() => [] as string[]) : ([] as string[]);
+            const parsedRedis = rawRedisList
+              .map((item: string) => {
+                try { return JSON.parse(item); } catch { return null; }
+              })
+              .filter(Boolean);
+            entries = parsedRedis.filter((t: any) => Number(t.timestamp) >= sinceTimestamp);
+          }
+
+          const summaryResult = await generateCatchUpSummary(entries, client.name || 'Participant', awayDurationSec);
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({
+              type: 'catchup_summary',
+              sinceTimestamp,
+              ...summaryResult,
+            }));
+          }
+        } catch (err) {
+          logger.error('Failed to generate catch-up summary', err);
+        }
+        break;
+      }
+
+      case '__unused_network_quality_placeholder__':
+        broadcastToRoom(roomId, {
+          type: 'network_quality',
+          userId,
           quality: data.quality
         }, client.participantId);
         break;
@@ -1502,8 +4203,35 @@ export function initializeSignaling(server: Server) {
         // We safely ignore any straggler caption events from older clients.
         break;
 
+      case 'set_caption_language': {
+        const { targetLanguage } = data;
+        if (targetLanguage && typeof targetLanguage === 'string' && targetLanguage !== 'original' && targetLanguage !== 'off') {
+          const cleanLang = targetLanguage.trim().toLowerCase().split('-')[0];
+          await redis.sadd(`room:${roomId}:active_languages`, cleanLang).catch(() => {});
+          await redis.expire(`room:${roomId}:active_languages`, 86400).catch(() => {});
+          logger.info(`[SIGNALING] Registered active translation language '${cleanLang}' for room ${roomId}`);
+        }
+        break;
+      }
+
+      case 'set_spoken_language': {
+        const { spokenLanguage } = data;
+        if (spokenLanguage && typeof spokenLanguage === 'string') {
+          const cleanSpoken = spokenLanguage.trim().toLowerCase();
+          await redis.hset(`room:${roomId}:spoken_languages`, userId, cleanSpoken).catch(() => {});
+          await redis.expire(`room:${roomId}:spoken_languages`, 86400).catch(() => {});
+          if (typeof (mediaController as any).handleSpokenLanguageChange === 'function') {
+            await (mediaController as any).handleSpokenLanguageChange(roomId, userId, cleanSpoken).catch((err: any) => {
+              logger.warn(`[SIGNALING] Failed to update spoken language for ${userId}:`, err);
+            });
+          }
+          logger.info(`[SIGNALING] Updated spoken language to '${cleanSpoken}' for user ${userId} in room ${roomId}`);
+        }
+        break;
+      }
+
       case 'ecinema_update':
-        if (client.role === 'host' || client.role === 'co-host' || client.role === 'presenter') {
+        if (['host', 'co-host', 'presenter', 'admin'].includes(client.role)) {
           if (data.link) {
             try {
               const url = new URL(data.link);
@@ -1515,10 +4243,14 @@ export function initializeSignaling(server: Server) {
               client.ws.send(JSON.stringify({ type: 'error', message: 'Invalid eCinema URL.' }));
               return;
             }
+            roomECinema.set(roomId, data.link);
+            redis.set(`room:${roomId}:ecinema:link`, data.link, 'EX', 86400).catch((e: any) => logger.warn('Redis ecinema link set error', e));
           } else {
+            roomECinema.delete(roomId);
             roomECinemaState.delete(roomId);
+            redis.del(`room:${roomId}:ecinema:link`).catch((e: any) => logger.warn('Redis ecinema link del error', e));
+            redis.del(`room:${roomId}:ecinema:state`).catch((e: any) => logger.warn('Redis ecinema state del error', e));
           }
-          roomECinema.set(roomId, data.link || null);
           broadcastToRoom(roomId, {
             type: 'ecinema_update',
             link: data.link || null
@@ -1527,8 +4259,10 @@ export function initializeSignaling(server: Server) {
         break;
 
       case 'ecinema_action':
-        if (client.role === 'host' || client.role === 'co-host' || client.role === 'presenter') {
-          roomECinemaState.set(roomId, { action: data.action, time: data.time || 0, serverTime: Date.now() });
+        if (['host', 'co-host', 'presenter', 'admin'].includes(client.role)) {
+          const stateObj = { action: data.action, time: data.time || 0, serverTime: Date.now() };
+          roomECinemaState.set(roomId, stateObj);
+          redis.set(`room:${roomId}:ecinema:state`, JSON.stringify(stateObj), 'EX', 86400).catch((e: any) => logger.warn('Redis ecinema state set error', e));
           broadcastToRoom(roomId, {
             type: 'ecinema_action',
             action: data.action,
@@ -1683,16 +4417,34 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'mute_state': {
+        console.log('SERVER RECEIVED mute_state:', data);
         const serverEventId = crypto.randomUUID();
         if (clientEventId) emitActionAck(client, clientEventId, 'mute_state', serverEventId, 'accepted');
         client.isMuted = data.isMuted;
+        syncRoomStateToRedis(roomId, client.roomSlug);
         
-        // Pause or resume transcription based on mute state
-        const producersList = roomProducers.get(roomId);
+        // Pause or resume Mediasoup audio producer and transcription based on mute state
+        const producersList = await getRoomProducers(roomId);
         if (producersList) {
-          const audioProducer = producersList.find(p => p.participantId === client.participantId && p.kind === 'audio');
-          if (audioProducer) {
-             handleTranscriptionMute(audioProducer.producerId, roomId, userId, client.name, data.isMuted, { isBot: client.isBot, role: client.role });
+          const micProducers = producersList.filter(
+            (p: any) =>
+              p.kind === 'audio' &&
+              p.appData?.source !== 'screen-audio' &&
+              (p.participantId === client.participantId || p.userId === userId)
+          );
+          for (const audioProducer of micProducers) {
+            try {
+              if (data.isMuted) {
+                await mediaController.pauseProducer(audioProducer.producerId, roomId);
+              } else {
+                await mediaController.resumeProducer(audioProducer.producerId, roomId);
+              }
+              const updatedProd = { ...audioProducer, paused: !!data.isMuted };
+              await redis.hset(`room:${roomId}:producers`, audioProducer.producerId, JSON.stringify(updatedProd));
+            } catch (err) {
+              logger.warn(`Failed to update producer pause state for ${audioProducer.producerId}:`, err);
+            }
+            mediaController.handleTranscriptionMute(audioProducer.producerId, roomId, userId, client.name, data.isMuted, { isBot: client.isBot, role: client.role });
           }
         }
         
@@ -1703,7 +4455,8 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
           isMuted: data.isMuted,
           broadcastAt: new Date().toISOString()
         });
@@ -1713,6 +4466,7 @@ export function initializeSignaling(server: Server) {
       case 'camera_state': {
         // Update client's tracked state for late joiners
         client.isCameraOn = data.isCameraOn;
+        syncRoomStateToRedis(roomId, client.roomSlug);
         client.audioOnlyMode = data.audioOnlyMode;
         if (data.videoSuspendedReason) client.videoSuspendedReason = data.videoSuspendedReason;
         else delete client.videoSuspendedReason;
@@ -1739,6 +4493,10 @@ export function initializeSignaling(server: Server) {
       case 'hand_raise': {
         const serverEventId = crypto.randomUUID();
         if (clientEventId) emitActionAck(client, clientEventId, 'hand_raise', serverEventId, 'accepted');
+        const nextRaised = !!data.isHandRaised;
+        client.isHandRaised = nextRaised;
+        client.handRaisedAt = nextRaised ? (client.handRaisedAt || Date.now()) : null;
+        syncRoomStateToRedis(roomId, client.roomSlug);
         broadcastToRoom(roomId, {
           type: 'hand_raise',
           actionType: 'hand_raise',
@@ -1746,9 +4504,136 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
-          isHandRaised: data.isHandRaised,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
+          isHandRaised: nextRaised,
+          handRaisedAt: client.handRaisedAt,
           broadcastAt: new Date().toISOString()
+        });
+        break;
+      }
+
+      case 'lower_hand': {
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'lower_hand',
+            targetUserId: data.targetUserId || data.userId,
+            targetParticipantId: data.targetParticipantId || data.participantId,
+            sourceUserId: client.userId
+          }));
+        }
+        break;
+      }
+
+      case 'lower_all_hands': {
+        if (client.role === 'host' || client.role === 'co-host') {
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'lower_all_hands',
+            sourceUserId: client.userId
+          }));
+        }
+        break;
+      }
+
+      case 'pin_participant': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'error', code: 'FORBIDDEN', message: 'Only hosts and co-hosts can pin participants for everyone.' }));
+          }
+          break;
+        }
+        const targetUserId = data.targetUserId || data.userId;
+        const targetParticipantId = data.targetParticipantId || data.participantId || targetUserId;
+        if (!targetUserId && !targetParticipantId) break;
+
+        const currentPinned = await getPinnedParticipants(roomId);
+        const alreadyPinned = currentPinned.some(
+          (p) => (targetParticipantId && p.participantId === targetParticipantId) || (targetUserId && p.userId === targetUserId)
+        );
+        if (alreadyPinned) {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'pinned_participants_updated', pinnedParticipants: currentPinned }));
+          }
+          break;
+        }
+        if (currentPinned.length >= MAX_GLOBAL_PINNED_PARTICIPANTS) {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({
+              type: 'error',
+              code: 'PIN_LIMIT_REACHED',
+              message: `You can pin up to ${MAX_GLOBAL_PINNED_PARTICIPANTS} participants at once.`,
+            }));
+          }
+          break;
+        }
+
+        const nextPinned: PinnedParticipantEntry[] = [
+          ...currentPinned,
+          {
+            userId: targetUserId || targetParticipantId,
+            participantId: targetParticipantId || targetUserId,
+            pinnedAt: Date.now(),
+            pinnedBy: client.userId,
+          },
+        ];
+        await setPinnedParticipants(roomId, nextPinned);
+        broadcastToRoom(roomId, {
+          type: 'pinned_participants_updated',
+          pinnedParticipants: nextPinned,
+          action: 'pin',
+          targetUserId: targetUserId || targetParticipantId,
+          targetParticipantId: targetParticipantId || targetUserId,
+          actorName: client.name,
+        });
+        break;
+      }
+
+      case 'unpin_participant': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'error', code: 'FORBIDDEN', message: 'Only hosts and co-hosts can unpin participants.' }));
+          }
+          break;
+        }
+        const targetUserId = data.targetUserId || data.userId;
+        const targetParticipantId = data.targetParticipantId || data.participantId;
+        const currentPinned = await getPinnedParticipants(roomId);
+        const nextPinned = currentPinned.filter(
+          (p) =>
+            !(
+              (targetParticipantId && p.participantId === targetParticipantId) ||
+              (targetUserId && p.userId === targetUserId)
+            )
+        );
+        await setPinnedParticipants(roomId, nextPinned);
+        broadcastToRoom(roomId, {
+          type: 'pinned_participants_updated',
+          pinnedParticipants: nextPinned,
+          action: 'unpin',
+          targetUserId,
+          targetParticipantId,
+          actorName: client.name,
+        });
+        break;
+      }
+
+      case 'clear_pinned_participants': {
+        if (client.role !== 'host' && client.role !== 'co-host') {
+          if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(JSON.stringify({ type: 'error', code: 'FORBIDDEN', message: 'Only hosts and co-hosts can clear pinned participants.' }));
+          }
+          break;
+        }
+        await setPinnedParticipants(roomId, []);
+        broadcastToRoom(roomId, {
+          type: 'pinned_participants_updated',
+          pinnedParticipants: [],
+          action: 'clear',
+          actorName: client.name,
         });
         break;
       }
@@ -1763,28 +4648,31 @@ export function initializeSignaling(server: Server) {
         break;
 
       case 'start_recording':
-        if (client.role === 'host' || client.role === 'co-host') {
+        if (['host', 'co-host', 'admin'].includes(client.role)) {
           try {
             const room = await db.room.findUnique({ where: { id: roomId } });
             if (room) {
               const protocol = process.env.NODE_ENV === 'production' ? 'https' : 'http';
               const domain = process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || 'konn3ctedge.konn3ct.net';
               
-              // 1. Create DB entry for the recording
+              // 1. Create DB entry for the recording (always owned by the host / room owner)
               const recording = await db.recording.create({
                 data: {
                   title: `${room.name} - Recording`,
                   roomId: room.id,
-                  ownerId: userId,
+                  ownerId: room.ownerId,
                   status: 'starting'
                 }
               });
+
+              // 1. Create durable STARTING control state and DB record
+              await setRecordingControlState(recording.id, 'STARTING', 'ANY');
 
               // 2. Generate secure short-lived token for the bot
               const participantId = crypto.randomUUID();
               const botToken = jwt.sign(
                 { role: 'recorder', purpose: 'recording_bot', roomId: room.id, roomSlug: room.slug, recordingId: recording.id, participantId },
-                process.env.JWT_SECRET || 'fallback',
+                getJwtSecret(),
                 { expiresIn: '4h' }
               );
 
@@ -1805,81 +4693,99 @@ export function initializeSignaling(server: Server) {
                   try {
                     const check = await db.recording.findUnique({ where: { id: recording.id } });
                     if (check && check.status === 'starting') {
+                      await setRecordingControlState(recording.id, 'STOPPED', 'ANY');
                       await db.recording.update({
                         where: { id: recording.id },
-                        data: { status: 'failed' }
+                        data: { 
+                          status: 'failed',
+                          failureReason: 'WATCHDOG_START_TIMEOUT',
+                          endedAt: new Date()
+                        }
                       });
                       logger.warn(`Recording watchdog timed out for job ${recording.id}`);
-                      broadcastToRoom(roomId, { type: 'recording_stopped' });
+                      broadcastToRoom(roomId, { type: 'recording_stopped', reason: 'WATCHDOG_START_TIMEOUT' });
                     }
                   } catch (err) {
                     logger.error(`Watchdog check failed for recording ${recording.id}`, err);
                   }
-                }, 75000); // 75 seconds (readiness timeout in worker is 60s)
+                }, 120000); // 120 seconds (allows time for bot to spin up and load media)
               } else {
+                await setRecordingControlState(recording.id, 'STOPPED', 'ANY');
                 await db.recording.update({
                   where: { id: recording.id },
                   data: { status: 'failed' }
                 });
                 logger.error(`Failed to push recording job to queue for room ${roomId}: ${launchResult.error}`);
+                client.ws.send(JSON.stringify({ type: 'error', message: 'Failed to start recording. Please try again.' }));
+                broadcastToRoom(roomId, { type: 'recording_stopped', reason: 'QUEUE_ERROR' });
               }
+            } else {
+              client.ws.send(JSON.stringify({ type: 'error', message: 'Room not found.' }));
+              broadcastToRoom(roomId, { type: 'recording_stopped', reason: 'ROOM_NOT_FOUND' });
             }
           } catch (e) {
             logger.error('Failed to start recording', e);
+            client.ws.send(JSON.stringify({ type: 'error', message: 'Failed to start recording.' }));
+            broadcastToRoom(roomId, { type: 'recording_stopped', reason: 'ERROR' });
           }
         }
         break;
 
       case 'stop_recording':
-        if (client.role === 'host' || client.role === 'co-host') {
-          // Publish stop event to the worker
+        if (['host', 'co-host', 'admin'].includes(client.role)) {
           const reason = data.reason || 'manual_stop';
-          redis.publish(`recorder:stop:${roomId}`, JSON.stringify({ reason })).catch(e => logger.error("Failed to publish stop recording", e));
-          broadcastToRoom(roomId, { type: 'recording_stopped' });
+          const activeRec = await db.recording.findFirst({
+            where: { OR: [{ roomId }, { room: { slug: roomId } }, { room: { slug: client.roomSlug } }], status: { in: ['starting', 'recording'] } },
+            orderBy: { createdAt: 'desc' }
+          });
+          if (activeRec) {
+            await setRecordingControlState(activeRec.id, 'STOP_REQUESTED', 'ANY');
+            await db.recording.updateMany({
+              where: { id: activeRec.id, status: { in: ['starting', 'recording'] } },
+              data: { status: 'stopping', endedAt: new Date() }
+            });
+            redis.publish(`recorder:stop:${activeRec.id}`, JSON.stringify({ reason, recordingId: activeRec.id })).catch((e: any) => logger.error("Failed to publish stop recording", e));
+            broadcastToRoom(roomId, { type: 'recording_stopping', recordingId: activeRec.id });
+          } else if (data.recordingId) {
+            await setRecordingControlState(data.recordingId, 'STOP_REQUESTED', 'ANY');
+            redis.publish(`recorder:stop:${data.recordingId}`, JSON.stringify({ reason, recordingId: data.recordingId })).catch((e: any) => logger.error("Failed to publish stop recording", e));
+            broadcastToRoom(roomId, { type: 'recording_stopping', recordingId: data.recordingId });
+          }
         }
         break;
 
       case 'admit_all':
         if (client.role === 'host' || client.role === 'co-host') {
-          const roomClients = rooms.get(roomId);
-          if (roomClients) {
-            for (const [id, c] of roomClients.entries()) {
-              if (c.status === 'waiting') {
-                c.status = 'active';
-                c.ws.send(JSON.stringify({ type: 'session_status', status: 'active', recovered: false, userId: c.userId, name: c.name, role: c.role }));
-                broadcastToRoom(roomId, {
-                  type: 'user_joined',
-                  userId: c.userId,
-                  participantId: c.participantId,
-                  name: c.name,
-                  role: c.role,
-                  isMobile: c.isMobile,
-                  isMuted: c.isMuted
-                });
-                sendRoomHistoryAndState(c);
-              }
-            }
-            syncRoomStateToRedis(roomId, client.roomSlug);
+          const currentSettings = roomSettingsMap.get(roomId) || getDefaultRoomSettings();
+          const newSettings: any = { ...currentSettings, bypassWaitingRoom: true };
+          const activeInstanceId = await getActiveMeetingInstanceId(roomId, true);
+          if (activeInstanceId) {
+            const updated = await setMeetingInstanceWaitingRoom(activeInstanceId, false, client.userId);
+            newSettings.settingsVersion = updated.settingsVersion;
+            newSettings.waitingRoomEnabled = updated.waitingRoomEnabled;
           }
+          roomSettingsMap.set(roomId, newSettings);
+          broadcastToRoom(roomId, {
+            type: 'room_settings_updated',
+            settings: newSettings
+          });
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'admit_all',
+            slug: client.roomSlug,
+            sourceUserId: client.userId
+          }));
         }
         break;
 
       case 'deny_all':
         if (client.role === 'host' || client.role === 'co-host') {
-          const roomClients = rooms.get(roomId);
-          if (roomClients) {
-            let deniedAny = false;
-            for (const [id, c] of Array.from(roomClients.entries())) {
-              if (c.status === 'waiting') {
-                c.ws.send(JSON.stringify({ type: 'error', message: 'You have been denied entry to this room.' }));
-                roomClients.delete(id);
-                deniedAny = true;
-              }
-            }
-            if (deniedAny) {
-              broadcastToHosts(roomId, { type: 'waiting_room_denied_all' });
-            }
-          }
+          redis.publish('signaling:room:broadcast', JSON.stringify({
+            roomId,
+            command: true,
+            action: 'deny_all'
+          }));
         }
         break;
 
@@ -1972,56 +4878,92 @@ export function initializeSignaling(server: Server) {
 
       // --- WebRTC Media Signaling ---
       case 'getRouterRtpCapabilities': {
-        const router = await getOrCreateRouter(roomId);
-        client.ws.send(JSON.stringify({ type: 'routerCapabilities', rtpCapabilities: router.rtpCapabilities }));
+        console.log('>>> [SFU_DEBUG] getRouterRtpCapabilities REACHED for room:', roomId, 'requestId:', data.requestId);
+        try {
+          const routerObj = await mediaController.getOrCreateRouter(roomId);
+          const rtpCapabilities = (routerObj as any)?.rtpCapabilities?.rtpCapabilities 
+            || (routerObj as any)?.rtpCapabilities 
+            || ((routerObj as any)?.codecs ? routerObj : undefined);
+            
+          if (!rtpCapabilities || !rtpCapabilities.codecs) {
+            logger.error(`[SFU] getRouterRtpCapabilities: rtpCapabilities missing or invalid for room ${roomId}`);
+          }
+          client.ws.send(JSON.stringify({ type: 'routerCapabilities', rtpCapabilities, requestId: data.requestId }));
+        } catch (err) {
+          logger.error(`[SFU] getRouterRtpCapabilities error for room ${roomId}:`, err);
+          client.ws.send(JSON.stringify({ type: 'routerCapabilities', rtpCapabilities: null, error: 'Failed to fetch router capabilities', requestId: data.requestId }));
+        }
         break;
       }
 
       case 'createWebRtcTransport': {
-        const transportParams = await createWebRtcTransport(roomId);
+        if (client.status !== 'active') {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted createWebRtcTransport while status=${client.status}`);
+          client.ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized: participant is not active.', requestId: data.requestId }));
+          break;
+        }
+        const transportParams = await mediaController.createWebRtcTransport(roomId, data.direction);
         client.transports.push(transportParams.id);
 
-        // Generate temporary TURN credentials for this client
-        const turnSecret = process.env.TURN_SECRET || 'my-super-strong-conn3ct-secret-123';
-        const turnDomain = process.env.TURN_DOMAIN || 'turnedge.konn3ct.net';
-        
-        // Credentials valid for 24 hours
-        const unixTime = Math.floor(Date.now() / 1000) + 86400; 
-        const username = `${unixTime}:${client.userId}`;
-        const password = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
-        
-        const iceServers = [
-          {
-            urls: [
-              `turn:${turnDomain}:443`,
-              `turn:${turnDomain}:3478`
-            ],
-            username,
-            credential: password
-          }
-        ];
-
-        // Attach iceServers into the transportParams
-        const fullTransportParams = {
-          ...transportParams,
-          iceServers
+        // Generate temporary TURN credentials via centralized TurnCredentialService
+        const turnBundle = generateTurnCredentials(client.userId);
+        const turnCredentialsMeta = {
+          ttlSeconds: turnBundle.ttlSeconds,
+          issuedAt: turnBundle.issuedAt,
+          expiresAt: turnBundle.expiresAt,
+          refreshAfterSeconds: turnBundle.refreshAfterSeconds,
+          refreshAt: turnBundle.refreshAt,
         };
 
-        client.ws.send(JSON.stringify({ type: 'transportCreated', transportParams: fullTransportParams, direction: data.direction }));
+        // Attach iceServers and expiry metadata into the transportParams
+        const fullTransportParams = {
+          ...transportParams,
+          iceServers: turnBundle.iceServers,
+          turnCredentials: turnCredentialsMeta,
+        };
+
+        client.ws.send(JSON.stringify({
+          type: 'transportCreated',
+          transportParams: fullTransportParams,
+          turnCredentials: turnCredentialsMeta,
+          direction: data.direction,
+          requestId: data.requestId
+        }));
         break;
       }
 
       case 'connectWebRtcTransport': {
-        if (!client.transports.includes(data.transportId)) {
-          logger.warn(`User ${userId} tried to connect a transport they don't own: ${data.transportId}`);
-          return;
+        if (client.status !== 'active') {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted connectWebRtcTransport while status=${client.status}`);
+          client.ws.send(JSON.stringify({ type: 'transportConnectError', transportId: data.transportId, error: 'Unauthorized: participant is not active.', requestId: data.requestId }));
+          break;
         }
-        await connectTransport(data.transportId, data.dtlsParameters);
-        client.ws.send(JSON.stringify({ type: 'transportConnected', transportId: data.transportId }));
+        try {
+          if (!client.transports.includes(data.transportId)) {
+            client.transports.push(data.transportId);
+          }
+          await mediaController.connectTransport(data.transportId, data.dtlsParameters, roomId);
+          client.ws.send(JSON.stringify({ type: 'transportConnected', transportId: data.transportId, requestId: data.requestId }));
+        } catch (err: any) {
+          logger.error(`[SFU] connectWebRtcTransport failed for transport ${data.transportId}:`, err);
+          client.ws.send(JSON.stringify({ type: 'transportConnectError', transportId: data.transportId, error: err.message || 'Connection failed', requestId: data.requestId }));
+        }
         break;
       }
 
       case 'produce': {
+        if (client.status !== 'active') {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted produce while status=${client.status}`);
+          client.ws.send(JSON.stringify({
+            type: 'produce_failed',
+            requestId: data.requestId,
+            errorCode: 'PARTICIPANT_NOT_ACTIVE',
+            clientEventId: data.clientEventId,
+            serverEventId: crypto.randomUUID(),
+            message: 'Unauthorized: participant is not active.'
+          }));
+          return;
+        }
         if (!client.transports || !client.transports.includes(data.transportId)) {
           const errPayload = {
             event: "sfu_produce_failed",
@@ -2034,6 +4976,7 @@ export function initializeSignaling(server: Server) {
           logger.warn(`Produce failed: ${JSON.stringify(errPayload)}`);
           client.ws.send(JSON.stringify({
             type: 'produce_failed',
+            requestId: data.requestId,
             errorCode: 'SEND_TRANSPORT_NOT_READY',
             clientEventId: data.clientEventId,
             serverEventId: crypto.randomUUID(),
@@ -2047,34 +4990,119 @@ export function initializeSignaling(server: Server) {
           return;
         }
         
-        const settings = roomSettingsMap.get(roomId);
-        if (data.kind === 'video' && data.appData?.source !== 'screen' && settings?.videoLocked && client.role === 'attendee') {
-          client.ws.send(JSON.stringify({ type: 'error', message: 'Cameras are locked by the host.' }));
-          return;
-        }
-        if (data.kind === 'audio' && settings?.micLocked && client.role === 'attendee' && !client.micExemption) {
-          client.ws.send(JSON.stringify({ type: 'error', message: 'Microphones are locked by the host.' }));
-          return;
-        }
+        const settings = roomSettingsMap.get(roomId) || validateLargeRoomConfig({ largeRoomMode: 'standard' });
+        const roomProducersList = await getRoomProducers(roomId);
+        const participantCtx = {
+          userId: client.userId,
+          participantId: client.participantId,
+          role: client.role,
+          micExemption: client.micExemption,
+        };
 
         const appData: Record<string, any> = data.appData || {};
         const source = appData.source || 'camera'; // 'camera' | 'screen'
 
-        // Camera cap only applies to actual cameras, NOT screen share producers
-        if (data.kind === 'video' && source !== 'screen') {
-          const roomProducersList = roomProducers.get(roomId) || [];
-          const cameraProducers = roomProducersList.filter(p => p.kind === 'video' && p.appData?.source !== 'screen');
-          const maxCameras = client.maxActiveCameras ?? 15;
-          if (cameraProducers.length >= maxCameras) {
+        if (data.kind === 'audio') {
+          const audioCheck = canParticipantPublishAudio(participantCtx, settings, roomProducersList);
+          if (!audioCheck.allowed) {
             client.ws.send(JSON.stringify({
-              type: 'error',
-              message: `Maximum number of active cameras (${maxCameras}) reached in this room to preserve server stability.`
+              type: 'produce_failed',
+            requestId: data.requestId,
+              errorCode: 'AUDIO_PUBLISH_LIMIT_REACHED',
+              clientEventId: data.clientEventId,
+              serverEventId: crypto.randomUUID(),
+              message: audioCheck.reason,
             }));
             return;
           }
         }
 
-        const producerId = await createProducer(data.transportId, data.kind, data.rtpParameters, roomId, userId, client.name, { isBot: client.isBot, role: client.role });
+        if (data.kind === 'video' && source !== 'screen') {
+          const videoCheck = canParticipantPublishVideo(participantCtx, settings, roomProducersList);
+          if (!videoCheck.allowed) {
+            client.ws.send(JSON.stringify({
+              type: 'produce_failed',
+            requestId: data.requestId,
+              errorCode: 'VIDEO_PUBLISH_LIMIT_REACHED',
+              clientEventId: data.clientEventId,
+              serverEventId: crypto.randomUUID(),
+              message: videoCheck.reason,
+            }));
+            return;
+          }
+        }
+
+        if (data.kind === 'video' && source === 'screen') {
+          const authCheck = await canParticipantShareScreenAdvanced(roomId, participantCtx);
+          if (!authCheck.allowed) {
+            client.ws.send(JSON.stringify({
+              type: 'produce_failed',
+            requestId: data.requestId,
+              errorCode: authCheck.reason === 'SCREEN_SHARE_LIMIT_REACHED' ? authCheck.reason : 'SCREEN_SHARE_NOT_ALLOWED',
+              clientEventId: data.clientEventId,
+              serverEventId: crypto.randomUUID(),
+              message: authCheck.reason || 'Screen sharing not allowed',
+            }));
+            return;
+          }
+
+          const screenCheck = canParticipantShareScreen(participantCtx, settings, roomProducersList);
+          if (!screenCheck.allowed) {
+            client.ws.send(JSON.stringify({
+              type: 'produce_failed',
+            requestId: data.requestId,
+              errorCode: 'SCREEN_SHARE_LIMIT_REACHED',
+              clientEventId: data.clientEventId,
+              serverEventId: crypto.randomUUID(),
+              message: screenCheck.reason,
+            }));
+            return;
+          }
+          // Tag request with version to double check later
+          (data as any).authVersion = authCheck.version;
+        }
+
+        const isAudioMic = data.kind === 'audio' && source !== 'screen-audio';
+        // If the client already sent mute_state: false before produce arrived, honor client.isMuted === false
+        const startPaused = isAudioMic
+          ? (client.isMuted === false ? false : (data.paused !== undefined ? !!data.paused : (client.isMuted ?? false)))
+          : !!data.paused;
+        if (isAudioMic) {
+          client.isMuted = startPaused;
+        }
+
+        const producerRes = await mediaController.createProducer(
+          data.transportId, 
+          data.kind, 
+          data.rtpParameters, 
+          roomId, 
+          userId, 
+          client.name, 
+          { isBot: client.isBot, role: client.role },
+          appData,
+          startPaused
+        );
+        const producerId = typeof producerRes === 'string' ? producerRes : (producerRes?.id || (producerRes as any)?.producerId);
+
+        if (data.kind === 'video' && source === 'screen') {
+           const finalAuthCheck = await canParticipantShareScreenAdvanced(roomId, participantCtx);
+           const reqVersion = (data as any).authVersion;
+           
+           if (!finalAuthCheck.allowed || (reqVersion !== undefined && finalAuthCheck.version !== reqVersion)) {
+               logger.warn(`Screen share rejected due to policy race condition for ${userId}`);
+               try { await mediaController.closeProducer(producerId, roomId); } catch(e){}
+               
+               client.ws.send(JSON.stringify({
+                 type: 'produce_failed',
+            requestId: data.requestId,
+                 errorCode: 'SCREEN_SHARE_NOT_ALLOWED',
+                 clientEventId: data.clientEventId,
+                 serverEventId: crypto.randomUUID(),
+                 message: finalAuthCheck.reason || 'STALE_PERMISSION_VERSION',
+               }));
+               return;
+           }
+        }
         
         logger.info(JSON.stringify({
           event: "producer_created",
@@ -2084,6 +5112,7 @@ export function initializeSignaling(server: Server) {
           kind: data.kind,
           source,
           producerId,
+          paused: startPaused,
           clientEventId: data.clientEventId || undefined
         }));
 
@@ -2095,15 +5124,36 @@ export function initializeSignaling(server: Server) {
           }
         }
 
-        // Track for late joiners — store appData so late joiners know source type
-        if (!roomProducers.has(roomId)) roomProducers.set(roomId, []);
-        roomProducers.get(roomId)!.push({ producerId, userId, participantId: client.participantId, name: client.name, kind: data.kind, appData });
+        // Remove any stale microphone audio producer entries for this participant before storing the new one
+        if (isAudioMic) {
+          await removeRoomProducersByPredicate(
+            roomId,
+            (p: any) =>
+              p.kind === 'audio' &&
+              p.appData?.source !== 'screen-audio' &&
+              (p.participantId === client.participantId || p.userId === userId)
+          ).catch(() => {});
+        }
 
-        client.ws.send(JSON.stringify({ type: 'produced', id: producerId, kind: data.kind }));
+        // Track for late joiners — store appData and paused state so late joiners know source type and mute state
+        const newProd = { producerId, userId, participantId: client.participantId, name: client.name, role: client.role, kind: data.kind, appData, paused: startPaused };
+        await redis.hset(`room:${roomId}:producers`, producerId, JSON.stringify(newProd));
+
+        client.ws.send(JSON.stringify({ type: 'produced', id: producerId, kind: data.kind, requestId: data.requestId, paused: startPaused }));
         if (clientEventId) emitActionAck(client, clientEventId, 'produce', producerId, 'accepted');
 
-        // Broadcast to others — include appData.source so they render screen share correctly
-        broadcastToRoom(roomId, { type: 'newProducer', producerId, userId, participantId: client.participantId, name: client.name, kind: data.kind, appData }, client.participantId);
+        // Broadcast to others — include appData.source and authoritative isMuted
+        broadcastToRoom(roomId, { 
+          type: 'newProducer', 
+          producerId, 
+          userId, 
+          participantId: client.participantId, 
+          name: client.name, 
+          kind: data.kind, 
+          appData, 
+          paused: startPaused,
+          isMuted: isAudioMic ? (client.isMuted ?? true) : undefined
+        }, client.participantId);
 
         // For screen share, send a dedicated state event so peers update isScreenSharing immediately
         if (source === 'screen') {
@@ -2124,21 +5174,28 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'consume': {
+        if (client.status !== 'active') {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted consume while status=${client.status}`);
+          client.ws.send(JSON.stringify({ type: 'consume_failed', errorCode: 'PARTICIPANT_NOT_ACTIVE', reason: 'Unauthorized: participant is not active.', producerId: data.producerId, requestId: data.requestId }));
+          return;
+          client.ws.send(JSON.stringify({ type: 'error', message: 'Unauthorized: participant is not active.', requestId: data.requestId }));
+          break;
+        }
         const now = Date.now();
         if (!consumeBursts.has(roomId)) consumeBursts.set(roomId, []);
         consumeBursts.get(roomId)!.push(now);
         
         try {
-          const router = await getOrCreateRouter(roomId);
-          const allProducers = Array.from(roomProducers.values()).flat();
-          const targetProducer = allProducers.find(p => p.producerId === data.producerId);
+          const router = await mediaController.getOrCreateRouter(roomId);
+          const allProducers = await getRoomProducers(client.roomId);
+          const targetProducer = allProducers.find((p: any) => p.producerId === data.producerId);
 
           const hasRecvTransport = client.transports && client.transports.includes(data.transportId);
           const hasRtpCapabilities = !!data.rtpCapabilities;
           
           let canConsume = false;
           try {
-            canConsume = router.canConsume({ producerId: data.producerId, rtpCapabilities: data.rtpCapabilities });
+            canConsume = await mediaController.canConsume(roomId, data.producerId, data.rtpCapabilities, data.transportId);
           } catch (err) {
             logger.error(`[SFU] router.canConsume threw error for producer ${data.producerId}:`, err);
           }
@@ -2167,8 +5224,13 @@ export function initializeSignaling(server: Server) {
           else if (!targetProducer) failReason = "PRODUCER_CLOSED";
           else if (targetProducer.participantId === client.participantId) failReason = "SELF_CONSUME_NOT_ALLOWED";
           else if (!canConsume) {
-            failReason = "RTP_CAPABILITIES_MISMATCH";
-            sfuProducer = getProducer(data.producerId);
+            sfuProducer = await mediaController.getProducer(data.producerId, roomId);
+            if (!sfuProducer) {
+              failReason = "PRODUCER_CLOSED";
+              await redis.hdel(`room:${roomId}:producers`, data.producerId).catch(() => {});
+            } else {
+              failReason = "RTP_CAPABILITIES_MISMATCH";
+            }
             const consumerCodecs = data.rtpCapabilities?.codecs || [];
             const hasAudioOpus = consumerCodecs.some((c: any) => c.mimeType?.toLowerCase() === 'audio/opus');
             const hasVideoCodec = consumerCodecs.some((c: any) => c.mimeType?.toLowerCase().startsWith('video/'));
@@ -2210,7 +5272,7 @@ export function initializeSignaling(server: Server) {
                   producerSource: targetProducer.appData?.source || "unknown",
                   producerCodec: sfuProducer?.rtpParameters?.codecs?.[0]?.mimeType || "unknown",
                   consumerCodecList: consumerCodecs.map((c: any) => c.mimeType),
-                  routerCodecList: router.rtpCapabilities.codecs?.map(c => c.mimeType),
+                  routerCodecList: ((router as any)?.rtpCapabilities?.codecs || (router as any)?.codecs)?.map((c: any) => c.mimeType),
                   canConsume: false,
                   reason: preciseReason,
                   routerId: router.id,
@@ -2244,51 +5306,24 @@ export function initializeSignaling(server: Server) {
             return;
           }
 
-          const consumerParams = await createConsumerWithCallback(
+          const consumerParams = await mediaController.createConsumer(
             data.transportId,
             data.producerId,
             data.rtpCapabilities,
-            router,
-            (closedConsumerId) => {
-              // Producer was closed (e.g. remote peer stopped screen share)
-              // Find the appData of the producer so we know if it was a screen share
-              // Find the appData of the producer so we know if it was a screen share
-              const currentAllProducers = Array.from(roomProducers.values()).flat();
-              const closedProducerRef = currentAllProducers.find(p => p.producerId === data.producerId);
-              if (client.ws.readyState === WebSocket.OPEN) {
-                client.ws.send(JSON.stringify({
-                  type: 'producer_closed',
-                  producerId: data.producerId,
-                  consumerId: closedConsumerId,
-                  appData: closedProducerRef?.appData || {}
-                }));
-              }
-              consumerOwners.delete(closedConsumerId);
-            },
-            (score) => {
-              // If the connection is poor, tell the client so it can pause video
-              if (score < 3 && client.ws.readyState === WebSocket.OPEN) {
-                client.ws.send(JSON.stringify({
-                  type: 'connection_poor',
-                  producerId: data.producerId
-                }));
-              } else if (score >= 3 && client.ws.readyState === WebSocket.OPEN) {
-                client.ws.send(JSON.stringify({
-                  type: 'connection_recovered',
-                  producerId: data.producerId
-                }));
-              }
-            }
+            roomId
           );
           // Track which client owns this consumer for cleanup
           consumerOwners.set(consumerParams.id, client);
           client.ws.send(JSON.stringify({ type: 'consumed', requestId: data.requestId, ...consumerParams }));
-        } catch (e) {
+        } catch (e: any) {
           logger.warn(`Consume failed for producer ${data.producerId}:`, e);
-          // Don't send a response, let the client timeout or we can send an error response if we want.
-          // To prevent the 10s client timeout, we should resolve it. But the client expects specific data.
-          // Let's just send a dummy response or let it timeout. It's fine to timeout if it fails.
-          // Actually, let's send 'consumed_error' and handle it on the client if needed.
+          client.ws.send(JSON.stringify({
+            type: 'consume_failed',
+            requestId: data.requestId,
+            errorCode: 'SFU_CONSUME_ERROR',
+            producerId: data.producerId,
+            reason: e.message || 'Internal consume error'
+          }));
         }
         break;
       }
@@ -2305,8 +5340,13 @@ export function initializeSignaling(server: Server) {
 
       case 'reset_webrtc_state': {
         logger.info(`User ${userId} requested WebRTC state reset (IP change detected)`);
+        const transportsToClose = [...client.transports];
+        client.transports = [];
+        for (const tid of transportsToClose) {
+          try { await mediaController.closeTransport(tid, roomId); } catch (_) {}
+        }
         for (const tid of client.transports) {
-          closeTransport(tid);
+          mediaController.closeTransport(tid, roomId);
         }
         client.transports = [];
         
@@ -2317,28 +5357,156 @@ export function initializeSignaling(server: Server) {
           }
         }
         
-        const rp = roomProducers.get(roomId);
-        if (rp) {
-          roomProducers.set(roomId, rp.filter(p => p.participantId !== client.participantId));
+        const oldProducers = await getRoomProducers(roomId);
+        for (const p of oldProducers) {
+          if (p.participantId === client.participantId || p.userId === userId) {
+            try { await mediaController.closeProducer(p.producerId, roomId); } catch (_) {}
+            broadcastToRoom(roomId, { type: 'producer_closed', producerId: p.producerId, appData: p.appData }, client.participantId);
+          }
+        }
+        await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === client.participantId || p.userId === userId);
+        if (data.type === 'reset_webrtc_state' && client.ws.readyState === WebSocket.OPEN) {
+          client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', requestId: data.requestId }));
+        }
+        break;
+      }
+
+      case 'refresh_turn_credentials':
+      case 'refreshTurnCredentials': {
+        const roomClients = rooms.get(roomId);
+        const isMemberOfActiveRoom = roomClients ? (roomClients.has(client.participantId) || Array.from(roomClients.values()).includes(client)) : false;
+        if (client.status !== 'active' || !isMemberOfActiveRoom) {
+          logger.warn(`[TURN_AUTH] Rejected TURN credential refresh for non-active participant ${userId} (status=${client.status}, inRoom=${isMemberOfActiveRoom})`);
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_error',
+            errorCode: 'PARTICIPANT_NOT_ACTIVE',
+            message: 'Unauthorized: participant is not active in the meeting.',
+            requestId: data.requestId,
+          }));
+          break;
+        }
+
+        const identityKey = getParticipantIdentityKey(client.userId);
+        if (client.meetingInstanceId) {
+          const [adm, lease] = await Promise.all([
+            getMeetingAdmission(client.meetingInstanceId, identityKey).catch(() => null),
+            getSessionLease(client.meetingInstanceId, identityKey).catch(() => null),
+          ]);
+          if (adm && adm.status !== 'ACTIVE') {
+            logger.warn(`[TURN_AUTH] Rejected TURN credential refresh for participant ${userId}: admission status=${adm.status}`);
+            client.ws.send(JSON.stringify({
+              type: 'turn_credentials_error',
+              errorCode: 'SESSION_NOT_AUTHORIZED',
+              message: 'Unauthorized: meeting admission is no longer active.',
+              requestId: data.requestId,
+            }));
+            break;
+          }
+          if (lease && client.sessionGeneration && lease.sessionGeneration > client.sessionGeneration) {
+            logger.warn(`[TURN_AUTH] Rejected TURN credential refresh for superseded session (user=${userId}, clientGen=${client.sessionGeneration}, activeGen=${lease.sessionGeneration})`);
+            client.ws.send(JSON.stringify({
+              type: 'turn_credentials_error',
+              errorCode: 'STALE_SESSION_GENERATION',
+              message: 'Unauthorized: session has been superseded by a newer connection.',
+              requestId: data.requestId,
+            }));
+            break;
+          }
+        }
+
+        const rateLimit = await checkTurnRefreshRateLimit(redis, roomId, identityKey);
+        if (!rateLimit.allowed) {
+          logger.warn(`[TURN_AUTH] Throttled TURN credential refresh for participant ${userId} in room ${roomId} (count=${rateLimit.count}, retryAfterMs=${rateLimit.retryAfterMs})`);
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_error',
+            errorCode: 'RATE_LIMITED',
+            retryAfterMs: rateLimit.retryAfterMs,
+            message: 'Too many TURN credential refresh requests. Please try again later.',
+            requestId: data.requestId,
+          }));
+          break;
+        }
+
+        try {
+          const turnBundle = generateTurnCredentials(client.userId);
+          logger.info(JSON.stringify({
+            event: 'turn_credentials_refreshed',
+            roomId,
+            participantId: client.participantId,
+            ttlSeconds: turnBundle.ttlSeconds,
+            issuedAt: turnBundle.issuedAt,
+            expiresAt: turnBundle.expiresAt,
+            refreshAt: turnBundle.refreshAt,
+          }));
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_refreshed',
+            requestId: data.requestId,
+            iceServers: turnBundle.iceServers,
+            ttlSeconds: turnBundle.ttlSeconds,
+            issuedAt: turnBundle.issuedAt,
+            expiresAt: turnBundle.expiresAt,
+            refreshAfterSeconds: turnBundle.refreshAfterSeconds,
+            refreshAt: turnBundle.refreshAt,
+          }));
+        } catch (err: any) {
+          logger.error(`[TURN_AUTH] Failed to generate TURN credentials for participant ${userId}: ${err?.message || 'Unknown error'}`);
+          client.ws.send(JSON.stringify({
+            type: 'turn_credentials_error',
+            errorCode: 'TURN_CREDENTIAL_GENERATION_FAILED',
+            message: 'Failed to issue TURN credentials.',
+            requestId: data.requestId,
+          }));
         }
         break;
       }
 
       case 'restart_ice': {
         const { transportId } = data;
+        if (client.status !== 'active') {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted restart_ice while status=${client.status}`);
+          client.ws.send(JSON.stringify({
+            type: 'error',
+            errorCode: 'PARTICIPANT_NOT_ACTIVE',
+            message: 'Unauthorized: participant is not active.',
+            requestId: data.requestId
+          }));
+          break;
+        }
+        if (client.transports.length > 0 && !client.transports.includes(transportId)) {
+          logger.warn(`[MEDIA_AUTH] User ${userId} attempted restart_ice on unowned transport ${transportId}`);
+          client.ws.send(JSON.stringify({
+            type: 'error',
+            errorCode: 'INVALID_TRANSPORT_OWNERSHIP',
+            message: 'Unauthorized transport restart.',
+            requestId: data.requestId
+          }));
+          break;
+        }
         try {
           logger.info(`User ${userId} requesting ICE Restart for transport ${transportId}`);
-          const iceParameters = await restartIce(transportId);
+          const iceParameters = await mediaController.restartIce(transportId, roomId);
+          const turnBundle = generateTurnCredentials(client.userId);
+          const turnCredentialsMeta = {
+            ttlSeconds: turnBundle.ttlSeconds,
+            issuedAt: turnBundle.issuedAt,
+            expiresAt: turnBundle.expiresAt,
+            refreshAfterSeconds: turnBundle.refreshAfterSeconds,
+            refreshAt: turnBundle.refreshAt,
+          };
           client.ws.send(JSON.stringify({
             type: 'ice_restarted',
             transportId,
-            iceParameters
+            iceParameters,
+            iceServers: turnBundle.iceServers,
+            turnCredentials: turnCredentialsMeta,
+            requestId: data.requestId
           }));
         } catch (error) {
           logger.error(`Failed to restart ICE for transport ${transportId}: ${error}`);
           client.ws.send(JSON.stringify({
             type: 'error',
-            message: 'Failed to restart ICE'
+            message: 'Failed to restart ICE',
+            requestId: data.requestId
           }));
         }
         break;
@@ -2346,7 +5514,7 @@ export function initializeSignaling(server: Server) {
 
       case 'stop_producer': {
         // Client is explicitly closing a producer (e.g. stopped screen sharing)
-        const rp0 = roomProducers.get(roomId);
+        const rp0 = await getRoomProducers(roomId);
         const ownedProducer = rp0?.find(p => p.producerId === data.producerId && p.userId === userId);
         if (!ownedProducer) {
           logger.warn(`User ${userId} tried to stop a producer they don't own: ${data.producerId}`);
@@ -2357,11 +5525,10 @@ export function initializeSignaling(server: Server) {
         const source = (stopAppData || {}).source || 'unknown';
 
         // Remove from room tracking
-        const rp = roomProducers.get(roomId);
-        if (rp) {
-          roomProducers.set(roomId, rp.filter(p => p.producerId !== pidToStop));
+        await redis.hdel(`room:${roomId}:producers`, pidToStop);
+        if (true) {
           // Close the Mediasoup producer — this triggers producerclose on all consumers
-          closeProducer(pidToStop);
+          mediaController.closeProducer(pidToStop, roomId);
 
           if (clientEventId) emitActionAck(client, clientEventId, 'stop_producer', crypto.randomUUID(), 'accepted');
 
@@ -2388,41 +5555,126 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'resume': {
-        if (consumerOwners.get(data.consumerId) !== client) {
-          logger.warn(`User ${userId} tried to resume a consumer they don't own`);
+        if (!data.consumerId) {
+          client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'MISSING_PARAM', message: 'consumerId required' }));
           return;
         }
-        await resumeConsumer(data.consumerId, client.cleanupStarted);
-        client.ws.send(JSON.stringify({ type: 'resumed', consumerId: data.consumerId }));
+        if (consumerOwners.get(data.consumerId) !== client) {
+          logger.warn(`User ${userId} tried to resume a consumer they don't own`);
+          client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
+          return;
+        }
+        try {
+          const outcome = await mediaController.resumeConsumer(data.consumerId, roomId);
+          if (!outcome || outcome.success === false) {
+            client.ws.send(JSON.stringify({
+              type: 'resume_failed',
+              requestId: data.requestId,
+              consumerId: data.consumerId,
+              errorCode: 'RESUME_FAILED',
+              reason: outcome?.reason || 'SFU_RESUME_FAILED'
+            }));
+            return;
+          }
+          client.ws.send(JSON.stringify({ type: 'resumed', requestId: data.requestId, consumerId: data.consumerId }));
+        } catch (err: any) {
+          client.ws.send(JSON.stringify({
+            type: 'resume_failed',
+            requestId: data.requestId,
+            consumerId: data.consumerId,
+            errorCode: 'RESUME_FAILED',
+            reason: err.message || 'INTERNAL_ERROR'
+          }));
+        }
         break;
       }
 
       case 'pause_consumer': {
-        if (consumerOwners.get(data.consumerId) !== client) {
-          logger.warn(`User ${userId} tried to pause a consumer they don't own (${data.consumerId})`);
-          // Send an error response so the client's await doesn't time out
-          client.ws.send(JSON.stringify({ type: 'error', errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
+        if (!data.consumerId) {
+          client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'MISSING_PARAM', message: 'consumerId required' }));
           return;
         }
-        await pauseConsumer(data.consumerId);
-        client.ws.send(JSON.stringify({ type: 'consumer_paused', consumerId: data.consumerId }));
+        if (consumerOwners.get(data.consumerId) !== client) {
+          logger.warn(`User ${userId} tried to pause a consumer they don't own (${data.consumerId})`);
+          client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
+          return;
+        }
+        await mediaController.pauseConsumer(data.consumerId, roomId);
+        client.ws.send(JSON.stringify({ type: 'consumer_paused', requestId: data.requestId, consumerId: data.consumerId }));
+        break;
+      }
+
+      case 'set_consumer_adaptation': {
+        const { adaptationEpoch, changes } = data;
+        const lastEpoch = clientAdaptationEpochs.get(client.participantId) || 0;
+        
+        if (typeof adaptationEpoch === 'number' && adaptationEpoch < lastEpoch) {
+          logger.info(`[ADAPTATION] Discarding stale adaptation batch (epoch ${adaptationEpoch} < last ${lastEpoch}) for participant ${client.participantId}`);
+          break;
+        }
+        if (typeof adaptationEpoch === 'number') {
+          clientAdaptationEpochs.set(client.participantId, adaptationEpoch);
+        }
+
+        if (Array.isArray(changes)) {
+          for (const change of changes) {
+            const { consumerId, spatialLayer, temporalLayer, priority, pausedByNetwork } = change;
+            if (!consumerId || consumerOwners.get(consumerId) !== client) {
+              logger.warn(`[ADAPTATION] Participant ${client.participantId} tried to adapt unowned consumer ${consumerId}`);
+              continue;
+            }
+
+            try {
+              if (typeof pausedByNetwork === 'boolean') {
+                if (pausedByNetwork) {
+                  await mediaController.pauseConsumer(consumerId, roomId);
+                } else {
+                  await mediaController.resumeConsumer(consumerId, roomId);
+                }
+              }
+
+              if (typeof spatialLayer === 'number' || typeof priority === 'number') {
+                await mediaController.setConsumerPreferredLayersAndPriority(
+                  consumerId,
+                  spatialLayer,
+                  temporalLayer,
+                  priority,
+                  roomId
+                );
+              }
+            } catch (err) {
+              logger.warn(`[ADAPTATION] Failed to apply adaptation to consumer ${consumerId}:`, err);
+            }
+          }
+        }
+
+        client.ws.send(JSON.stringify({
+          type: 'consumer_adaptation_ack',
+          adaptationEpoch
+        }));
         break;
       }
 
       case 'request_screen_keyframe': {
         if (data.consumerId) {
           logger.info(`Requesting keyframe for screen share consumer ${data.consumerId} by user ${userId}`);
-          await requestConsumerKeyFrame(data.consumerId);
+          await mediaController.requestConsumerKeyFrame(data.consumerId, roomId);
         }
         break;
       }
 
       case 'getProducers': {
-        const producers = roomProducers.get(roomId) || [];
+        const producers = await getRoomProducers(roomId);
         // Exclude own producers
-        const othersProducers = producers.filter(p => p.participantId !== client.participantId);
+        const activeParts = await getActiveRoomParticipants(roomId);
+        const activePidSet = new Set(activeParts.map(ap => ap.participantId));
+        const activeUidSet = new Set(activeParts.map(ap => ap.userId));
+        const othersProducers = producers.filter((p: any) => p.participantId !== client.participantId && (activePidSet.has(p.participantId) || activeUidSet.has(p.userId)));
         // Include appData so late joiners know which producers are screen share vs camera
-        client.ws.send(JSON.stringify({ type: 'producersList', producers: othersProducers }));
+        const myProducerIds = producers
+          .filter((p: any) => p.participantId === client.participantId || (!!client.userId && p.userId === client.userId))
+          .map((p: any) => p.producerId);
+        client.ws.send(JSON.stringify({ type: 'producersList', producers: othersProducers, myProducerIds }));
         break;
       }
 
@@ -2437,6 +5689,59 @@ export function initializeSignaling(server: Server) {
         break;
       }
 
+      case 'group_photo_start': {
+        if (['host', 'co-host', 'admin'].includes(client.role)) {
+          const sessionId = data.sessionId || crypto.randomUUID();
+          const countdownSec = typeof data.countdownSec === 'number' ? Math.max(1, Math.min(10, data.countdownSec)) : 3;
+          const templateId = data.templateId || 'auditorium';
+          const posePrompt = typeof data.posePrompt === 'string' ? data.posePrompt : 'smile';
+          broadcastToRoom(roomId, {
+            type: 'group_photo_countdown',
+            sessionId,
+            initiatedBy: client.participantId,
+            initiatedByUserId: client.userId,
+            initiatedByName: client.name,
+            countdownSec,
+            templateId,
+            posePrompt,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
+      case 'group_photo_frame': {
+        if (data.sessionId) {
+          broadcastToRoom(roomId, {
+            type: 'group_photo_frame',
+            sessionId: data.sessionId,
+            participantId: client.participantId,
+            userId: client.userId,
+            name: client.name || 'Participant',
+            role: client.role,
+            frameDataUrl: typeof data.frameDataUrl === 'string' ? data.frameDataUrl : null,
+            hasCamera: !!data.hasCamera,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
+      case 'group_photo_share': {
+        if (['host', 'co-host', 'admin'].includes(client.role) && typeof data.photoDataUrl === 'string') {
+          broadcastToRoom(roomId, {
+            type: 'group_photo_result',
+            sessionId: data.sessionId || crypto.randomUUID(),
+            photoDataUrl: data.photoDataUrl,
+            templateId: data.templateId || 'auditorium',
+            title: data.title || client.roomSlug,
+            sharedBy: client.name,
+            timestamp: Date.now()
+          });
+        }
+        break;
+      }
+
       case 'webrtc_client_stats':
         logger.info(`[ClientStats] Room ${roomId} | User ${client.userId}: RTT=${data.roundTripTime || 0}ms, Jitter=${data.jitter || 0}, Loss=${data.packetsLost || 0}`);
         break;
@@ -2446,69 +5751,4 @@ export function initializeSignaling(server: Server) {
     }
   }
 
-  function broadcastRoomState(roomId: string) {
-    const activeParticipants = getActiveRoomParticipants(roomId);
-    logger.info(`[PRESENCE] Broadcasting authoritative room state for ${roomId}. Participants: ${activeParticipants.length}`);
-    broadcastToRoom(roomId, { type: 'participants_list', participants: activeParticipants });
-  }
-
-  function broadcastToRoom(roomId: string, message: any, excludeParticipantId?: string) {
-    const roomClients = rooms.get(roomId);
-    if (!roomClients) return;
-
-    const payload = JSON.stringify(message);
-    const clientsArr = Array.from(roomClients.entries());
-    const CHUNK_SIZE = 500;
-    
-    let currentIndex = 0;
-    
-    function processChunk() {
-      const end = Math.min(currentIndex + CHUNK_SIZE, clientsArr.length);
-      for (let i = currentIndex; i < end; i++) {
-        const [id, client] = clientsArr[i];
-        if (id !== excludeParticipantId && client.status === 'active' && client.ws.readyState === WebSocket.OPEN) {
-          client.ws.send(payload);
-        }
-      }
-      
-      currentIndex = end;
-      if (currentIndex < clientsArr.length) {
-        setImmediate(processChunk);
-      }
-    }
-    
-    processChunk();
-  }
-
-  function broadcastToHosts(roomId: string, message: any) {
-    const roomClients = rooms.get(roomId);
-    if (!roomClients) return;
-
-    const payload = JSON.stringify(message);
-    const clientsArr = Array.from(roomClients.entries());
-    const CHUNK_SIZE = 500;
-    let sentToHost = false;
-    let currentIndex = 0;
-
-    function processChunk() {
-      const end = Math.min(currentIndex + CHUNK_SIZE, clientsArr.length);
-      for (let i = currentIndex; i < end; i++) {
-        const [id, client] = clientsArr[i];
-        if (client.role === 'host' && client.ws.readyState === WebSocket.OPEN) {
-          client.ws.send(payload);
-          logger.info(`Sent waiting_room_request to host ${client.userId}`);
-          sentToHost = true;
-        }
-      }
-      
-      currentIndex = end;
-      if (currentIndex < clientsArr.length) {
-        setImmediate(processChunk);
-      } else if (!sentToHost) {
-        logger.warn(`Tried to broadcast to hosts in room ${roomId}, but no active hosts were found!`);
-      }
-    }
-    
-    processChunk();
-  }
 }

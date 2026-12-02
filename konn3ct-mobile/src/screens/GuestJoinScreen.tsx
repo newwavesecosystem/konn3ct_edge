@@ -1,71 +1,283 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
-  View, Text, TextInput, TouchableOpacity,
-  StyleSheet, ActivityIndicator, Animated,
-  Platform, Dimensions, Image,
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  ActivityIndicator,
+  Animated,
+  Platform,
+  Image,
+  PermissionsAndroid,
 } from 'react-native';
 import { KeyboardAwareScrollView } from 'react-native-keyboard-aware-scroll-view';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
-import { User, Hash, Mic, MicOff, Video, VideoOff } from 'lucide-react-native';
-import Svg, { Path } from 'react-native-svg';
+import { useNavigation, useRoute } from '@react-navigation/native';
+import * as Clipboard from 'expo-clipboard';
+import { LinearGradient } from 'expo-linear-gradient';
+import {
+  User,
+  Hash,
+  Mic,
+  MicOff,
+  Video,
+  VideoOff,
+  ArrowLeft,
+  ClipboardPaste,
+} from 'lucide-react-native';
 import { validateMeetingKv4 } from '../api/rooms';
 import { getAttendeeToken } from '../api/edgeApi';
 import { useAuthStore } from '../store/useAuthStore';
-import { APP_CONFIG, APP_LOGO } from '../config/appConfig';
+import { APP_LOGO } from '../config/appConfig';
+import { AuthBackdrop, AUTH_COLORS } from '../components/auth/AuthBackdrop';
 
-const { width } = Dimensions.get('window');
+let RTCView: any = View;
+let mediaDevices: any = null;
+if (Platform.OS !== 'web') {
+  try {
+    const webrtc = require('react-native-webrtc');
+    RTCView = webrtc.RTCView;
+    mediaDevices = webrtc.mediaDevices;
+  } catch {
+    // Ignore when native WebRTC is unavailable (e.g., tests)
+  }
+}
 
-const COLORS = {
-  pageBg: '#ffffff',
-  brandGreen: '#207450',
-  textPrimary: '#1a1a1a',
-  textSecondary: '#666666',
-  textMuted: '#a0a0a0',
-  inputBorder: '#e6e6e6',
-  inputFocus: '#207450',
-  dangerBg: '#fef2f2',
-  danger: '#cc505c',
-  offBg: '#fff4f4',
-  onBg: '#f0fdf4',
-  white: '#ffffff',
-};
+function extractRoomIdFromInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const urlMatch = trimmed.match(/(?:\/join\/|\/meeting\/|konn3ct:\/\/(?:join|meeting)\/)([^?&/#]+)/i);
+  if (urlMatch?.[1]) {
+    try {
+      return decodeURIComponent(urlMatch[1]).trim();
+    } catch {
+      return urlMatch[1].trim();
+    }
+  }
+  return trimmed;
+}
+
+function getDisplayInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return 'G';
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+}
 
 export default function GuestJoinScreen() {
   const navigation = useNavigation<any>();
+  const route = useRoute<any>();
   const insets = useSafeAreaInsets();
 
-  const authUser = useAuthStore(s => s.user);
+  const authUser = useAuthStore((s) => s.user);
+  const initialDeepLinkRoomId =
+    typeof route.params?.roomId === 'string' ? route.params.roomId.trim() : '';
   const [guestName, setGuestName] = useState(authUser?.name || '');
-  const [roomId, setRoomId]       = useState('');
-  const [loading, setLoading]     = useState(false);
-  const [error, setError]         = useState('');
-  const [micOn, setMicOn]         = useState(false);
-  const [cameraOn, setCameraOn]   = useState(false);
+  const [roomId, setRoomId] = useState(initialDeepLinkRoomId);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [micOn, setMicOn] = useState(false);
+  const [cameraOn, setCameraOn] = useState(false);
+  const [previewStream, setPreviewStream] = useState<any>(null);
+  const [cameraPreviewKey, setCameraPreviewKey] = useState(0);
+  const [cameraStarting, setCameraStarting] = useState(false);
+
+  const previewStreamRef = useRef<any>(null);
+  const micPreviewStreamRef = useRef<any>(null);
 
   const [nameFocused, setNameFocused] = useState(false);
   const [roomFocused, setRoomFocused] = useState(false);
 
-  const fadeAnim  = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(30)).current;
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const slideAnim = useRef(new Animated.Value(20)).current;
+
+  const stopVideoPreview = useCallback(() => {
+    if (previewStreamRef.current) {
+      try {
+        previewStreamRef.current.getTracks?.().forEach((t: any) => t.stop());
+      } catch {
+        // Ignore track stop errors
+      }
+      previewStreamRef.current = null;
+    }
+    setPreviewStream(null);
+  }, []);
+
+  const stopMicPreview = useCallback(() => {
+    if (micPreviewStreamRef.current) {
+      try {
+        micPreviewStreamRef.current.getTracks?.().forEach((t: any) => t.stop());
+      } catch {
+        // Ignore track stop errors
+      }
+      micPreviewStreamRef.current = null;
+    }
+  }, []);
+
+  const stopAllPreviewMedia = useCallback(() => {
+    stopVideoPreview();
+    stopMicPreview();
+  }, [stopVideoPreview, stopMicPreview]);
+
+  useEffect(() => {
+    return () => {
+      stopAllPreviewMedia();
+    };
+  }, [stopAllPreviewMedia]);
+
+  const handleToggleCamera = async () => {
+    setError('');
+    if (cameraOn) {
+      stopVideoPreview();
+      setCameraOn(false);
+      return;
+    }
+
+    if (Platform.OS === 'android') {
+      try {
+        const granted = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.CAMERA,
+        );
+        if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+          setError('Camera permission is required to preview your video.');
+          return;
+        }
+      } catch {
+        setError('Unable to request camera permission.');
+        return;
+      }
+    }
+
+    if (!mediaDevices?.getUserMedia) {
+      setCameraOn(true);
+      return;
+    }
+
+    setCameraStarting(true);
+    try {
+      const stream = await mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'user',
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 24 },
+        },
+        audio: false,
+      });
+      stopVideoPreview();
+      previewStreamRef.current = stream;
+      setPreviewStream(stream);
+      setCameraPreviewKey((k) => k + 1);
+      setCameraOn(true);
+    } catch (err: any) {
+      stopVideoPreview();
+      setCameraOn(false);
+      setError(err?.message || 'Unable to start camera preview.');
+    } finally {
+      setCameraStarting(false);
+    }
+  };
+
+  const handleToggleMic = async () => {
+    setError('');
+    if (micOn) {
+      stopMicPreview();
+      setMicOn(false);
+      return;
+    }
+
+    if (Platform.OS === 'android') {
+      try {
+        const granted = await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+        );
+        if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
+          setError('Microphone permission is required to enable your mic.');
+          return;
+        }
+      } catch {
+        setError('Unable to request microphone permission.');
+        return;
+      }
+    }
+
+    if (mediaDevices?.getUserMedia) {
+      try {
+        const audioStream = await mediaDevices.getUserMedia({
+          audio: true,
+          video: false,
+        });
+        stopMicPreview();
+        micPreviewStreamRef.current = audioStream;
+      } catch (err: any) {
+        stopMicPreview();
+        setMicOn(false);
+        setError(err?.message || 'Unable to access microphone.');
+        return;
+      }
+    }
+
+    setMicOn(true);
+  };
+
+  useEffect(() => {
+    if (typeof route.params?.roomId === 'string' && route.params.roomId.trim()) {
+      setRoomId(route.params.roomId.trim());
+    }
+  }, [route.params?.roomId]);
 
   useEffect(() => {
     if (authUser?.name && !guestName) {
       setGuestName(authUser.name);
     }
     Animated.parallel([
-      Animated.timing(fadeAnim,  { toValue: 1, duration: 600, useNativeDriver: true }),
-      Animated.timing(slideAnim, { toValue: 0, duration: 600, useNativeDriver: true }),
+      Animated.timing(fadeAnim, {
+        toValue: 1,
+        duration: 500,
+        useNativeDriver: true,
+      }),
+      Animated.timing(slideAnim, {
+        toValue: 0,
+        duration: 500,
+        useNativeDriver: true,
+      }),
     ]).start();
   }, [authUser]);
+
+  const handlePasteRoomId = async () => {
+    try {
+      const clip = await Clipboard.getStringAsync();
+      if (clip && clip.trim()) {
+        setRoomId(extractRoomIdFromInput(clip));
+        setError('');
+      }
+    } catch {
+      // Ignore clipboard access errors
+    }
+  };
+
+  const handleBack = () => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+    } else {
+      navigation.navigate('Welcome');
+    }
+  };
 
   const handleJoin = async () => {
     setError('');
     const name = guestName.trim() || authUser?.name || '';
-    const room = roomId.trim();
+    const room = extractRoomIdFromInput(roomId);
 
-    if (!name) { setError('Please enter your display name.'); return; }
-    if (!room)  { setError('Please enter the Room ID.');       return; }
+    if (!name) {
+      setError('Please enter your display name.');
+      return;
+    }
+    if (!room) {
+      setError('Please enter the Room ID.');
+      return;
+    }
 
     setLoading(true);
     try {
@@ -88,12 +300,33 @@ export default function GuestJoinScreen() {
       );
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
-      const signalUrl = typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl;
+      const deepLinkSignalUrl =
+        typeof route.params?.signalUrl === 'string'
+          ? route.params.signalUrl
+          : undefined;
+      const signalUrl =
+        (typeof tokenRes === 'string' ? undefined : tokenRes.signalUrl) ||
+        deepLinkSignalUrl;
+      const canonicalRoom =
+        (typeof tokenRes !== 'string' && tokenRes.roomId) ||
+        validation?.room?.url ||
+        validation?.room?.slug ||
+        validation?.data?.url ||
+        validation?.data?.slug ||
+        room;
+      const resolvedRoomName =
+        validation?.data?.name ||
+        validation?.room?.name ||
+        undefined;
 
-      // 3. Navigate to the lobby, which handles waiting-room admission
+      // 3. Release preview camera/mic tracks cleanly before handoff to Lobby -> Meeting
+      stopAllPreviewMedia();
+
+      // 4. Navigate to the lobby, which handles waiting-room admission
       //    before forwarding to the meeting screen.
       navigation.navigate('GuestLobby', {
-        roomId: room,
+        roomId: canonicalRoom,
+        ...(resolvedRoomName ? { roomName: resolvedRoomName } : {}),
         meetingToken,
         signalUrl,
         micOn,
@@ -106,27 +339,25 @@ export default function GuestJoinScreen() {
     }
   };
 
+  const displayName = guestName.trim() || 'Guest';
+
   return (
     <View style={styles.pageContainer}>
-      {/* Green wave header — identical to LoginScreen */}
-      <View style={styles.svgContainer}>
-        <Svg width={width} height={280} viewBox={`0 0 ${width} 280`}>
-          <Path
-            fill={COLORS.brandGreen}
-            d={`M0,0 L${width},0 L${width},180 C${width * 0.75},280 ${width * 0.25},120 0,220 Z`}
-          />
-        </Svg>
-      </View>
+      <AuthBackdrop />
 
-      {/* Fixed top header with logo + title */}
-      <View style={styles.fixedHeader}>
-        <View style={styles.logoContainer}>
-          <Image source={APP_LOGO} style={styles.logo} resizeMode="contain" />
-        </View>
-        <Animated.View style={[styles.titleSection, { opacity: fadeAnim }]}>
-          <Text style={[styles.title, { color: COLORS.white }]}>Join as Guest</Text>
-          <View style={[styles.titleUnderline, { backgroundColor: COLORS.white }]} />
-        </Animated.View>
+      {/* Minimal Top Navigation Bar */}
+      <View style={[styles.topBar, { paddingTop: Math.max(insets.top + 8, 28) }]}>
+        <TouchableOpacity
+          style={styles.backBtn}
+          onPress={handleBack}
+          activeOpacity={0.75}
+          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+          testID="guest-back-button"
+        >
+          <ArrowLeft size={20} color={AUTH_COLORS.textPrimary} strokeWidth={2.2} />
+        </TouchableOpacity>
+        <Image source={APP_LOGO} style={styles.topLogo} resizeMode="contain" />
+        <View style={styles.topBarSpacer} />
       </View>
 
       <KeyboardAwareScrollView
@@ -140,129 +371,241 @@ export default function GuestJoinScreen() {
         extraScrollHeight={Platform.OS === 'ios' ? 60 : 80}
       >
         <Animated.View
-          style={[styles.formCard, { opacity: fadeAnim, transform: [{ translateY: slideAnim }] }]}
+          style={[
+            styles.contentWrapper,
+            { opacity: fadeAnim, transform: [{ translateY: slideAnim }] },
+          ]}
         >
-          {/* Error banner */}
-          {error ? (
-            <View style={styles.errorBox}>
-              <Text style={styles.errorText}>{error}</Text>
-            </View>
-          ) : null}
-
-          {/* ── Name field ── */}
-          <View style={styles.fieldContainer}>
-            <Text style={styles.label}>Your Name</Text>
-            <View style={[styles.inputWrapper, nameFocused && styles.inputWrapperFocused]}>
-              <User
-                color={nameFocused ? COLORS.inputFocus : COLORS.textMuted}
-                size={18}
-                style={styles.inputIcon}
-              />
-              <TextInput
-                style={styles.input}
-                placeholder="e.g. John Doe"
-                placeholderTextColor={COLORS.textMuted}
-                value={guestName}
-                onChangeText={setGuestName}
-                onFocus={() => setNameFocused(true)}
-                onBlur={() => setNameFocused(false)}
-                returnKeyType="next"
-                autoCorrect={false}
-                testID="guest-name-input"
-              />
-            </View>
-          </View>
-
-          {/* ── Room ID field ── */}
-          <View style={styles.fieldContainer}>
-            <Text style={styles.label}>Room ID</Text>
-            <View style={[styles.inputWrapper, roomFocused && styles.inputWrapperFocused]}>
-              <Hash
-                color={roomFocused ? COLORS.inputFocus : COLORS.textMuted}
-                size={18}
-                style={styles.inputIcon}
-              />
-              <TextInput
-                style={styles.input}
-                placeholder="e.g. OdeS032a9"
-                placeholderTextColor={COLORS.textMuted}
-                value={roomId}
-                onChangeText={setRoomId}
-                onFocus={() => setRoomFocused(true)}
-                onBlur={() => setRoomFocused(false)}
-                returnKeyType="go"
-                onSubmitEditing={handleJoin}
-                autoCapitalize="none"
-                autoCorrect={false}
-                testID="room-id-input"
-              />
-            </View>
-          </View>
-
-          {/* ── Media preferences ── */}
-          <Text style={styles.label}>Before you join</Text>
-          <View style={styles.mediaRow}>
-            {/* Mic toggle */}
-            <TouchableOpacity
-              style={[styles.mediaToggle, micOn ? styles.mediaToggleOn : styles.mediaToggleOff]}
-              onPress={() => setMicOn(v => !v)}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.mediaIconCircle, micOn ? styles.mediaIconOn : styles.mediaIconOff]}>
-                {micOn
-                  ? <Mic size={20} color={COLORS.brandGreen} strokeWidth={2.2} />
-                  : <MicOff size={20} color={COLORS.danger} strokeWidth={2.2} />}
-              </View>
-              <Text style={[styles.mediaToggleLabel, micOn ? styles.mediaToggleLabelOn : styles.mediaToggleLabelOff]}>
-                {micOn ? 'Mic On' : 'Mic Off'}
-              </Text>
-              <Text style={styles.mediaToggleHint}>
-                {micOn ? 'Tap to mute' : 'Tap to unmute'}
-              </Text>
-            </TouchableOpacity>
-
-            {/* Camera toggle */}
-            <TouchableOpacity
-              style={[styles.mediaToggle, cameraOn ? styles.mediaToggleOn : styles.mediaToggleOff]}
-              onPress={() => setCameraOn(v => !v)}
-              activeOpacity={0.8}
-            >
-              <View style={[styles.mediaIconCircle, cameraOn ? styles.mediaIconOn : styles.mediaIconOff]}>
-                {cameraOn
-                  ? <Video size={20} color={COLORS.brandGreen} strokeWidth={2.2} />
-                  : <VideoOff size={20} color={COLORS.danger} strokeWidth={2.2} />}
-              </View>
-              <Text style={[styles.mediaToggleLabel, cameraOn ? styles.mediaToggleLabelOn : styles.mediaToggleLabelOff]}>
-                {cameraOn ? 'Camera On' : 'Camera Off'}
-              </Text>
-              <Text style={styles.mediaToggleHint}>
-                {cameraOn ? 'Tap to turn off' : 'Tap to turn on'}
-              </Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* ── Join button ── */}
-          <TouchableOpacity
-            style={[styles.loginButton, loading && styles.loginButtonDisabled]}
-            onPress={handleJoin}
-            disabled={loading}
-            activeOpacity={0.85}
-            testID="guest-join-button"
-          >
-            {loading ? <ActivityIndicator color={COLORS.white} style={styles.spinner} /> : null}
-            <Text style={styles.loginButtonText}>
-              {loading ? 'Joining...' : 'Join Meeting'}
+          {/* Heading */}
+          <View style={styles.headingBlock}>
+            <Text style={styles.pageTitle}>Join a Meeting</Text>
+            <Text style={styles.pageSubtitle}>
+              Set your display name and audio/video preferences before entering.
             </Text>
-          </TouchableOpacity>
+          </View>
 
-          {/* ── Sign in link ── */}
+          {/* Sleek Dark Pre-Join Preview Card with Dedicated Live Camera Viewport + Non-Overlapping Controls */}
+          <View style={styles.previewCard} testID="guest-preview-card">
+            <View style={styles.previewViewport}>
+              {cameraOn && previewStream ? (
+                <RTCView
+                  key={`guest-preview-cam-${cameraPreviewKey}`}
+                  streamURL={
+                    typeof previewStream.toURL === 'function'
+                      ? previewStream.toURL()
+                      : ''
+                  }
+                  style={styles.previewRtcView}
+                  objectFit="cover"
+                  mirror={true}
+                  zOrder={1}
+                  testID="guest-camera-rtcview"
+                />
+              ) : (
+                <View style={styles.previewCenter}>
+                  <View style={styles.avatarRing}>
+                    <View style={styles.avatarCircle}>
+                      {cameraStarting ? (
+                        <ActivityIndicator color={AUTH_COLORS.white} size="small" />
+                      ) : (
+                        <Text style={styles.avatarInitials}>
+                          {getDisplayInitials(guestName)}
+                        </Text>
+                      )}
+                    </View>
+                  </View>
+                  <Text style={styles.previewName} numberOfLines={1}>
+                    {displayName}
+                  </Text>
+                  <Text style={styles.previewStatus}>
+                    {micOn ? 'Mic on' : 'Mic muted'} •{' '}
+                    {cameraStarting
+                      ? 'Starting camera...'
+                      : cameraOn
+                        ? 'Camera on'
+                        : 'Camera off'}
+                  </Text>
+                </View>
+              )}
+            </View>
+
+            <View style={styles.previewFooter}>
+              {cameraOn && previewStream ? (
+                <View style={styles.previewStatusBar}>
+                  <View
+                    style={[
+                      styles.liveDot,
+                      { backgroundColor: micOn ? '#34D399' : '#94A3B8' },
+                    ]}
+                  />
+                  <Text style={styles.liveNamePillText} numberOfLines={1}>
+                    {displayName}
+                  </Text>
+                  <Text style={styles.previewStatusInline}>
+                    • {micOn ? 'Mic on' : 'Mic muted'}
+                  </Text>
+                </View>
+              ) : null}
+
+              <View style={styles.previewControlsRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.mediaPillBtn,
+                    micOn ? styles.mediaPillBtnOn : styles.mediaPillBtnOff,
+                  ]}
+                  onPress={handleToggleMic}
+                  activeOpacity={0.82}
+                  testID="guest-mic-toggle"
+                >
+                  {micOn ? (
+                    <Mic size={18} color={AUTH_COLORS.white} strokeWidth={2.2} />
+                  ) : (
+                    <MicOff size={18} color="#CBD5E1" strokeWidth={2.2} />
+                  )}
+                  <Text
+                    style={[
+                      styles.mediaPillText,
+                      micOn && styles.mediaPillTextOn,
+                    ]}
+                  >
+                    {micOn ? 'Mic On' : 'Mic Off'}
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.mediaPillBtn,
+                    cameraOn ? styles.mediaPillBtnOn : styles.mediaPillBtnOff,
+                  ]}
+                  onPress={handleToggleCamera}
+                  disabled={cameraStarting}
+                  activeOpacity={0.82}
+                  testID="guest-camera-toggle"
+                >
+                  {cameraOn ? (
+                    <Video size={18} color={AUTH_COLORS.white} strokeWidth={2.2} />
+                  ) : (
+                    <VideoOff size={18} color="#CBD5E1" strokeWidth={2.2} />
+                  )}
+                  <Text
+                    style={[
+                      styles.mediaPillText,
+                      cameraOn && styles.mediaPillTextOn,
+                    ]}
+                  >
+                    {cameraStarting
+                      ? 'Starting...'
+                      : cameraOn
+                        ? 'Camera On'
+                        : 'Camera Off'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+
+          {/* Clean Form Container */}
+          <View style={styles.formCard}>
+            {error ? (
+              <View style={styles.errorBox}>
+                <Text style={styles.errorText}>{error}</Text>
+              </View>
+            ) : null}
+
+            {/* Display Name */}
+            <View style={styles.fieldContainer}>
+              <Text style={styles.label}>Your Name</Text>
+              <View
+                style={[
+                  styles.inputWrapper,
+                  nameFocused && styles.inputWrapperFocused,
+                ]}
+              >
+                <User
+                  color={nameFocused ? AUTH_COLORS.brandGreen : AUTH_COLORS.textMuted}
+                  size={18}
+                  style={styles.inputIcon}
+                />
+                <TextInput
+                  style={styles.input}
+                  placeholder="e.g. John Doe"
+                  placeholderTextColor={AUTH_COLORS.textMuted}
+                  value={guestName}
+                  onChangeText={setGuestName}
+                  onFocus={() => setNameFocused(true)}
+                  onBlur={() => setNameFocused(false)}
+                  returnKeyType="next"
+                  autoCorrect={false}
+                  testID="guest-name-input"
+                />
+              </View>
+            </View>
+
+            {/* Room ID with one-tap Paste */}
+            <View style={styles.fieldContainer}>
+              <Text style={styles.label}>Room ID or Invite Link</Text>
+              <View
+                style={[
+                  styles.inputWrapper,
+                  roomFocused && styles.inputWrapperFocused,
+                ]}
+              >
+                <Hash
+                  color={roomFocused ? AUTH_COLORS.brandGreen : AUTH_COLORS.textMuted}
+                  size={18}
+                  style={styles.inputIcon}
+                />
+                <TextInput
+                  style={styles.input}
+                  placeholder="e.g. OdeS032a9"
+                  placeholderTextColor={AUTH_COLORS.textMuted}
+                  value={roomId}
+                  onChangeText={setRoomId}
+                  onFocus={() => setRoomFocused(true)}
+                  onBlur={() => setRoomFocused(false)}
+                  returnKeyType="go"
+                  onSubmitEditing={handleJoin}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  testID="room-id-input"
+                />
+                <TouchableOpacity
+                  style={styles.pasteChip}
+                  onPress={handlePasteRoomId}
+                  activeOpacity={0.75}
+                  testID="guest-paste-room-btn"
+                >
+                  <ClipboardPaste size={13} color={AUTH_COLORS.brandGreen} strokeWidth={2.2} />
+                  <Text style={styles.pasteChipText}>Paste</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            {/* Join Meeting Primary CTA */}
+            <TouchableOpacity
+              style={[styles.primaryButton, loading && styles.primaryButtonDisabled]}
+              onPress={handleJoin}
+              disabled={loading}
+              activeOpacity={0.86}
+              testID="guest-join-button"
+            >
+              {loading ? (
+                <ActivityIndicator color={AUTH_COLORS.white} style={styles.spinner} />
+              ) : null}
+              <Text style={styles.primaryButtonText}>
+                {loading ? 'Joining...' : 'Join Meeting'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Footer link */}
           <View style={styles.footerRow}>
             <Text style={styles.footerText}>Have an account? </Text>
             <TouchableOpacity
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-              onPress={() => navigation.navigate('Welcome')}
+              onPress={() => navigation.navigate('Login')}
             >
-              <Text style={styles.signUpText}>Sign In</Text>
+              <Text style={styles.footerLink}>Sign In</Text>
             </TouchableOpacity>
           </View>
         </Animated.View>
@@ -272,120 +615,306 @@ export default function GuestJoinScreen() {
 }
 
 const styles = StyleSheet.create({
-  pageContainer:  { flex: 1, backgroundColor: COLORS.pageBg },
-  svgContainer:   { position: 'absolute', top: 0, width: '100%', height: 280 },
-  scrollView:     { flex: 1 },
-  scrollContent: {
-    flexGrow: 1,
-    justifyContent: 'center',
-    paddingTop: 200,
-    paddingBottom: 40,
-    paddingHorizontal: 20,
+  pageContainer: {
+    flex: 1,
+    backgroundColor: AUTH_COLORS.bgMid,
   },
-  fixedHeader: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0,
-    paddingHorizontal: 30,
-    paddingTop: Platform.OS === 'ios' ? 50 : 30,
+  topBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 20,
+    paddingBottom: 8,
     zIndex: 10,
   },
-  logoContainer: { alignItems: 'center', marginTop: 10, marginBottom: 12 },
-  logo:          { height: 50, width: 180 },
-  titleSection:  { marginBottom: 16, alignItems: 'center' },
-  title:         { fontSize: 28, fontWeight: '800', color: COLORS.textPrimary, marginBottom: 8 },
-  titleUnderline:{ width: 35, height: 4, backgroundColor: COLORS.brandGreen, borderRadius: 2 },
-
-  formCard: {
-    backgroundColor: COLORS.white,
-    borderRadius: 24,
-    paddingHorizontal: 24,
-    paddingTop: 28,
-    paddingBottom: 16,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.08,
-    shadowRadius: 24,
-    elevation: 6,
-  },
-
-  errorBox: {
-    backgroundColor: COLORS.dangerBg,
-    padding: 12, borderRadius: 8, marginBottom: 20,
-    borderLeftWidth: 4, borderLeftColor: COLORS.danger,
-  },
-  errorText: { color: COLORS.danger, fontSize: 13 },
-
-  fieldContainer:      { marginBottom: 24 },
-  label:               { color: COLORS.textSecondary, fontWeight: '600', fontSize: 13, marginBottom: 8 },
-  inputWrapper: {
-    flexDirection: 'row', alignItems: 'center',
-    borderBottomWidth: 1.5, borderBottomColor: COLORS.inputBorder,
-    paddingVertical: 8,
-  },
-  inputWrapperFocused: { borderBottomColor: COLORS.inputFocus },
-  inputIcon:           { marginRight: 12 },
-  input:               { flex: 1, fontSize: 15, color: COLORS.textPrimary, paddingVertical: 4 },
-
-  // Media toggles
-  mediaRow: {
-    flexDirection: 'row',
-    gap: 12,
-    marginBottom: 24,
-    marginTop: 4,
-  },
-  mediaToggle: {
-    flex: 1,
-    borderRadius: 16,
-    borderWidth: 1.5,
-    paddingVertical: 14,
-    paddingHorizontal: 12,
+  backBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: AUTH_COLORS.surface,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    justifyContent: 'center',
     alignItems: 'center',
   },
-  mediaToggleOn: {
-    backgroundColor: COLORS.onBg,
-    borderColor: '#86efac',
+  topLogo: {
+    height: 32,
+    width: 120,
   },
-  mediaToggleOff: {
-    backgroundColor: COLORS.offBg,
-    borderColor: '#fca5a5',
+  topBarSpacer: {
+    width: 40,
   },
-  mediaIconCircle: {
-    width: 44, height: 44, borderRadius: 22,
-    justifyContent: 'center', alignItems: 'center',
-    marginBottom: 8,
+
+  scrollView: {
+    flex: 1,
   },
-  mediaIconOn:  { backgroundColor: 'rgba(32,116,80,0.1)' },
-  mediaIconOff: { backgroundColor: 'rgba(204,80,92,0.1)' },
-  mediaToggleLabel: {
+  scrollContent: {
+    flexGrow: 1,
+    paddingHorizontal: 20,
+    paddingTop: 10,
+    paddingBottom: 32,
+  },
+  contentWrapper: {
+    flex: 1,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
+  },
+  headingBlock: {
+    marginBottom: 18,
+    paddingHorizontal: 2,
+  },
+  pageTitle: {
+    fontSize: 26,
+    fontWeight: '800',
+    color: AUTH_COLORS.textPrimary,
+    letterSpacing: -0.5,
+    marginBottom: 4,
+  },
+  pageSubtitle: {
+    fontSize: 13.5,
+    color: AUTH_COLORS.textSecondary,
+    lineHeight: 20,
+  },
+
+  // Dark Pre-Join Preview Card (split viewport + non-overlapping controls for Android SurfaceView)
+  previewCard: {
+    backgroundColor: AUTH_COLORS.darkStage,
+    borderRadius: 22,
+    marginBottom: 18,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: 'rgba(148, 163, 184, 0.16)',
+  },
+  previewViewport: {
+    width: '100%',
+    height: 196,
+    backgroundColor: AUTH_COLORS.darkStage,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  previewRtcView: {
+    width: '100%',
+    height: '100%',
+  },
+  previewFooter: {
+    backgroundColor: AUTH_COLORS.darkStage,
+    paddingHorizontal: 14,
+    paddingTop: 10,
+    paddingBottom: 14,
+  },
+  previewStatusBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 10,
+    paddingHorizontal: 2,
+  },
+  liveDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+  },
+  liveNamePillText: {
+    color: AUTH_COLORS.white,
     fontSize: 13,
     fontWeight: '700',
-    marginBottom: 2,
+    flexShrink: 1,
   },
-  mediaToggleLabelOn:  { color: COLORS.brandGreen },
-  mediaToggleLabelOff: { color: COLORS.danger },
-  mediaToggleHint: {
-    fontSize: 10,
-    color: COLORS.textMuted,
-    textAlign: 'center',
+  previewStatusInline: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '500',
+  },
+  previewCenter: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  avatarRing: {
+    width: 72,
+    height: 72,
+    borderRadius: 36,
+    borderWidth: 2,
+    borderColor: 'rgba(52, 211, 153, 0.45)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  avatarCircle: {
+    width: 60,
+    height: 60,
+    borderRadius: 30,
+    backgroundColor: AUTH_COLORS.brandGreen,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  avatarInitials: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: AUTH_COLORS.white,
+    letterSpacing: 0.5,
+  },
+  previewName: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: AUTH_COLORS.white,
+    marginBottom: 3,
+    maxWidth: 240,
+  },
+  previewStatus: {
+    fontSize: 12,
+    color: '#94A3B8',
+    fontWeight: '500',
+  },
+  previewControlsRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  mediaPillBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 11,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  mediaPillBtnOn: {
+    backgroundColor: AUTH_COLORS.brandGreen,
+    borderColor: 'rgba(167, 243, 208, 0.35)',
+  },
+  mediaPillBtnOff: {
+    backgroundColor: AUTH_COLORS.darkStageSurface,
+    borderColor: 'rgba(148, 163, 184, 0.22)',
+  },
+  mediaPillText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#CBD5E1',
+  },
+  mediaPillTextOn: {
+    color: AUTH_COLORS.white,
   },
 
-  loginButton: {
-    backgroundColor: COLORS.brandGreen,
-    borderRadius: 12, height: 52,
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-    shadowColor: COLORS.brandGreen,
+  // Clean Form Card
+  formCard: {
+    backgroundColor: AUTH_COLORS.surface,
+    borderRadius: 22,
+    padding: 20,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    shadowColor: '#0F172A',
     shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3, shadowRadius: 8,
-    elevation: 5, marginBottom: 16,
+    shadowOpacity: 0.04,
+    shadowRadius: 12,
+    elevation: 2,
   },
-  loginButtonDisabled: { opacity: 0.7 },
-  loginButtonText:     { color: COLORS.white, fontWeight: '700', fontSize: 16, letterSpacing: 0.5 },
-  spinner:             { marginRight: 10 },
+  errorBox: {
+    backgroundColor: AUTH_COLORS.dangerBg,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.dangerBorder,
+    padding: 12,
+    borderRadius: 12,
+    marginBottom: 16,
+  },
+  errorText: {
+    color: AUTH_COLORS.danger,
+    fontSize: 13,
+    fontWeight: '500',
+  },
+
+  fieldContainer: {
+    marginBottom: 16,
+  },
+  label: {
+    color: AUTH_COLORS.textPrimary,
+    fontWeight: '600',
+    fontSize: 13,
+    marginBottom: 8,
+  },
+  inputWrapper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: AUTH_COLORS.inputBg,
+    borderWidth: 1.5,
+    borderColor: AUTH_COLORS.border,
+    borderRadius: 14,
+    paddingHorizontal: 14,
+    height: 52,
+  },
+  inputWrapperFocused: {
+    backgroundColor: AUTH_COLORS.inputBgFocused,
+    borderColor: AUTH_COLORS.brandGreen,
+  },
+  inputIcon: {
+    marginRight: 10,
+  },
+  input: {
+    flex: 1,
+    fontSize: 15,
+    color: AUTH_COLORS.textPrimary,
+    paddingVertical: 0,
+  },
+  pasteChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: AUTH_COLORS.brandGreenSoft,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.brandGreenBorder,
+    borderRadius: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    marginLeft: 8,
+  },
+  pasteChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: AUTH_COLORS.brandGreen,
+  },
+
+  primaryButton: {
+    backgroundColor: AUTH_COLORS.brandGreen,
+    borderRadius: 14,
+    height: 54,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 6,
+    shadowColor: AUTH_COLORS.brandGreen,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.24,
+    shadowRadius: 12,
+    elevation: 4,
+  },
+  primaryButtonDisabled: {
+    opacity: 0.7,
+  },
+  primaryButtonText: {
+    color: AUTH_COLORS.white,
+    fontWeight: '700',
+    fontSize: 16,
+    letterSpacing: 0.2,
+  },
+  spinner: {
+    marginRight: 10,
+  },
 
   footerRow: {
-    flexDirection: 'row', justifyContent: 'center', alignItems: 'center',
-    marginTop: 8, paddingTop: 10, paddingBottom: 16,
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginTop: 20,
+    paddingVertical: 8,
   },
-  footerText: { color: COLORS.textMuted, fontSize: 14 },
-  signUpText: { color: COLORS.brandGreen, fontWeight: '700', fontSize: 14 },
+  footerText: {
+    color: AUTH_COLORS.textSecondary,
+    fontSize: 14,
+  },
+  footerLink: {
+    color: AUTH_COLORS.brandGreen,
+    fontWeight: '700',
+    fontSize: 14,
+  },
 });

@@ -1,0 +1,333 @@
+name: DevSecOps Quality Gate
+
+on:
+  pull_request:
+    branches: [ main, prod, 1gov_stag ]
+  push:
+    branches: [ main, prod, 1gov_stag ]
+
+permissions:
+  contents: read
+
+jobs:
+  quality-gate:
+    name: Enforce Quality & Security
+    runs-on: ubuntu-latest
+
+    services:
+      redis:
+        image: redis:alpine
+        ports:
+          - 6379:6379
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: konn3ct_test
+        ports:
+          - 5432:5432
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Full history required for accurate secret scanning
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Verify Workflow & Deployment Credential Boundary
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const wfDir = ".github/workflows";
+            const files = fs.readdirSync(wfDir).filter(f => f.endsWith(".yml") || f.endsWith(".yaml")).sort();
+            const allowed = ["deploy.yml", "pr_check.yml", "quality_gate.yml"];
+            if (JSON.stringify(files) !== JSON.stringify(allowed)) {
+              console.error("::error::Unauthorized workflow files in .github/workflows: " + JSON.stringify(files));
+              process.exit(1);
+            }
+            const secretExpr = new RegExp("\\$" + "\\{\\{[^}]*secrets\\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET|DATABASE_URL)", "i");
+            const prodEnvExpr = new RegExp("^\\s*name:\\s*production\\b", "m");
+            for (const f of ["pr_check.yml", "quality_gate.yml"]) {
+              const content = fs.readFileSync(path.join(wfDir, f), "utf8");
+              if (secretExpr.test(content) || prodEnvExpr.test(content)) {
+                console.error("::error::Forbidden production credential or environment reference in " + f);
+                process.exit(1);
+              }
+            }
+            const deploy = fs.readFileSync(path.join(wfDir, "deploy.yml"), "utf8");
+            if (!deploy.includes("verify-deployment-gate:") || !deploy.includes("deploy-production:") || !deploy.includes("build-and-deploy-staging:")) {
+              console.error("::error::deploy.yml missing mandatory verify-deployment-gate / deploy-production job boundary.");
+              process.exit(1);
+            }
+            const onHeaderSection = deploy.split("permissions:")[0] || "";
+            if (/^\s*push\s*:/m.test(onHeaderSection)) {
+              console.error("::error::deploy.yml must not enable automatic push-based deployment triggers; only workflow_dispatch is permitted.");
+              process.exit(1);
+            }
+            const preProdSection = deploy.split("deploy-production:")[0] || "";
+            if (/PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME/.test(preProdSection)) {
+              console.error("::error::PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME must never be referenced outside deploy-production.");
+              process.exit(1);
+            }
+            if (!preProdSection.includes("kubectl config current-context") || !preProdSection.includes("do-lon1-k8s-1-36-0-do-2-lon1-178281stag")) {
+              console.error("::error::build-and-deploy-staging must verify kubectl config current-context against do-lon1-k8s-1-36-0-do-2-lon1-178281stag and reject prod/atl1.");
+              process.exit(1);
+            }
+            const prodJobSection = deploy.split("deploy-production:")[1] || "";
+            if (!prodJobSection.includes("kubectl config current-context") || !prodJobSection.includes("do-lon1-k8s-1-37-2-do-0-lon1-prod")) {
+              console.error("::error::deploy-production must verify kubectl config current-context against do-lon1-k8s-1-37-2-do-0-lon1-prod and reject staging/atl1.");
+              process.exit(1);
+            }
+            if (deploy.includes("conn3ct-secrets") || deploy.includes("kubectl create secret") || prodJobSection.includes("k8s/gateway/overlays/prod") || prodJobSection.includes("cloudflare.com/ips-v4")) {
+              console.error("::error::deploy.yml must never create or mutate conn3ct-secrets (staging or production) or k8s/gateway/overlays/prod.");
+              process.exit(1);
+            }
+            const prodKust = fs.readFileSync("k8s/overlays/prod/kustomization.yaml", "utf8");
+            if (prodKust.includes("newTag:") || prodKust.includes("prod-latest")) {
+              console.error("::error::k8s/overlays/prod/kustomization.yaml contains forbidden mutable tag.");
+              process.exit(1);
+            }
+            console.log("Verified workflow & deployment credential boundary invariants.");
+          '
+
+      - name: Cache node_modules (includes mediasoup-worker & Prisma client)
+        id: node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            node_modules
+            /tmp/mobile-test-deps/node_modules
+          key: ${{ runner.os }}-node20-modules-${{ hashFiles('package-lock.json', 'prisma/schema.prisma') }}
+
+      - name: Install Dependencies
+        if: steps.node-modules-cache.outputs.cache-hit != 'true'
+        env:
+          PUPPETEER_SKIP_DOWNLOAD: "true"
+        run: |
+          npm ci
+          npx prisma generate
+          npm install --prefix /tmp/mobile-test-deps --no-save --no-package-lock --ignore-scripts zustand@5.0.13 axios@1.16.1
+
+      - name: Prepare Mobile Parity Test Stubs & Android Prebuild
+        run: |
+          mkdir -p konn3ct-mobile/node_modules
+          cp -r /tmp/mobile-test-deps/node_modules/* konn3ct-mobile/node_modules/
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const base = "konn3ct-mobile/node_modules";
+            const writeStub = (relPath, pkgName) => {
+              const full = path.join(base, relPath);
+              fs.mkdirSync(path.dirname(full), { recursive: true });
+              fs.writeFileSync(full, "module.exports = {};\n");
+              if (pkgName) {
+                const pkgJson = path.join(base, pkgName, "package.json");
+                if (!fs.existsSync(pkgJson)) {
+                  fs.writeFileSync(pkgJson, JSON.stringify({ name: pkgName, version: "1.0.0", main: path.relative(path.join(base, pkgName), full).replace(/\\\\/g, "/") }, null, 2));
+                }
+              }
+            };
+            writeStub("react-native/index.js", "react-native");
+            writeStub("@react-native-async-storage/async-storage/lib/module/index.js", "@react-native-async-storage/async-storage");
+            writeStub("react-native-webrtc/index.js", "react-native-webrtc");
+            writeStub("mediasoup-client/index.js", "mediasoup-client");
+            writeStub("react-native-incall-manager/index.js", "react-native-incall-manager");
+            writeStub("expo/index.js", "expo");
+            writeStub("expo-device/index.js", "expo-device");
+            writeStub("expo-constants/index.js", "expo-constants");
+            writeStub("expo-secure-store/index.js", "expo-secure-store");
+            writeStub("expo-notifications/index.js", "expo-notifications");
+            writeStub("expo-notifications/build/DevicePushTokenAutoRegistration.fx.js");
+            fs.writeFileSync(
+              path.join(base, "expo/tsconfig.base.json"),
+              JSON.stringify({
+                compilerOptions: {
+                  allowJs: true,
+                  esModuleInterop: true,
+                  jsx: "react-jsx",
+                  lib: ["DOM", "ESNext"],
+                  module: "preserve",
+                  moduleDetection: "force",
+                  moduleResolution: "bundler",
+                  customConditions: ["react-native"],
+                  noEmit: true,
+                  resolveJsonModule: true,
+                  skipLibCheck: true,
+                  target: "ESNext"
+                }
+              }, null, 2)
+            );
+
+            // Execute the actual tracked Expo Config Plugins in konn3ct-mobile/plugins/*.js
+            // against minimal base Android template files so mobile-meeting-parity.test.ts
+            // tests the real plugin transformations rather than static strings.
+            const mobileRoot = path.resolve("konn3ct-mobile");
+            const androidRoot = path.join(mobileRoot, "android");
+            fs.mkdirSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting"), { recursive: true });
+
+            const modQueue = {
+              android: {
+                manifest: [],
+                projectBuildGradle: [],
+                appBuildGradle: [],
+                mainActivity: [],
+                mainApplication: [],
+                dangerous: []
+              }
+            };
+            const configPluginsShim = {
+              withAndroidManifest: (cfg, action) => { modQueue.android.manifest.push(action); return cfg; },
+              withProjectBuildGradle: (cfg, action) => { modQueue.android.projectBuildGradle.push(action); return cfg; },
+              withAppBuildGradle: (cfg, action) => { modQueue.android.appBuildGradle.push(action); return cfg; },
+              withMainActivity: (cfg, action) => { modQueue.android.mainActivity.push(action); return cfg; },
+              withMainApplication: (cfg, action) => { modQueue.android.mainApplication.push(action); return cfg; },
+              withDangerousMod: (cfg, [platform, action]) => { if (platform === "android") modQueue.android.dangerous.push(action); return cfg; }
+            };
+            const Module = require("module");
+            const origLoad = Module._load;
+            Module._load = function(request, parent, isMain) {
+              if (request === "@expo/config-plugins") return configPluginsShim;
+              return origLoad.apply(this, arguments);
+            };
+
+            const appConfig = require(path.join(mobileRoot, "app.config.js"));
+            let cfg = appConfig.expo;
+            for (const pluginEntry of (cfg.plugins || [])) {
+              const pluginPath = Array.isArray(pluginEntry) ? pluginEntry[0] : pluginEntry;
+              if (typeof pluginPath === "string" && pluginPath.startsWith("./plugins/")) {
+                const pluginFn = require(path.join(mobileRoot, pluginPath));
+                cfg = pluginFn(cfg);
+              }
+            }
+
+            (async () => {
+              const modRequest = { projectRoot: mobileRoot, platformProjectRoot: androidRoot };
+              let manifestObj = {
+                manifest: {
+                  "uses-permission": [],
+                  application: [{ activity: [{ $: { "android:name": ".MainActivity" } }], service: [], receiver: [] }]
+                }
+              };
+              for (const fn of modQueue.android.manifest) {
+                const res = await fn({ ...cfg, modRequest, modResults: manifestObj });
+                manifestObj = res.modResults;
+              }
+              const servicesXml = (manifestObj.manifest.application[0].service || [])
+                .map(s => `<service ${Object.entries(s.$ || {}).map(([k, v]) => `${k}="${v}"`).join(" ")} />`)
+                .join("\n    ");
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/AndroidManifest.xml"), `<manifest>\n  <application>\n    ${servicesXml}\n  </application>\n</manifest>\n`);
+
+              let projGradle = "buildscript {\n  dependencies {\n    classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin\x27)\n  }\n}\n";
+              for (const fn of modQueue.android.projectBuildGradle) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: projGradle } });
+                projGradle = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "build.gradle"), projGradle);
+
+              let appGradle = "apply plugin: \"com.android.application\"\napply plugin: \"com.facebook.react\"\ndependencies {\n    implementation(\"com.facebook.react:react-android\")\n}\n";
+              for (const fn of modQueue.android.appBuildGradle) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: appGradle } });
+                appGradle = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "app/build.gradle"), appGradle);
+
+              let mainAct = "package com.onegov.govmeeting\nimport android.os.Bundle\nimport com.facebook.react.ReactActivity\nclass MainActivity : ReactActivity() {\n}\n";
+              for (const fn of modQueue.android.mainActivity) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: mainAct } });
+                mainAct = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting/MainActivity.kt"), mainAct);
+
+              let mainApp = "package com.onegov.govmeeting\nimport android.app.Application\nclass MainApplication : Application() {\n  fun getPackages() = PackageList(this).packages.apply {\n  }\n  override fun onCreate() {\n    super.onCreate()\n  }\n}\n";
+              for (const fn of modQueue.android.mainApplication) {
+                const res = await fn({ ...cfg, modRequest, modResults: { contents: mainApp } });
+                mainApp = res.modResults.contents;
+              }
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting/MainApplication.kt"), mainApp);
+
+              for (const fn of modQueue.android.dangerous) {
+                await fn({ ...cfg, modRequest });
+              }
+              console.log("Executed konn3ct-mobile Expo Config Plugins to generate Android prebuild files.");
+            })().catch(err => { console.error(err); process.exit(1); });
+          '
+
+      - name: Linting (Code Quality)
+        run: npm run lint
+
+      - name: Typechecking & Prisma Schema Validation
+        run: |
+          npm run typecheck
+          npm run prisma:validate
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/konn3ct_test"
+
+      - name: Push Test Database Schema
+        run: npx prisma db push --skip-generate --accept-data-loss
+        env:
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/konn3ct_test"
+
+      - name: Unit & Integration Tests
+        run: |
+          npm run test:unit
+          npm run test:integration
+        env:
+          # Isolated static test env vars — never inject production/repository JWT or TURN secrets into PR test runs
+          DATABASE_URL: "postgresql://postgres:postgres@localhost:5432/konn3ct_test"
+          JWT_SECRET: "test_jwt_secret_must_be_at_least_32_characters_long"
+          TURN_SECRET: "test_turn_secret_must_be_at_least_32_characters_long"
+          BOT_TOKEN_SECRET: "test_bot_token_secret_at_least_32_characters_long"
+          EXTERNAL_API_KEY: "test_external_api_key_at_least_32_characters_long"
+          PAYSTACK_SECRET_KEY: "sk_test_dummy_paystack_secret_key"
+          PAYSTACK_MOCK_MODE: "true"
+          REDIS_URL: "redis://localhost:6379"
+          OPENAI_API_KEY: "dummy_key"
+          YARNGPT_API_KEY: "dummy_key"
+          SPITCH_API_KEY: "dummy_key"
+
+      - name: Dependency Vulnerability Audit (SCA)
+        run: npm audit --audit-level=critical
+
+      - name: Post Evidence to Odoo
+        if: always()
+        env:
+          ODOO_URL: ${{ vars.ODOO_URL }}
+          ODOO_DB: ${{ vars.ODOO_DB }}
+          ODOO_USER: ${{ vars.ODOO_USER }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          node scripts/odoo_integration.js \
+            --action post_evidence \
+            --branch-name "${{ github.head_ref || github.ref_name }}" \
+            --pr-title "${{ github.event.pull_request.title }}" \
+            --build-status "${{ job.status }}" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --commit-sha "${{ github.sha }}" \
+            --commit-message "${{ github.event.head_commit.message }}" \
+            --success-stage "Testing"
+
+      - name: Automated Defect Creation
+        if: failure()
+        env:
+          ODOO_URL: ${{ vars.ODOO_URL }}
+          ODOO_DB: ${{ vars.ODOO_DB }}
+          ODOO_USER: ${{ vars.ODOO_USER }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+        run: |
+          node scripts/odoo_integration.js \
+            --action create_defect \
+            --branch-name "${{ github.head_ref || github.ref_name }}" \
+            --pr-title "${{ github.event.pull_request.title }}" \
+            --repo "${{ github.repository }}" \
+            --run-id "${{ github.run_id }}" \
+            --commit-sha "${{ github.sha }}" \
+            --commit-message "${{ github.event.head_commit.message }}" \
+            --author "${{ github.actor }}"

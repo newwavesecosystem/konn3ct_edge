@@ -32,53 +32,19 @@ const COLORS = {
   success: '#10b981',
 };
 
-const INITIAL_MOCK_NOTIFICATIONS = [
-  {
-    id: 1,
-    title: 'New Meeting Scheduled',
-    description: "You have been invited to 'Quarterly Planning' by John Doe.",
-    time: '10 minutes ago',
-    type: 'info',
-    isUnread: true,
-  },
-  {
-    id: 2,
-    title: 'System Update Complete',
-    description: `${APP_CONFIG.APP_NAME} dashboard has been updated to version 2.4.0 successfully.`,
-    time: '2 hours ago',
-    type: 'success',
-    isUnread: true,
-  },
-  {
-    id: 3,
-    title: 'Upcoming Meeting Reminder',
-    description: "Your meeting 'Product Sync' starts in 15 minutes.",
-    time: '5 hours ago',
-    type: 'warning',
-    isUnread: false,
-  },
-  {
-    id: 4,
-    title: 'Subscription Renewed',
-    description: 'Your premium subscription has been successfully renewed for another month.',
-    time: '1 day ago',
-    type: 'success',
-    isUnread: false,
-  },
-  {
-    id: 5,
-    title: 'Network Latency Warning',
-    description: 'We detected high latency during your last call. Check your internet connection.',
-    time: '2 days ago',
-    type: 'danger',
-    isUnread: false,
-  },
-];
+interface NotificationItem {
+  id: number;
+  title: string;
+  description: string;
+  time: string;
+  type: 'info' | 'success' | 'warning' | 'danger' | string;
+  isUnread: boolean;
+}
 
 export default function NotificationsScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
-  const [notifications, setNotifications] = useState(INITIAL_MOCK_NOTIFICATIONS);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
   const unreadCount = notifications.filter(n => n.isUnread).length;
 

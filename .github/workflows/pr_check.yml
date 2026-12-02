@@ -1,0 +1,76 @@
+name: Traceability Check
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  verify_odoo_id:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Verify Odoo Traceability ID
+        run: node scripts/odoo_integration.js --action verify_pr --pr-title "${{ github.event.pull_request.title }}" --branch-name "${{ github.head_ref }}"
+
+      - name: Verify Workflow & Deployment Credential Boundary
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const wfDir = ".github/workflows";
+            const files = fs.readdirSync(wfDir).filter(f => f.endsWith(".yml") || f.endsWith(".yaml")).sort();
+            const allowed = ["deploy.yml", "pr_check.yml", "quality_gate.yml"];
+            if (JSON.stringify(files) !== JSON.stringify(allowed)) {
+              console.error("::error::Unauthorized workflow files in .github/workflows: " + JSON.stringify(files));
+              process.exit(1);
+            }
+            const secretExpr = new RegExp("\\$" + "\\{\\{[^}]*secrets\\.(PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME|DIGITALOCEAN_ACCESS_TOKEN|DO_CLUSTER_NAME|JWT_SECRET|TURN_SECRET|DATABASE_URL)", "i");
+            const prodEnvExpr = new RegExp("^\\s*name:\\s*production\\b", "m");
+            for (const f of ["pr_check.yml", "quality_gate.yml"]) {
+              const content = fs.readFileSync(path.join(wfDir, f), "utf8");
+              if (secretExpr.test(content) || prodEnvExpr.test(content)) {
+                console.error("::error::Forbidden production credential or environment reference in " + f);
+                process.exit(1);
+              }
+            }
+            const deploy = fs.readFileSync(path.join(wfDir, "deploy.yml"), "utf8");
+            if (!deploy.includes("verify-deployment-gate:") || !deploy.includes("deploy-production:") || !deploy.includes("build-and-deploy-staging:")) {
+              console.error("::error::deploy.yml missing mandatory verify-deployment-gate / deploy-production job boundary.");
+              process.exit(1);
+            }
+            const onHeaderSection = deploy.split("permissions:")[0] || "";
+            if (/^\s*push\s*:/m.test(onHeaderSection)) {
+              console.error("::error::deploy.yml must not enable automatic push-based deployment triggers; only workflow_dispatch is permitted.");
+              process.exit(1);
+            }
+            const preProdSection = deploy.split("deploy-production:")[0] || "";
+            if (/PROD_DO_ACCESS_TOKEN|PROD_DO_CLUSTER_NAME/.test(preProdSection)) {
+              console.error("::error::PROD_DO_ACCESS_TOKEN / PROD_DO_CLUSTER_NAME must never be referenced outside deploy-production.");
+              process.exit(1);
+            }
+            if (!preProdSection.includes("kubectl config current-context") || !preProdSection.includes("^do-lon1-")) {
+              console.error("::error::build-and-deploy-staging must verify kubectl config current-context against do-lon1-* and reject atl1/prod.");
+              process.exit(1);
+            }
+            const prodJobSection = deploy.split("deploy-production:")[1] || "";
+            if (prodJobSection.includes("conn3ct-secrets") || prodJobSection.includes("k8s/gateway/overlays/prod") || prodJobSection.includes("cloudflare.com/ips-v4")) {
+              console.error("::error::deploy-production job must not mutate conn3ct-secrets or k8s/gateway/overlays/prod.");
+              process.exit(1);
+            }
+            const prodKust = fs.readFileSync("k8s/overlays/prod/kustomization.yaml", "utf8");
+            if (prodKust.includes("newTag:") || prodKust.includes("prod-latest")) {
+              console.error("::error::k8s/overlays/prod/kustomization.yaml contains forbidden mutable tag.");
+              process.exit(1);
+            }
+            console.log("Verified workflow & deployment credential boundary invariants.");
+          '

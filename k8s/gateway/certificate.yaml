@@ -1,0 +1,22 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: konn3ct-edge-certificate
+  namespace: default
+spec:
+  # Output Kubernetes TLS Secret consumed by Cilium Gateway (synced to kube-system automatically)
+  secretName: konn3ct-edge-tls
+  duration: 2160h # 90 days
+  renewBefore: 720h # Renew 30 days before expiration (at day 60)
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+    group: cert-manager.io
+  commonName: meetingapi.konn3ct.com
+  dnsNames:
+    - meetingapi.konn3ct.com
+    - meet.konn3ct.com
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always

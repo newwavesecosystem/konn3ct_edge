@@ -67,6 +67,8 @@ import {
 } from '../api/events';
 import { fetchMyRooms, Room } from '../api/rooms';
 import { APP_CONFIG } from '../config/appConfig';
+import { useLanguageStore } from '../store/useLanguageStore';
+import { t } from '../config/translations';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const { width } = Dimensions.get('window');
@@ -722,6 +724,7 @@ function CreateEventModal({
 export default function EventsScreen() {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
+  const { lang } = useLanguageStore();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('events');
   const [summary, setSummary] = useState<EventSummary | null>(null);
@@ -930,7 +933,7 @@ export default function EventsScreen() {
                   String(evt.room_id);
                 const edgeFrontendUrl =
                   process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL ||
-                  'https://meetingapp.konn3ct.net';
+                  'https://meet.konn3ct.com';
                 const meetingUrl = `${edgeFrontendUrl}/join/${roomSlug}`;
                 await Clipboard.setStringAsync(meetingUrl);
                 Alert.alert('Meeting Link Copied', `Meeting link copied!\n\n${meetingUrl}`);
@@ -974,8 +977,8 @@ export default function EventsScreen() {
       {/* ── Page Header ── */}
       <View style={[styles.pageHeader, { paddingTop: Math.max(insets.top, 24) }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
-          <Text style={styles.pageTitle}>Events</Text>
-          <Text style={styles.pageSubtitle}>Manage pre-registered events & participants</Text>
+          <Text style={styles.pageTitle}>{t(lang, 'events')}</Text>
+          <Text style={styles.pageSubtitle}>{t(lang, 'eventsSubtitle')}</Text>
         </View>
         {!APP_CONFIG.GOV_LOGIN && (
           <TouchableOpacity 
@@ -1014,7 +1017,7 @@ export default function EventsScreen() {
                 <CalendarDays color={COLORS.blue} size={18} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={styles.statLabel}>Total Events</Text>
+                <Text style={styles.statLabel}>{t(lang, 'totalEvents')}</Text>
                 {loading
                   ? <View style={styles.skeletonStat} />
                   : <Text style={styles.statValue}>{summary?.total_events ?? events.length}</Text>
@@ -1027,7 +1030,7 @@ export default function EventsScreen() {
                 <Users color={COLORS.emerald} size={18} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={styles.statLabel}>Participants</Text>
+                <Text style={styles.statLabel}>{t(lang, 'participants')}</Text>
                 {loading
                   ? <View style={styles.skeletonStat} />
                   : <Text style={styles.statValue}>{summary?.total_registrations ?? '—'}</Text>
@@ -1043,7 +1046,7 @@ export default function EventsScreen() {
             onPress={() => setCreateModalVisible(true)}
           >
             <Plus color="#ffffff" size={20} />
-            <Text style={styles.createBtnText}>Create Event</Text>
+            <Text style={styles.createBtnText}>{t(lang, 'createEvent')}</Text>
           </TouchableOpacity>
         </View>
 
@@ -1056,7 +1059,7 @@ export default function EventsScreen() {
               onPress={() => setActiveTab(tab)}
             >
               <Text style={[styles.tabText, activeTab === tab && styles.tabTextActive]}>
-                {tab === 'events' ? `My Events${events.length > 0 ? ` (${events.length})` : ''}` : 'Recent Registrations'}
+                {tab === 'events' ? `${t(lang, 'myEvents')}${events.length > 0 ? ` (${events.length})` : ''}` : t(lang, 'recentRegistrations')}
               </Text>
             </TouchableOpacity>
           ))}

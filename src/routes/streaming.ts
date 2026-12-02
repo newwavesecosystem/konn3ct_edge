@@ -3,12 +3,9 @@ import { z } from 'zod';
 import { db } from '../db';
 import { logger } from '../logger';
 import { requireAuth } from '../middleware/auth';
-import Redis from 'ioredis';
+import { redis } from '../redis';
 
 export const streamingRouter = Router();
-
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redis = new Redis(redisUrl);
 
 streamingRouter.use(requireAuth);
 

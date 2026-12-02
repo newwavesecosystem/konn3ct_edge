@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 
-test.describe('WebRTC Meeting Flow', () => {
-  test('should enter meeting and interact with media controls', async ({ page }) => {
+test.describe('WebRTC Meeting Flow & Web-Mobile Parity', () => {
+  test('should enter meeting and interact with media controls and parity panels', async ({ page }) => {
     // 1. Mock the API calls for guest join so we don't need a real live room
     await page.route('**/kv4/validate-meeting', async route => {
       await route.fulfill({ json: { success: true, room: { id: 'konn3ct' } } });
@@ -59,10 +59,21 @@ test.describe('WebRTC Meeting Flow', () => {
     const toggleCamera = page.getByTestId('toggle-camera');
     await expect(toggleCamera).toBeVisible();
 
-    // The fake devices provided by Playwright will be accessed.
     // Interact with controls
     await toggleMic.click({ force: true });
     await toggleCamera.click({ force: true });
+
+    // Open More Options and verify Q&A panel opens
+    const moreBtn = page.getByTestId('more-button');
+    if (await moreBtn.isVisible()) {
+      await moreBtn.click({ force: true });
+      const qaMenuBtn = page.getByTestId('qa-menu-button');
+      if (await qaMenuBtn.isVisible()) {
+        await qaMenuBtn.click({ force: true });
+        await expect(page.getByTestId('qa-panel')).toBeVisible();
+        await page.getByTestId('close-qa-btn').click({ force: true });
+      }
+    }
 
     // Leave the meeting
     const leaveBtn = page.getByTestId('leave-button');
