@@ -24,6 +24,7 @@ import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import { RootStackParamList } from '../../App';
 import { apiClient, IS_DEV } from '../api/client';
 import { fetchDashboardStats, fetchTodayMeetings, fetchUpcomingMeetings, fetchAiSummaries, DashboardStats, TodayMeeting, AiSummaryInsight } from '../api/dashboard';
+import { syncMeetingReminders } from '../services/MeetingReminderService';
 import { createRoom, fetchMyRooms, fetchMyRoomsData, startRoom, joinRoomKv4, validateMeetingKv4 } from '../api/rooms';
 import { fetchProfile } from '../api/profile';
 import { isFreePlanUser } from '../api/payments';
@@ -228,6 +229,7 @@ export default function DashboardScreen({ navigation }: Props) {
       setPastRooms(Array.isArray(summariesRes) ? summariesRes.slice(0, 5) : []);
       const upcomingArray = Array.isArray(upcomingRes) ? upcomingRes : [];
       setUpcoming(upcomingArray);
+      void syncMeetingReminders(upcomingArray);
       
       const adjustedStats = statsRes ? { ...statsRes } : { rooms: 0, upcoming_meetings: 0, streaming: 0, recordings: 0 };
       if (roomsRes && typeof roomsRes === 'object' && 'total_rooms' in roomsRes) {

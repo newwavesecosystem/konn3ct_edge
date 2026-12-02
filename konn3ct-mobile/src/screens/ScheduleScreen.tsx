@@ -17,6 +17,7 @@ import { RootStackParamList } from '../../App';
 import { apiClient } from '../api/client';
 import { createSchedule, cancelSchedule } from '../api/schedule';
 import { fetchUpcomingMeetings } from '../api/dashboard';
+import { syncMeetingReminders } from '../services/MeetingReminderService';
 import { fetchMyRooms } from '../api/rooms';
 import { useAuthStore } from '../store/useAuthStore';
 import { useLanguageStore } from '../store/useLanguageStore';
@@ -79,7 +80,9 @@ export default function ScheduleScreen({ navigation, route }: Props) {
         fetchUpcomingMeetings().catch(() => []),
         fetchMyRooms().catch(() => [])
       ]);
-      setMeetings(Array.isArray(meetRes) ? meetRes : []);
+      const upcomingList = Array.isArray(meetRes) ? meetRes : [];
+      setMeetings(upcomingList);
+      void syncMeetingReminders(upcomingList);
       
       const parsedRooms = Array.isArray(roomsRes) ? roomsRes : roomsRes?.data || [];
       setRooms(parsedRooms);

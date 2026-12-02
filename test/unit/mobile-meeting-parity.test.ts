@@ -3610,4 +3610,62 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(t('es', 'settings')).toBe('Configuración');
     expect(t('yo', 'settings')).toBe('Àwọn Ètò');
   });
+
+  it('schedules offline 30-minute and 5-minute local meeting reminders and wires push tap navigation', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const {
+      buildReminderSchedule,
+      REMINDER_OFFSETS_MINUTES,
+      REMINDER_ID_PREFIX,
+    } = await import('../../konn3ct-mobile/src/services/MeetingReminderService');
+
+    expect(REMINDER_OFFSETS_MINUTES).toEqual([30, 5]);
+
+    // Fixed reference time: 2026-12-02 10:00:00 local
+    const now = new Date(2026, 11, 2, 10, 0, 0, 0).getTime();
+    const planned = buildReminderSchedule(
+      [
+        {
+          id: 101,
+          title: 'Board Review',
+          roomname: 'Executive Room',
+          roomlink: 'https://meet.konn3ct.com/join/board-review',
+          date: '2026-12-02',
+          time: '11:00', // 60 mins from now -> both 30m (10:30) and 5m (10:55) should schedule
+        },
+        {
+          id: 102,
+          title: 'Quick Standup',
+          roomname: 'Standup',
+          roomlink: 'https://meet.konn3ct.com/join/standup',
+          date: '2026-12-02',
+          time: '10:20', // 20 mins from now -> 30m already passed, only 5m (10:15) should schedule
+        },
+        {
+          id: 103,
+          title: 'Past Meeting',
+          date: '2026-12-02',
+          time: '09:00', // Already in the past -> 0 reminders
+        },
+      ],
+      now
+    );
+
+    expect(planned).toHaveLength(3);
+    expect(planned[0].identifier).toBe(`${REMINDER_ID_PREFIX}102-5m`);
+    expect(planned[0].offsetMinutes).toBe(5);
+    expect(planned[0].data.roomId).toBe('standup');
+
+    expect(planned[1].identifier).toBe(`${REMINDER_ID_PREFIX}101-30m`);
+    expect(planned[1].offsetMinutes).toBe(30);
+    expect(planned[1].data.roomId).toBe('board-review');
+
+    expect(planned[2].identifier).toBe(`${REMINDER_ID_PREFIX}101-5m`);
+    expect(planned[2].offsetMinutes).toBe(5);
+
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'), 'utf8');
+    expect(appSrc).toContain('syncMeetingReminders');
+    expect(appSrc).toContain('addNotificationResponseReceivedListener');
+  });
 });
