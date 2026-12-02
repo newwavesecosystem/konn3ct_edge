@@ -25,6 +25,7 @@ import {
   StatusBar,
   PanResponder,
   Image,
+  findNodeHandle,
 } from "react-native";
 import { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { RootStackParamList } from "../../App";
@@ -60,6 +61,7 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
 }
 
 let RTCView: any = View;
+let ScreenCapturePickerView: any = null;
 let mediaDevices: any = null;
 let InCallManager: any = {
   start: () => {},
@@ -70,6 +72,7 @@ let InCallManager: any = {
 if (Platform.OS !== "web") {
   const webrtc = require("react-native-webrtc");
   RTCView = webrtc.RTCView;
+  ScreenCapturePickerView = webrtc.ScreenCapturePickerView ?? null;
   mediaDevices = webrtc.mediaDevices;
   InCallManager = require("react-native-incall-manager").default;
 }
@@ -174,10 +177,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
+  const screenCapturePickerRef = useRef<any>(null);
   const [selectedScreenShareUserId, setSelectedScreenShareUserId] = useState<string | null>(null);
   const [isScreenShareFullScreen, setIsScreenShareFullScreen] = useState(false);
   const [screenShareFitMode, setScreenShareFitMode] = useState<"contain" | "cover">("contain");
   const [showFullScreenChrome, setShowFullScreenChrome] = useState(true);
+  const [fullScreenCameraTargetId, setFullScreenCameraTargetId] = useState<string | null>(null);
+  const [cameraFullScreenFitMode, setCameraFullScreenFitMode] = useState<"contain" | "cover">("contain");
+  const [showCameraFullScreenChrome, setShowCameraFullScreenChrome] = useState(true);
   const [screenShareZoom, setScreenShareZoom] = useState<number>(1);
   const [screenSharePan, setScreenSharePan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const screenShareZoomRef = useRef<number>(1);
@@ -241,8 +248,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
     brandingImage,
   } = useMeetingStore();
   const [brandingImageFailed, setBrandingImageFailed] = useState(false);
+  const [isBrandingModalVisible, setIsBrandingModalVisible] = useState(false);
   useEffect(() => {
     setBrandingImageFailed(false);
+    if (!brandingImage) {
+      setIsBrandingModalVisible(false);
+    }
   }, [brandingImage]);
   const routeRoomName = (route.params as any)?.roomName as string | undefined;
   const displayedMeetingTitle =
@@ -1812,6 +1823,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
     // Android hardware back button
     const backSub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (fullScreenCameraTargetId !== null) {
+        setFullScreenCameraTargetId(null);
+        setShowCameraFullScreenChrome(true);
+        return true;
+      }
       if (isScreenShareFullScreen) {
         setIsScreenShareFullScreen(false);
         setShowFullScreenChrome(true);
@@ -1825,7 +1841,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       unsubscribe();
       backSub.remove();
     };
-  }, [navigation, handleLeave, isScreenShareFullScreen]);
+  }, [navigation, handleLeave, isScreenShareFullScreen, fullScreenCameraTargetId]);
 
   const copyMeetingLink = async () => {
     const edgeFrontendUrl =
@@ -2032,10 +2048,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const toggleScreenShare = async () => {
     if (!serviceRef.current) return;
 
-    if (Platform.OS !== "android") {
+    if (Platform.OS !== "android" && Platform.OS !== "ios") {
       Alert.alert(
         "Not Supported",
-        "Screen sharing is currently available on Android only.",
+        "Screen sharing is only available on iOS, iPadOS, and Android.",
       );
       return;
     }
@@ -2050,13 +2066,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
     try {
       if (isScreenSharing) {
-        // Stop sharing
+        // Stop sharing (on iOS, closing the Unix socket also terminates the ReplayKit Broadcast Extension)
         console.log("[ScreenShare-Diag] User requested stop screen share from MeetingScreen");
         serviceRef.current.disableScreenShare();
         setIsScreenSharing(false);
         useMeetingStore.getState().setScreenSharing(null);
       } else {
-        // Start sharing
+        // Start sharing:
+        // On iOS/iPadOS, enableScreenShare() calls getDisplayMedia() which binds the App Group
+        // AF_UNIX server socket (`rtc_SSFD`), then we show ReplayKit's native Broadcast Picker sheet.
         console.log("[ScreenShare-Diag] User requested start screen share from MeetingScreen");
         const screenTrack = await serviceRef.current.enableScreenShare();
         if (screenTrack) {
@@ -2075,6 +2093,19 @@ export default function MeetingScreen({ route, navigation }: Props) {
             setIsScreenSharing(false);
             useMeetingStore.getState().setScreenSharing(null);
           };
+
+          if (Platform.OS === "ios") {
+            const reactTag = screenCapturePickerRef.current
+              ? findNodeHandle(screenCapturePickerRef.current)
+              : null;
+            if (reactTag && NativeModules.ScreenCapturePickerViewManager?.show) {
+              NativeModules.ScreenCapturePickerViewManager.show(reactTag);
+            } else {
+              console.warn(
+                "[ScreenShare-Diag] iOS ScreenCapturePickerViewManager.show unavailable — rebuild native iOS app with BroadcastExtension.",
+              );
+            }
+          }
         }
       }
     } catch (err: any) {
@@ -2328,6 +2359,62 @@ export default function MeetingScreen({ route, navigation }: Props) {
     [participants, currentUserId],
   );
 
+  const fullScreenCameraParticipant = useMemo(() => {
+    if (!fullScreenCameraTargetId) return null;
+    if (fullScreenCameraTargetId === "__local__") {
+      if (!localStream || isCameraOff) return null;
+      return {
+        id: "__local__",
+        name: localUserName,
+        role: currentUserRole,
+        stream: localStream,
+        isLocal: true,
+        isMuted: isMicMuted,
+        isSpeaking: isLocalUserSpeaking,
+      };
+    }
+    const remote = mergedRemoteParticipants.find(
+      (p) => p.userId === fullScreenCameraTargetId,
+    );
+    if (!remote || !remote.stream) return null;
+    const videoTrack = remote.stream.getVideoTracks?.()?.[0];
+    const hasLiveVideo =
+      !!videoTrack &&
+      videoTrack.enabled &&
+      !videoTrack.muted &&
+      videoTrack.readyState === "live";
+    if (!hasLiveVideo) return null;
+    const isRemoteMicMuted =
+      remote.isMuted !== undefined
+        ? remote.isMuted
+        : remote.stream.getAudioTracks().length === 0;
+    return {
+      id: remote.userId,
+      name: remote.name,
+      role: remote.role,
+      stream: remote.stream,
+      isLocal: false,
+      isMuted: isRemoteMicMuted,
+      isSpeaking: remote.isSpeaking,
+    };
+  }, [
+    fullScreenCameraTargetId,
+    localStream,
+    isCameraOff,
+    localUserName,
+    currentUserRole,
+    isMicMuted,
+    isLocalUserSpeaking,
+    mergedRemoteParticipants,
+  ]);
+
+  useEffect(() => {
+    if (fullScreenCameraTargetId !== null && !fullScreenCameraParticipant) {
+      setFullScreenCameraTargetId(null);
+      setShowCameraFullScreenChrome(true);
+    }
+  }, [fullScreenCameraTargetId, fullScreenCameraParticipant]);
+
   const renderCards = () => {
     type OrderedTile =
       | { kind: "remote"; key: string; isPinned: boolean; pinnedAt: number; participant: (typeof mergedRemoteParticipants)[number] }
@@ -2424,7 +2511,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   </View>
                 )}
                 <View style={styles.nameBadgeContainer}>
-                  <Text style={styles.nameText}>{localUserName}</Text>
+                  <Text style={styles.nameText} numberOfLines={1}>
+                    {localUserName}
+                  </Text>
                   {(currentUserRole === "host" || currentUserRole === "co-host") && (
                     <View
                       style={[
@@ -2485,8 +2574,28 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
                   </TouchableOpacity>
                 )}
+                {localStream && !isCameraOff && !isPipMode && (
+                  <TouchableOpacity
+                    style={styles.tileFullScreenBtn}
+                    activeOpacity={0.78}
+                    onPress={() => {
+                      setCameraFullScreenFitMode("contain");
+                      setShowCameraFullScreenChrome(true);
+                      setFullScreenCameraTargetId("__local__");
+                    }}
+                    accessibilityLabel="Expand camera to full screen"
+                    testID="tile-fullscreen-btn-local"
+                  >
+                    <Maximize2 size={13} color="#ffffff" strokeWidth={2.3} />
+                  </TouchableOpacity>
+                )}
                 {isLocalUserSpeaking && (
-                  <View style={styles.activeSpeakerBadge}>
+                  <View
+                    style={[
+                      styles.activeSpeakerBadge,
+                      localStream && !isCameraOff && !isPipMode && { right: 46 },
+                    ]}
+                  >
                     <Volume2 size={12} color="#0b57d0" />
                   </View>
                 )}
@@ -2680,8 +2789,28 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   <Text style={styles.pinnedTileBadgeText}>Pinned</Text>
                 </TouchableOpacity>
               )}
+              {hasVideo && !isPipMode && (
+                <TouchableOpacity
+                  style={styles.tileFullScreenBtn}
+                  activeOpacity={0.78}
+                  onPress={() => {
+                    setCameraFullScreenFitMode("contain");
+                    setShowCameraFullScreenChrome(true);
+                    setFullScreenCameraTargetId(p.userId);
+                  }}
+                  accessibilityLabel={`Expand ${p.name}'s camera to full screen`}
+                  testID={`tile-fullscreen-btn-${p.userId}`}
+                >
+                  <Maximize2 size={13} color="#ffffff" strokeWidth={2.3} />
+                </TouchableOpacity>
+              )}
               {p.isSpeaking && (
-                <View style={styles.activeSpeakerBadge}>
+                <View
+                  style={[
+                    styles.activeSpeakerBadge,
+                    hasVideo && !isPipMode && { right: 46 },
+                  ]}
+                >
                   <Volume2 size={12} color="#0b57d0" />
                 </View>
               )}
@@ -2945,6 +3074,151 @@ export default function MeetingScreen({ route, navigation }: Props) {
     );
   }
 
+  if (fullScreenCameraParticipant && fullScreenCameraParticipant.stream) {
+    return (
+      <View
+        key={`fullscreen-camera-${fullScreenCameraParticipant.id}`}
+        style={{
+          flex: 1,
+          width: "100%",
+          height: "100%",
+          backgroundColor: "#000000",
+        }}
+        testID="camera-fullscreen-container"
+      >
+        <StatusBar hidden={true} translucent backgroundColor="#000000" />
+
+        <TouchableWithoutFeedback
+          onPress={() => setShowCameraFullScreenChrome((prev) => !prev)}
+        >
+          <View style={{ flex: 1, width: "100%", height: "100%" }}>
+            <RTCView
+              key={`camera-fs-${fullScreenCameraParticipant.id}-${fullScreenCameraParticipant.stream.id}-${fullScreenCameraParticipant.isLocal ? cameraKey : "r"}`}
+              streamURL={
+                typeof fullScreenCameraParticipant.stream.toURL === "function"
+                  ? fullScreenCameraParticipant.stream.toURL()
+                  : ""
+              }
+              style={{
+                flex: 1,
+                width: "100%",
+                height: "100%",
+                backgroundColor: "#000000",
+              }}
+              objectFit={cameraFullScreenFitMode}
+              mirror={fullScreenCameraParticipant.isLocal}
+              zOrder={0}
+            />
+          </View>
+        </TouchableWithoutFeedback>
+
+        {showCameraFullScreenChrome && (
+          <View style={[styles.cameraFullScreenTopBar, { top: safeTop + 6 }]}>
+            <View style={styles.cameraFullScreenNamePill}>
+              <Text
+                style={styles.cameraFullScreenNameText}
+                numberOfLines={1}
+                testID="camera-fullscreen-name"
+              >
+                {fullScreenCameraParticipant.name}
+              </Text>
+              {(fullScreenCameraParticipant.role === "host" ||
+                fullScreenCameraParticipant.role === "co-host") && (
+                <View
+                  style={[
+                    styles.rolePill,
+                    fullScreenCameraParticipant.role === "host"
+                      ? styles.rolePillHost
+                      : styles.rolePillCoHost,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.rolePillText,
+                      fullScreenCameraParticipant.role === "host"
+                        ? styles.rolePillTextHost
+                        : styles.rolePillTextCoHost,
+                    ]}
+                  >
+                    {fullScreenCameraParticipant.role === "host"
+                      ? "Host"
+                      : "Co-host"}
+                  </Text>
+                </View>
+              )}
+              {fullScreenCameraParticipant.isMuted && (
+                <MicOff
+                  size={12}
+                  color="#f87171"
+                  style={{ marginLeft: 6 }}
+                />
+              )}
+            </View>
+
+            {fullScreenCameraParticipant.isLocal && (
+              <TouchableOpacity
+                style={styles.cameraFullScreenIconBtn}
+                activeOpacity={0.8}
+                onPress={() => {
+                  if (!isCameraOff && serviceRef.current) {
+                    serviceRef.current.switchCamera(localStream);
+                  }
+                }}
+                testID="camera-fullscreen-switch-btn"
+              >
+                <SwitchCamera size={16} color="#ffffff" strokeWidth={2.2} />
+              </TouchableOpacity>
+            )}
+          </View>
+        )}
+
+        {showCameraFullScreenChrome && (
+          <View
+            style={[
+              styles.screenShareControlsRow,
+              { bottom: safeBottom + 14 },
+            ]}
+          >
+            <TouchableOpacity
+              style={styles.screenShareActionBtn}
+              activeOpacity={0.8}
+              onPress={() =>
+                setCameraFullScreenFitMode((prev) =>
+                  prev === "contain" ? "cover" : "contain",
+                )
+              }
+              testID="toggle-camera-fullscreen-fit"
+            >
+              <Text style={styles.screenShareActionBtnText}>
+                {cameraFullScreenFitMode === "contain" ? "Fill" : "Fit"}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.screenShareActionBtn,
+                styles.screenShareExitFullBtn,
+              ]}
+              activeOpacity={0.8}
+              onPress={() => {
+                setFullScreenCameraTargetId(null);
+                setShowCameraFullScreenChrome(true);
+              }}
+              testID="exit-camera-fullscreen-btn"
+            >
+              <Minimize2 size={14} color="#ffffff" strokeWidth={2.3} />
+              <Text style={styles.screenShareActionBtnText}>
+                Exit Full Screen
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <CaptionsOverlay />
+      </View>
+    );
+  }
+
   return (
     <View
       style={[
@@ -2962,7 +3236,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
             {/* Meeting Info */}
             <View style={styles.headerInfoGroup}>
               {brandingImage && !brandingImageFailed ? (
-                <View style={styles.headerBrandingWrap}>
+                <TouchableOpacity
+                  style={styles.headerBrandingWrap}
+                  activeOpacity={0.8}
+                  onPress={() => setIsBrandingModalVisible(true)}
+                  accessibilityLabel="Expand meeting branding image"
+                  testID="meeting-header-branding-btn"
+                >
                   <Image
                     source={{ uri: brandingImage }}
                     style={styles.headerBrandingImage}
@@ -2970,7 +3250,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     onError={() => setBrandingImageFailed(true)}
                     testID="meeting-header-branding-image"
                   />
-                </View>
+                </TouchableOpacity>
               ) : (
                 <View style={styles.securityIcon}>
                   <Lock size={10} color={tokens.primary} strokeWidth={2.5} />
@@ -3725,7 +4005,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   />
                 </TouchableOpacity>
 
-                {Platform.OS === "android" && effectiveScreenSharePermission && (
+                {(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission && (
                   <TouchableOpacity
                     style={
                       isScreenSharing
@@ -3947,8 +4227,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
               />
             </TouchableOpacity>
 
-            {/* Screen sharing icon (Android) governed by effectiveScreenSharePermission */}
-            {Platform.OS === "android" && effectiveScreenSharePermission && (
+            {/* Screen sharing icon (Android, iOS & iPadOS) governed by effectiveScreenSharePermission */}
+            {(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission && (
               <TouchableOpacity
                 style={
                   isScreenSharing
@@ -4724,6 +5004,70 @@ export default function MeetingScreen({ route, navigation }: Props) {
           </View>
         </View>
       </Modal>
+
+      {/* Hidden iOS/iPadOS ReplayKit Broadcast Picker mounted for programmatic .show() */}
+      {Platform.OS === "ios" && ScreenCapturePickerView ? (
+        <ScreenCapturePickerView
+          ref={screenCapturePickerRef}
+          style={{
+            position: "absolute",
+            width: 1,
+            height: 1,
+            opacity: 0,
+            pointerEvents: "none",
+          }}
+          testID="ios-screencapture-picker"
+        />
+      ) : null}
+
+      {/* Expanded Meeting Branding Image Lightbox Modal */}
+      <Modal
+        visible={isBrandingModalVisible && !!brandingImage && !brandingImageFailed}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setIsBrandingModalVisible(false)}
+      >
+        <TouchableWithoutFeedback
+          onPress={() => setIsBrandingModalVisible(false)}
+        >
+          <View
+            style={styles.brandingModalBackdrop}
+            testID="branding-modal-backdrop"
+          >
+            <TouchableWithoutFeedback>
+              <View style={styles.brandingModalCard}>
+                <View style={styles.brandingModalHeader}>
+                  <Text style={styles.brandingModalTitle} numberOfLines={1}>
+                    {displayedMeetingTitle}
+                  </Text>
+                  <TouchableOpacity
+                    style={styles.brandingModalCloseBtn}
+                    activeOpacity={0.78}
+                    onPress={() => setIsBrandingModalVisible(false)}
+                    accessibilityLabel="Close branding preview"
+                    testID="branding-modal-close-btn"
+                  >
+                    <Text style={styles.brandingModalCloseText}>✕</Text>
+                  </TouchableOpacity>
+                </View>
+                {brandingImage ? (
+                  <Image
+                    source={{ uri: brandingImage }}
+                    style={styles.brandingModalImage}
+                    resizeMode="contain"
+                    onError={() => {
+                      setBrandingImageFailed(true);
+                      setIsBrandingModalVisible(false);
+                    }}
+                    testID="branding-modal-image"
+                  />
+                ) : null}
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
     </View>
   );
 }
@@ -4777,6 +5121,60 @@ const getStyles = (t: any) =>
     headerBrandingImage: {
       width: "100%",
       height: "100%",
+    },
+    brandingModalBackdrop: {
+      flex: 1,
+      backgroundColor: "rgba(15, 23, 42, 0.86)",
+      justifyContent: "center",
+      alignItems: "center",
+      padding: 20,
+    },
+    brandingModalCard: {
+      width: "100%",
+      maxWidth: 520,
+      backgroundColor: "#0f172a",
+      borderRadius: 22,
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.14)",
+      padding: 16,
+      shadowColor: "#000",
+      shadowOffset: { width: 0, height: 12 },
+      shadowOpacity: 0.4,
+      shadowRadius: 24,
+      elevation: 16,
+    },
+    brandingModalHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      marginBottom: 12,
+      gap: 12,
+    },
+    brandingModalTitle: {
+      flex: 1,
+      color: "#ffffff",
+      fontSize: 15,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    brandingModalCloseBtn: {
+      width: 32,
+      height: 32,
+      borderRadius: 16,
+      backgroundColor: "rgba(255, 255, 255, 0.14)",
+      justifyContent: "center",
+      alignItems: "center",
+    },
+    brandingModalCloseText: {
+      color: "#ffffff",
+      fontSize: 14,
+      fontWeight: "700",
+    },
+    brandingModalImage: {
+      width: "100%",
+      height: 360,
+      borderRadius: 14,
+      backgroundColor: "rgba(255, 255, 255, 0.04)",
     },
     headerTextStack: {
       flex: 1,
@@ -5423,6 +5821,57 @@ const getStyles = (t: any) =>
       shadowOpacity: 0.08,
       shadowRadius: 4,
       elevation: 2,
+    },
+    tileFullScreenBtn: {
+      position: "absolute",
+      top: 10,
+      right: 10,
+      width: 30,
+      height: 30,
+      borderRadius: 15,
+      backgroundColor: "rgba(15, 23, 42, 0.58)",
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.22)",
+      justifyContent: "center",
+      alignItems: "center",
+      zIndex: 12,
+    },
+    cameraFullScreenTopBar: {
+      position: "absolute",
+      left: 14,
+      right: 14,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      zIndex: 20,
+    },
+    cameraFullScreenNamePill: {
+      flexDirection: "row",
+      alignItems: "center",
+      maxWidth: "78%",
+      backgroundColor: "rgba(15, 23, 42, 0.68)",
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.16)",
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+      borderRadius: 18,
+    },
+    cameraFullScreenNameText: {
+      color: "#ffffff",
+      fontSize: 13,
+      fontWeight: "600",
+      fontFamily: "Inter",
+      flexShrink: 1,
+    },
+    cameraFullScreenIconBtn: {
+      width: 36,
+      height: 36,
+      borderRadius: 18,
+      backgroundColor: "rgba(15, 23, 42, 0.68)",
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.18)",
+      justifyContent: "center",
+      alignItems: "center",
     },
     mutedBadge: {
       position: "absolute",

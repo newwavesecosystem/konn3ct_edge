@@ -3463,4 +3463,90 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(loginSrc).toContain('maxWidth: 460');
   });
+
+  it('provides full-screen camera expansion button on camera-on tiles and full-screen camera viewer', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('testID="tile-fullscreen-btn-local"');
+    expect(meetingScreenSrc).toContain('testID={`tile-fullscreen-btn-${p.userId}`}');
+    expect(meetingScreenSrc).toContain('testID="camera-fullscreen-container"');
+    expect(meetingScreenSrc).toContain('testID="toggle-camera-fullscreen-fit"');
+    expect(meetingScreenSrc).toContain('testID="exit-camera-fullscreen-btn"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-branding-btn"');
+    expect(meetingScreenSrc).toContain('testID="branding-modal-image"');
+    expect(meetingScreenSrc).toContain('testID="branding-modal-close-btn"');
+  });
+
+  it('configures iOS/iPadOS ReplayKit Broadcast Upload Extension and enables iOS screen sharing', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const withScreenShare = require('../../konn3ct-mobile/plugins/withScreenShare.js');
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+
+    const iosCfg = withScreenShare.getIosScreenShareConfig(appConfig.expo);
+    expect(iosCfg.appGroupIdentifier).toBe('group.com.konn3ct');
+    expect(iosCfg.extensionBundleIdentifier).toBe('com.konn3ct.BroadcastExtension');
+
+    const extPlist = withScreenShare.buildExtensionInfoPlist({
+      appName: 'Konn3ct',
+      version: '2.0.2',
+      buildNumber: '3',
+      appGroupIdentifier: iosCfg.appGroupIdentifier,
+    });
+    expect(extPlist).toContain('com.apple.broadcast-services-upload');
+    expect(extPlist).toContain('$(PRODUCT_MODULE_NAME).SampleHandler');
+    expect(extPlist).toContain('RPBroadcastProcessModeSampleBuffer');
+    expect(extPlist).toContain('group.com.konn3ct');
+
+    const extEntitlements = withScreenShare.buildExtensionEntitlements(iosCfg.appGroupIdentifier);
+    expect(extEntitlements).toContain('com.apple.security.application-groups');
+    expect(extEntitlements).toContain('group.com.konn3ct');
+
+    const sampleHandlerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/ios-broadcast-extension/SampleHandler.swift'),
+      'utf8'
+    );
+    expect(sampleHandlerSrc).toContain('RPBroadcastSampleHandler');
+    expect(sampleHandlerSrc).toContain('rtc_SSFD');
+    expect(sampleHandlerSrc).toContain('Buffer-Width:');
+    expect(sampleHandlerSrc).toContain('Buffer-Height:');
+    expect(sampleHandlerSrc).toContain('Buffer-Orientation:');
+
+    const socketConnSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/ios-broadcast-extension/SocketConnection.swift'),
+      'utf8'
+    );
+    expect(socketConnSrc).toContain('AF_UNIX');
+    expect(socketConnSrc).toContain('SO_NOSIGPIPE');
+
+    const easExtensions = appConfig.expo.extra?.eas?.build?.experimental?.ios?.appExtensions;
+    expect(Array.isArray(easExtensions)).toBe(true);
+    expect(easExtensions[0].bundleIdentifier).toBe('com.konn3ct.BroadcastExtension');
+    expect(easExtensions[0].entitlements['com.apple.security.application-groups']).toContain('group.com.konn3ct');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('ScreenCapturePickerView');
+    expect(meetingScreenSrc).toContain('NativeModules.ScreenCapturePickerViewManager?.show');
+    expect(meetingScreenSrc).toContain('testID="ios-screencapture-picker"');
+    expect(meetingScreenSrc).toContain('(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission');
+  });
+
+  it('fetches live Paystack publicKey from /api/payments/config instead of hardcoding pk_test_ in DonationPanel', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const donationPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/DonationPanel.tsx'),
+      'utf8'
+    );
+    expect(donationPanelSrc).toContain('/api/payments/config');
+    expect(donationPanelSrc).not.toContain('pk_test_');
+    expect(donationPanelSrc).toContain('useSafeAreaInsets');
+  });
 });

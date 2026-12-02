@@ -110,7 +110,24 @@ module.exports = {
     ],
     extra: {
           "eas": {
-            "projectId": "9a37c584-561d-4e54-a152-6b8a32218f2b"
+            "projectId": "9a37c584-561d-4e54-a152-6b8a32218f2b",
+            "build": {
+              "experimental": {
+                "ios": {
+                  "appExtensions": [
+                    {
+                      "targetName": "BroadcastExtension",
+                      "bundleIdentifier": "com.konn3ct.BroadcastExtension",
+                      "entitlements": {
+                        "com.apple.security.application-groups": [
+                          "group.com.konn3ct"
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           }
         }
   },
