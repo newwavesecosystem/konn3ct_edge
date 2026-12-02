@@ -498,6 +498,8 @@ const styles = StyleSheet.create({
   },
   centerColumn: {
     width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
   },
   headingBlock: {
     alignItems: 'center',

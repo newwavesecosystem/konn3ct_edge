@@ -11,6 +11,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useResponsiveLayout } from '../../hooks/useResponsiveLayout';
 import { ImagePreviewModal, ImagePreviewData, isPreviewableImage } from './ImagePreviewModal';
 
 interface ChatPanelProps {
@@ -175,8 +176,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({ service }) => {
     setShowImagePreview(true);
   };
 
+  const { isTablet } = useResponsiveLayout();
+
   return (
-    <Animated.View style={[styles.container, { paddingBottom: keyboardHeightAnim }]}>
+    <Animated.View
+      style={[
+        styles.container,
+        isTablet && styles.tabletContainer,
+        { paddingBottom: keyboardHeightAnim },
+      ]}
+    >
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>Meeting Chat</Text>
@@ -434,6 +443,16 @@ const getStyles = (t: any) => StyleSheet.create({
     borderTopLeftRadius: 24, borderTopRightRadius: 24,
     shadowColor: '#000', shadowOffset: { width: 0, height: -5 },
     shadowOpacity: t.shadowOpacity, shadowRadius: 10, elevation: 10, zIndex: 100,
+  },
+  tabletContainer: {
+    left: undefined,
+    right: 16,
+    bottom: 92,
+    width: 400,
+    height: '76%',
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: t.border,
   },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 16, borderBottomWidth: 1, borderBottomColor: t.border },
   title: { color: t.textPrimary, fontSize: 18, fontWeight: 'bold' },

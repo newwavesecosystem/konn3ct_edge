@@ -240,6 +240,9 @@ const styles = StyleSheet.create({
 
   actionDock: {
     gap: 12,
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
   },
   signInBtn: {
     flexDirection: 'row',

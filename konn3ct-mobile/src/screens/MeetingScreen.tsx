@@ -142,6 +142,7 @@ import { ReactionsLayer } from "../components/meeting/ReactionsLayer";
 import { CaptionsOverlay } from "../components/meeting/CaptionsOverlay";
 import { APP_CONFIG } from "../config/appConfig";
 import { useNetworkQuality } from "../hooks/useNetworkQuality";
+import { useResponsiveLayout } from "../hooks/useResponsiveLayout";
 import { ReconnectionOverlay } from "../components/meeting/ReconnectionOverlay";
 import { ChatToast, ChatToastMessage } from "../components/meeting/ChatToast";
 import { ImagePreviewModal } from "../components/meeting/ImagePreviewModal";
@@ -193,6 +194,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const chatToastEnabled = useSettingsStore((s) => s.chatToastEnabled);
 
   const insets = useSafeAreaInsets();
+  const { isTablet, isLandscape } = useResponsiveLayout();
+  const isTabletLandscape = isTablet && isLandscape;
   const serviceRef = useRef<MediasoupService | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null); // Fix 10: ref for cleanup
   const recordingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -234,7 +237,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
     sharedGroupPhoto,
     setSharedGroupPhoto,
     pinnedParticipants,
+    roomName,
   } = useMeetingStore();
+  const routeRoomName = (route.params as any)?.roomName as string | undefined;
+  const displayedMeetingTitle =
+    (typeof routeRoomName === "string" && routeRoomName.trim()) ||
+    (typeof roomName === "string" && roomName.trim()) ||
+    roomId ||
+    "Meeting";
   const currentUserId = useMeetingStore((state) => state.currentUserId);
   const isLocalUserSpeaking = useMeetingStore(
     (state) => state.isLocalUserSpeaking,
@@ -2276,18 +2286,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
   );
   const getCardStyle = () => {
     if (activeScreenShare) {
+      if (isTabletLandscape) return styles.cardTabletSidebar;
+      if (isTablet) return styles.cardTabletGrid;
       return styles.cardGrid;
     }
     switch (totalItems) {
       case 1:
         return styles.cardSingle;
       case 2:
-        return styles.cardDouble;
+        return isTabletLandscape ? styles.cardTabletDoubleLandscape : styles.cardDouble;
       case 3:
       case 4:
         return styles.cardQuad;
       default:
-        return styles.cardGrid;
+        return isTablet ? styles.cardTabletGrid : styles.cardGrid;
     }
   };
 
@@ -2346,8 +2358,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
           >
             {!hasVideo ? (
               <View style={styles.cameraOff}>
-                <View style={styles.avatarCircle}>
-                  <Text style={styles.avatarText}>{getInitials(p.name)}</Text>
+                <View style={styles.avatarRing}>
+                  <View style={styles.avatarCircle}>
+                    <Text style={styles.avatarText}>{getInitials(p.name)}</Text>
+                  </View>
                 </View>
                 {p.audioOnlyMode && !isPeerReconnecting && (
                   <View style={styles.audioOnlyPill}>
@@ -2520,11 +2534,26 @@ export default function MeetingScreen({ route, navigation }: Props) {
             />
           ) : (
             <View style={styles.cameraOff}>
-              <View style={styles.avatarCircle}>
-                <Text style={styles.avatarText}>
-                  {getInitials(localUserName)}
-                </Text>
+              <View style={styles.avatarRing}>
+                <View style={styles.avatarCircle}>
+                  <Text style={styles.avatarText}>
+                    {getInitials(localUserName)}
+                  </Text>
+                </View>
               </View>
+              {displayedHumanCount <= 1 && !activeScreenShare && !isPipMode && (
+                <TouchableOpacity
+                  style={styles.soloInvitePill}
+                  activeOpacity={0.78}
+                  onPress={copyMeetingLink}
+                  testID="solo-invite-hint-pill"
+                >
+                  <UserPlus size={12} color="rgba(255,255,255,0.9)" strokeWidth={2.2} />
+                  <Text style={styles.soloInvitePillText}>
+                    Waiting for others • Tap to invite
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
           )}
           {localStream && !isCameraOff && (
@@ -2891,8 +2920,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 <Lock size={10} color={tokens.primary} strokeWidth={2.5} />
               </View>
               <View style={styles.headerTextStack}>
-                <Text style={styles.headerTitle} numberOfLines={1}>
-                  {roomId || "Meeting"}
+                <Text
+                  style={styles.headerTitle}
+                  numberOfLines={1}
+                  testID="meeting-header-title"
+                >
+                  {displayedMeetingTitle}
                 </Text>
                 <View style={styles.headerMeta}>
                   <View
@@ -3096,7 +3129,164 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      {activeScreenShare && activeScreenShare.screenStream && (
+      {/* Desktop-Style Split Screen-Share Stage on iPad / Tablet Landscape */}
+      {isTabletLandscape && activeScreenShare && activeScreenShare.screenStream && !isScreenShareFullScreen ? (
+        <View
+          style={[
+            styles.tabletSplitStage,
+            {
+              paddingTop: degradationStage !== "normal" ? safeTop + 114 : safeTop + 66,
+              paddingBottom: safeBottom + 94,
+            },
+          ]}
+          testID="tablet-screenshare-split-stage"
+        >
+          <View
+            style={styles.tabletScreenSharePane}
+            testID="remote-screenshare-container"
+          >
+            <View style={styles.screenShareTopBar} testID="screenshare-tabs-bar">
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.screenShareTabsPill}
+              >
+                {activeScreenShares.map((sharer) => {
+                  const isSelected = sharer.id === activeScreenShare.id;
+                  return (
+                    <TouchableOpacity
+                      key={sharer.id}
+                      style={[
+                        styles.screenShareTabBtn,
+                        isSelected && styles.screenShareTabBtnActive,
+                      ]}
+                      activeOpacity={0.85}
+                      onPress={() => setSelectedScreenShareUserId(sharer.id)}
+                      testID={`screenshare-tab-${sharer.id}`}
+                    >
+                      <Text
+                        style={[
+                          styles.screenShareTabText,
+                          isSelected && styles.screenShareTabTextActive,
+                        ]}
+                        numberOfLines={1}
+                      >
+                        {sharer.name}'s Screen
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            <View
+              style={styles.screenShareViewport}
+              {...screenSharePanResponder.panHandlers}
+            >
+              <View
+                style={[
+                  styles.screenShareView,
+                  {
+                    transform: [
+                      { scale: screenShareZoom },
+                      { translateX: screenSharePan.x / screenShareZoom },
+                      { translateY: screenSharePan.y / screenShareZoom },
+                    ],
+                  },
+                ]}
+              >
+                <RTCView
+                  key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-tablet-split`}
+                  streamURL={
+                    activeScreenShare.screenStream.toURL
+                      ? activeScreenShare.screenStream.toURL()
+                      : ""
+                  }
+                  style={styles.screenShareView}
+                  objectFit={screenShareFitMode}
+                  zOrder={1}
+                />
+              </View>
+            </View>
+
+            <View style={styles.screenShareControlsRow}>
+              <View style={styles.screenShareZoomPill}>
+                <TouchableOpacity
+                  style={[
+                    styles.screenShareZoomBtn,
+                    screenShareZoom <= 1.01 && { opacity: 0.45 },
+                  ]}
+                  disabled={screenShareZoom <= 1.01}
+                  onPress={handleScreenShareZoomOut}
+                  testID="screenshare-zoom-out"
+                >
+                  <ZoomOut size={14} color="#ffffff" strokeWidth={2.3} />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.screenShareZoomResetBtn}
+                  onPress={handleScreenShareZoomReset}
+                  testID="screenshare-zoom-reset"
+                >
+                  <Text style={styles.screenShareZoomText}>
+                    {Math.round(screenShareZoom * 100)}%
+                  </Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[
+                    styles.screenShareZoomBtn,
+                    screenShareZoom >= 3.99 && { opacity: 0.45 },
+                  ]}
+                  disabled={screenShareZoom >= 3.99}
+                  onPress={handleScreenShareZoomIn}
+                  testID="screenshare-zoom-in"
+                >
+                  <ZoomIn size={14} color="#ffffff" strokeWidth={2.3} />
+                </TouchableOpacity>
+              </View>
+
+              <TouchableOpacity
+                style={styles.screenShareActionBtn}
+                activeOpacity={0.8}
+                onPress={() =>
+                  setScreenShareFitMode((prev) =>
+                    prev === "contain" ? "cover" : "contain",
+                  )
+                }
+                testID="toggle-screenshare-fit"
+              >
+                <Text style={styles.screenShareActionBtnText}>
+                  {screenShareFitMode === "contain" ? "Fill" : "Fit"}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.screenShareActionBtn}
+                activeOpacity={0.8}
+                onPress={() => {
+                  setIsScreenShareFullScreen(true);
+                  setShowFullScreenChrome(true);
+                }}
+                testID="toggle-screenshare-fullscreen"
+              >
+                <Maximize2 size={14} color="#ffffff" strokeWidth={2.3} />
+                <Text style={styles.screenShareActionBtnText}>Full Screen</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          {/* Right Participant Sidebar (Desktop-style filmstrip) */}
+          <View style={styles.tabletParticipantSidebar}>
+            <ScrollView
+              showsVerticalScrollIndicator={true}
+              contentContainerStyle={styles.tabletSidebarScroll}
+            >
+              {renderCards()}
+            </ScrollView>
+          </View>
+        </View>
+      ) : null}
+
+      {!isTabletLandscape && activeScreenShare && activeScreenShare.screenStream && (
         <View
           key={isScreenShareFullScreen ? "screenshare-fullscreen" : "screenshare-portrait"}
           style={[
@@ -3318,10 +3508,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      {!isScreenShareFullScreen && (
+      {!isScreenShareFullScreen && !(isTabletLandscape && activeScreenShare && activeScreenShare.screenStream) && (
         <View
           style={[
             styles.videoGrid,
+            !activeScreenShare &&
+              !isPipMode && {
+                paddingTop: safeTop + 62,
+                paddingBottom: safeBottom + (isTablet ? 92 : 76),
+              },
             activeScreenShare && styles.videoGridShrunk,
           ]}
         >
@@ -3351,16 +3546,16 @@ export default function MeetingScreen({ route, navigation }: Props) {
               )}
             </View>
           )}
-          {totalItems <= 4 && !activeScreenShare ? (
+          {totalItems === 1 && !activeScreenShare ? (
+            <View style={styles.singleCardStage} testID="single-participant-stage">
+              {renderCards()}
+            </View>
+          ) : totalItems <= 4 && !activeScreenShare ? (
             <View
               style={[
                 styles.gridInner,
                 styles.remoteGrid,
-                { height: "100%" },
-                !activeScreenShare &&
-                  !isPipMode && {
-                    paddingBottom: safeBottom + 78,
-                  },
+                { flex: 1, alignContent: "center", alignItems: "center" },
               ]}
             >
               {renderCards()}
@@ -3386,9 +3581,254 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
       {!isPipMode && !isScreenShareFullScreen && (
         <View
-          style={[styles.bottomToolbarContainer, { bottom: safeBottom + 16 }]}
+          style={[styles.bottomToolbarContainer, { bottom: safeBottom + (isTablet ? 14 : 16) }, isTablet && styles.tabletToolbarContainer]}
         >
-          <View style={[styles.floatingBar, { gap: 6 }]}>
+          {isTablet ? (
+            <View style={styles.tabletToolbarRow} testID="tablet-desktop-toolbar">
+              {/* Left: Live Captions toggle (matches desktop bar) */}
+              <View style={styles.tabletSideGroup}>
+                <TouchableOpacity
+                  style={[
+                    styles.tabletUtilityBtn,
+                    isCaptionsEnabled && styles.tabletUtilityBtnActive,
+                  ]}
+                  onPress={toggleCaptions}
+                  testID="tablet-captions-btn"
+                >
+                  <Subtitles
+                    size={21}
+                    color={isCaptionsEnabled ? tokens.textInverse : tokens.textPrimary}
+                    strokeWidth={2}
+                  />
+                </TouchableOpacity>
+              </View>
+
+              {/* Center: Spacious Desktop-Style Media Controls Pill */}
+              <View style={styles.tabletCenterPill}>
+                <TouchableOpacity
+                  style={!isMicMuted ? styles.tabletToolBtnActive : styles.tabletToolBtnMuted}
+                  onPress={toggleMic}
+                  testID="toggle-mic"
+                >
+                  {isMicMuted ? (
+                    <MicOff size={22} color={tokens.danger} />
+                  ) : (
+                    <Mic size={22} color={tokens.textInverse} strokeWidth={2.2} />
+                  )}
+                </TouchableOpacity>
+
+                {(() => {
+                  const videoTrack = localStream?.getVideoTracks()?.[0];
+                  const isCameraActive =
+                    !isCameraOff &&
+                    (serviceRef.current?.isCameraProducerActive ?? false) &&
+                    videoTrack?.readyState === "live" &&
+                    videoTrack?.enabled === true;
+
+                  return (
+                    <TouchableOpacity
+                      style={isCameraActive ? styles.tabletToolBtnActive : styles.tabletToolBtnMuted}
+                      onPress={toggleCamera}
+                      testID="toggle-camera"
+                    >
+                      {!isCameraActive ? (
+                        <VideoOff size={22} color={tokens.danger} />
+                      ) : (
+                        <VideoIcon
+                          size={22}
+                          color={tokens.textInverse}
+                          strokeWidth={2.2}
+                        />
+                      )}
+                    </TouchableOpacity>
+                  );
+                })()}
+
+                <TouchableOpacity
+                  style={
+                    isHandRaisedLocally
+                      ? styles.tabletToolBtnActive
+                      : styles.tabletToolBtnNeutral
+                  }
+                  onPress={toggleHandRaise}
+                  testID="tablet-hand-btn"
+                >
+                  <Hand
+                    size={22}
+                    color={
+                      isHandRaisedLocally ? tokens.textInverse : tokens.textPrimary
+                    }
+                    fill={isHandRaisedLocally ? tokens.textInverse : "none"}
+                    strokeWidth={2}
+                  />
+                </TouchableOpacity>
+
+                {Platform.OS === "android" && effectiveScreenSharePermission && (
+                  <TouchableOpacity
+                    style={
+                      isScreenSharing
+                        ? styles.tabletToolBtnScreenActive
+                        : styles.tabletToolBtnNeutral
+                    }
+                    onPress={toggleScreenShare}
+                    testID="toggle-screenshare"
+                  >
+                    {isScreenSharing ? (
+                      <MonitorOff size={22} color="#ffffff" strokeWidth={2} />
+                    ) : (
+                      <MonitorUp
+                        size={22}
+                        color={tokens.textPrimary}
+                        strokeWidth={2}
+                      />
+                    )}
+                  </TouchableOpacity>
+                )}
+
+                <TouchableOpacity
+                  style={styles.tabletToolBtnNeutral}
+                  onPress={() => setIsMoreMenuVisible(true)}
+                  testID="more-button"
+                >
+                  <MoreVertical
+                    size={22}
+                    color={tokens.textPrimary}
+                    strokeWidth={2}
+                  />
+                </TouchableOpacity>
+
+                <View style={styles.toolbarDivider} />
+
+                <TouchableOpacity
+                  style={styles.tabletEndCallBtn}
+                  onPress={handleLeave}
+                  testID="leave-button"
+                >
+                  <View style={{ transform: [{ rotate: "135deg" }] }}>
+                    <Phone size={20} color={tokens.textInverse} strokeWidth={2.2} />
+                  </View>
+                  <Text style={styles.tabletEndCallText}>End</Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* Right: Direct Desktop-Style Panel Shortcuts */}
+              <View style={styles.tabletSideGroup}>
+                <TouchableOpacity
+                  style={[
+                    styles.tabletUtilityBtn,
+                    activePane === "chat" && styles.tabletUtilityBtnActive,
+                  ]}
+                  onPress={() =>
+                    setActivePane(activePane === "chat" ? "none" : "chat")
+                  }
+                  testID="tablet-chat-btn"
+                >
+                  <MessageSquare
+                    size={20}
+                    color={activePane === "chat" ? tokens.textInverse : tokens.textPrimary}
+                    strokeWidth={2}
+                  />
+                  {unreadChatCount > 0 && (
+                    <View style={styles.tabletCountBadge}>
+                      <Text style={styles.tabletCountBadgeText}>
+                        {unreadChatCount > 9 ? "9+" : unreadChatCount}
+                      </Text>
+                    </View>
+                  )}
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.tabletUtilityBtn,
+                    activePane === "participants" && styles.tabletUtilityBtnActive,
+                  ]}
+                  onPress={() =>
+                    setActivePane(
+                      activePane === "participants" ? "none" : "participants",
+                    )
+                  }
+                  testID="tablet-participants-btn"
+                >
+                  <Users
+                    size={20}
+                    color={
+                      activePane === "participants"
+                        ? tokens.textInverse
+                        : tokens.textPrimary
+                    }
+                    strokeWidth={2}
+                  />
+                  <View style={styles.tabletCountBadgeNeutral}>
+                    <Text style={styles.tabletCountBadgeNeutralText}>
+                      {displayedHumanCount}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.tabletUtilityBtn,
+                    activePane === "polls" && styles.tabletUtilityBtnActive,
+                  ]}
+                  onPress={() =>
+                    setActivePane(activePane === "polls" ? "none" : "polls")
+                  }
+                  testID="tablet-polls-btn"
+                >
+                  <BarChart2
+                    size={20}
+                    color={activePane === "polls" ? tokens.textInverse : tokens.textPrimary}
+                    strokeWidth={2}
+                  />
+                </TouchableOpacity>
+
+                {canModeratePins && (
+                  <TouchableOpacity
+                    style={[
+                      styles.tabletUtilityBtn,
+                      activePane === "security" && styles.tabletUtilityBtnActive,
+                    ]}
+                    onPress={() =>
+                      setActivePane(activePane === "security" ? "none" : "security")
+                    }
+                    testID="tablet-security-btn"
+                  >
+                    <Shield
+                      size={20}
+                      color={
+                        activePane === "security"
+                          ? tokens.textInverse
+                          : tokens.textPrimary
+                      }
+                      strokeWidth={2}
+                    />
+                  </TouchableOpacity>
+                )}
+
+                <TouchableOpacity
+                  style={[
+                    styles.tabletUtilityBtn,
+                    activePane === "settings" && styles.tabletUtilityBtnActive,
+                  ]}
+                  onPress={() =>
+                    setActivePane(activePane === "settings" ? "none" : "settings")
+                  }
+                  testID="tablet-settings-btn"
+                >
+                  <Settings
+                    size={20}
+                    color={
+                      activePane === "settings"
+                        ? tokens.textInverse
+                        : tokens.textPrimary
+                    }
+                    strokeWidth={2}
+                  />
+                </TouchableOpacity>
+              </View>
+            </View>
+          ) : (
+            <View style={[styles.floatingBar, { gap: 6 }]}>
             <TouchableOpacity
               style={!isMicMuted ? styles.toolBtnActive : styles.toolBtnMuted}
               onPress={toggleMic}
@@ -3493,6 +3933,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               </View>
             </TouchableOpacity>
           </View>
+          )}
         </View>
       )}
 
@@ -4491,11 +4932,16 @@ const getStyles = (t: any) =>
     gridInnerHorizontal: { flexDirection: "row", flexWrap: "nowrap" },
 
     // Card Sizes — Modern rounded cards
+    singleCardStage: {
+      flex: 1,
+      paddingHorizontal: 14,
+      paddingVertical: 10,
+      justifyContent: "center",
+    },
     cardSingle: {
-      width: "96%",
-      height: "96%",
+      flex: 1,
+      width: "100%",
       backgroundColor: t.bgTile,
-      margin: "2%",
       borderRadius: 20,
       overflow: "hidden",
       position: "relative",
@@ -4536,6 +4982,201 @@ const getStyles = (t: any) =>
       borderWidth: 2.5,
       borderColor: "transparent",
     },
+    cardTabletDoubleLandscape: {
+      width: "47%",
+      height: "86%",
+      backgroundColor: t.bgTile,
+      margin: "1.5%",
+      borderRadius: 22,
+      overflow: "hidden",
+      position: "relative",
+      borderWidth: 2.5,
+      borderColor: "transparent",
+    },
+    cardTabletGrid: {
+      width: "31%",
+      height: 220,
+      backgroundColor: t.bgTile,
+      margin: "1%",
+      borderRadius: 20,
+      overflow: "hidden",
+      position: "relative",
+      borderWidth: 2.5,
+      borderColor: "transparent",
+    },
+    cardTabletSidebar: {
+      width: "100%",
+      height: 152,
+      backgroundColor: t.bgTile,
+      marginBottom: 10,
+      borderRadius: 16,
+      overflow: "hidden",
+      position: "relative",
+      borderWidth: 2.5,
+      borderColor: "transparent",
+    },
+    tabletSplitStage: {
+      flex: 1,
+      flexDirection: "row",
+      paddingHorizontal: 16,
+      gap: 12,
+      backgroundColor: t.bg,
+    },
+    tabletScreenSharePane: {
+      flex: 1,
+      backgroundColor: "#000000",
+      borderRadius: 20,
+      overflow: "hidden",
+      position: "relative",
+    },
+    tabletParticipantSidebar: {
+      width: 248,
+      height: "100%",
+    },
+    tabletSidebarScroll: {
+      paddingBottom: 12,
+    },
+    tabletToolbarContainer: {
+      paddingHorizontal: 20,
+    },
+    tabletToolbarRow: {
+      width: "100%",
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+    },
+    tabletSideGroup: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+    },
+    tabletCenterPill: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 10,
+      backgroundColor: t.toolbarBg,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      borderRadius: 26,
+      borderWidth: 1,
+      borderColor: t.border,
+      shadowColor: "#000",
+      shadowOffset: { width: 0, height: 8 },
+      shadowOpacity: t.shadowOpacity * 1.5,
+      shadowRadius: 24,
+      elevation: 10,
+    },
+    tabletToolBtnActive: {
+      width: 50,
+      height: 50,
+      borderRadius: 16,
+      justifyContent: "center",
+      alignItems: "center",
+      backgroundColor: t.bgActive,
+    },
+    tabletToolBtnMuted: {
+      width: 50,
+      height: 50,
+      borderRadius: 16,
+      justifyContent: "center",
+      alignItems: "center",
+      backgroundColor: t.dangerHover,
+      borderWidth: 1.5,
+      borderColor: t.danger,
+    },
+    tabletToolBtnNeutral: {
+      width: 50,
+      height: 50,
+      borderRadius: 16,
+      backgroundColor: t.bgElevated,
+      justifyContent: "center",
+      alignItems: "center",
+      borderWidth: 1,
+      borderColor: t.border,
+    },
+    tabletToolBtnScreenActive: {
+      width: 50,
+      height: 50,
+      borderRadius: 16,
+      backgroundColor: "#ef4444",
+      justifyContent: "center",
+      alignItems: "center",
+    },
+    tabletEndCallBtn: {
+      height: 50,
+      paddingHorizontal: 22,
+      borderRadius: 16,
+      backgroundColor: t.danger,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 8,
+      shadowColor: t.danger,
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: 0.32,
+      shadowRadius: 8,
+      elevation: 4,
+    },
+    tabletEndCallText: {
+      color: t.textInverse,
+      fontSize: 15,
+      fontWeight: "700",
+      fontFamily: "Inter",
+    },
+    tabletUtilityBtn: {
+      width: 46,
+      height: 46,
+      borderRadius: 14,
+      backgroundColor: t.toolbarBg,
+      borderWidth: 1,
+      borderColor: t.border,
+      justifyContent: "center",
+      alignItems: "center",
+      position: "relative",
+      shadowColor: "#000",
+      shadowOffset: { width: 0, height: 4 },
+      shadowOpacity: t.shadowOpacity,
+      shadowRadius: 10,
+      elevation: 4,
+    },
+    tabletUtilityBtnActive: {
+      backgroundColor: t.bgActive,
+      borderColor: t.bgActive,
+    },
+    tabletCountBadge: {
+      position: "absolute",
+      top: -4,
+      right: -4,
+      minWidth: 18,
+      height: 18,
+      borderRadius: 9,
+      backgroundColor: t.danger,
+      justifyContent: "center",
+      alignItems: "center",
+      paddingHorizontal: 4,
+    },
+    tabletCountBadgeText: {
+      color: "#ffffff",
+      fontSize: 10,
+      fontWeight: "700",
+    },
+    tabletCountBadgeNeutral: {
+      position: "absolute",
+      top: -4,
+      right: -4,
+      minWidth: 18,
+      height: 18,
+      borderRadius: 9,
+      backgroundColor: t.primary,
+      justifyContent: "center",
+      alignItems: "center",
+      paddingHorizontal: 4,
+    },
+    tabletCountBadgeNeutralText: {
+      color: "#ffffff",
+      fontSize: 10,
+      fontWeight: "700",
+    },
     remoteVideoWrapperHorizontal: {
       width: 140,
       height: 140,
@@ -4560,11 +5201,11 @@ const getStyles = (t: any) =>
       position: "absolute",
       bottom: 10,
       left: 10,
-      right: 40,
-      backgroundColor: "rgba(0, 0, 0, 0.35)",
-      paddingHorizontal: 8,
-      paddingVertical: 4,
-      borderRadius: 10,
+      maxWidth: "72%",
+      backgroundColor: "rgba(15, 23, 42, 0.56)",
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+      borderRadius: 12,
       flexDirection: "row",
       alignItems: "center",
     },
@@ -4831,6 +5472,15 @@ const getStyles = (t: any) =>
       justifyContent: "center",
       alignItems: "center",
     },
+    avatarRing: {
+      width: 96,
+      height: 96,
+      borderRadius: 48,
+      borderWidth: 2,
+      borderColor: "rgba(255, 255, 255, 0.28)",
+      justifyContent: "center",
+      alignItems: "center",
+    },
     avatarCircle: {
       width: 80,
       height: 80,
@@ -4838,6 +5488,24 @@ const getStyles = (t: any) =>
       backgroundColor: t.avatarBg,
       justifyContent: "center",
       alignItems: "center",
+    },
+    soloInvitePill: {
+      marginTop: 18,
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      backgroundColor: "rgba(15, 23, 42, 0.34)",
+      borderWidth: 1,
+      borderColor: "rgba(255, 255, 255, 0.18)",
+      paddingHorizontal: 14,
+      paddingVertical: 7,
+      borderRadius: 999,
+    },
+    soloInvitePillText: {
+      color: "rgba(255, 255, 255, 0.92)",
+      fontSize: 12,
+      fontWeight: "600",
+      fontFamily: "Inter",
     },
     avatarText: {
       color: t.textInverse,

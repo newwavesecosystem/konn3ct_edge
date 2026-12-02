@@ -314,6 +314,10 @@ export default function GuestJoinScreen() {
         validation?.data?.url ||
         validation?.data?.slug ||
         room;
+      const resolvedRoomName =
+        validation?.data?.name ||
+        validation?.room?.name ||
+        undefined;
 
       // 3. Release preview camera/mic tracks cleanly before handoff to Lobby -> Meeting
       stopAllPreviewMedia();
@@ -322,6 +326,7 @@ export default function GuestJoinScreen() {
       //    before forwarding to the meeting screen.
       navigation.navigate('GuestLobby', {
         roomId: canonicalRoom,
+        ...(resolvedRoomName ? { roomName: resolvedRoomName } : {}),
         meetingToken,
         signalUrl,
         micOn,
@@ -651,6 +656,9 @@ const styles = StyleSheet.create({
   },
   contentWrapper: {
     flex: 1,
+    width: '100%',
+    maxWidth: 480,
+    alignSelf: 'center',
   },
   headingBlock: {
     marginBottom: 18,

@@ -567,8 +567,14 @@ const styles = StyleSheet.create({
   headingBlock: {
     marginBottom: 18,
     paddingHorizontal: 2,
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
   },
   formCard: {
+    width: '100%',
+    maxWidth: 460,
+    alignSelf: 'center',
     backgroundColor: AUTH_COLORS.surface,
     borderRadius: 22,
     paddingHorizontal: 20,

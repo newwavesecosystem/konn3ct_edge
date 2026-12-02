@@ -1,9 +1,7 @@
 import React from 'react';
-import { View, StyleSheet, Dimensions, StatusBar } from 'react-native';
+import { View, StyleSheet, StatusBar, useWindowDimensions } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import Svg, { Path, Circle } from 'react-native-svg';
-
-const { width, height } = Dimensions.get('window');
 
 export const AUTH_COLORS = {
   bgTop: '#F8FBFF',
@@ -40,6 +38,7 @@ export const AUTH_COLORS = {
  * so the dark navy Konn3ct wordmark always sits on a high-contrast light surface.
  */
 export function AuthBackdrop() {
+  const { width, height } = useWindowDimensions();
   return (
     <View style={StyleSheet.absoluteFill} pointerEvents="none" testID="auth-airy-backdrop">
       <StatusBar barStyle="dark-content" backgroundColor="transparent" translucent />

@@ -3308,6 +3308,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
     expect(meetingScreenSrc).toContain('testID="solo-invite-hint-pill"');
     expect(meetingScreenSrc).toContain('testID="meeting-header-title"');
+    expect(meetingScreenSrc).toContain('testID="single-participant-stage"');
     expect(meetingScreenSrc).toContain('{displayedMeetingTitle}');
     expect(meetingScreenSrc).toContain('alignContent: "center"');
     expect(meetingScreenSrc).toContain('maxWidth: "72%"');
@@ -3414,5 +3415,49 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(signupSrc).toContain('<AuthBackdrop />');
     expect(signupSrc).toContain('testID="signup-back-button"');
     expect(signupSrc).not.toContain('svgContainer');
+  });
+
+  it('adapts auth screens, MeetingScreen toolbar, split screen-share stage, and side panels for iPad/tablet layouts', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const responsiveHookSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/hooks/useResponsiveLayout.ts'),
+      'utf8'
+    );
+    expect(responsiveHookSrc).toContain('useWindowDimensions');
+    expect(responsiveHookSrc).toContain('const isTablet = width >= 768');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('testID="tablet-desktop-toolbar"');
+    expect(meetingSrc).toContain('testID="tablet-captions-btn"');
+    expect(meetingSrc).toContain('testID="tablet-chat-btn"');
+    expect(meetingSrc).toContain('testID="tablet-participants-btn"');
+    expect(meetingSrc).toContain('testID="tablet-screenshare-split-stage"');
+    expect(meetingSrc).toContain('cardTabletGrid');
+    expect(meetingSrc).toContain('cardTabletSidebar');
+
+    const chatPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ChatPanel.tsx'),
+      'utf8'
+    );
+    expect(chatPanelSrc).toContain('tabletContainer');
+
+    const participantsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsPanelSrc).toContain('tabletContainer');
+
+    const loginSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LoginScreen.tsx'),
+      'utf8'
+    );
+    expect(loginSrc).toContain('maxWidth: 460');
   });
 });
