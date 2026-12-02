@@ -3,6 +3,7 @@
 import React from "react";
 import { useMeeting } from "@/lib/meeting-context";
 import { getVisibleHumanParticipants } from "@/lib/participants";
+import { getAppBranding } from "@/lib/branding";
 import { useSearchParams, useRouter } from "next/navigation";
 import { StageView } from "./StageView";
 import { MeetingControls } from "./MeetingControls";
@@ -202,7 +203,7 @@ export function MeetingShell() {
     security: <SecurityPanel />,
   };
 
-  const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
+  const { appName, iconPath } = getAppBranding();
 
   const isPreAdmissionConnecting = !hasBeenAdmitted && !isBot && searchParams?.get('bot') !== 'true' && ['disconnected', 'fetching-token', 'connecting', 'reconnecting'].includes(webrtcStatus);
 
@@ -212,7 +213,7 @@ export function MeetingShell() {
       <div className="flex flex-col items-center justify-center h-[100dvh]" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
         <div className="p-8 rounded-2xl max-w-md w-full text-center" style={{ backgroundColor: "var(--mt-bg-elevated)", border: "1px solid var(--mt-border)" }}>
           <img
-            src="/konn3ct-icon.png"
+            src={iconPath}
             alt={appName}
             className="w-16 h-16 rounded-2xl object-contain mx-auto mb-6"
           />
@@ -336,7 +337,7 @@ export function MeetingShell() {
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
             <img
-              src="/konn3ct-icon.png"
+              src={iconPath}
               alt={appName}
               className="w-7 h-7 rounded-lg object-contain shrink-0"
             />

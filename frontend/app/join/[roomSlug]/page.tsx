@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
 import { useVirtualBackgrounds } from "@/hooks/use-virtual-backgrounds";
 import { cn } from "@/lib/utils";
+import { getAppBranding } from "@/lib/branding";
 import { Avatar } from "@/components/ui/Avatar";
 import { VideoProcessor, VirtualBackgroundMode } from "@/lib/video-processor";
 import {
@@ -473,7 +474,7 @@ export default function JoinPage({
     }
   };
 
-  const appName = process.env.NEXT_PUBLIC_APP_NAME || "Konn3ct";
+  const { appName, iconPath } = getAppBranding();
 
   const { backgrounds } = useVirtualBackgrounds();
   return (
@@ -482,7 +483,7 @@ export default function JoinPage({
       <header className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-4 border-b border-white/5">
         <div className="flex items-center gap-2">
           <img
-            src="/konn3ct-icon.png"
+            src={iconPath}
             alt={appName}
             className="w-8 h-8 rounded-lg object-contain shrink-0"
           />

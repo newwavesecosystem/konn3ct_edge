@@ -1,12 +1,12 @@
 import { NextResponse } from "next/server";
 import fs from "fs";
 import path from "path";
+import { getAppBranding } from "@/lib/branding";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const appName = process.env.NEXT_PUBLIC_APP_NAME || "";
-  const logoName = appName === "Konn3ct" ? "konn3ct_logo.png" : "conference_logo.png";
+  const logoName = getAppBranding().isKonn3ct ? "konn3ct_logo.png" : "conference_logo.png";
   const logoPath = path.join(process.cwd(), "app", logoName);
 
   try {
