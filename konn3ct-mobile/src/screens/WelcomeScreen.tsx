@@ -1,126 +1,154 @@
 import React, { useRef, useEffect } from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet,
-  Animated, Platform, Dimensions, Image,
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  Animated,
+  Image,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
-import { LogIn, Users } from 'lucide-react-native';
-import Svg, { Path } from 'react-native-svg';
+import {
+  LogIn,
+  Users,
+  ChevronRight,
+  Video,
+  Sparkles,
+  ShieldCheck,
+} from 'lucide-react-native';
 import { APP_CONFIG, APP_LOGO } from '../config/appConfig';
+import { AuthBackdrop, AUTH_COLORS } from '../components/auth/AuthBackdrop';
 
-const { width } = Dimensions.get('window');
-
-const COLORS = {
-  pageBg: '#ffffff',
-  brandGreen: '#207450',
-  brandGreenLight: '#f0fdf4',
-  brandGreenBorder: '#86efac',
-  textPrimary: '#1a1a1a',
-  textSecondary: '#666666',
-  textMuted: '#a0a0a0',
-  white: '#ffffff',
-  guestBg: '#f8fafc',
-  guestBorder: '#e2e8f0',
-};
+const FEATURE_PILLS = [
+  { icon: Video, label: 'HD Video' },
+  { icon: Sparkles, label: 'AI Summaries' },
+  { icon: ShieldCheck, label: 'Encrypted' },
+];
 
 export default function WelcomeScreen() {
   const navigation = useNavigation<any>();
   const insets = useSafeAreaInsets();
 
-  const fadeAnim  = useRef(new Animated.Value(0)).current;
-  const slideAnim = useRef(new Animated.Value(40)).current;
+  const fadeAnim = useRef(new Animated.Value(0)).current;
+  const slideAnim = useRef(new Animated.Value(24)).current;
 
   useEffect(() => {
     Animated.parallel([
-      Animated.timing(fadeAnim,  { toValue: 1, duration: 700, useNativeDriver: true }),
-      Animated.timing(slideAnim, { toValue: 0, duration: 700, useNativeDriver: true }),
+      Animated.timing(fadeAnim, {
+        toValue: 1,
+        duration: 550,
+        useNativeDriver: true,
+      }),
+      Animated.timing(slideAnim, {
+        toValue: 0,
+        duration: 550,
+        useNativeDriver: true,
+      }),
     ]).start();
   }, []);
 
   return (
-    <View style={[styles.pageContainer, { paddingBottom: insets.bottom }]}>
-      {/* Green wave header — same as LoginScreen */}
-      <View style={styles.svgContainer}>
-        <Svg width={width} height={280} viewBox={`0 0 ${width} 280`}>
-          <Path
-            fill={COLORS.brandGreen}
-            d={`M0,0 L${width},0 L${width},180 C${width * 0.75},280 ${width * 0.25},120 0,220 Z`}
-          />
-        </Svg>
-      </View>
+    <View
+      style={[
+        styles.pageContainer,
+        {
+          paddingTop: Math.max(insets.top + 20, 44),
+          paddingBottom: Math.max(insets.bottom + 20, 28),
+        },
+      ]}
+    >
+      <AuthBackdrop />
 
-      {/* Fixed header — logo + welcome text */}
-      <View style={[styles.fixedHeader, { paddingTop: Platform.OS === 'ios' ? insets.top + 10 : 30 }]}>
-        <View style={styles.logoContainer}>
-          <Image source={APP_LOGO} style={styles.logo} resizeMode="contain" />
+      {/* Top Brand Header on clean light canvas */}
+      <Animated.View style={[styles.brandHeader, { opacity: fadeAnim }]}>
+        <Image source={APP_LOGO} style={styles.logo} resizeMode="contain" />
+        <View style={styles.taglinePill}>
+          <View style={styles.taglineDot} />
+          <Text style={styles.taglineText}>Connection Freedom</Text>
         </View>
-        <Animated.View style={[styles.titleSection, { opacity: fadeAnim }]}>
-          <Text style={styles.welcomeTitle}>Welcome</Text>
-          <View style={styles.titleUnderline} />
-          <Text style={styles.welcomeSubtitle}>
-            Sign in to your account or join a meeting without one
-          </Text>
-        </Animated.View>
-      </View>
+      </Animated.View>
 
-      {/* Card */}
+      {/* Center Editorial Hero & Capability Anchor */}
       <Animated.View
         style={[
-          styles.card,
+          styles.heroSection,
           { opacity: fadeAnim, transform: [{ translateY: slideAnim }] },
         ]}
       >
-        {/* Sign In button */}
+        <Text style={styles.heroTitle}>
+          Seamless meetings,{'\n'}
+          <Text style={styles.heroTitleAccent}>without limits.</Text>
+        </Text>
+        <Text style={styles.heroSubtitle}>
+          Host crystal-clear video meetings, collaborate in real time, or join
+          instantly with a room ID.
+        </Text>
+
+        {/* Compact trust & feature strip */}
+        <View style={styles.featureRow}>
+          {FEATURE_PILLS.map(({ icon: Icon, label }) => (
+            <View key={label} style={styles.featurePill}>
+              <Icon size={14} color={AUTH_COLORS.brandGreen} strokeWidth={2.2} />
+              <Text style={styles.featurePillText}>{label}</Text>
+            </View>
+          ))}
+        </View>
+      </Animated.View>
+
+      {/* Bottom Thumb-Friendly Action Dock */}
+      <Animated.View
+        style={[
+          styles.actionDock,
+          { opacity: fadeAnim, transform: [{ translateY: slideAnim }] },
+        ]}
+      >
+        {/* Primary CTA: Sign In */}
         <TouchableOpacity
           style={styles.signInBtn}
-          activeOpacity={0.8}
+          activeOpacity={0.86}
           onPress={() => navigation.navigate('Login')}
           testID="welcome-signin-button"
         >
-          <View style={styles.btnIconCircle}>
-            <LogIn size={20} color={COLORS.white} strokeWidth={2.5} />
+          <View style={styles.signInIconBox}>
+            <LogIn size={20} color={AUTH_COLORS.white} strokeWidth={2.2} />
           </View>
           <View style={styles.btnTextGroup}>
             <Text style={styles.signInBtnTitle}>Sign In</Text>
-            <Text style={styles.signInBtnSub}>Access your account & rooms</Text>
+            <Text style={styles.signInBtnSub}>Access your workspace & rooms</Text>
           </View>
+          <ChevronRight size={20} color="rgba(255,255,255,0.85)" strokeWidth={2.2} />
         </TouchableOpacity>
 
-        {/* Divider */}
-        <View style={styles.dividerRow}>
-          <View style={styles.dividerLine} />
-          <Text style={styles.dividerText}>or</Text>
-          <View style={styles.dividerLine} />
-        </View>
-
-        {/* Join as Guest button */}
+        {/* Secondary CTA: Join as Guest */}
         <TouchableOpacity
           style={styles.guestBtn}
-          activeOpacity={0.8}
+          activeOpacity={0.86}
           onPress={() => navigation.navigate('GuestJoin')}
           testID="welcome-guest-button"
         >
-          <View style={[styles.btnIconCircle, styles.guestIconCircle]}>
-            <Users size={20} color={COLORS.brandGreen} strokeWidth={2.5} />
+          <View style={styles.guestIconBox}>
+            <Users size={20} color={AUTH_COLORS.brandGreen} strokeWidth={2.2} />
           </View>
           <View style={styles.btnTextGroup}>
             <Text style={styles.guestBtnTitle}>Join as Guest</Text>
-            <Text style={styles.guestBtnSub}>No account needed — just enter a room ID</Text>
+            <Text style={styles.guestBtnSub}>No account needed — enter a room ID</Text>
           </View>
+          <ChevronRight size={20} color={AUTH_COLORS.textMuted} strokeWidth={2.2} />
         </TouchableOpacity>
 
-        {/* Footer note */}
+        {/* Footer link */}
         {APP_CONFIG.SHOW_SIGNUP_LINK && (
-          <Text style={styles.footerNote}>
-            New here?{' '}
-            <Text
-              style={styles.footerLink}
+          <View style={styles.footerRow}>
+            <Text style={styles.footerNote}>New to {APP_CONFIG.APP_NAME}? </Text>
+            <TouchableOpacity
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               onPress={() => navigation.navigate('Signup')}
+              testID="welcome-signup-link"
             >
-              Create an account
-            </Text>
-          </Text>
+              <Text style={styles.footerLink}>Create an account</Text>
+            </TouchableOpacity>
+          </View>
         )}
       </Animated.View>
     </View>
@@ -130,143 +158,173 @@ export default function WelcomeScreen() {
 const styles = StyleSheet.create({
   pageContainer: {
     flex: 1,
-    backgroundColor: COLORS.pageBg,
-    justifyContent: 'center',
+    backgroundColor: AUTH_COLORS.bgMid,
+    paddingHorizontal: 24,
+    justifyContent: 'space-between',
   },
-  svgContainer: {
-    position: 'absolute',
-    top: 0, width: '100%', height: 280,
-  },
-  fixedHeader: {
-    position: 'absolute',
-    top: 0, left: 0, right: 0,
-    paddingHorizontal: 30,
-    zIndex: 10,
+  brandHeader: {
     alignItems: 'center',
+    marginTop: 12,
   },
-  logoContainer: { alignItems: 'center', marginTop: 10, marginBottom: 4 },
-  logo: { height: 50, width: 180 },
+  logo: {
+    height: 48,
+    width: 176,
+    marginBottom: 12,
+  },
+  taglinePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+  },
+  taglineDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: AUTH_COLORS.brandGreen,
+  },
+  taglineText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: AUTH_COLORS.brandGreen,
+    letterSpacing: 0.2,
+  },
 
-  titleSection: { alignItems: 'center', marginBottom: 8 },
-  welcomeTitle: {
-    fontSize: 30, fontWeight: '800',
-    color: COLORS.white,
-    letterSpacing: -0.5,
+  heroSection: {
+    alignItems: 'center',
+    paddingHorizontal: 4,
   },
-  titleUnderline: {
-    width: 35, height: 4,
-    backgroundColor: COLORS.white,
-    borderRadius: 2,
-    marginTop: 6, marginBottom: 4,
-  },
-  welcomeSubtitle: {
-    fontSize: 13,
-    color: 'rgba(255,255,255,0.82)',
+  heroTitle: {
+    fontSize: 31,
+    fontWeight: '800',
+    color: AUTH_COLORS.textPrimary,
     textAlign: 'center',
-    lineHeight: 19,
-    paddingHorizontal: 20,
+    lineHeight: 38,
+    letterSpacing: -0.6,
+    marginBottom: 12,
+  },
+  heroTitleAccent: {
+    color: AUTH_COLORS.brandGreen,
+  },
+  heroSubtitle: {
+    fontSize: 14.5,
+    color: AUTH_COLORS.textSecondary,
+    textAlign: 'center',
+    lineHeight: 22,
+    maxWidth: 310,
+    marginBottom: 24,
+  },
+  featureRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    gap: 8,
+  },
+  featurePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: AUTH_COLORS.surface,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.border,
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  featurePillText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: AUTH_COLORS.textPrimary,
   },
 
-  card: {
-    marginHorizontal: 20,
-    marginTop: 240,
-    backgroundColor: COLORS.white,
-    borderRadius: 24,
-    paddingHorizontal: 20,
-    paddingVertical: 24,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.08,
-    shadowRadius: 24,
-    elevation: 6,
+  actionDock: {
+    gap: 12,
   },
-
-  // Sign In button
   signInBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: COLORS.brandGreen,
+    backgroundColor: AUTH_COLORS.brandGreen,
     borderRadius: 16,
-    padding: 16,
-    shadowColor: COLORS.brandGreen,
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.3,
-    shadowRadius: 8,
-    elevation: 4,
-    marginBottom: 4,
+    paddingVertical: 15,
+    paddingHorizontal: 16,
+    shadowColor: AUTH_COLORS.brandGreen,
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.24,
+    shadowRadius: 14,
+    elevation: 5,
   },
-  btnIconCircle: {
-    width: 40, height: 40,
+  signInIconBox: {
+    width: 42,
+    height: 42,
     borderRadius: 12,
-    backgroundColor: 'rgba(255,255,255,0.2)',
+    backgroundColor: 'rgba(255,255,255,0.18)',
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 14,
   },
-  btnTextGroup: { flex: 1 },
-  signInBtnTitle: {
-    color: COLORS.white,
-    fontSize: 16,
-    fontWeight: '700',
-    marginBottom: 2,
-  },
-  signInBtnSub: {
-    color: 'rgba(255,255,255,0.75)',
-    fontSize: 12,
-  },
-
-  // Divider
-  dividerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginVertical: 16,
-  },
-  dividerLine: {
-    flex: 1, height: 1,
-    backgroundColor: COLORS.guestBorder,
-  },
-  dividerText: {
-    color: COLORS.textMuted,
-    fontSize: 13,
-    marginHorizontal: 12,
-    fontWeight: '500',
-  },
-
-  // Guest button
   guestBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: COLORS.guestBg,
+    backgroundColor: AUTH_COLORS.surface,
     borderRadius: 16,
-    padding: 16,
     borderWidth: 1.5,
-    borderColor: COLORS.guestBorder,
-    marginBottom: 4,
+    borderColor: AUTH_COLORS.border,
+    paddingVertical: 15,
+    paddingHorizontal: 16,
+    shadowColor: '#0F172A',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.04,
+    shadowRadius: 8,
+    elevation: 2,
   },
-  guestIconCircle: {
-    backgroundColor: COLORS.brandGreenLight,
+  guestIconBox: {
+    width: 42,
+    height: 42,
+    borderRadius: 12,
+    backgroundColor: AUTH_COLORS.brandGreenSoft,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginRight: 14,
   },
-  guestBtnTitle: {
-    color: COLORS.textPrimary,
+  btnTextGroup: {
+    flex: 1,
+  },
+  signInBtnTitle: {
     fontSize: 16,
     fontWeight: '700',
+    color: AUTH_COLORS.white,
+    marginBottom: 2,
+  },
+  signInBtnSub: {
+    fontSize: 12.5,
+    color: 'rgba(255,255,255,0.82)',
+  },
+  guestBtnTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: AUTH_COLORS.textPrimary,
     marginBottom: 2,
   },
   guestBtnSub: {
-    color: COLORS.textSecondary,
-    fontSize: 12,
+    fontSize: 12.5,
+    color: AUTH_COLORS.textSecondary,
   },
 
-  // Footer
+  footerRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginTop: 8,
+    paddingVertical: 4,
+  },
   footerNote: {
-    textAlign: 'center',
-    color: COLORS.textMuted,
-    fontSize: 13,
-    marginTop: 20,
-    paddingBottom: 4,
+    fontSize: 14,
+    color: AUTH_COLORS.textSecondary,
   },
   footerLink: {
-    color: COLORS.brandGreen,
+    fontSize: 14,
+    color: AUTH_COLORS.brandGreen,
     fontWeight: '700',
   },
 });

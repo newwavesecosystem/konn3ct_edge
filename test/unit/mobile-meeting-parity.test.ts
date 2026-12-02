@@ -3306,6 +3306,11 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('testID="unpin-all-btn"');
     expect(meetingScreenSrc).toContain('testID={`tile-pinned-badge-${p.userId}`}');
     expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
+    expect(meetingScreenSrc).toContain('testID="solo-invite-hint-pill"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-title"');
+    expect(meetingScreenSrc).toContain('{displayedMeetingTitle}');
+    expect(meetingScreenSrc).toContain('alignContent: "center"');
+    expect(meetingScreenSrc).toContain('maxWidth: "72%"');
     expect(meetingScreenSrc).toContain('clearAllPinnedParticipants()');
   });
 
@@ -3332,5 +3337,82 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(appConfigSrc).toContain("image: './assets/konn3ct-splash.jpeg'");
     expect(appConfigSrc).toContain("resizeMode: 'cover'");
+  });
+
+  it('uses the cohesive airy splash-aligned UI across Welcome, GuestJoin, Login, and Signup screens', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs');
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const path = require('path');
+
+    const backdropSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/auth/AuthBackdrop.tsx'),
+      'utf8'
+    );
+    expect(backdropSrc).toContain('testID="auth-airy-backdrop"');
+    expect(backdropSrc).toContain('barStyle="dark-content"');
+
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain('<AuthBackdrop />');
+    expect(welcomeSrc).toContain('Connection Freedom');
+    expect(welcomeSrc).toContain('testID="welcome-signin-button"');
+    expect(welcomeSrc).toContain('testID="welcome-guest-button"');
+    expect(welcomeSrc).not.toContain('svgContainer');
+
+    const guestJoinSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/GuestJoinScreen.tsx'),
+      'utf8'
+    );
+    expect(guestJoinSrc).toContain('<AuthBackdrop />');
+    expect(guestJoinSrc).toContain('testID="guest-back-button"');
+    expect(guestJoinSrc).toContain('testID="guest-preview-card"');
+    expect(guestJoinSrc).toContain('testID="guest-mic-toggle"');
+    expect(guestJoinSrc).toContain('testID="guest-camera-toggle"');
+    expect(guestJoinSrc).toContain('testID="guest-camera-rtcview"');
+    expect(guestJoinSrc).toContain('zOrder={1}');
+    expect(guestJoinSrc).toContain('mediaDevices.getUserMedia');
+    expect(guestJoinSrc).toContain('stopAllPreviewMedia()');
+    expect(guestJoinSrc).toContain('testID="guest-paste-room-btn"');
+    expect(guestJoinSrc).toContain('extractRoomIdFromInput');
+
+    const loginSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LoginScreen.tsx'),
+      'utf8'
+    );
+    expect(loginSrc).toContain('<AuthBackdrop />');
+    expect(loginSrc).toContain('testID="login-back-button"');
+    expect(loginSrc).toContain("navigation.navigate('ForgotPassword'");
+    expect(loginSrc).toContain("justifyContent: 'center'");
+    expect(loginSrc).not.toContain('svgContainer');
+
+    const forgotSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ForgotPasswordScreen.tsx'),
+      'utf8'
+    );
+    expect(forgotSrc).toContain('<AuthBackdrop />');
+    expect(forgotSrc).toContain("apiClient.post('/forgot-password-request'");
+    expect(forgotSrc).toContain("apiClient.post('/forgot-password'");
+    expect(forgotSrc).toContain('testID="forgot-email-input"');
+    expect(forgotSrc).toContain('testID="forgot-request-button"');
+    expect(forgotSrc).toContain('testID="forgot-code-input"');
+    expect(forgotSrc).toContain('testID="forgot-reset-submit-button"');
+
+    const authNavSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/navigation/AuthStackNavigator.tsx'),
+      'utf8'
+    );
+    expect(authNavSrc).toContain('name="ForgotPassword"');
+    expect(authNavSrc).toContain('component={ForgotPasswordScreen}');
+
+    const signupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/SignupScreen.tsx'),
+      'utf8'
+    );
+    expect(signupSrc).toContain('<AuthBackdrop />');
+    expect(signupSrc).toContain('testID="signup-back-button"');
+    expect(signupSrc).not.toContain('svgContainer');
   });
 });
