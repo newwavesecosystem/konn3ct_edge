@@ -3672,4 +3672,25 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appSrc).toContain('syncMeetingReminders');
     expect(appSrc).toContain('addNotificationResponseReceivedListener');
   });
+
+  it('does not falsely broadcast Weak Link (poor_network) to desktop on normal 4G cellular RTT (450ms) with 0% loss', async () => {
+    const { NetworkAdaptationController } = await import(
+      '../../konn3ct-mobile/src/webrtc/NetworkAdaptationController'
+    );
+    const ctrl = new NetworkAdaptationController();
+    const baseNow = 1_000_000;
+    for (let i = 0; i < 6; i++) {
+      ctrl.ingestSample({
+        rttMs: 450,
+        uplinkLossPercent: 0,
+        downlinkLossPercent: 0,
+        uplinkBitrateBps: 0,
+        downlinkBitrateBps: 0,
+        jitterMs: 12,
+        activeUnmutedSpeakerCount: 1,
+        now: baseNow + i * 3000,
+      });
+    }
+    expect(ctrl.getOverallQualityIndicator()).not.toBe('poor_network');
+  });
 });

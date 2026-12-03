@@ -4801,6 +4801,9 @@ export class MediasoupService {
       let totalPacketsLostSent = 0;
       let totalPacketsReceived = 0;
       let totalPacketsLostRecv = 0;
+      let perStreamDeltaRecv = 0;
+      let perStreamDeltaLostRecv = 0;
+      let perStreamDeltaLostSent = 0;
 
       // Identify active selectedCandidatePairId from transport stats if present
       const selectedPairIds = new Set<string>();
@@ -4852,6 +4855,9 @@ export class MediasoupService {
               fallbackJitterMs = Math.max(fallbackJitterMs, Math.min(streamJitterMs, 15));
             }
           }
+          if (prevStream && currLost >= prevStream.packetsLost) {
+            perStreamDeltaLostSent += currLost - prevStream.packetsLost;
+          }
           this._prevConsumerStats.set(streamKey, {
             packetsReceived: 0,
             packetsLost: currLost,
@@ -4870,6 +4876,13 @@ export class MediasoupService {
           const streamDeltaRecv = prevStream && currRecv >= prevStream.packetsReceived
             ? currRecv - prevStream.packetsReceived
             : 0;
+          const streamDeltaLost = prevStream && currLost >= prevStream.packetsLost
+            ? currLost - prevStream.packetsLost
+            : 0;
+          if (prevStream && streamDeltaRecv > 0) {
+            perStreamDeltaRecv += streamDeltaRecv;
+            perStreamDeltaLostRecv += streamDeltaLost;
+          }
 
           if (typeof report.jitter === 'number') {
             const streamJitterMs = report.jitter * 1000;
@@ -4909,24 +4922,15 @@ export class MediasoupService {
         this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent
           ? totalPacketsSent - this._prevPacketsSent
           : 0;
-      const dLostSent =
-        this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent
-          ? Math.max(0, totalPacketsLostSent - this._prevPacketsLostSent)
-          : 0;
+      const dLostSent = perStreamDeltaLostSent;
 
       let uplinkLossPercent = 0;
       if (dSent + dLostSent >= MIN_PACKETS_SAMPLE_THRESHOLD) {
         uplinkLossPercent = Math.min(100, (dLostSent / (dSent + dLostSent)) * 100);
       }
 
-      const dRecv =
-        this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived
-          ? totalPacketsReceived - this._prevPacketsReceived
-          : 0;
-      const dLostRecv =
-        this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived
-          ? Math.max(0, totalPacketsLostRecv - this._prevPacketsLostRecv)
-          : 0;
+      const dRecv = perStreamDeltaRecv;
+      const dLostRecv = perStreamDeltaLostRecv;
 
       let downlinkLossPercent = 0;
       if (dRecv + dLostRecv >= MIN_PACKETS_SAMPLE_THRESHOLD) {
