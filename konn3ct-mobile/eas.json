@@ -28,7 +28,6 @@
         "resourceClass": "m-medium"
       },
       "env": {
-        "EXPO_NO_CAPABILITY_SYNC": "1",
         "EXPO_PUBLIC_API_URL": "https://backend-api.konn3ct.ng/api/app",
         "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.net",
         "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.net",

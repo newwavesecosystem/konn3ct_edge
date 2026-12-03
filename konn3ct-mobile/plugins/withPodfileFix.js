@@ -1,44 +1,44 @@
-const { withDangerousMod } = require('@expo/config-plugins');
-const fs = require('fs');
-const path = require('path');
+const { withPodfile } = require('@expo/config-plugins');
 
 /**
  * Config Plugin: withPodfileFix
- * Disables resource bundle code signing (CODE_SIGNING_ALLOWED = 'NO')
- * for CocoaPods targets in Xcode 14+ / Xcode 15+ to prevent build failures.
+ * 1. Sets IPHONEOS_DEPLOYMENT_TARGET = '15.1' for all CocoaPods targets to fix Xcode 16 deployment target errors.
+ * 2. Disables resource bundle code signing (CODE_SIGNING_ALLOWED = 'NO') for all pod resource targets.
  */
 module.exports = function withPodfileFix(config) {
-  return withDangerousMod(config, [
-    'ios',
-    async (modConfig) => {
-      const podfilePath = path.join(modConfig.modRequest.platformProjectRoot, 'Podfile');
-      if (fs.existsSync(podfilePath)) {
-        let podfileContent = fs.readFileSync(podfilePath, 'utf8');
+  return withPodfile(config, (modConfig) => {
+    let contents = modConfig.modResults.contents;
 
-        const fixSnippet = `
-    # Fix Xcode 14+ / Xcode 15+ resource bundle code signing
+    const fixSnippet = `
+    # Fix Xcode 16 deployment targets and resource bundle code signing
     installer.pods_project.targets.each do |target|
-      if target.respond_to?(:product_type) && target.product_type == "com.apple.product-type.bundle"
-        target.build_configurations.each do |config|
+      target.build_configurations.each do |config|
+        # Bump deployment target to 15.1
+        if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.1
+          config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
+        end
+        # Disable code signing for resource bundle targets
+        if target.respond_to?(:product_type) && target.product_type == "com.apple.product-type.bundle"
           config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
+          config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
+          config.build_settings['CODE_SIGN_IDENTITY'] = ''
         end
       end
     end
 `;
 
-        if (!podfileContent.includes("config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'")) {
-          if (podfileContent.includes('post_install do |installer|')) {
-            podfileContent = podfileContent.replace(
-              'post_install do |installer|',
-              `post_install do |installer|${fixSnippet}`
-            );
-          } else {
-            podfileContent += `\npost_install do |installer|${fixSnippet}\nend\n`;
-          }
-          fs.writeFileSync(podfilePath, podfileContent, 'utf8');
-        }
+    if (!contents.includes("config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'")) {
+      if (contents.includes('post_install do |installer|')) {
+        contents = contents.replace(
+          'post_install do |installer|',
+          `post_install do |installer|\n${fixSnippet}`
+        );
+      } else {
+        contents += `\npost_install do |installer|\n${fixSnippet}\nend\n`;
       }
-      return modConfig;
-    },
-  ]);
+    }
+
+    modConfig.modResults.contents = contents;
+    return modConfig;
+  });
 };
