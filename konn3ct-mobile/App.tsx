@@ -6,8 +6,23 @@ if (Platform.OS !== 'web') {
 }
 
 import React, { useEffect, useRef, useCallback, useState } from 'react';
-import { View, Text, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar, Linking } from 'react-native';
+import { View, Text, TextInput, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar, Linking } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
+
+// Cap extreme OS accessibility font scaling globally (e.g. Samsung 1.8x display/font zoom)
+// while still respecting moderate larger text so buttons and tiles never clip off-screen.
+try {
+  const TextAny = Text as any;
+  if (TextAny) {
+    TextAny.defaultProps = { ...(TextAny.defaultProps || {}), maxFontSizeMultiplier: 1.2 };
+  }
+  const TextInputAny = TextInput as any;
+  if (TextInputAny) {
+    TextInputAny.defaultProps = { ...(TextInputAny.defaultProps || {}), maxFontSizeMultiplier: 1.2 };
+  }
+} catch {
+  // Ignore in test environments
+}
 
 export const SPLASH_DELAY_MS = 5000;
 

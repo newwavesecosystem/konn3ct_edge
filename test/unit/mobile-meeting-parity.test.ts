@@ -3692,5 +3692,20 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       });
     }
     expect(ctrl.getOverallQualityIndicator()).not.toBe('poor_network');
+
+    const fs = require('fs');
+    const path = require('path');
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain('<ScrollView');
+    expect(welcomeSrc).toContain('maxFontSizeMultiplier');
+
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('maxFontSizeMultiplier: 1.2');
   });
 });
