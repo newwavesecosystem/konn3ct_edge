@@ -72,12 +72,12 @@ export const DEFAULT_ADAPTATION_CONFIG: AdaptationConfig = {
   cameraReenableHoldWindowMs: 8000,
   perSpeakerAudioBitrateBps: 42000, // ~32kbps Opus + RTP/SRTP/UDP/IP overhead
   baseControlReserveBps: 35000,     // Signaling + RTCP + safety reserve
-  fairRttMs: 240,
-  poorRttMs: 420,
-  criticalRttMs: 650,
-  fairLossPercent: 3,
-  poorLossPercent: 8,
-  criticalLossPercent: 15,
+  fairRttMs: 380,
+  poorRttMs: 750,
+  criticalRttMs: 1200,
+  fairLossPercent: 4,
+  poorLossPercent: 10,
+  criticalLossPercent: 18,
 };
 
 const TIER_SEVERITY: Record<NetworkQualityTier, number> = {

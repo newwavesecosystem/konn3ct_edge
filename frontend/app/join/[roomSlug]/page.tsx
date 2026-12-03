@@ -841,7 +841,7 @@ export default function JoinPage({
                       <p className="text-[11px] text-white/50">Join this meeting directly in the native mobile app.</p>
                     </div>
                     <a
-                      href={`konn3ct://join/${encodeURIComponent(resolvedParams.roomSlug)}`}
+                      href={`govconference://join/${encodeURIComponent(resolvedParams.roomSlug)}`}
                       data-testid="open-in-mobile-app-link"
                       className="px-3 py-1.5 rounded-lg bg-brand-green hover:bg-[#287854] text-white text-xs font-semibold transition-all shadow-md active:scale-95 shrink-0"
                     >

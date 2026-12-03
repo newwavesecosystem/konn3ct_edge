@@ -3177,14 +3177,11 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     });
 
     // 2. Verify app.config.js includes scheme, associatedDomains, intentFilters, and withDeepLinks plugin
-    const appConfigSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
-      'utf8'
-    );
-    expect(appConfigSrc).toContain("scheme: 'konn3ct'");
-    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.com'");
-    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.net'");
-    expect(appConfigSrc).toContain("'./plugins/withDeepLinks'");
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.scheme).toBe('konn3ct');
+    expect(appConfig.expo.ios.associatedDomains).toContain('applinks:meet.konn3ct.com');
+    expect(appConfig.expo.ios.associatedDomains).toContain('applinks:meet.konn3ct.net');
+    expect(appConfig.expo.plugins).toContain('./plugins/withDeepLinks');
 
     // 3. Verify App.tsx deep link parser and incoming URL handlers for Prod & Staging
     const appTsxSrc = fs.readFileSync(
@@ -3196,6 +3193,16 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appTsxSrc).toContain("Linking.addEventListener('url'");
     expect(appTsxSrc).toContain("host === 'meet.konn3ct.com'");
     expect(appTsxSrc).toContain("host === 'meet.konn3ct.net'");
+    expect(appTsxSrc).toContain("host === 'meetingapp2.1gov.ng'");
+    expect(appTsxSrc).toContain('govconference');
+
+    const withDeepLinks = require('../../konn3ct-mobile/plugins/withDeepLinks.js');
+    const govDeepLinkCfg = withDeepLinks.resolveDeepLinkConfig({
+      scheme: 'govconference',
+      ios: { associatedDomains: ['applinks:meetingapp2.1gov.ng'] },
+    });
+    expect(govDeepLinkCfg.scheme).toBe('govconference');
+    expect(govDeepLinkCfg.hosts).toEqual(['meetingapp2.1gov.ng']);
 
     // 4. Verify Web /.well-known/assetlinks.json and /.well-known/apple-app-site-association routes & JoinPage banner
     const assetLinksSrc = fs.readFileSync(
@@ -3335,12 +3342,9 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appTsxSrc).toContain('testID="mobile-splash-image"');
     expect(appTsxSrc).toContain('resizeMode="cover"');
 
-    const appConfigSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
-      'utf8'
-    );
-    expect(appConfigSrc).toContain("image: './assets/konn3ct-splash.jpeg'");
-    expect(appConfigSrc).toContain("resizeMode: 'cover'");
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.splash.image).toBe('./assets/konn3ct-splash.jpeg');
+    expect(appConfig.expo.splash.resizeMode).toBe('cover');
   });
 
   it('uses the cohesive airy splash-aligned UI across Welcome, GuestJoin, Login, and Signup screens', () => {
@@ -3667,5 +3671,41 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const appSrc = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'), 'utf8');
     expect(appSrc).toContain('syncMeetingReminders');
     expect(appSrc).toContain('addNotificationResponseReceivedListener');
+  });
+
+  it('does not falsely broadcast Weak Link (poor_network) to desktop on normal 4G cellular RTT (450ms) with 0% loss', async () => {
+    const { NetworkAdaptationController } = await import(
+      '../../konn3ct-mobile/src/webrtc/NetworkAdaptationController'
+    );
+    const ctrl = new NetworkAdaptationController();
+    const baseNow = 1_000_000;
+    for (let i = 0; i < 6; i++) {
+      ctrl.ingestSample({
+        rttMs: 450,
+        uplinkLossPercent: 0,
+        downlinkLossPercent: 0,
+        uplinkBitrateBps: 0,
+        downlinkBitrateBps: 0,
+        jitterMs: 12,
+        activeUnmutedSpeakerCount: 1,
+        now: baseNow + i * 3000,
+      });
+    }
+    expect(ctrl.getOverallQualityIndicator()).not.toBe('poor_network');
+
+    const fs = require('fs');
+    const path = require('path');
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain('<ScrollView');
+    expect(welcomeSrc).toContain('maxFontSizeMultiplier');
+
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('maxFontSizeMultiplier: 1.2');
   });
 });

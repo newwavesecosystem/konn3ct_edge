@@ -4,15 +4,40 @@ const { withAndroidManifest } = require('@expo/config-plugins');
  * Expo Config Plugin that adds:
  * 1. Optional <uses-feature android:required="false" /> declarations for Wi-Fi, Camera, Mic, and Bluetooth
  *    (prevents Google Play Console from restricting availability on devices without those hardware flags).
- * 2. Deep linking intent filters for:
- *    - Custom scheme: konn3ct://join/<roomId> and konn3ct://meeting/<roomId>
- *    - Verified Android App Links (autoVerify="true") for:
- *        https://meet.konn3ct.com/join/<roomId>  &  https://meet.konn3ct.com/meeting/<roomId>
- *        https://meet.konn3ct.net/join/<roomId>  &  https://meet.konn3ct.net/meeting/<roomId>
+ * 2. Deep linking intent filters driven by app.config.js / env vars:
+ *    - Custom scheme: <scheme>://join/<roomId> and <scheme>://meeting/<roomId>
+ *      (defaults to `konn3ct`, or `govconference` when EXPO_APP_SCHEME=govconference)
+ *    - Verified Android App Links (autoVerify="true") for all configured hosts
+ *      (defaults to meet.konn3ct.com & meet.konn3ct.net, or EXPO_DEEP_LINK_HOSTS / ios.associatedDomains)
  */
+function resolveDeepLinkConfig(config) {
+  const rawScheme =
+    (typeof config?.scheme === 'string' && config.scheme.trim()) ||
+    (typeof process.env.EXPO_APP_SCHEME === 'string' && process.env.EXPO_APP_SCHEME.trim()) ||
+    'konn3ct';
+
+  let hosts = [];
+  if (typeof process.env.EXPO_DEEP_LINK_HOSTS === 'string' && process.env.EXPO_DEEP_LINK_HOSTS.trim()) {
+    hosts = process.env.EXPO_DEEP_LINK_HOSTS.split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+  } else if (Array.isArray(config?.ios?.associatedDomains) && config.ios.associatedDomains.length > 0) {
+    hosts = config.ios.associatedDomains
+      .map((d) => String(d).replace(/^applinks:/i, '').trim().toLowerCase())
+      .filter(Boolean);
+  }
+
+  if (hosts.length === 0) {
+    hosts = ['meet.konn3ct.com', 'meet.konn3ct.net'];
+  }
+
+  return { scheme: rawScheme.toLowerCase(), hosts: Array.from(new Set(hosts)) };
+}
+
 function withDeepLinks(config) {
   return withAndroidManifest(config, (modConfig) => {
     const manifest = modConfig.modResults.manifest;
+    const { scheme, hosts } = resolveDeepLinkConfig(modConfig);
 
     // 1. Ensure optional hardware features are declared with android:required="false"
     const optionalFeatures = [
@@ -53,7 +78,7 @@ function withDeepLinks(config) {
       }
 
       const hasCustomScheme = mainActivity['intent-filter'].some((filter) =>
-        (filter.data || []).some((d) => d?.$?.['android:scheme'] === 'konn3ct')
+        (filter.data || []).some((d) => d?.$?.['android:scheme'] === scheme)
       );
       if (!hasCustomScheme) {
         mainActivity['intent-filter'].push({
@@ -62,16 +87,12 @@ function withDeepLinks(config) {
             { $: { 'android:name': 'android.intent.category.DEFAULT' } },
             { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
           ],
-          data: [{ $: { 'android:scheme': 'konn3ct' } }],
+          data: [{ $: { 'android:scheme': scheme } }],
         });
       }
 
       const hasAppLinks = mainActivity['intent-filter'].some((filter) =>
-        (filter.data || []).some(
-          (d) =>
-            d?.$?.['android:host'] === 'meet.konn3ct.com' ||
-            d?.$?.['android:host'] === 'meet.konn3ct.net'
-        )
+        (filter.data || []).some((d) => hosts.includes(String(d?.$?.['android:host'] || '').toLowerCase()))
       );
       if (!hasAppLinks) {
         mainActivity['intent-filter'].push({
@@ -81,12 +102,10 @@ function withDeepLinks(config) {
             { $: { 'android:name': 'android.intent.category.DEFAULT' } },
             { $: { 'android:name': 'android.intent.category.BROWSABLE' } },
           ],
-          data: [
-            { $: { 'android:scheme': 'https', 'android:host': 'meet.konn3ct.com', 'android:pathPrefix': '/join' } },
-            { $: { 'android:scheme': 'https', 'android:host': 'meet.konn3ct.com', 'android:pathPrefix': '/meeting' } },
-            { $: { 'android:scheme': 'https', 'android:host': 'meet.konn3ct.net', 'android:pathPrefix': '/join' } },
-            { $: { 'android:scheme': 'https', 'android:host': 'meet.konn3ct.net', 'android:pathPrefix': '/meeting' } },
-          ],
+          data: hosts.flatMap((host) => [
+            { $: { 'android:scheme': 'https', 'android:host': host, 'android:pathPrefix': '/join' } },
+            { $: { 'android:scheme': 'https', 'android:host': host, 'android:pathPrefix': '/meeting' } },
+          ]),
         });
       }
     }
@@ -94,5 +113,7 @@ function withDeepLinks(config) {
     return modConfig;
   });
 }
+
+withDeepLinks.resolveDeepLinkConfig = resolveDeepLinkConfig;
 
 module.exports = withDeepLinks;

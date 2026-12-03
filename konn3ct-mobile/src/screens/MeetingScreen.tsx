@@ -1530,7 +1530,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
           if (isMounted && !leavingRef.current) {
             let serviceFlags = FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE;
             if (videoTrack) serviceFlags |= FG_TYPE_CAMERA;
-            MeetingService.start(roomId ? `Konn3ct • ${roomId}` : 'Konn3ct Meeting', serviceFlags);
+            MeetingService.start(
+              displayedMeetingTitle
+                ? `${APP_CONFIG.APP_NAME} • ${displayedMeetingTitle}`
+                : `${APP_CONFIG.APP_NAME} Meeting`,
+              serviceFlags,
+            );
             MeetingService.updateMuteState(!audioTrack);
           }
         };
@@ -1853,7 +1858,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     const shareMeetingInvite = async () => {
       const inviter = localUserName && localUserName !== "Me" ? localUserName : "Your colleague";
       const shareMessage =
-        `🎥 You're invited to join a live Konn3ct Meeting!\n\n` +
+        `🎥 You're invited to join a live ${APP_CONFIG.APP_NAME} Meeting!\n\n` +
         `✨ Room: ${roomId}\n` +
         `👤 Invited by: ${inviter}\n` +
         `🟢 Status: Live now — we're waiting for you!\n\n` +

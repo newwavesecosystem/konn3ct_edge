@@ -6,8 +6,23 @@ if (Platform.OS !== 'web') {
 }
 
 import React, { useEffect, useRef, useCallback, useState } from 'react';
-import { View, Text, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar, Linking } from 'react-native';
+import { View, Text, TextInput, ScrollView, Alert, Image, ActivityIndicator, Dimensions, StatusBar, Linking } from 'react-native';
 import * as SplashScreen from 'expo-splash-screen';
+
+// Cap extreme OS accessibility font scaling globally (e.g. Samsung 1.8x display/font zoom)
+// while still respecting moderate larger text so buttons and tiles never clip off-screen.
+try {
+  const TextAny = Text as any;
+  if (TextAny) {
+    TextAny.defaultProps = { ...(TextAny.defaultProps || {}), maxFontSizeMultiplier: 1.2 };
+  }
+  const TextInputAny = TextInput as any;
+  if (TextInputAny) {
+    TextInputAny.defaultProps = { ...(TextInputAny.defaultProps || {}), maxFontSizeMultiplier: 1.2 };
+  }
+} catch {
+  // Ignore in test environments
+}
 
 export const SPLASH_DELAY_MS = 5000;
 
@@ -24,14 +39,14 @@ import { CustomAlert } from './src/components/CustomAlert';
 import FirebaseService from './src/services/FirebaseService';
 
 /**
- * Parse a Konn3ct meeting deep link URL into a target roomId (and optional sessionToken / signalUrl).
+ * Parse a Konn3ct / Gov Conference meeting deep link URL into a target roomId (and optional sessionToken / signalUrl).
  * Supports:
  *   - https://meet.konn3ct.com/join/<roomId>
  *   - https://meet.konn3ct.net/join/<roomId>
- *   - https://meet.konn3ct.com/meeting/<roomId>?t=<token>
- *   - https://meet.konn3ct.net/meeting/<roomId>?t=<token>
- *   - konn3ct://join/<roomId>
- *   - konn3ct://meeting/<roomId>?t=<token>
+ *   - https://meetingapp2.1gov.ng/join/<roomId>
+ *   - https://meetingapp2.1gov.ng/meeting/<roomId>?t=<token>
+ *   - konn3ct://join/<roomId>  &  govconference://join/<roomId>
+ *   - Any host configured via EXPO_PUBLIC_EDGE_FRONTEND_URL / EXPO_DEEP_LINK_HOSTS
  */
 export function parseMeetingDeepLink(rawUrl?: string | null): {
   roomId: string;
@@ -42,21 +57,45 @@ export function parseMeetingDeepLink(rawUrl?: string | null): {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
 
+  const configuredEdgeHost = (() => {
+    try {
+      const edgeUrl = process.env.EXPO_PUBLIC_EDGE_FRONTEND_URL?.trim();
+      return edgeUrl ? new URL(edgeUrl).hostname.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  })();
+
+  const extraHosts = (process.env.EXPO_DEEP_LINK_HOSTS || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean);
+
   try {
-    // Normalize custom scheme konn3ct://join/xyz -> https://meet.konn3ct.com/join/xyz for URL parsing
+    // Normalize custom schemes (konn3ct://, govconference://) to https:// for URL parsing
     let normalized = trimmed;
-    let isStagingHost = false;
-    if (/^konn3ct:\/\//i.test(normalized)) {
+    let isGovScheme = false;
+    if (/^govconference:\/\//i.test(normalized)) {
+      isGovScheme = true;
+      normalized = normalized.replace(
+        /^govconference:\/\//i,
+        `https://${configuredEdgeHost || 'meetingapp2.1gov.ng'}/`
+      );
+    } else if (/^konn3ct:\/\//i.test(normalized)) {
       normalized = normalized.replace(/^konn3ct:\/\//i, 'https://meet.konn3ct.com/');
     }
 
     const parsed = new URL(normalized);
     const host = (parsed.hostname || '').toLowerCase();
-    isStagingHost = host.endsWith('.konn3ct.net');
+    const isStagingHost = host.endsWith('.konn3ct.net');
+    const isGovHost = isGovScheme || host.endsWith('.1gov.ng');
 
     const isAllowedHost =
       host === 'meet.konn3ct.com' ||
       host === 'meet.konn3ct.net' ||
+      host === 'meetingapp2.1gov.ng' ||
+      (configuredEdgeHost !== '' && host === configuredEdgeHost) ||
+      extraHosts.includes(host) ||
       host === 'join' ||
       host === 'meeting';
     if (!isAllowedHost) return null;
@@ -83,9 +122,14 @@ export function parseMeetingDeepLink(rawUrl?: string | null): {
       parsed.searchParams.get('signalUrl') ||
       parsed.searchParams.get('signal_url') ||
       undefined;
+    const govSignalHost = process.env.EXPO_PUBLIC_BACKEND_DOMAIN?.trim() || 'meetingapi.1gov.ng';
     const signalUrl =
       explicitSignalUrl ||
-      (isStagingHost ? 'wss://meetingapi.konn3ct.net' : undefined);
+      (isStagingHost
+        ? 'wss://meetingapi.konn3ct.net'
+        : isGovHost
+          ? `wss://${govSignalHost}`
+          : undefined);
 
     return {
       roomId,
@@ -94,16 +138,24 @@ export function parseMeetingDeepLink(rawUrl?: string | null): {
     };
   } catch {
     // Fallback regex parser if URL constructor fails on custom scheme
-    const match = trimmed.match(/(?:meet\.konn3ct\.(?:com|net)\/|konn3ct:\/\/)(?:join|meeting)\/([^?&/#]+)/i);
+    const match = trimmed.match(
+      /(?:meet\.konn3ct\.(?:com|net)\/|meetingapp2\.1gov\.ng\/|(?:konn3ct|govconference):\/\/)(?:join|meeting)\/([^?&/#]+)/i
+    );
     if (!match || !match[1]) return null;
     const roomId = decodeURIComponent(match[1].trim());
     if (!roomId) return null;
     const tokenMatch = trimmed.match(/[?&](?:t|token)=([^&#]+)/i);
     const isStaging = /meet\.konn3ct\.net/i.test(trimmed);
+    const isGov = /1gov\.ng|govconference:\/\//i.test(trimmed);
+    const govSignalHost = process.env.EXPO_PUBLIC_BACKEND_DOMAIN?.trim() || 'meetingapi.1gov.ng';
     return {
       roomId,
       ...(tokenMatch?.[1] ? { meetingToken: decodeURIComponent(tokenMatch[1]) } : {}),
-      ...(isStaging ? { signalUrl: 'wss://meetingapi.konn3ct.net' } : {}),
+      ...(isStaging
+        ? { signalUrl: 'wss://meetingapi.konn3ct.net' }
+        : isGov
+          ? { signalUrl: `wss://${govSignalHost}` }
+          : {}),
     };
   }
 }
@@ -153,6 +205,7 @@ import NotificationsScreen from './src/screens/NotificationsScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { useAuthStore, registerForPushNotificationsAsync } from './src/store/useAuthStore';
+import { APP_LOGO, APP_SPLASH, IS_GOV_BRAND } from './src/config/appConfig';
 import { useSettingsStore } from './src/store/useSettingsStore';
 import { useLanguageStore } from './src/store/useLanguageStore';
 import NotificationSoundService from './src/services/NotificationSoundService';
@@ -380,16 +433,30 @@ export default function App() {
       <SafeAreaProvider initialMetrics={SAFE_INITIAL_METRICS}>
         {!isHydrated || !isSplashDelayComplete ? (
           <View
-            style={{ flex: 1, backgroundColor: '#ffffff' }}
+            style={{
+              flex: 1,
+              backgroundColor: '#ffffff',
+              justifyContent: 'center',
+              alignItems: 'center',
+            }}
             testID="mobile-splash-screen"
           >
             <StatusBar translucent backgroundColor="transparent" barStyle="dark-content" />
-            <Image
-              source={require('./assets/konn3ct-splash.jpeg')}
-              style={{ width: '100%', height: '100%' }}
-              resizeMode="cover"
-              testID="mobile-splash-image"
-            />
+            {IS_GOV_BRAND ? (
+              <Image
+                source={APP_LOGO}
+                style={{ width: 180, height: 180 }}
+                resizeMode="contain"
+                testID="mobile-splash-image"
+              />
+            ) : (
+              <Image
+                source={APP_SPLASH}
+                style={{ width: '100%', height: '100%' }}
+                resizeMode="cover"
+                testID="mobile-splash-image"
+              />
+            )}
           </View>
         ) : (
         <NavigationContainer
