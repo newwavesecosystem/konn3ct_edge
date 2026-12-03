@@ -20,6 +20,7 @@ module.exports = {
       supportsTablet: true,
       bundleIdentifier: 'com.konn3ct',
       buildNumber: '3',
+      googleServicesFile: './GoogleService-Info.plist', // <--- Add this line
       associatedDomains: [
         'applinks:meet.konn3ct.com',
         'applinks:meet.konn3ct.net',
