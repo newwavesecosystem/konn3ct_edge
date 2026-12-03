@@ -124,7 +124,7 @@ module.exports = {
       ],
       './plugins/withPiP',
       './plugins/withDeepLinks',
-      // './plugins/withScreenShare',
+       './plugins/withScreenShare',
       './plugins/withPodfileFix',
       './plugins/withMeetingService',
       './plugins/withNotificationSound',
@@ -142,23 +142,23 @@ module.exports = {
     extra: {
       eas: {
         projectId: EAS_PROJECT_ID,
-//        build: {
-//          experimental: {
-//            ios: {
-//              appExtensions: [
-//                {
-//                  targetName: 'BroadcastExtension',
-//                  bundleIdentifier: `${IOS_BUNDLE_ID}.BroadcastExtension`,
-//                  entitlements: {
-//                    'com.apple.security.application-groups': [
-//                      `group.${IOS_BUNDLE_ID}`,
-//                    ],
-//                  },
-//                },
-//              ],
-//            },
-//          },
-//        },
+        build: {
+          experimental: {
+            ios: {
+              appExtensions: [
+                {
+                  targetName: 'BroadcastExtension',
+                  bundleIdentifier: `${IOS_BUNDLE_ID}.BroadcastExtension`,
+                  entitlements: {
+                    'com.apple.security.application-groups': [
+                      `group.${IOS_BUNDLE_ID}`,
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        },
       },
     },
   },
