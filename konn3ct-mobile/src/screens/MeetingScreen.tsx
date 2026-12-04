@@ -4246,40 +4246,50 @@ export default function MeetingScreen({ route, navigation }: Props) {
               />
             </TouchableOpacity>
 
-            {/* Screen sharing icon (Android, iOS & iPadOS) governed by effectiveScreenSharePermission */}
-            {(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission && (
-              <TouchableOpacity
-                style={
-                  isScreenSharing
-                    ? styles.toolBtnScreenActive
-                    : styles.toolBtnNeutral
+            {/* Chat button on mobile toolbar for quick accessibility */}
+            <TouchableOpacity
+              style={
+                activePane === "chat"
+                  ? styles.toolBtnActive
+                  : styles.toolBtnNeutral
+              }
+              onPress={() =>
+                setActivePane(activePane === "chat" ? "none" : "chat")
+              }
+              testID="mobile-chat-btn"
+            >
+              <MessageSquare
+                size={20}
+                color={
+                  activePane === "chat"
+                    ? tokens.textInverse
+                    : tokens.textPrimary
                 }
-                onPress={toggleScreenShare}
-                testID="toggle-screenshare"
-              >
-                {isScreenSharing ? (
-                  <MonitorOff size={20} color="#ffffff" strokeWidth={2} />
-                ) : (
-                  <MonitorUp
-                    size={20}
-                    color={tokens.textPrimary}
-                    strokeWidth={2}
-                  />
-                )}
-              </TouchableOpacity>
-            )}
+                strokeWidth={2}
+              />
+              {unreadChatCount > 0 && activePane !== "chat" && (
+                <View style={styles.tabletCountBadge} testID="mobile-chat-unread-badge">
+                  <Text style={styles.tabletCountBadgeText}>
+                    {unreadChatCount > 99 ? "99+" : unreadChatCount}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
 
             <TouchableOpacity
-              style={styles.toolBtnNeutral}
+              style={
+                isScreenSharing
+                  ? styles.toolBtnScreenActive
+                  : styles.toolBtnNeutral
+              }
               onPress={() => setIsMoreMenuVisible(true)}
               testID="more-button"
             >
               <MoreVertical
                 size={20}
-                color={tokens.textPrimary}
+                color={isScreenSharing ? "#ffffff" : tokens.textPrimary}
                 strokeWidth={2}
               />
-              {unreadChatCount > 0 && <View style={styles.menuBadge} />}
             </TouchableOpacity>
 
             <View style={styles.toolbarDivider} />
@@ -4608,26 +4618,35 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     </Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={styles.gridOption}
-                    onPress={() => {
-                      setIsMoreMenuVisible(false);
-                      setActivePane(activePane === "chat" ? "none" : "chat");
-                    }}
-                    testID="chat-menu-button"
-                  >
-                    <View style={styles.optionIconContainer}>
-                      <MessageSquare size={22} color={tokens.textSecondary} />
-                      {unreadChatCount > 0 && (
-                        <View style={styles.optionBadge}>
-                          <Text style={styles.optionBadgeText}>
-                            {unreadChatCount}
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.optionLabel}>Chat</Text>
-                  </TouchableOpacity>
+                  {(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission && (
+                    <TouchableOpacity
+                      style={[
+                        styles.gridOption,
+                        isScreenSharing && styles.gridOptionActive,
+                      ]}
+                      onPress={() => {
+                        setIsMoreMenuVisible(false);
+                        toggleScreenShare();
+                      }}
+                      testID="screenshare-menu-button"
+                    >
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          isScreenSharing && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        {isScreenSharing ? (
+                          <MonitorOff size={22} color={tokens.textInverse} />
+                        ) : (
+                          <MonitorUp size={22} color={tokens.textSecondary} />
+                        )}
+                      </View>
+                      <Text style={styles.optionLabel}>
+                        {isScreenSharing ? "Stop Share" : "Share Screen"}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
 
                   <TouchableOpacity
                     style={styles.gridOption}

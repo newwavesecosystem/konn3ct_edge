@@ -3929,4 +3929,16 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(securitySrc).toContain('testID="enable-waiting-room-switch"');
     expect(securitySrc).toContain('testID="bypass-waiting-room-switch"');
   });
+
+  it('places Chat icon with unread badge on the mobile bottom toolbar and moves Share Screen into the More options menu', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('testID="mobile-chat-btn"');
+    expect(meetingSrc).toContain('testID="mobile-chat-unread-badge"');
+    expect(meetingSrc).toContain('testID="screenshare-menu-button"');
+  });
 });
