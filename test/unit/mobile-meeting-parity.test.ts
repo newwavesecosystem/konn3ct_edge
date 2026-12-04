@@ -4024,4 +4024,23 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(mediasoupSrc).toContain('private static activeInstance: MediasoupService | null = null;');
     expect(mediasoupSrc).toContain('MediasoupService.activeInstance.disconnect();');
   });
+
+  it('prevents squished full-screen UI inside Android PiP using compact window-dimension fallback and native event sync', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('const isCompactPipDimensions =');
+    expect(meetingSrc).toContain('const isPipMode = nativePipMode || isCompactPipDimensions;');
+
+    const withPipSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/withPiP.js'),
+      'utf8'
+    );
+    expect(withPipSrc).toContain('override fun onConfigurationChanged');
+    expect(withPipSrc).toContain('emitPipModeToJs(isInPictureInPictureMode)');
+  });
 });

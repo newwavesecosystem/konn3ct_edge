@@ -350,10 +350,19 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           builder.setAutoEnterEnabled(PipModule.isMeetingActive && !PipModule.isSuppressingPip)
-          builder.setSeamlessResizeEnabled(true)
+          builder.setSeamlessResizeEnabled(false)
       }
 
       return builder.build()
+  }
+
+  private fun emitPipModeToJs(inPip: Boolean) {
+      PipModule.staticReactContext?.let { reactContext ->
+          try {
+              reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                  .emit("KonnPipModeChanged", inPip)
+          } catch (_: Exception) {}
+      }
   }
 
   fun updatePipActions(isMuted: Boolean) {
@@ -369,7 +378,11 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       if (!PipModule.isMeetingActive || PipModule.isSuppressingPip) return false
       if (isInPictureInPictureMode || isFinishing || isChangingConfigurations) return false
       return try {
-          enterPictureInPictureMode(buildPipParams(PipModule.isMuted))
+          val entered = enterPictureInPictureMode(buildPipParams(PipModule.isMuted))
+          if (entered) {
+              emitPipModeToJs(true)
+          }
+          entered
       } catch (_: Exception) {
           false
       }
@@ -388,10 +401,13 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       if (isInPictureInPictureMode) {
           updatePipActions(PipModule.isMuted)
       }
+      emitPipModeToJs(isInPictureInPictureMode)
+  }
 
-      PipModule.staticReactContext?.let { reactContext ->
-          reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-              .emit("KonnPipModeChanged", isInPictureInPictureMode)
+  override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+      super.onConfigurationChanged(newConfig)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          emitPipModeToJs(isInPictureInPictureMode)
       }
   }
 
@@ -400,6 +416,9 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       isActivityResumed = true
       pipHandler.removeCallbacksAndMessages(null)
       updatePipActions(PipModule.isMuted)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          emitPipModeToJs(isInPictureInPictureMode)
+      }
   }
 
   override fun onUserLeaveHint() {

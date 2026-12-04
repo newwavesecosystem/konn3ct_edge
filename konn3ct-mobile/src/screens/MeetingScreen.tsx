@@ -172,7 +172,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [recordingTime, setRecordingTime] = useState(0);
   const [meetingElapsedSeconds, setMeetingElapsedSeconds] = useState(0);
   const [idleCountdown, setIdleCountdown] = useState<number | null>(null);
-  const [isPipMode, setIsPipMode] = useState(false);
+  const [nativePipMode, setNativePipMode] = useState(false);
   const [isMoreMenuVisible, setIsMoreMenuVisible] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
@@ -201,7 +201,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const chatToastEnabled = useSettingsStore((s) => s.chatToastEnabled);
 
   const insets = useSafeAreaInsets();
-  const { isTablet, isLandscape } = useResponsiveLayout();
+  const { isTablet, isLandscape, width: winWidth, height: winHeight } = useResponsiveLayout();
+  const isCompactPipDimensions =
+    Platform.OS === "android" &&
+    winWidth > 0 &&
+    winHeight > 0 &&
+    (winHeight < 300 || Math.min(winWidth, winHeight) < 260);
+  const isPipMode = nativePipMode || isCompactPipDimensions;
   const isTabletLandscape = isTablet && isLandscape;
   const serviceRef = useRef<MediasoupService | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null); // Fix 10: ref for cleanup
@@ -895,7 +901,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       PipService.setMeetingActive(true);
       pipListener = PipService.onModeChanged((isInPip: boolean) => {
         if (isMounted) {
-          setIsPipMode(isInPip);
+          setNativePipMode(isInPip);
           if (isInPip) {
             // Notify service BEFORE setting PiP mode so the transition window is
             // established before any AppState change events arrive
@@ -1823,6 +1829,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
   handleLeaveRef.current = handleLeave;
 
   // Intercept hardware back (Android) and swipe-back gesture to show leave dialog
+  useEffect(() => {
+    if (isPipMode) {
+      serviceRef.current?.notifyPipEntered();
+      setIsMoreMenuVisible(false);
+      setActivePane("none");
+    }
+  }, [isPipMode, setActivePane]);
+
   useEffect(() => {
     // Disable iOS native edge swipe-back gesture so UIKit cannot visually pop the
     // meeting screen behind React's back while audio/WebRTC stays connected
