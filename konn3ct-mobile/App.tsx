@@ -407,7 +407,26 @@ export default function App() {
       });
 
       responseSub = Notifications.addNotificationResponseReceivedListener((response: any) => {
+        const actionId = response?.actionIdentifier;
+        const notificationId = response?.notification?.request?.identifier;
         const data = response?.notification?.request?.content?.data;
+
+        if (actionId === 'DISMISS_REMINDER') {
+          if (notificationId) {
+            Notifications.dismissNotificationAsync?.(notificationId)?.catch?.(() => {});
+          }
+          return;
+        }
+
+        if (actionId === 'SNOOZE_5M') {
+          const { snoozeMeetingReminder } = require('./src/services/MeetingReminderService');
+          void snoozeMeetingReminder(data || {});
+          if (notificationId) {
+            Notifications.dismissNotificationAsync?.(notificationId)?.catch?.(() => {});
+          }
+          return;
+        }
+
         const targetRoomId = typeof data?.roomId === 'string' ? data.roomId.trim() : '';
         if (
           targetRoomId &&

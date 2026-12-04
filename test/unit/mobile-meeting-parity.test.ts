@@ -3965,6 +3965,9 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(reminderSrc).toContain('setNotificationChannelAsync(MEETING_REMINDER_CHANNEL_ID');
+    expect(reminderSrc).toContain('setNotificationCategoryAsync(MEETING_REMINDER_CATEGORY_ID');
+    expect(reminderSrc).toContain("buttonTitle: 'Join Meeting'");
+    expect(reminderSrc).toContain("buttonTitle: 'Snooze 5 min'");
     expect(reminderSrc).toContain('requestPermissionsAsync');
 
     const manifestSrc = fs.readFileSync(

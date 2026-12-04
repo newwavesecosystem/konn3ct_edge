@@ -3,6 +3,18 @@ import { Platform } from 'react-native';
 export const REMINDER_OFFSETS_MINUTES = [30, 5] as const;
 export const REMINDER_ID_PREFIX = 'konn3ct-meeting-reminder-';
 export const MEETING_REMINDER_CHANNEL_ID = 'meeting-reminders';
+export const MEETING_REMINDER_CATEGORY_ID = 'meeting_actions';
+export const ACTION_JOIN_MEETING = 'JOIN_MEETING';
+export const ACTION_SNOOZE_5M = 'SNOOZE_5M';
+export const ACTION_DISMISS = 'DISMISS_REMINDER';
+
+function format12HourTime(date: Date): string {
+  let hours = date.getHours();
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  const ampm = hours >= 12 ? 'PM' : 'AM';
+  hours = hours % 12 || 12;
+  return `${hours}:${minutes} ${ampm}`;
+}
 
 export interface ReminderMeetingInput {
   id?: string | number;
@@ -160,15 +172,13 @@ export function buildReminderSchedule(
       seenKeys.add(dedupeKey);
 
       const identifier = `${REMINDER_ID_PREFIX}${inviteId}-${offsetMinutes}m`;
-      const whereText = roomName ? ` (${roomName})` : '';
-      const notifTitle =
-        offsetMinutes === 5
-          ? `Starting in 5 mins: ${title}`
-          : `Starting in 30 mins: ${title}`;
+      const startTimeLabel = format12HourTime(startDate);
+      const roomSuffix = roomName ? ` • ${roomName}` : '';
+      const notifTitle = title;
       const notifBody =
         offsetMinutes === 5
-          ? `Tap to join ${title}${whereText} now.`
-          : `Your meeting${whereText} starts in 30 minutes.`;
+          ? `Starting in 5 min • ${startTimeLabel}${roomSuffix} • Tap Join to enter`
+          : `Starts in 30 min • ${startTimeLabel}${roomSuffix}`;
 
       planned.push({
         identifier,
@@ -217,6 +227,27 @@ async function ensureReminderChannelAndPermission(Notifications: any): Promise<b
       sound: 'default',
       enableVibrate: true,
     }).catch(() => {});
+  }
+
+  // Register Google Meet / Calendar-style quick action buttons (Join Meeting / Snooze 5 min / Dismiss)
+  if (typeof Notifications.setNotificationCategoryAsync === 'function') {
+    await Notifications.setNotificationCategoryAsync(MEETING_REMINDER_CATEGORY_ID, [
+      {
+        identifier: ACTION_JOIN_MEETING,
+        buttonTitle: 'Join Meeting',
+        options: { opensAppToForeground: true },
+      },
+      {
+        identifier: ACTION_SNOOZE_5M,
+        buttonTitle: 'Snooze 5 min',
+        options: { opensAppToForeground: false },
+      },
+      {
+        identifier: ACTION_DISMISS,
+        buttonTitle: 'Dismiss',
+        options: { opensAppToForeground: false, isDestructive: true },
+      },
+    ]).catch(() => {});
   }
 
   const currentPerm = await Notifications.getPermissionsAsync();
@@ -273,6 +304,8 @@ export async function syncMeetingReminders(meetings: ReminderMeetingInput[]): Pr
           title: reminder.title,
           body: reminder.body,
           sound: 'default',
+          color: '#207450',
+          categoryIdentifier: MEETING_REMINDER_CATEGORY_ID,
           priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
           data: reminder.data,
         },
@@ -289,6 +322,39 @@ export async function syncMeetingReminders(meetings: ReminderMeetingInput[]): Pr
   } catch (err) {
     console.warn('[MeetingReminderService] Failed to sync offline reminders:', err);
     return 0;
+  }
+}
+
+/**
+ * Schedules a 5-minute snooze reminder directly from the notification tray action button.
+ */
+export async function snoozeMeetingReminder(data: Record<string, any>): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    const Notifications = require('expo-notifications');
+    const title = String(data?.title || 'Scheduled Meeting').trim();
+    const roomName = String(data?.roomName || '').trim();
+    const roomSuffix = roomName ? ` • ${roomName}` : '';
+    const snoozeDate = new Date(Date.now() + 5 * 60 * 1000);
+    await Notifications.scheduleNotificationAsync({
+      identifier: `${REMINDER_ID_PREFIX}snooze-${data?.inviteId || Date.now()}`,
+      content: {
+        title,
+        body: `Snoozed reminder • Starting now${roomSuffix} • Tap Join to enter`,
+        sound: 'default',
+        color: '#207450',
+        categoryIdentifier: MEETING_REMINDER_CATEGORY_ID,
+        priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
+        data: { ...data, type: 'meeting_reminder' },
+      },
+      trigger: {
+        type: Notifications.SchedulableTriggerInputTypes?.DATE ?? 'date',
+        date: snoozeDate,
+        channelId: Platform.OS === 'android' ? MEETING_REMINDER_CHANNEL_ID : undefined,
+      },
+    });
+  } catch (err) {
+    console.warn('[MeetingReminderService] Failed to snooze reminder:', err);
   }
 }
 
