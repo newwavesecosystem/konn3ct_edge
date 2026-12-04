@@ -175,7 +175,7 @@ final class SocketConnection: NSObject {
 }
 
 extension SocketConnection: StreamDelegate {
-    func stream(_ aStream: Stream, handleEvent eventCode: Stream.Event) {
+    func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
         switch eventCode {
         case .openCompleted:
             if aStream === outputStream {
