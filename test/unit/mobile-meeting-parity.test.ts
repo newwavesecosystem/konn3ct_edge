@@ -3706,6 +3706,22 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     }
     expect(ctrl.getOverallQualityIndicator()).not.toBe('poor_network');
 
+    // Also verify typical 4G cellular (360ms RTT + 2.5% loss + 45ms jitter) does not falsely trigger Weak Link
+    const ctrl4g = new NetworkAdaptationController();
+    for (let i = 0; i < 6; i++) {
+      ctrl4g.ingestSample({
+        rttMs: 360,
+        uplinkLossPercent: 2.5,
+        downlinkLossPercent: 2.5,
+        uplinkBitrateBps: 0,
+        downlinkBitrateBps: 0,
+        jitterMs: 45,
+        activeUnmutedSpeakerCount: 1,
+        now: baseNow + i * 3000,
+      });
+    }
+    expect(ctrl4g.getOverallQualityIndicator()).not.toBe('poor_network');
+
     const fs = require('fs');
     const path = require('path');
     const welcomeSrc = fs.readFileSync(
