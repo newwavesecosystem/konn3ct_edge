@@ -69,6 +69,12 @@ spec:
                 secretKeyRef:
                   name: conn3ct-secrets
                   key: PAYSTACK_SECRET_KEY
+            - name: NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: conn3ct-secrets
+                  key: NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY
+                  optional: true
             - name: DO_SPACES_ENDPOINT
               valueFrom:
                 secretKeyRef:
@@ -151,6 +157,12 @@ spec:
                 secretKeyRef:
                   name: conn3ct-secrets
                   key: PAYSTACK_SECRET_KEY
+            - name: NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: conn3ct-secrets
+                  key: NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY
+                  optional: true
             - name: TURN_DOMAIN
               value: "turnedge.konn3ct.net"
             - name: TURN_SECRET

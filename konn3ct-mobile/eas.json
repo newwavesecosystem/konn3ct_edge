@@ -72,7 +72,8 @@
         "EXPO_PUBLIC_SKIP_EMAIL_VERIFY": "false",
         "EXPO_PUBLIC_SHOW_SIGNUP": "true",
         "EXPO_PUBLIC_SHOW_FORGOT_PASSWORD": "true",
-        "EXPO_PUBLIC_GOV_LOGIN": "false"
+        "EXPO_PUBLIC_GOV_LOGIN": "false",
+        "EXPO_PUBLIC_PAYSTACK_PUBLIC_KEY": "pk_live_c5a52808d60c946dddeb553da6605ce8b7e87208"
       }
     }
   },

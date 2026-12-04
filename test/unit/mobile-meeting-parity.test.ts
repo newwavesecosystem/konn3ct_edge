@@ -3553,6 +3553,19 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(donationPanelSrc).not.toContain('pk_test_');
     expect(donationPanelSrc).toContain('useSafeAreaInsets');
 
+    const paymentsRouteSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../src/routes/payments.ts'),
+      'utf8'
+    );
+    expect(paymentsRouteSrc).toContain('NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY');
+    expect(paymentsRouteSrc).toContain('PAYSTACK_PUBLIC_KEY');
+
+    const signalingDeploySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../k8s/base/signaling-deployment.yaml'),
+      'utf8'
+    );
+    expect(signalingDeploySrc).toContain('NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY');
+
     const dashboardApiSrc = fs.readFileSync(
       path.resolve(__dirname, '../../konn3ct-mobile/src/api/dashboard.ts'),
       'utf8'
