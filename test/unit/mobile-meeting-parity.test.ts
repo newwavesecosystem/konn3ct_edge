@@ -3941,4 +3941,36 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSrc).toContain('testID="mobile-chat-unread-badge"');
     expect(meetingSrc).toContain('testID="screenshare-menu-button"');
   });
+
+  it('creates Android meeting-reminders notification channel, requests permission, and parses 12h AM/PM & fromtime schedules', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const {
+      parseMeetingStartDate,
+      MEETING_REMINDER_CHANNEL_ID,
+    } = await import('../../konn3ct-mobile/src/services/MeetingReminderService');
+
+    expect(MEETING_REMINDER_CHANNEL_ID).toBe('meeting-reminders');
+
+    const pmDate = parseMeetingStartDate({ date: '2026-12-10', fromtime: '04:30 PM' });
+    expect(pmDate?.getHours()).toBe(16);
+    expect(pmDate?.getMinutes()).toBe(30);
+
+    const amDate = parseMeetingStartDate({ date: '2026-12-10', time: '12:15 AM' });
+    expect(amDate?.getHours()).toBe(0);
+    expect(amDate?.getMinutes()).toBe(15);
+
+    const reminderSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/services/MeetingReminderService.ts'),
+      'utf8'
+    );
+    expect(reminderSrc).toContain('setNotificationChannelAsync(MEETING_REMINDER_CHANNEL_ID');
+    expect(reminderSrc).toContain('requestPermissionsAsync');
+
+    const manifestSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/android/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    expect(manifestSrc).toContain('android.permission.SCHEDULE_EXACT_ALARM');
+  });
 });

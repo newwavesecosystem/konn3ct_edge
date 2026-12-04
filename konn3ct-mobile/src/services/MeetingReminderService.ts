@@ -2,6 +2,7 @@ import { Platform } from 'react-native';
 
 export const REMINDER_OFFSETS_MINUTES = [30, 5] as const;
 export const REMINDER_ID_PREFIX = 'konn3ct-meeting-reminder-';
+export const MEETING_REMINDER_CHANNEL_ID = 'meeting-reminders';
 
 export interface ReminderMeetingInput {
   id?: string | number;
@@ -50,28 +51,61 @@ export function extractRoomSlugFromMeeting(meeting: ReminderMeetingInput): strin
 }
 
 /**
+ * Parses a time string ("16:30", "16:30:00", "4:30 PM", "04:30 pm") into [hour, minute, second].
+ */
+function parseTimeComponents(rawTimeInput: string): [number, number, number] | null {
+  let clean = rawTimeInput.trim();
+  if (!clean) return null;
+
+  // If a full datetime was passed in `time` (e.g. "2026-12-04 16:30:00"), extract time portion
+  if (/^\d{4}-\d{2}-\d{2}[T\s]/.test(clean)) {
+    clean = clean.replace(/^\d{4}-\d{2}-\d{2}[T\s]+/, '').trim();
+  }
+
+  const ampmMatch = clean.match(/\b(am|pm)\b/i);
+  const meridiem = ampmMatch ? ampmMatch[1].toLowerCase() : null;
+  const numericPart = clean.replace(/\s*(am|pm)\s*$/i, '').trim();
+
+  const parts = numericPart.split(':').map((n) => parseInt(n, 10));
+  if (parts.length < 2 || parts.some((n) => !Number.isFinite(n))) return null;
+
+  let [hour, minute, second = 0] = parts;
+  if (meridiem === 'pm' && hour < 12) hour += 12;
+  if (meridiem === 'am' && hour === 12) hour = 0;
+
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return null;
+  }
+  return [hour, minute, second];
+}
+
+/**
  * Parses a meeting's start date/time into a local Date object.
  * Supports:
- *  - Separate `date` ("YYYY-MM-DD") + `time` ("HH:mm" or "HH:mm:ss")
+ *  - Separate `date` ("YYYY-MM-DD") + `time` / `fromtime` ("HH:mm", "HH:mm:ss", "h:mm AM/PM")
  *  - Combined ISO `start_time` / `startTime`
  */
 export function parseMeetingStartDate(meeting: ReminderMeetingInput): Date | null {
   if (!meeting || typeof meeting !== 'object') return null;
 
-  const rawDate = typeof meeting.date === 'string' ? meeting.date.trim().split('T')[0] : '';
-  const rawTime = typeof meeting.time === 'string' ? meeting.time.trim() : '';
+  const rawDate = typeof meeting.date === 'string' ? meeting.date.trim().split('T')[0].split(' ')[0] : '';
+  const rawTime =
+    typeof meeting.time === 'string' && meeting.time.trim()
+      ? meeting.time.trim()
+      : typeof meeting.fromtime === 'string' && meeting.fromtime.trim()
+      ? meeting.fromtime.trim()
+      : '';
 
   if (rawDate && rawTime) {
     const dateParts = rawDate.split('-').map((n) => parseInt(n, 10));
-    const timeParts = rawTime.split(':').map((n) => parseInt(n, 10));
+    const timeParts = parseTimeComponents(rawTime);
     if (
       dateParts.length === 3 &&
-      timeParts.length >= 2 &&
-      dateParts.every((n) => Number.isFinite(n)) &&
-      timeParts.every((n) => Number.isFinite(n))
+      timeParts &&
+      dateParts.every((n) => Number.isFinite(n))
     ) {
       const [year, month, day] = dateParts;
-      const [hour, minute, second = 0] = timeParts;
+      const [hour, minute, second] = timeParts;
       const localDate = new Date(year, month - 1, day, hour, minute, second, 0);
       if (!isNaN(localDate.getTime())) {
         return localDate;
@@ -160,6 +194,51 @@ export function buildReminderSchedule(
 }
 
 /**
+ * Ensures the high-priority Android notification channel exists and notification
+ * permissions have been requested/granted before scheduling local reminders.
+ */
+async function ensureReminderChannelAndPermission(Notifications: any): Promise<boolean> {
+  if (Platform.OS === 'android' && typeof Notifications.setNotificationChannelAsync === 'function') {
+    const maxImportance = Notifications.AndroidImportance?.MAX ?? 5;
+    const publicVisibility = Notifications.AndroidNotificationVisibility?.PUBLIC ?? 1;
+    await Notifications.setNotificationChannelAsync(MEETING_REMINDER_CHANNEL_ID, {
+      name: 'Meeting Reminders',
+      description: 'Offline 30-minute and 5-minute alerts before scheduled meetings',
+      importance: maxImportance,
+      sound: 'default',
+      enableVibrate: true,
+      vibrationPattern: [0, 250, 250, 250],
+      lockscreenVisibility: publicVisibility,
+      bypassDnd: false,
+    }).catch(() => {});
+    await Notifications.setNotificationChannelAsync('default', {
+      name: 'General Notifications',
+      importance: Notifications.AndroidImportance?.HIGH ?? 4,
+      sound: 'default',
+      enableVibrate: true,
+    }).catch(() => {});
+  }
+
+  const currentPerm = await Notifications.getPermissionsAsync();
+  if (currentPerm?.status === 'granted') {
+    return true;
+  }
+
+  if (typeof Notifications.requestPermissionsAsync === 'function') {
+    const requested = await Notifications.requestPermissionsAsync({
+      ios: {
+        allowAlert: true,
+        allowBadge: true,
+        allowSound: true,
+      },
+    });
+    return requested?.status === 'granted';
+  }
+
+  return false;
+}
+
+/**
  * Syncs OS-level local notifications (30 mins & 5 mins before start) so reminders
  * fire reliably on Android and iOS even when the device is completely offline.
  */
@@ -168,8 +247,8 @@ export async function syncMeetingReminders(meetings: ReminderMeetingInput[]): Pr
 
   try {
     const Notifications = require('expo-notifications');
-    const { status } = await Notifications.getPermissionsAsync();
-    if (status !== 'granted') {
+    const granted = await ensureReminderChannelAndPermission(Notifications);
+    if (!granted) {
       return 0;
     }
 
@@ -194,12 +273,13 @@ export async function syncMeetingReminders(meetings: ReminderMeetingInput[]): Pr
           title: reminder.title,
           body: reminder.body,
           sound: 'default',
+          priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
           data: reminder.data,
         },
         trigger: {
           type: Notifications.SchedulableTriggerInputTypes?.DATE ?? 'date',
           date: reminder.triggerDate,
-          channelId: Platform.OS === 'android' ? 'default' : undefined,
+          channelId: Platform.OS === 'android' ? MEETING_REMINDER_CHANNEL_ID : undefined,
         },
       });
       scheduledCount++;

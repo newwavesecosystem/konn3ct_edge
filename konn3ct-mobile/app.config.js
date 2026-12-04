@@ -72,6 +72,7 @@ module.exports = {
         'VIBRATE',
         'RECEIVE_BOOT_COMPLETED',
         'POST_NOTIFICATIONS',
+        'SCHEDULE_EXACT_ALARM',
         'READ_EXTERNAL_STORAGE',
         'WRITE_EXTERNAL_STORAGE',
         'FOREGROUND_SERVICE',
