@@ -23,7 +23,7 @@ import { AuthBackdrop, AUTH_COLORS } from '../components/auth/AuthBackdrop';
 
 const FEATURE_PILLS = [
   { icon: Video, label: 'HD Video' },
-  { icon: Sparkles, label: 'AI Summaries' },
+  ...(APP_CONFIG.SHOW_AI_INTELLIGENCE ? [{ icon: Sparkles, label: 'AI Summaries' }] : []),
   { icon: ShieldCheck, label: 'Encrypted' },
 ];
 

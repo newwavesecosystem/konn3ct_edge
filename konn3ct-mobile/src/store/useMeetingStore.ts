@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { APP_CONFIG } from '../config/appConfig';
 
 export interface ChatMessage {
   id: string;
@@ -224,6 +225,9 @@ interface MeetingState {
   queriedParticipants: Participant[] | null;
   queriedParticipantsTotal: number;
 
+  /** Camera facing state (true = front/selfie mirrored, false = back/environment unmirrored) */
+  isFrontCamera: boolean;
+
   /** Captions & collaboration panels */
   isCaptionsEnabled: boolean;
   captionLanguage: string;
@@ -339,6 +343,7 @@ interface MeetingState {
   setMicExempted: (exempted: boolean) => void;
   setAskToUnmuteHostName: (hostName: string | null) => void;
   setQueriedParticipants: (participants: Participant[] | null, total?: number) => void;
+  setIsFrontCamera: (isFrontCamera: boolean) => void;
   setIsCaptionsEnabled: (enabled: boolean) => void;
   toggleCaptions: () => void;
   setCaptionLanguage: (lang: string) => void;
@@ -412,6 +417,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   isLargeRoomRosterTruncated: false,
   queriedParticipants: null,
   queriedParticipantsTotal: 0,
+  isFrontCamera: true,
   isCaptionsEnabled: false,
   captionLanguage: 'en-US',
   translationLanguage: 'original',
@@ -744,11 +750,13 @@ export const useMeetingStore = create<MeetingState>((set) => ({
     set((state) => ({
       degradationStage,
       degradationReason,
-      ...(degradationStage === 'transcript_only' || degradationStage === 'audio_only'
+      ...((degradationStage === 'transcript_only' || degradationStage === 'audio_only') &&
+      APP_CONFIG.SHOW_AI_INTELLIGENCE
         ? { isCaptionsEnabled: true }
         : {}),
     })),
-  setCatchUpSummary: (catchUpSummary) => set({ catchUpSummary }),
+  setCatchUpSummary: (catchUpSummary) =>
+    set({ catchUpSummary: APP_CONFIG.SHOW_AI_INTELLIGENCE ? catchUpSummary : null }),
   setSleepDisconnectReason: (sleepDisconnectReason) => set({ sleepDisconnectReason }),
   setScreenSharePolicyMode: (screenSharePolicyMode) => set({ screenSharePolicyMode }),
   setParticipantScreenSharePermissionState: (targetId, permission, allPerms) => set((state) => {
@@ -773,12 +781,22 @@ export const useMeetingStore = create<MeetingState>((set) => ({
     queriedParticipants,
     queriedParticipantsTotal,
   }),
-  setIsCaptionsEnabled: (isCaptionsEnabled) => set({ isCaptionsEnabled }),
-  toggleCaptions: () => set((state) => ({ isCaptionsEnabled: !state.isCaptionsEnabled })),
+  setIsFrontCamera: (isFrontCamera) => set({ isFrontCamera }),
+  setIsCaptionsEnabled: (isCaptionsEnabled) =>
+    set({ isCaptionsEnabled: APP_CONFIG.SHOW_AI_INTELLIGENCE ? isCaptionsEnabled : false }),
+  toggleCaptions: () =>
+    set((state) => ({
+      isCaptionsEnabled: APP_CONFIG.SHOW_AI_INTELLIGENCE ? !state.isCaptionsEnabled : false,
+    })),
   setCaptionLanguage: (captionLanguage) => set({ captionLanguage }),
   setTranslationLanguage: (translationLanguage) => set({ translationLanguage }),
   setSpokenLanguage: (spokenLanguage) => set({ spokenLanguage }),
-  setIsVoiceTranslationEnabled: (isVoiceTranslationEnabled) => set({ isVoiceTranslationEnabled }),
+  setIsVoiceTranslationEnabled: (isVoiceTranslationEnabled) =>
+    set({
+      isVoiceTranslationEnabled: APP_CONFIG.SHOW_AI_INTELLIGENCE
+        ? isVoiceTranslationEnabled
+        : false,
+    }),
   setActiveInterpretingSpeaker: (activeInterpretingSpeaker) => set({ activeInterpretingSpeaker }),
   setSharedNoteContent: (sharedNoteContent) => set({ sharedNoteContent }),
   setQaMessages: (qaMessages) => set({ qaMessages }),
@@ -803,7 +821,8 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   }),
   setECinemaLink: (eCinemaLink) => set({ eCinemaLink }),
   setEcinemaAction: (ecinemaAction) => set({ ecinemaAction }),
-  setIsDonationActive: (isDonationActive) => set({ isDonationActive }),
+  setIsDonationActive: (isDonationActive) =>
+    set({ isDonationActive: APP_CONFIG.SHOW_DONATIONS ? isDonationActive : false }),
   addDonationAmount: (amount) => set((state) => ({ totalDonations: state.totalDonations + amount })),
   setGroupPhotoCountdown: (groupPhotoCountdown) => set({ groupPhotoCountdown }),
   setSharedGroupPhoto: (sharedGroupPhoto) => set({ sharedGroupPhoto }),
@@ -847,6 +866,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isLargeRoomRosterTruncated: false,
       queriedParticipants: null,
       queriedParticipantsTotal: 0,
+      isFrontCamera: true,
       isCaptionsEnabled: false,
       captionLanguage: 'en-US',
       translationLanguage: 'original',

@@ -3708,4 +3708,212 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(appSrc).toContain('maxFontSizeMultiplier: 1.2');
   });
+
+  it('completely hides captions UI and disables weak-link auto-captions when EXPO_PUBLIC_SHOW_AI=false', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const captionsOverlaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/CaptionsOverlay.tsx'),
+      'utf8'
+    );
+    expect(captionsOverlaySrc).toContain('if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return null;');
+
+    const settingsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsPanelSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain("overallQuality === 'poor_network' && APP_CONFIG.SHOW_AI_INTELLIGENCE");
+    expect(mediasoupSrc).toContain('if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;');
+
+    // Runtime check: temporarily flip APP_CONFIG.SHOW_AI_INTELLIGENCE to false and verify store refuses caption activation
+    const { APP_CONFIG } = await import('../../konn3ct-mobile/src/config/appConfig');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const prevShowAi = APP_CONFIG.SHOW_AI_INTELLIGENCE;
+    try {
+      APP_CONFIG.SHOW_AI_INTELLIGENCE = false;
+      useMeetingStore.getState().reset();
+
+      useMeetingStore.getState().setIsCaptionsEnabled(true);
+      expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+      useMeetingStore.getState().toggleCaptions();
+      expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+      useMeetingStore.getState().setDegradationStage('audio_only', 'Weak link');
+      expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+      useMeetingStore.getState().setCatchUpSummary({
+        type: 'catchup_summary',
+        awayDurationSec: 45,
+        utteranceCount: 3,
+        mentionedYou: true,
+        bullets: ['Discussed budget'],
+      });
+      expect(useMeetingStore.getState().catchUpSummary).toBeNull();
+
+      useMeetingStore.getState().setIsVoiceTranslationEnabled(true);
+      expect(useMeetingStore.getState().isVoiceTranslationEnabled).toBe(false);
+    } finally {
+      APP_CONFIG.SHOW_AI_INTELLIGENCE = prevShowAi;
+      useMeetingStore.getState().reset();
+    }
+
+    const dashboardSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    expect(dashboardSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE ? fetchAiSummaries()');
+
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain("APP_CONFIG.SHOW_AI_INTELLIGENCE ? [{ icon: Sparkles, label: 'AI Summaries' }] : []");
+  });
+
+  it('disables RTCView mirroring when switched to the back camera and restores it on front camera', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isFrontCamera).toBe(true);
+
+    let switchedCount = 0;
+    const mockTrack = {
+      _switchCamera: () => {
+        switchedCount++;
+      },
+    };
+    const mockLocalStream = {
+      getVideoTracks: () => [mockTrack],
+    };
+
+    const svc = new MediasoupService();
+    svc.switchCamera(mockLocalStream);
+    expect(switchedCount).toBe(1);
+    expect(useMeetingStore.getState().isFrontCamera).toBe(false);
+
+    svc.switchCamera(mockLocalStream);
+    expect(switchedCount).toBe(2);
+    expect(useMeetingStore.getState().isFrontCamera).toBe(true);
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('mirror={isFrontCamera}');
+    expect(meetingSrc).toContain('mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}');
+    expect(meetingSrc).toContain('mirror={isPipShowingLocalCam && isFrontCamera}');
+    expect(meetingSrc).not.toContain('mirror={true}');
+  });
+
+  it('hides all donation UI and disables donation signaling when EXPO_PUBLIC_SHOW_DONATIONS=false', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const { APP_CONFIG } = await import('../../konn3ct-mobile/src/config/appConfig');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    const appConfigSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/config/appConfig.ts'),
+      'utf8'
+    );
+    expect(appConfigSrc).toContain('EXPO_PUBLIC_SHOW_DONATIONS');
+    expect(appConfigSrc).toContain('SHOW_DONATIONS:');
+
+    const moreSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MoreScreen.tsx'),
+      'utf8'
+    );
+    expect(moreSrc).toContain('!APP_CONFIG.SHOW_DONATIONS');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && (');
+    expect(meetingSrc).toContain('APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && isDonationActive');
+
+    const prevShowDonations = APP_CONFIG.SHOW_DONATIONS;
+    try {
+      APP_CONFIG.SHOW_DONATIONS = false;
+      useMeetingStore.getState().reset();
+
+      useMeetingStore.getState().setIsDonationActive(true);
+      expect(useMeetingStore.getState().isDonationActive).toBe(false);
+
+      const sent: any[] = [];
+      const svc: any = new MediasoupService('room-no-donations');
+      svc.ws = { readyState: 1, send: (raw: string) => sent.push(JSON.parse(raw)) };
+      svc.sendDonationStatus(true);
+      svc.sendDonationSuccess(5000, 'NGN');
+      expect(sent).toHaveLength(0);
+      expect(useMeetingStore.getState().isDonationActive).toBe(false);
+      expect(useMeetingStore.getState().totalDonations).toBe(0);
+    } finally {
+      APP_CONFIG.SHOW_DONATIONS = prevShowDonations;
+      useMeetingStore.getState().reset();
+    }
+  });
+
+  it('exposes host Waiting Room settings in ParticipantsPanel, SettingsPanel, and SecurityControlsPanel and syncs isWaitingRoomEnabled from session_status', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    useMeetingStore.getState().reset();
+    const sent: any[] = [];
+    const svc: any = new MediasoupService('room-waiting-test');
+    svc.ws = { readyState: 1, send: (raw: string) => sent.push(JSON.parse(raw)) };
+
+    // Toggling waiting room sends both bypassWaitingRoom and waitingRoomEnabled
+    svc.updateRoomSettings({ waitingRoomEnabled: true });
+    expect(useMeetingStore.getState().bypassWaitingRoom).toBe(false);
+    expect(sent[0]).toEqual({
+      type: 'update_room_settings',
+      settings: { waitingRoomEnabled: true, bypassWaitingRoom: false },
+    });
+
+    svc.updateRoomSettings({ bypassWaitingRoom: true });
+    expect(useMeetingStore.getState().bypassWaitingRoom).toBe(true);
+    expect(sent[1]).toEqual({
+      type: 'update_room_settings',
+      settings: { bypassWaitingRoom: true, waitingRoomEnabled: false },
+    });
+
+    const participantsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsSrc).toContain('testID="participants-waiting-room-switch"');
+
+    const settingsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsSrc).toContain('testID="settings-waiting-room-switch"');
+
+    const securitySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SecurityControlsPanel.tsx'),
+      'utf8'
+    );
+    expect(securitySrc).toContain('testID="enable-waiting-room-switch"');
+    expect(securitySrc).toContain('testID="bypass-waiting-room-switch"');
+  });
 });

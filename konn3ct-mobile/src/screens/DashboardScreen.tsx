@@ -205,7 +205,7 @@ export default function DashboardScreen({ navigation }: Props) {
     try {
       const [summariesRes, upcomingRes, statsRes, todayRes, roomsRes, profileRes] = await Promise.all([
         // === PRODUCTION ENDPOINTS (PRESERVED) ===
-        fetchAiSummaries().catch(() => []),
+        APP_CONFIG.SHOW_AI_INTELLIGENCE ? fetchAiSummaries().catch(() => []) : Promise.resolve([]),
         fetchUpcomingMeetings().catch(() => []),
         
         // === DEV ENDPOINTS (NEW) ===
@@ -841,7 +841,9 @@ export default function DashboardScreen({ navigation }: Props) {
 
                 <Text style={styles.premiumTitle}>Ready to do more?</Text>
                 <Text style={styles.premiumSubtitle}>
-                  Upgrade to unlock unlimited durations, AI summaries, and up to 1,000 participants.
+                  {APP_CONFIG.SHOW_AI_INTELLIGENCE
+                    ? 'Upgrade to unlock unlimited durations, AI summaries, and up to 1,000 participants.'
+                    : 'Upgrade to unlock unlimited durations, cloud recording, and up to 1,000 participants.'}
                 </Text>
 
                 <View style={styles.premiumFooter}>

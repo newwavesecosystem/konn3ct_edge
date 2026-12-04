@@ -5,6 +5,7 @@ import { useMeetingStore, type ConnectionState, type CatchUpSummary } from '../s
 import { NetworkAdaptationController, type DirectionalStats } from './NetworkAdaptationController';
 import PipService from '../native/KonnPip';
 import MeetingService from '../native/MeetingService';
+import { APP_CONFIG } from '../config/appConfig';
 
 // Signal server domain — read from EXPO_PUBLIC_BACKEND_DOMAIN.
 // Falls back to extracting the hostname from EXPO_PUBLIC_EDGE_FRONTEND_URL.
@@ -472,10 +473,25 @@ export class MediasoupService {
    * Update room settings. Uses the backend's existing update_room_settings handler.
    * @param settings - Partial room settings to update (e.g. { chatLocked: true })
    */
-  public updateRoomSettings(settings: { chatLocked?: boolean; micLocked?: boolean; videoLocked?: boolean; bypassWaitingRoom?: boolean }) {
+  public updateRoomSettings(settings: {
+    chatLocked?: boolean;
+    micLocked?: boolean;
+    videoLocked?: boolean;
+    bypassWaitingRoom?: boolean;
+    waitingRoomEnabled?: boolean;
+  }) {
+    const normalized = { ...settings };
+    if (normalized.waitingRoomEnabled !== undefined && normalized.bypassWaitingRoom === undefined) {
+      normalized.bypassWaitingRoom = !normalized.waitingRoomEnabled;
+    } else if (normalized.bypassWaitingRoom !== undefined && normalized.waitingRoomEnabled === undefined) {
+      normalized.waitingRoomEnabled = !normalized.bypassWaitingRoom;
+    }
+    if (normalized.bypassWaitingRoom !== undefined) {
+      useMeetingStore.getState().setRoomSettings({ bypassWaitingRoom: normalized.bypassWaitingRoom });
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      console.log(`[MediasoupService] Sending updateRoomSettings:`, settings);
-      this.ws.send(JSON.stringify({ type: 'update_room_settings', settings }));
+      console.log(`[MediasoupService] Sending updateRoomSettings:`, normalized);
+      this.ws.send(JSON.stringify({ type: 'update_room_settings', settings: normalized }));
     }
   }
 
@@ -531,6 +547,7 @@ export class MediasoupService {
   }
 
   public setCaptionLanguage(language: string) {
+    if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
     useMeetingStore.getState().setCaptionLanguage(language);
     useMeetingStore.getState().setTranslationLanguage(language);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -543,6 +560,7 @@ export class MediasoupService {
   }
 
   public setSpokenLanguage(language: string) {
+    if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
     useMeetingStore.getState().setSpokenLanguage(language);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({
@@ -598,6 +616,7 @@ export class MediasoupService {
   }
 
   public sendDonationStatus(active: boolean) {
+    if (!APP_CONFIG.SHOW_DONATIONS) return;
     useMeetingStore.getState().setIsDonationActive(active);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'donation_status', active }));
@@ -605,6 +624,7 @@ export class MediasoupService {
   }
 
   public sendDonationSuccess(amount: number, currency: string = 'NGN') {
+    if (!APP_CONFIG.SHOW_DONATIONS) return;
     if (typeof amount === 'number' && amount > 0) {
       useMeetingStore.getState().addDonationAmount(amount);
     }
@@ -1314,6 +1334,16 @@ export class MediasoupService {
               useMeetingStore.getState().setCurrentUser(msg.userId, msg.role);
             }
 
+            if (typeof msg.isWaitingRoomEnabled === 'boolean') {
+              useMeetingStore.getState().setRoomSettings({
+                bypassWaitingRoom: !msg.isWaitingRoomEnabled,
+              });
+            } else if (typeof msg.bypassWaitingRoom === 'boolean') {
+              useMeetingStore.getState().setRoomSettings({
+                bypassWaitingRoom: msg.bypassWaitingRoom,
+              });
+            }
+
             // Clear handshake timer immediately \u2014 server responded
             if (this._handshakeTimer) { clearTimeout(this._handshakeTimer); this._handshakeTimer = null; }
             
@@ -1498,6 +1528,9 @@ export class MediasoupService {
             useMeetingStore.getState().clearWaitingRoom();
             if (this.onWaitingRoomDeniedAll) this.onWaitingRoomDeniedAll();
             break;
+          case 'waiting_room_admitted_all':
+            useMeetingStore.getState().clearWaitingRoom();
+            break;
           case 'ask_to_unmute': {
             const hostName = msg.hostName || 'The host';
             useMeetingStore.getState().setMicExempted(true);
@@ -1506,7 +1539,7 @@ export class MediasoupService {
             break;
           }
           case 'caption':
-            if (this.onCaptionReceived) {
+            if (APP_CONFIG.SHOW_AI_INTELLIGENCE && this.onCaptionReceived) {
               this.onCaptionReceived(msg.userId, msg.text, msg.isFinal, msg.lang, msg.translations, msg.name);
             }
             break;
@@ -1520,17 +1553,24 @@ export class MediasoupService {
           case 'mute_all_result':
             if (this.onMuteAllResult) this.onMuteAllResult(msg.success, msg.message);
             break;
-          case 'room_settings_updated':
+          case 'room_settings_updated': {
+            const settings = msg.settings || {};
+            const resolvedBypass =
+              typeof settings.waitingRoomEnabled === 'boolean'
+                ? !settings.waitingRoomEnabled
+                : !!settings.bypassWaitingRoom;
+            const normalizedSettings = {
+              chatLocked: !!settings.chatLocked,
+              micLocked: !!settings.micLocked,
+              videoLocked: !!settings.videoLocked,
+              bypassWaitingRoom: resolvedBypass,
+            };
+            useMeetingStore.getState().setRoomSettings(normalizedSettings);
             if (this.onRoomSettingsUpdated) {
-              const settings = msg.settings || {};
-              this.onRoomSettingsUpdated({
-                chatLocked: !!settings.chatLocked,
-                micLocked: !!settings.micLocked,
-                videoLocked: !!settings.videoLocked,
-                bypassWaitingRoom: !!settings.bypassWaitingRoom,
-              });
+              this.onRoomSettingsUpdated(normalizedSettings);
             }
             break;
+          }
           case 'room_settings_result':
             if (this.onRoomSettingsResult) this.onRoomSettingsResult(msg.success, msg.message);
             break;
@@ -1607,7 +1647,12 @@ export class MediasoupService {
             break;
 
           case 'catchup_summary':
-            if (msg.utteranceCount > 0 && Array.isArray(msg.bullets) && msg.bullets.length > 0) {
+            if (
+              APP_CONFIG.SHOW_AI_INTELLIGENCE &&
+              msg.utteranceCount > 0 &&
+              Array.isArray(msg.bullets) &&
+              msg.bullets.length > 0
+            ) {
               useMeetingStore.getState().setCatchUpSummary(msg as CatchUpSummary);
               if (this.onCatchUpSummaryReceived) this.onCatchUpSummaryReceived(msg as CatchUpSummary);
             }
@@ -1731,6 +1776,7 @@ export class MediasoupService {
             break;
 
           case 'donation_status': {
+            if (!APP_CONFIG.SHOW_DONATIONS) break;
             const isActive = Boolean(msg.active ?? msg.isActive);
             useMeetingStore.getState().setIsDonationActive(isActive);
             if (this.onDonationStatusReceived) this.onDonationStatusReceived(isActive, msg.totalDonations);
@@ -1738,6 +1784,7 @@ export class MediasoupService {
           }
 
           case 'donation_success':
+            if (!APP_CONFIG.SHOW_DONATIONS) break;
             if (typeof msg.amount === 'number') {
               useMeetingStore.getState().addDonationAmount(msg.amount);
             }
@@ -2242,8 +2289,9 @@ export class MediasoupService {
           // Track ended during background — reacquire
           console.log('[RebuildMedia] Video track ended, reacquiring...');
           try {
+            const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? 'user' : 'environment';
             const stream = await (mediaDevices as any).getUserMedia({
-              video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+              video: { facingMode: desiredFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } }
             });
             videoTrack = stream.getVideoTracks()[0];
             this._lastVideoTrack = videoTrack;
@@ -2694,19 +2742,21 @@ export class MediasoupService {
         audioConnectionStatus: this.audioConnectionStatus,
       }));
       const storeState = useMeetingStore.getState();
-      if (storeState.translationLanguage && storeState.translationLanguage !== 'original') {
-        this.ws.send(JSON.stringify({
-          type: 'set_caption_language',
-          targetLanguage: storeState.translationLanguage,
-          language: storeState.translationLanguage,
-        }));
-      }
-      if (storeState.spokenLanguage && storeState.spokenLanguage !== 'auto') {
-        this.ws.send(JSON.stringify({
-          type: 'set_spoken_language',
-          spokenLanguage: storeState.spokenLanguage,
-          language: storeState.spokenLanguage,
-        }));
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        if (storeState.translationLanguage && storeState.translationLanguage !== 'original') {
+          this.ws.send(JSON.stringify({
+            type: 'set_caption_language',
+            targetLanguage: storeState.translationLanguage,
+            language: storeState.translationLanguage,
+          }));
+        }
+        if (storeState.spokenLanguage && storeState.spokenLanguage !== 'auto') {
+          this.ws.send(JSON.stringify({
+            type: 'set_spoken_language',
+            spokenLanguage: storeState.spokenLanguage,
+            language: storeState.spokenLanguage,
+          }));
+        }
       }
     }
   }
@@ -2877,9 +2927,11 @@ export class MediasoupService {
       // The producer track can become stale after RTC renegotiation, causing crashes.
       const track = localStream
         ? localStream.getVideoTracks()[0]
-        : this.localVideoProducer?.track;
+        : (this._lastVideoTrack || this.localVideoProducer?.track);
       if (track && typeof (track as any)._switchCamera === 'function') {
         (track as any)._switchCamera();
+        const nextIsFront = !useMeetingStore.getState().isFrontCamera;
+        useMeetingStore.getState().setIsFrontCamera(nextIsFront);
       }
     } catch (e) {
       console.warn('switchCamera failed:', e);
@@ -4600,7 +4652,7 @@ export class MediasoupService {
     if (this.degradationStage === stage) return;
     this.degradationStage = stage;
     useMeetingStore.getState().setDegradationStage(stage, reason || null);
-    if (stage === 'transcript_only' || stage === 'audio_only') {
+    if ((stage === 'transcript_only' || stage === 'audio_only') && APP_CONFIG.SHOW_AI_INTELLIGENCE) {
       useMeetingStore.getState().setIsCaptionsEnabled(true);
     }
     this.onDegradationStageChange?.(stage, reason);
@@ -4665,10 +4717,12 @@ export class MediasoupService {
     });
 
     if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: 'request_catchup_summary',
-        sinceTimestamp: this._degradedSinceTimestamp
-      }));
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        this.ws.send(JSON.stringify({
+          type: 'request_catchup_summary',
+          sinceTimestamp: this._degradedSinceTimestamp
+        }));
+      }
       this._degradedSinceTimestamp = null;
     }
   }
@@ -4677,6 +4731,7 @@ export class MediasoupService {
    * Enter Transcript-Only Survival Mode: pauses all video + audio consumers and relies on live captions.
    */
   public enterTranscriptOnlyMode(manual: boolean = true, reason?: string): void {
+    if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
     this._manualTranscriptOnly = manual;
     if (!this._degradedSinceTimestamp) {
       this._degradedSinceTimestamp = Date.now();
@@ -4732,10 +4787,12 @@ export class MediasoupService {
     });
 
     if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: 'request_catchup_summary',
-        sinceTimestamp: this._degradedSinceTimestamp
-      }));
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        this.ws.send(JSON.stringify({
+          type: 'request_catchup_summary',
+          sinceTimestamp: this._degradedSinceTimestamp
+        }));
+      }
       this._degradedSinceTimestamp = null;
     }
   }
@@ -4961,7 +5018,7 @@ export class MediasoupService {
       const downlink = this.adaptationController.getDownlinkStats();
       const overallQuality = this.adaptationController.getOverallQualityIndicator();
 
-      if (overallQuality === 'poor_network') {
+      if (overallQuality === 'poor_network' && APP_CONFIG.SHOW_AI_INTELLIGENCE) {
         useMeetingStore.getState().setIsCaptionsEnabled(true);
       }
 
@@ -4998,7 +5055,7 @@ export class MediasoupService {
           this._goodAudioRecoveryWindows = 0;
           if (this._severeAudioLossWindows >= 3 && this.degradationStage === 'normal') {
             this.enterAudioOnlyMode('High packet loss detected — video paused to protect audio');
-          } else if (this._severeAudioLossWindows >= 6 && this.degradationStage === 'audio_only') {
+          } else if (APP_CONFIG.SHOW_AI_INTELLIGENCE && this._severeAudioLossWindows >= 6 && this.degradationStage === 'audio_only') {
             this.enterTranscriptOnlyMode(false, 'Extreme packet loss — switched to Live Transcript Survival Mode');
           }
         } else if (downlink.packetLossPercent < 8 && uplink.packetLossPercent < 8 && rttMs < 300) {

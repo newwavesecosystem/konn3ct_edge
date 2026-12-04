@@ -246,6 +246,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     pinnedParticipants,
     roomName,
     brandingImage,
+    isFrontCamera,
   } = useMeetingStore();
   const [brandingImageFailed, setBrandingImageFailed] = useState(false);
   const [isBrandingModalVisible, setIsBrandingModalVisible] = useState(false);
@@ -496,7 +497,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
     service: serviceRef.current,
     isConnected,
     onQualityBad: () => {
-      useMeetingStore.getState().setIsCaptionsEnabled(true);
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        useMeetingStore.getState().setIsCaptionsEnabled(true);
+      }
       Alert.alert(
         "Poor Connection",
         "Your network connection is unstable. Video quality may be reduced.",
@@ -1126,6 +1129,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           translations,
           senderNameFromServer,
         ) => {
+          if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
           const storeState = useMeetingStore.getState();
           const sender = storeState.participants.find((p) => p.userId === userId);
           const senderName =
@@ -1428,7 +1432,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
         // Donation status & live donation celebration notifications (matches Web meeting-context.tsx)
         service.onDonationStatusReceived = (active) => {
-          if (!isMounted) return;
+          if (!isMounted || !APP_CONFIG.SHOW_DONATIONS || APP_CONFIG.GOV_LOGIN) return;
           const toastMsg: ChatToastMessage = {
             id: `donation-status-${Date.now()}`,
             senderName: "Support & Offering 🎁",
@@ -1443,7 +1447,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         };
 
         service.onDonationSuccessReceived = (userId, name, amount, currency) => {
-          if (!isMounted) return;
+          if (!isMounted || !APP_CONFIG.SHOW_DONATIONS || APP_CONFIG.GOV_LOGIN) return;
           const toastMsg: ChatToastMessage = {
             id: `donation-success-${Date.now()}`,
             senderName: "New Donation 🎁",
@@ -1516,6 +1520,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               if (track) {
                 localStreamRef.current.addTrack(track);
                 await serviceRef.current.enableCamera(track);
+                useMeetingStore.getState().setIsFrontCamera(true);
                 setIsCameraOff(false);
                 setCameraKey((k) => k + 1);
                 videoTrack = track;
@@ -1998,13 +2003,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
       try {
         const qualityMode = useSettingsStore.getState().videoQualityMode;
+        const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? "user" : "environment";
         const videoConstraints =
           qualityMode === "sd"
             ? {
                 width: { ideal: 640 },
                 height: { ideal: 360 },
                 frameRate: { ideal: 20, max: 24 },
-                facingMode: "user",
+                facingMode: desiredFacingMode,
               }
             : {
                 width: { ideal: 1280 },
@@ -2013,7 +2019,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   ideal: qualityMode === "hd" ? 30 : 24,
                   max: 30,
                 },
-                facingMode: "user",
+                facingMode: desiredFacingMode,
               };
         const stream = await mediaDevices.getUserMedia({
           video: videoConstraints,
@@ -2470,7 +2476,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     streamURL={localStream.toURL ? localStream.toURL() : ""}
                     style={styles.rtcView}
                     objectFit="cover"
-                    mirror={true}
+                    mirror={isFrontCamera}
                     zOrder={0}
                   />
                 ) : (
@@ -2868,6 +2874,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
       pipScreenShare ||
       firstRemoteWithVideo?.stream ||
       (localHasVideo ? localStream : null);
+    const isPipShowingLocalCam =
+      !pipScreenShare && !firstRemoteWithVideo?.stream && Boolean(localHasVideo && localStream);
     const pipName = firstRemoteWithVideo?.name || localUserName;
 
     return (
@@ -2878,6 +2886,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
             streamURL={pipStream.toURL ? pipStream.toURL() : ""}
             style={{ flex: 1 }}
             objectFit={pipScreenShare ? "contain" : "cover"}
+            mirror={isPipShowingLocalCam && isFrontCamera}
             zOrder={0}
           />
         ) : (
@@ -3074,7 +3083,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           </View>
         )}
 
-        <CaptionsOverlay />
+        {APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
       </View>
     );
   }
@@ -3111,7 +3120,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 backgroundColor: "#000000",
               }}
               objectFit={cameraFullScreenFitMode}
-              mirror={fullScreenCameraParticipant.isLocal}
+              mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}
               zOrder={0}
             />
           </View>
@@ -3219,7 +3228,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           </View>
         )}
 
-        <CaptionsOverlay />
+        {APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
       </View>
     );
   }
@@ -3329,7 +3338,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
             {/* Actions */}
             <View style={styles.headerActions}>
-              {!APP_CONFIG.GOV_LOGIN && isDonationActive && (
+              {APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && isDonationActive && (
                 <TouchableOpacity
                   style={[
                     styles.headerInviteBtn,
@@ -3400,7 +3409,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {/* AI Catch-Up Summary Card */}
-      {!isPipMode && catchUpSummary && (
+      {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && catchUpSummary && (
         <View style={[styles.catchUpCard, { top: safeTop + 110 }]} testID="catchup-summary-card">
           <View style={styles.catchUpHeader}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -3430,7 +3439,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {/* Waiting Room Prompt overlay */}
-      {!isPipMode && isHost && waitingRoom && waitingRoom.length > 0 && (
+      {!isPipMode &&
+        (isHost || currentUserRole === "host" || currentUserRole === "co-host") &&
+        waitingRoom &&
+        waitingRoom.length > 0 && (
         <View style={styles.waitingRoomPrompt}>
           <View style={styles.waitingRoomPromptContent}>
             <Text style={styles.waitingRoomPromptTitle}>Waiting Room</Text>
@@ -3934,20 +3946,22 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <View style={styles.tabletToolbarRow} testID="tablet-desktop-toolbar">
               {/* Left: Live Captions toggle (matches desktop bar) */}
               <View style={styles.tabletSideGroup}>
-                <TouchableOpacity
-                  style={[
-                    styles.tabletUtilityBtn,
-                    isCaptionsEnabled && styles.tabletUtilityBtnActive,
-                  ]}
-                  onPress={toggleCaptions}
-                  testID="tablet-captions-btn"
-                >
-                  <Subtitles
-                    size={21}
-                    color={isCaptionsEnabled ? tokens.textInverse : tokens.textPrimary}
-                    strokeWidth={2}
-                  />
-                </TouchableOpacity>
+                {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                  <TouchableOpacity
+                    style={[
+                      styles.tabletUtilityBtn,
+                      isCaptionsEnabled && styles.tabletUtilityBtnActive,
+                    ]}
+                    onPress={toggleCaptions}
+                    testID="tablet-captions-btn"
+                  >
+                    <Subtitles
+                      size={21}
+                      color={isCaptionsEnabled ? tokens.textInverse : tokens.textPrimary}
+                      strokeWidth={2}
+                    />
+                  </TouchableOpacity>
+                )}
               </View>
 
               {/* Center: Spacious Desktop-Style Media Controls Pill */}
@@ -4301,7 +4315,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {!isPipMode && activePane === "docs" && (
         <DocsPanel service={serviceRef.current} />
       )}
-      {!isPipMode && activePane === "donation" && (
+      {!isPipMode && APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && activePane === "donation" && (
         <DonationPanel service={serviceRef.current} roomId={roomId} />
       )}
       {!isPipMode && activePane === "settings" && (
@@ -4318,8 +4332,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {/* Overlays */}
-      {!isPipMode && <CaptionsOverlay />}
-      {isVoiceTranslationEnabled && ttsWebFallbackPayload && (
+      {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
+      {APP_CONFIG.SHOW_AI_INTELLIGENCE && isVoiceTranslationEnabled && ttsWebFallbackPayload && (
         <View
           style={{ width: 0, height: 0, opacity: 0, position: "absolute" }}
           pointerEvents="none"
@@ -4643,7 +4657,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     <Text style={styles.optionLabel}>Polls</Text>
                   </TouchableOpacity>
 
-                  {!APP_CONFIG.GOV_LOGIN && (
+                  {APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && (
                     <>
                       {isHost && (
                         <TouchableOpacity
@@ -4750,7 +4764,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
                   {/* Options items */}
 
-                  {(currentUserRole === "host" || currentUserRole === "co-host") && (
+                  {(isHost || currentUserRole === "host" || currentUserRole === "co-host") && (
                     <TouchableOpacity
                       style={styles.gridOption}
                       onPress={() => {
@@ -4803,36 +4817,38 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     </Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={[
-                      styles.gridOption,
-                      isCaptionsEnabled && styles.gridOptionActive,
-                    ]}
-                    onPress={() => {
-                      toggleCaptions();
-                      setIsMoreMenuVisible(false);
-                    }}
-                    testID="toggle-captions-option"
-                  >
-                    <View
+                  {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                    <TouchableOpacity
                       style={[
-                        styles.optionIconContainer,
-                        isCaptionsEnabled && styles.optionIconContainerActive,
+                        styles.gridOption,
+                        isCaptionsEnabled && styles.gridOptionActive,
                       ]}
+                      onPress={() => {
+                        toggleCaptions();
+                        setIsMoreMenuVisible(false);
+                      }}
+                      testID="toggle-captions-option"
                     >
-                      <Subtitles
-                        size={22}
-                        color={
-                          isCaptionsEnabled
-                            ? tokens.textInverse
-                            : tokens.textSecondary
-                        }
-                      />
-                    </View>
-                    <Text style={styles.optionLabel}>
-                      {isCaptionsEnabled ? "Hide Captions" : "Captions"}
-                    </Text>
-                  </TouchableOpacity>
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          isCaptionsEnabled && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        <Subtitles
+                          size={22}
+                          color={
+                            isCaptionsEnabled
+                              ? tokens.textInverse
+                              : tokens.textSecondary
+                          }
+                        />
+                      </View>
+                      <Text style={styles.optionLabel}>
+                        {isCaptionsEnabled ? "Hide Captions" : "Captions"}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
 
                   <TouchableOpacity
                     style={styles.gridOption}
