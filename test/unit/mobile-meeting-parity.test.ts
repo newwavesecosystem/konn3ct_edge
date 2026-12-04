@@ -3976,4 +3976,36 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(manifestSrc).toContain('android.permission.SCHEDULE_EXACT_ALARM');
   });
+
+  it('disables iOS swipe-back dismissal on Meeting/GuestMeeting and enforces single active MediasoupService instance', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('gestureEnabled: false');
+    expect(appSrc).toContain('fullScreenGestureEnabled: false');
+
+    const authStackSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/navigation/AuthStackNavigator.tsx'),
+      'utf8'
+    );
+    expect(authStackSrc).toContain('gestureEnabled: false');
+    expect(authStackSrc).toContain('fullScreenGestureEnabled: false');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('navigation.setOptions?.({');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain('private static activeInstance: MediasoupService | null = null;');
+    expect(mediasoupSrc).toContain('MediasoupService.activeInstance.disconnect();');
+  });
 });

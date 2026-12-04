@@ -515,7 +515,12 @@ export default function App() {
               <Stack.Screen 
                 name="Meeting" 
                 component={MeetingScreen} 
-                options={{ title: 'Meeting Room', headerShown: false }} 
+                options={{
+                  title: 'Meeting Room',
+                  headerShown: false,
+                  gestureEnabled: false,
+                  fullScreenGestureEnabled: false,
+                }} 
               />
               {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
                 <Stack.Screen 

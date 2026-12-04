@@ -33,6 +33,7 @@ export interface PendingConsumeItem {
 }
 
 export class MediasoupService {
+  private static activeInstance: MediasoupService | null = null;
   public participantId: string = Math.random().toString(36).substring(2, 15);
   private ws: WebSocket | null = null;
   private device: Device | null = null;
@@ -980,6 +981,15 @@ export class MediasoupService {
     const token = meetingToken;
     this._lastMeetingToken = meetingToken;
     this._lastSignalUrl = customSignalUrl;
+
+    // Ensure any previous zombie meeting instance is cleanly torn down before connecting
+    if (MediasoupService.activeInstance && MediasoupService.activeInstance !== this) {
+      try {
+        MediasoupService.activeInstance.sendLeaveMeeting();
+        MediasoupService.activeInstance.disconnect();
+      } catch (_) {}
+    }
+    MediasoupService.activeInstance = this;
 
     // Synchronize roomId with the authoritative roomId claim inside the signed meeting JWT
     // so case differences (e.g. user typed "Konn3ct" while canonical slug is "konn3ct")
@@ -3244,6 +3254,9 @@ export class MediasoupService {
   }
 
   public disconnect() {
+    if (MediasoupService.activeInstance === this) {
+      MediasoupService.activeInstance = null;
+    }
     this._intentionalDisconnect = true;
     this._clearAudioRouteRestoreTimers();
     if (this.pingInterval) clearInterval(this.pingInterval);

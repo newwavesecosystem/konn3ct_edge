@@ -29,7 +29,11 @@ export default function AuthStackNavigator() {
 
       {/* Guests navigate directly into Lobby → Meeting */}
       <Stack.Screen name="GuestLobby"   component={LobbyScreen}   />
-      <Stack.Screen name="GuestMeeting" component={MeetingScreen} />
+      <Stack.Screen
+        name="GuestMeeting"
+        component={MeetingScreen}
+        options={{ gestureEnabled: false, fullScreenGestureEnabled: false }}
+      />
     </Stack.Navigator>
   );
 }

@@ -1824,6 +1824,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
   // Intercept hardware back (Android) and swipe-back gesture to show leave dialog
   useEffect(() => {
+    // Disable iOS native edge swipe-back gesture so UIKit cannot visually pop the
+    // meeting screen behind React's back while audio/WebRTC stays connected
+    navigation.setOptions?.({
+      gestureEnabled: false,
+      fullScreenGestureEnabled: false,
+    });
+
     // React Navigation: fires before the screen is removed by gesture or header back button
     const unsubscribe = navigation.addListener("beforeRemove", (e) => {
       if (leavingRef.current) return; // doLeave set this — let the navigation through
