@@ -13,7 +13,7 @@ const SPLASH_PLUGIN_IMAGE = process.env.EXPO_SPLASH_PLUGIN_IMAGE || './assets/ko
 const SPLASH_BG_COLOR = process.env.EXPO_SPLASH_BG_COLOR || '#ffffff';
 
 const IOS_BUNDLE_ID = process.env.EXPO_IOS_BUNDLE_ID || 'com.konn3ct';
-const IOS_BUILD_NUMBER = String(process.env.EXPO_IOS_BUILD_NUMBER || '3');
+const IOS_BUILD_NUMBER = String(process.env.EXPO_IOS_BUILD_NUMBER || '7');
 const ANDROID_PACKAGE = process.env.EXPO_ANDROID_PACKAGE || 'com.konn3ct';
 const ANDROID_VERSION_CODE = Number.parseInt(process.env.EXPO_ANDROID_VERSION_CODE || '23', 10) || 23;
 const GOOGLE_SERVICES_FILE = process.env.EXPO_GOOGLE_SERVICES_FILE || './google-services.json';
@@ -48,9 +48,14 @@ module.exports = {
       icon: APP_ICON,
       supportsTablet: true,
       bundleIdentifier: IOS_BUNDLE_ID,
+      appleTeamId: 'Y7QBSMGG9Z',
       buildNumber: IOS_BUILD_NUMBER,
       associatedDomains: IOS_ASSOCIATED_DOMAINS,
       infoPlist: {
+        UIApplicationSceneManifest: {
+          UIApplicationSupportsMultipleScenes: false,
+          UISceneConfigurations: {},
+        },
         ITSAppUsesNonExemptEncryption: false,
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
@@ -94,6 +99,14 @@ module.exports = {
     },
     plugins: [
       [
+        'expo-build-properties',
+        {
+          ios: {
+            deploymentTarget: '16.4',
+          },
+        },
+      ],
+      [
         '@config-plugins/react-native-webrtc',
         {
           cameraPermission: `Allow ${APP_NAME} to access your camera for video meetings.`,
@@ -116,7 +129,9 @@ module.exports = {
       ],
       './plugins/withPiP',
       './plugins/withDeepLinks',
+      './plugins/withIosSceneDelegate',
       './plugins/withScreenShare',
+      './plugins/withPodfileFix',
       './plugins/withMeetingService',
       './plugins/withNotificationSound',
       './plugins/withFirebase',
