@@ -56,7 +56,14 @@ const roleIcon: Record<string, React.ReactNode> = {
 export function getEffectiveVideoState(participant: Participant) {
   if (participant.audioOnlyMode) return 'audio-only';
   if (!participant.isCameraOn) return 'camera-off';
-  if (participant.videoTrack) return 'video-active';
+  if (participant.networkQuality === 'reconnecting') return 'reconnecting';
+  if (
+    participant.videoTrack &&
+    participant.videoTrack.readyState !== 'ended' &&
+    !participant.videoTrack.muted
+  ) {
+    return 'video-active';
+  }
   return 'stalled';
 }
 
@@ -71,7 +78,7 @@ export function ParticipantTile({
     roomSettings, currentUser, selectedDevices, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
     isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId,
     pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone,
-    participants = [],
+    participants = [], webrtcStatus,
   } = useMeeting();
   const isTightTile = compact || fixedAspect;
   const handOrder = React.useMemo(() => {
@@ -278,7 +285,15 @@ export function ParticipantTile({
           ? 'video-active'
           : getEffectiveVideoState(participant);
 
-  const isCameraEffectivelyOn = effectiveVideoState === 'video-active' && (isVisible || isSelf);
+  const isRemoteConnectionDropped =
+    !isSelf && (webrtcStatus === 'reconnecting' || webrtcStatus === 'disconnected');
+
+  const isCameraEffectivelyOn =
+    effectiveVideoState === 'video-active' &&
+    health !== 'black' &&
+    participant.networkQuality !== 'reconnecting' &&
+    !isRemoteConnectionDropped &&
+    (isVisible || isSelf);
 
   // Determine diagnosis hint
   let diagnosisHint = 'video-healthy';

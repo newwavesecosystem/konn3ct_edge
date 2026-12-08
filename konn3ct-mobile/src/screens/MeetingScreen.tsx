@@ -171,6 +171,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isMicMuted, setIsMicMuted] = useState(!initialMicOn);
   const [isCameraOff, setIsCameraOff] = useState(!initialCameraOn);
   const [cameraKey, setCameraKey] = useState(0); // bumped on every toggle to force RTCView remount
+  const [mediaRecoveryKey, setMediaRecoveryKey] = useState(0); // bumped on reconnect/media-restore to remount RTCView surfaces
   const [isRecording, setIsRecording] = useState(false);
   const [recordingTime, setRecordingTime] = useState(0);
   const [meetingElapsedSeconds, setMeetingElapsedSeconds] = useState(0);
@@ -986,6 +987,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
           if (isMounted) {
             setIsReconnecting(false);
             setReconnectAttempt(0);
+            setMediaRecoveryKey((prev) => prev + 1);
+            setCameraKey((prev) => prev + 1);
           }
         };
         service.onReconnectFailed = () => {
@@ -1022,6 +1025,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
               setCameraKey(prev => prev + 1);
             }
             setLocalStream(localStreamRef.current);
+          }
+          if (isMounted) {
+            setMediaRecoveryKey((prev) => prev + 1);
+            setCameraKey((prev) => prev + 1);
           }
           // Reassert communication audio mode and configured audio output route after interruption/call
           try {
@@ -2686,9 +2693,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
           }
 
           const p = tile.participant;
-          // Check if stream has an active, enabled, unmuted video track
+          const isPeerReconnecting =
+            p.networkQuality === "reconnecting" ||
+            p.degradationMode === "reconnecting" ||
+            p.degradationMode === "disconnected";
+
+          // Check if stream has an active, enabled, unmuted video track and neither
+          // local nor remote connection is reconnecting (prevents black RTCView surface on network drop)
           const videoTrack = p.stream?.getVideoTracks()?.[0];
           const hasVideo =
+            !isReconnecting &&
+            !isPeerReconnecting &&
             !!videoTrack &&
             videoTrack.enabled &&
             !videoTrack.muted &&
@@ -2701,11 +2716,6 @@ export default function MeetingScreen({ route, navigation }: Props) {
             p.isMuted !== undefined
               ? p.isMuted
               : !p.stream || p.stream.getAudioTracks().length === 0;
-
-          const isPeerReconnecting =
-            p.networkQuality === "reconnecting" ||
-            p.degradationMode === "reconnecting" ||
-            p.degradationMode === "disconnected";
 
           const audioStatus =
             p.audioConnectionStatus || (isRemoteMicMuted ? "muted" : "connected");
@@ -2738,7 +2748,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 </View>
               ) : (
                 <RTCView
-                  key={`remote-video-${p.userId}-${p.stream!.id}`}
+                  key={`remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}`}
                   streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
                   style={styles.rtcView}
                   objectFit="cover"
@@ -3039,17 +3049,37 @@ export default function MeetingScreen({ route, navigation }: Props) {
               },
             ]}
           >
-            <RTCView
-              key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-fullscreen`}
-              streamURL={
-                activeScreenShare.screenStream.toURL
-                  ? activeScreenShare.screenStream.toURL()
-                  : ""
-              }
-              style={{ flex: 1, width: "100%", height: "100%", backgroundColor: "#000000" }}
-              objectFit={screenShareFitMode}
-              zOrder={0}
-            />
+            {isReconnecting ? (
+              <View
+                testID="screenshare-fullscreen-reconnecting"
+                style={{
+                  flex: 1,
+                  width: "100%",
+                  height: "100%",
+                  backgroundColor: "#0f172a",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 12,
+                }}
+              >
+                <ActivityIndicator size="large" color="#38bdf8" />
+                <Text style={{ color: "#f8fafc", fontSize: 15, fontWeight: "600" }}>
+                  Reconnecting screen share...
+                </Text>
+              </View>
+            ) : (
+              <RTCView
+                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-fullscreen-${mediaRecoveryKey}`}
+                streamURL={
+                  activeScreenShare.screenStream.toURL
+                    ? activeScreenShare.screenStream.toURL()
+                    : ""
+                }
+                style={{ flex: 1, width: "100%", height: "100%", backgroundColor: "#000000" }}
+                objectFit={screenShareFitMode}
+                zOrder={0}
+              />
+            )}
           </View>
         </View>
 
@@ -3149,23 +3179,52 @@ export default function MeetingScreen({ route, navigation }: Props) {
           onPress={() => setShowCameraFullScreenChrome((prev) => !prev)}
         >
           <View style={{ flex: 1, width: "100%", height: "100%" }}>
-            <RTCView
-              key={`camera-fs-${fullScreenCameraParticipant.id}-${fullScreenCameraParticipant.stream.id}-${fullScreenCameraParticipant.isLocal ? cameraKey : "r"}`}
-              streamURL={
-                typeof fullScreenCameraParticipant.stream.toURL === "function"
-                  ? fullScreenCameraParticipant.stream.toURL()
-                  : ""
-              }
-              style={{
-                flex: 1,
-                width: "100%",
-                height: "100%",
-                backgroundColor: "#000000",
-              }}
-              objectFit={cameraFullScreenFitMode}
-              mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}
-              zOrder={0}
-            />
+            {!fullScreenCameraParticipant.isLocal && isReconnecting ? (
+              <View
+                testID="camera-fullscreen-reconnecting"
+                style={{
+                  flex: 1,
+                  width: "100%",
+                  height: "100%",
+                  backgroundColor: "#0f172a",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 14,
+                }}
+              >
+                <View style={styles.avatarRing}>
+                  <View style={styles.avatarCircle}>
+                    <Text style={styles.avatarText}>
+                      {getInitials(fullScreenCameraParticipant.name)}
+                    </Text>
+                  </View>
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <ActivityIndicator size="small" color="#38bdf8" />
+                  <Text style={{ color: "#f8fafc", fontSize: 14, fontWeight: "600" }}>
+                    Reconnecting...
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <RTCView
+                key={`camera-fs-${fullScreenCameraParticipant.id}-${fullScreenCameraParticipant.stream.id}-${fullScreenCameraParticipant.isLocal ? cameraKey : mediaRecoveryKey}`}
+                streamURL={
+                  typeof fullScreenCameraParticipant.stream.toURL === "function"
+                    ? fullScreenCameraParticipant.stream.toURL()
+                    : ""
+                }
+                style={{
+                  flex: 1,
+                  width: "100%",
+                  height: "100%",
+                  backgroundColor: "#000000",
+                }}
+                objectFit={cameraFullScreenFitMode}
+                mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}
+                zOrder={0}
+              />
+            )}
           </View>
         </TouchableWithoutFeedback>
 
@@ -3592,17 +3651,36 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   },
                 ]}
               >
-                <RTCView
-                  key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-tablet-split`}
-                  streamURL={
-                    activeScreenShare.screenStream.toURL
-                      ? activeScreenShare.screenStream.toURL()
-                      : ""
-                  }
-                  style={styles.screenShareView}
-                  objectFit={screenShareFitMode}
-                  zOrder={1}
-                />
+                {isReconnecting ? (
+                  <View
+                    style={[
+                      styles.screenShareView,
+                      {
+                        backgroundColor: "#0f172a",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 10,
+                      },
+                    ]}
+                  >
+                    <ActivityIndicator size="large" color="#38bdf8" />
+                    <Text style={{ color: "#f8fafc", fontSize: 14, fontWeight: "600" }}>
+                      Reconnecting screen share...
+                    </Text>
+                  </View>
+                ) : (
+                  <RTCView
+                    key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-tablet-split-${mediaRecoveryKey}`}
+                    streamURL={
+                      activeScreenShare.screenStream.toURL
+                        ? activeScreenShare.screenStream.toURL()
+                        : ""
+                    }
+                    style={styles.screenShareView}
+                    objectFit={screenShareFitMode}
+                    zOrder={1}
+                  />
+                )}
               </View>
             </View>
 
@@ -3780,17 +3858,36 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 },
               ]}
             >
-              <RTCView
-                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-${isScreenShareFullScreen ? "full" : "portrait"}`}
-                streamURL={
-                  activeScreenShare.screenStream.toURL
-                    ? activeScreenShare.screenStream.toURL()
-                    : ""
-                }
-                style={styles.screenShareView}
-                objectFit={screenShareFitMode}
-                zOrder={1}
-              />
+              {isReconnecting ? (
+                <View
+                  style={[
+                    styles.screenShareView,
+                    {
+                      backgroundColor: "#0f172a",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 10,
+                    },
+                  ]}
+                >
+                  <ActivityIndicator size="large" color="#38bdf8" />
+                  <Text style={{ color: "#f8fafc", fontSize: 14, fontWeight: "600" }}>
+                    Reconnecting screen share...
+                  </Text>
+                </View>
+              ) : (
+                <RTCView
+                  key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-${isScreenShareFullScreen ? "full" : "portrait"}-${mediaRecoveryKey}`}
+                  streamURL={
+                    activeScreenShare.screenStream.toURL
+                      ? activeScreenShare.screenStream.toURL()
+                      : ""
+                  }
+                  style={styles.screenShareView}
+                  objectFit={screenShareFitMode}
+                  zOrder={1}
+                />
+              )}
             </View>
           </View>
 

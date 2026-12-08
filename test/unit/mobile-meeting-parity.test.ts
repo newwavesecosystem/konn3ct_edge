@@ -4086,4 +4086,31 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(ipad10.columns).toBe(4);
     expect(ipad10.height).toBeGreaterThanOrEqual(185);
   });
+
+  it('prevents black screen rendering on network drop across mobile RTCView and web screen share', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    // Mobile tracks mediaRecoveryKey and bumps it on reconnect & media restore
+    expect(meetingSrc).toContain('const [mediaRecoveryKey, setMediaRecoveryKey] = useState(0);');
+    expect(meetingSrc).toContain('setMediaRecoveryKey((prev) => prev + 1);');
+    // Remote tile falls back to avatar while local or peer connection is reconnecting
+    expect(meetingSrc).toContain('!isReconnecting &&');
+    expect(meetingSrc).toContain('!isPeerReconnecting &&');
+    expect(meetingSrc).toContain('remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}');
+    // Full-screen screen share and full-screen camera render non-black reconnecting overlays
+    expect(meetingSrc).toContain('testID="screenshare-fullscreen-reconnecting"');
+    expect(meetingSrc).toContain('testID="camera-fullscreen-reconnecting"');
+
+    const stageViewSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/StageView.tsx'),
+      'utf8'
+    );
+    expect(stageViewSrc).toContain('data-testid="screenshare-reconnecting-overlay"');
+    expect(stageViewSrc).toContain('Reconnecting screen share...');
+  });
 });
