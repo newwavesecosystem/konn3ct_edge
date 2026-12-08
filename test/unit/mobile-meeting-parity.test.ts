@@ -4043,4 +4043,47 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(withPipSrc).toContain('override fun onConfigurationChanged');
     expect(withPipSrc).toContain('emitPipModeToJs(isInPictureInPictureMode)');
   });
+
+  it('uses well-proportioned 3-column 4:3 tiles for 5-6 participants on iPad landscape so cameras never squish into thin strips', async () => {
+    const { computeMultiParticipantTileLayout } = await import(
+      '../../konn3ct-mobile/src/hooks/useResponsiveLayout'
+    );
+
+    // iPad 10.9" landscape (1180x820, stage ~1164x630) with 5 participants -> 3 cols x 2 rows
+    const ipad5 = computeMultiParticipantTileLayout({
+      totalItems: 5,
+      isTablet: true,
+      isLandscape: true,
+      stageWidth: 1164,
+      stageHeight: 630,
+    });
+    expect(ipad5.columns).toBe(3);
+    expect(ipad5.widthPercent).toBe('31.3%');
+    expect(ipad5.height).toBeGreaterThanOrEqual(240);
+    // Aspect ratio width/height should stay comfortable (< 1.6), not a thin > 2.5 letterbox
+    const approxWidth = 1164 * 0.313;
+    expect(approxWidth / ipad5.height).toBeLessThan(1.6);
+
+    // iPad portrait (768x1024, stage ~752x830) with 5 participants -> 2 cols x 3 rows
+    const ipadPortrait5 = computeMultiParticipantTileLayout({
+      totalItems: 5,
+      isTablet: true,
+      isLandscape: false,
+      stageWidth: 752,
+      stageHeight: 830,
+    });
+    expect(ipadPortrait5.columns).toBe(2);
+    expect(ipadPortrait5.height).toBeGreaterThanOrEqual(240);
+
+    // iPad landscape with 10 participants -> 4 columns
+    const ipad10 = computeMultiParticipantTileLayout({
+      totalItems: 10,
+      isTablet: true,
+      isLandscape: true,
+      stageWidth: 1164,
+      stageHeight: 630,
+    });
+    expect(ipad10.columns).toBe(4);
+    expect(ipad10.height).toBeGreaterThanOrEqual(185);
+  });
 });

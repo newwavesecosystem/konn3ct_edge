@@ -145,7 +145,10 @@ import { ReactionsLayer } from "../components/meeting/ReactionsLayer";
 import { CaptionsOverlay } from "../components/meeting/CaptionsOverlay";
 import { APP_CONFIG } from "../config/appConfig";
 import { useNetworkQuality } from "../hooks/useNetworkQuality";
-import { useResponsiveLayout } from "../hooks/useResponsiveLayout";
+import {
+  useResponsiveLayout,
+  computeMultiParticipantTileLayout,
+} from "../hooks/useResponsiveLayout";
 import { ReconnectionOverlay } from "../components/meeting/ReconnectionOverlay";
 import { ChatToast, ChatToastMessage } from "../components/meeting/ChatToast";
 import { ImagePreviewModal } from "../components/meeting/ImagePreviewModal";
@@ -2353,6 +2356,18 @@ export default function MeetingScreen({ route, navigation }: Props) {
     getVisibleHumanParticipants(participants).length,
     totalItems,
   );
+  const multiParticipantTileLayout = useMemo(() => {
+    const stageTop = safeTop + 62;
+    const stageBottom = safeBottom + (isScreenSharing ? 144 : isTablet ? 104 : 92);
+    return computeMultiParticipantTileLayout({
+      totalItems,
+      isTablet,
+      isLandscape,
+      stageWidth: Math.max(300, winWidth - 16),
+      stageHeight: Math.max(320, winHeight - stageTop - stageBottom),
+    });
+  }, [totalItems, isTablet, isLandscape, winWidth, winHeight, safeTop, safeBottom, isScreenSharing]);
+
   const getCardStyle = (index?: number) => {
     if (activeScreenShare) {
       if (isTabletLandscape) return styles.cardTabletSidebar;
@@ -2373,7 +2388,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
       case 4:
         return styles.cardQuad;
       default:
-        return isTablet ? styles.cardTabletGrid : styles.cardGrid;
+        return [
+          isTablet ? styles.cardTabletGrid : styles.cardGrid,
+          {
+            width: multiParticipantTileLayout.widthPercent,
+            height: multiParticipantTileLayout.height,
+            margin: multiParticipantTileLayout.marginPercent,
+          },
+        ];
     }
   };
 
@@ -3946,7 +3968,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               contentContainerStyle={[
                 styles.gridInnerScroll,
                 !isPipMode && {
-                  paddingBottom: safeBottom + 120,
+                  paddingBottom: isTablet && totalItems <= 6 ? 12 : safeBottom + 48,
                 },
               ]}
               showsVerticalScrollIndicator={true}
