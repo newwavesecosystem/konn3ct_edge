@@ -8,6 +8,7 @@ import React, {
 import {
   View,
   Text,
+  TextInput,
   TouchableOpacity,
   ScrollView,
   ActivityIndicator,
@@ -41,6 +42,7 @@ import {
   SIGNAL_SERVER_DOMAIN,
 } from "../webrtc/MediasoupService";
 import { consumeActiveMeetingService } from "../webrtc/activeMeetingService";
+import { ECinemaPlayer } from "../components/meeting/ECinemaPlayer";
 import * as FileSystem from "expo-file-system/legacy";
 import { WebView } from "react-native-webview";
 
@@ -88,6 +90,7 @@ import {
 import {
   Settings,
   Users,
+  Tv,
   MessageSquare,
   Hand,
   Mic,
@@ -258,7 +261,23 @@ export default function MeetingScreen({ route, navigation }: Props) {
     roomName,
     brandingImage,
     isFrontCamera,
+    eCinemaLink,
+    ecinemaAction,
   } = useMeetingStore();
+  const [isECinemaFullScreen, setIsECinemaFullScreen] = useState(false);
+  const [showECinemaModal, setShowECinemaModal] = useState(false);
+  const [eCinemaLinkInput, setECinemaLinkInput] = useState("");
+  const canManageECinema =
+    isHost ||
+    currentUserRole === "host" ||
+    currentUserRole === "co-host" ||
+    currentUserRole === "presenter" ||
+    currentUserRole === "admin";
+  useEffect(() => {
+    if (!eCinemaLink) {
+      setIsECinemaFullScreen(false);
+    }
+  }, [eCinemaLink]);
   const [brandingImageFailed, setBrandingImageFailed] = useState(false);
   const [isBrandingModalVisible, setIsBrandingModalVisible] = useState(false);
   useEffect(() => {
@@ -3007,6 +3026,39 @@ export default function MeetingScreen({ route, navigation }: Props) {
     );
   }
 
+  if (eCinemaLink && isECinemaFullScreen) {
+    return (
+      <View
+        key="fullscreen-ecinema-root"
+        style={{
+          flex: 1,
+          width: "100%",
+          height: "100%",
+          backgroundColor: "#000000",
+          paddingTop: safeTop,
+          paddingBottom: safeBottom,
+        }}
+        testID="ecinema-fullscreen-container"
+      >
+        <StatusBar hidden={true} translucent backgroundColor="#000000" />
+        <ECinemaPlayer
+          link={eCinemaLink}
+          action={ecinemaAction}
+          isHostOrCoHost={canManageECinema}
+          isFullScreen={true}
+          onToggleFullScreen={() => setIsECinemaFullScreen(false)}
+          onStop={canManageECinema ? () => serviceRef.current?.sendECinemaUpdate(null) : undefined}
+          onSendAction={
+            canManageECinema
+              ? (act, time) => serviceRef.current?.sendECinemaAction(act, time)
+              : undefined
+          }
+        />
+        {APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
+      </View>
+    );
+  }
+
   if (isScreenShareFullScreen && activeScreenShare && activeScreenShare.screenStream) {
     return (
       <View
@@ -3632,8 +3684,74 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
+      {/* eCinema Broadcast Stage (Tablet Landscape Split Stage) */}
+      {eCinemaLink && !isECinemaFullScreen && isTabletLandscape ? (
+        <View
+          style={[
+            styles.tabletSplitStage,
+            {
+              paddingTop: degradationStage !== "normal" ? safeTop + 114 : safeTop + 66,
+              paddingBottom: safeBottom + 94,
+            },
+          ]}
+          testID="tablet-ecinema-split-stage"
+        >
+          <View style={styles.tabletScreenSharePane} testID="ecinema-stage-container">
+            <ECinemaPlayer
+              link={eCinemaLink}
+              action={ecinemaAction}
+              isHostOrCoHost={canManageECinema}
+              isFullScreen={false}
+              onToggleFullScreen={() => setIsECinemaFullScreen(true)}
+              onStop={canManageECinema ? () => serviceRef.current?.sendECinemaUpdate(null) : undefined}
+              onSendAction={
+                canManageECinema
+                  ? (act, time) => serviceRef.current?.sendECinemaAction(act, time)
+                  : undefined
+              }
+            />
+          </View>
+          <View style={styles.tabletParticipantSidebar}>
+            <ScrollView
+              showsVerticalScrollIndicator={true}
+              contentContainerStyle={styles.tabletSidebarScroll}
+            >
+              {renderCards()}
+            </ScrollView>
+          </View>
+        </View>
+      ) : null}
+
+      {/* eCinema Broadcast Stage (Phone / Portrait) */}
+      {eCinemaLink && !isECinemaFullScreen && !isTabletLandscape ? (
+        <View
+          style={[
+            styles.screenShareContainer,
+            {
+              marginTop:
+                degradationStage !== "normal" ? safeTop + 110 : safeTop + 54,
+            },
+          ]}
+          testID="ecinema-stage-container"
+        >
+          <ECinemaPlayer
+            link={eCinemaLink}
+            action={ecinemaAction}
+            isHostOrCoHost={canManageECinema}
+            isFullScreen={false}
+            onToggleFullScreen={() => setIsECinemaFullScreen(true)}
+            onStop={canManageECinema ? () => serviceRef.current?.sendECinemaUpdate(null) : undefined}
+            onSendAction={
+              canManageECinema
+                ? (act, time) => serviceRef.current?.sendECinemaAction(act, time)
+                : undefined
+            }
+          />
+        </View>
+      ) : null}
+
       {/* Desktop-Style Split Screen-Share Stage on iPad / Tablet Landscape */}
-      {isTabletLandscape && activeScreenShare && activeScreenShare.screenStream && !isScreenShareFullScreen ? (
+      {!eCinemaLink && isTabletLandscape && activeScreenShare && activeScreenShare.screenStream && !isScreenShareFullScreen ? (
         <View
           style={[
             styles.tabletSplitStage,
@@ -3808,7 +3926,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       ) : null}
 
-      {!isTabletLandscape && activeScreenShare && activeScreenShare.screenStream && (
+      {!eCinemaLink && !isTabletLandscape && activeScreenShare && activeScreenShare.screenStream && (
         <View
           key={isScreenShareFullScreen ? "screenshare-fullscreen" : "screenshare-portrait"}
           style={[
@@ -4049,7 +4167,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      {!isScreenShareFullScreen && !(isTabletLandscape && activeScreenShare && activeScreenShare.screenStream) && (
+      {!isScreenShareFullScreen && !(isTabletLandscape && eCinemaLink) && !(isTabletLandscape && activeScreenShare && activeScreenShare.screenStream) && (
         <View
           style={[
             styles.videoGrid,
@@ -4735,6 +4853,114 @@ export default function MeetingScreen({ route, navigation }: Props) {
         />
       )}
 
+      {/* eCinema Broadcast Setup Modal (Host / Co-Host / Presenter) */}
+      <Modal
+        visible={showECinemaModal}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setShowECinemaModal(false)}
+      >
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: "rgba(0,0,0,0.65)",
+            justifyContent: "center",
+            alignItems: "center",
+            padding: 20,
+          }}
+        >
+          <View
+            style={{
+              width: "100%",
+              maxWidth: 420,
+              backgroundColor: tokens.surface,
+              borderRadius: 16,
+              padding: 20,
+              borderWidth: 1,
+              borderColor: tokens.border,
+              gap: 14,
+            }}
+            testID="ecinema-setup-modal"
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Tv size={18} color={tokens.primary} />
+                <Text style={{ fontSize: 16, fontWeight: "700", color: tokens.text }}>
+                  eCinema Broadcast
+                </Text>
+              </View>
+              <TouchableOpacity onPress={() => setShowECinemaModal(false)}>
+                <X size={20} color={tokens.textSecondary} />
+              </TouchableOpacity>
+            </View>
+            <Text style={{ fontSize: 13, color: tokens.textSecondary }}>
+              Paste a YouTube link to stream synchronized video to everyone in this meeting.
+            </Text>
+            <TextInput
+              value={eCinemaLinkInput}
+              onChangeText={setECinemaLinkInput}
+              placeholder="https://www.youtube.com/watch?v=..."
+              placeholderTextColor={tokens.textMuted}
+              autoCapitalize="none"
+              autoCorrect={false}
+              style={{
+                borderWidth: 1,
+                borderColor: tokens.border,
+                borderRadius: 10,
+                paddingHorizontal: 12,
+                paddingVertical: 10,
+                fontSize: 14,
+                color: tokens.text,
+                backgroundColor: tokens.bg,
+              }}
+              testID="ecinema-url-input"
+            />
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 10 }}>
+              {!!eCinemaLink && (
+                <TouchableOpacity
+                  style={{
+                    paddingHorizontal: 14,
+                    paddingVertical: 10,
+                    borderRadius: 10,
+                    backgroundColor: tokens.danger,
+                  }}
+                  onPress={() => {
+                    serviceRef.current?.sendECinemaUpdate(null);
+                    setShowECinemaModal(false);
+                  }}
+                  testID="ecinema-modal-stop-btn"
+                >
+                  <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 13 }}>
+                    Stop Broadcast
+                  </Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={{
+                  paddingHorizontal: 16,
+                  paddingVertical: 10,
+                  borderRadius: 10,
+                  backgroundColor: tokens.primary,
+                  opacity: eCinemaLinkInput.trim() ? 1 : 0.5,
+                }}
+                disabled={!eCinemaLinkInput.trim()}
+                onPress={() => {
+                  const trimmed = eCinemaLinkInput.trim();
+                  if (!trimmed) return;
+                  serviceRef.current?.sendECinemaUpdate(trimmed);
+                  setShowECinemaModal(false);
+                }}
+                testID="ecinema-modal-start-btn"
+              >
+                <Text style={{ color: "#ffffff", fontWeight: "700", fontSize: 13 }}>
+                  {eCinemaLink ? "Update Video" : "Start Broadcast"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       {/* More Options Modal Bottom Sheet */}
       <Modal
         visible={isMoreMenuVisible}
@@ -4831,6 +5057,36 @@ export default function MeetingScreen({ route, navigation }: Props) {
                       </View>
                       <Text style={styles.optionLabel}>
                         {isScreenSharing ? "Stop Share" : "Share Screen"}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+
+                  {canManageECinema && (
+                    <TouchableOpacity
+                      style={[
+                        styles.gridOption,
+                        !!eCinemaLink && styles.gridOptionActive,
+                      ]}
+                      onPress={() => {
+                        setIsMoreMenuVisible(false);
+                        setECinemaLinkInput(eCinemaLink || "");
+                        setShowECinemaModal(true);
+                      }}
+                      testID="ecinema-menu-button"
+                    >
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          !!eCinemaLink && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        <Tv
+                          size={22}
+                          color={eCinemaLink ? tokens.textInverse : tokens.textSecondary}
+                        />
+                      </View>
+                      <Text style={styles.optionLabel}>
+                        {eCinemaLink ? "eCinema Live" : "eCinema"}
                       </Text>
                     </TouchableOpacity>
                   )}

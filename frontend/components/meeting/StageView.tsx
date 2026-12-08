@@ -1662,6 +1662,10 @@ function ECinemaLayout({ eCinemaLink, participants }: { eCinemaLink: string; par
 
   const videoId = extractVideoId(eCinemaLink);
 
+  React.useEffect(() => {
+    setIsPlayerReady(false);
+  }, [videoId]);
+
   // Sync player when receiving remote actions
   React.useEffect(() => {
     if (isPlayerReady && ecinemaAction && playerRef.current) {
@@ -1750,6 +1754,7 @@ function ECinemaLayout({ eCinemaLink, participants }: { eCinemaLink: string; par
         <div className="flex-1 w-full h-full bg-black">
           {videoId ? (
             <YouTube
+              key={videoId}
               videoId={videoId}
               opts={{
                 width: '100%',
