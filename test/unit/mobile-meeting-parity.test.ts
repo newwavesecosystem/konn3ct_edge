@@ -4152,4 +4152,39 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSrc).toContain('isSendTransportHealthy');
     expect(meetingSrc).toContain('!existingTrack.muted');
   });
+
+  it('renders live eCinema broadcasts on mobile without restart and remounts web YouTube player on videoId change', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const playerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ECinemaPlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSrc).toContain('export function extractYouTubeVideoId');
+    expect(playerSrc).toContain('key={`ecinema-${videoId}`}');
+    expect(playerSrc).toContain('window.__konnApplyECinemaSync');
+    expect(playerSrc).toContain('testID="ecinema-player-container"');
+    expect(playerSrc).toContain('testID="ecinema-fullscreen-toggle"');
+    expect(playerSrc).toContain('testID="ecinema-stop-btn"');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('import { ECinemaPlayer } from "../components/meeting/ECinemaPlayer"');
+    expect(meetingSrc).toContain('eCinemaLink,');
+    expect(meetingSrc).toContain('ecinemaAction,');
+    expect(meetingSrc).toContain('testID="ecinema-stage-container"');
+    expect(meetingSrc).toContain('testID="tablet-ecinema-split-stage"');
+    expect(meetingSrc).toContain('testID="ecinema-fullscreen-container"');
+    expect(meetingSrc).toContain('testID="ecinema-menu-button"');
+    expect(meetingSrc).toContain('testID="ecinema-setup-modal"');
+
+    const stageViewSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/StageView.tsx'),
+      'utf8'
+    );
+    expect(stageViewSrc).toContain('key={videoId}');
+  });
 });
