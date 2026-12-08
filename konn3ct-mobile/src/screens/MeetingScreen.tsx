@@ -15,6 +15,7 @@ import {
   Alert,
   Platform,
   NativeModules,
+  NativeEventEmitter,
   DeviceEventEmitter,
   Modal,
   TouchableWithoutFeedback,
@@ -1721,11 +1722,46 @@ export default function MeetingScreen({ route, navigation }: Props) {
       },
     );
 
+    // iOS AVAudioSession interruption, media-services reset & route-change recovery
+    let iosAudioInterruptionSub: { remove?: () => void } | null = null;
+    let iosAudioRouteSub: { remove?: () => void } | null = null;
+    if (Platform.OS === 'ios' && NativeModules.KonnIosAudioSession) {
+      try {
+        const iosAudioEmitter = new NativeEventEmitter(NativeModules.KonnIosAudioSession);
+        iosAudioInterruptionSub = iosAudioEmitter.addListener(
+          'KonnIosAudioInterruption',
+          (data?: { state?: string; reason?: string }) => {
+            if (leavingRef.current || !serviceRef.current) return;
+            if (data?.state === 'began') {
+              serviceRef.current.notifyExternalAudioInterruption(
+                data.reason || 'ios_av_interruption_began',
+              );
+            } else if (data?.state === 'ended' || data?.state === 'reset') {
+              void serviceRef.current.handleExternalAudioInterruptionEnded(
+                data.reason || 'ios_av_interruption_ended',
+              );
+            }
+          },
+        );
+        iosAudioRouteSub = iosAudioEmitter.addListener(
+          'KonnIosAudioRouteChanged',
+          () => {
+            if (leavingRef.current || !serviceRef.current) return;
+            serviceRef.current.restoreAudioRouteAfterInterruption('ios_route_change');
+          },
+        );
+      } catch (err) {
+        console.warn('[MeetingScreen] Failed to attach iOS audio session listeners:', err);
+      }
+    }
+
     return () => {
       subscription.remove();
       audioFocusSub?.remove?.();
       audioModeSub?.remove?.();
       heartbeatSub?.remove?.();
+      iosAudioInterruptionSub?.remove?.();
+      iosAudioRouteSub?.remove?.();
     };
   }, []);
 
@@ -1927,7 +1963,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
   };
 
   const toggleMic = async () => {
-    if (!localStream) return;
+    const activeStream = localStream || localStreamRef.current || new MediaStream();
+    if (!localStream) {
+      localStreamRef.current = activeStream;
+      setLocalStream(activeStream);
+    }
 
     if (isMicMuted) {
       // Turning ON
@@ -1945,22 +1985,29 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
 
       try {
-        // Re-assert audio session & route in case an OS/cellular phone call preempted AudioManager
+        // Re-assert audio session & route (explicitly reactivates iOS AVAudioSession)
+        const currentAudioMode = useSettingsStore.getState().audioOutputMode;
         try {
+          if (Platform.OS === "ios" && NativeModules.KonnIosAudioSession?.reactivateAudioSession) {
+            await NativeModules.KonnIosAudioSession.reactivateAudioSession(currentAudioMode);
+          }
           InCallManager.start({ media: "video" });
-          serviceRef.current?.setAudioOutput(useSettingsStore.getState().audioOutputMode);
+          serviceRef.current?.setAudioOutput(currentAudioMode);
         } catch (_) {}
 
-        // Fast-path: if an audio producer already exists, its track is live, and no interruption
-        // invalidated the native AudioRecord, resume it directly
-        const existingTrack = localStream.getAudioTracks()[0];
+        // Fast-path: only resume existing producer when no interruption occurred,
+        // the track is live & not OS-muted, AND sendTransport ICE is healthy.
+        const existingTrack = activeStream.getAudioTracks()[0];
         const needsFreshTrack = serviceRef.current?.needsFreshMicTrack?.() ?? false;
+        const isTransportHealthy = serviceRef.current?.isSendTransportHealthy?.() ?? false;
         if (
           !needsFreshTrack &&
+          isTransportHealthy &&
           serviceRef.current?.localAudioProducer &&
           !serviceRef.current.localAudioProducer.closed &&
           existingTrack &&
-          existingTrack.readyState === "live"
+          existingTrack.readyState === "live" &&
+          !existingTrack.muted
         ) {
           await serviceRef.current.resumeMic(existingTrack as any);
           setIsMicMuted(false);
@@ -1968,10 +2015,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
           return;
         }
 
-        // Stop and remove any stale pre-call audio tracks before requesting a new AudioRecord
-        localStream.getAudioTracks().forEach((t) => {
+        // Stop and remove any stale pre-call/interrupted audio tracks before requesting a new mic track
+        activeStream.getAudioTracks().forEach((t) => {
           try { t.stop(); } catch (_) {}
-          localStream.removeTrack(t);
+          activeStream.removeTrack(t);
         });
 
         let stream: any;
@@ -1988,7 +2035,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         }
         const track = stream.getAudioTracks()[0];
         if (track) {
-          localStream.addTrack(track);
+          activeStream.addTrack(track);
           if (serviceRef.current) await serviceRef.current.enableMic(track, false);
           setIsMicMuted(false);
           if (PipService.isAvailable()) PipService.updateMuteState(false);
@@ -2005,10 +2052,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
       ) {
         serviceRef.current.pauseMic();
       } else {
-        const track = localStream.getAudioTracks()[0];
+        const track = activeStream.getAudioTracks()[0];
         if (track) {
           track.stop();
-          localStream.removeTrack(track);
+          activeStream.removeTrack(track);
         }
         if (serviceRef.current) serviceRef.current.disableMic();
       }

@@ -80,6 +80,11 @@ export class MediasoupService {
   private _micIntentVersion = 0;
   private _micNeedsFreshTrackAfterInterruption = false;
   private _outboundAudioWatchdogInterval: ReturnType<typeof setInterval> | null = null;
+  private _iceDisconnectedTimers: {
+    send?: ReturnType<typeof setTimeout>;
+    recv?: ReturnType<typeof setTimeout>;
+  } = {};
+  private _lastMicTrackRecoveryAt = 0;
 
   // Adaptive Network Controller, Survival Degradation Ladder & Telemetry
   public adaptationController = new NetworkAdaptationController();
@@ -2483,19 +2488,83 @@ export class MediasoupService {
     this._micNeedsFreshTrackAfterInterruption = false;
   }
 
+  /**
+   * Returns true when sendTransport exists, is not closed, and is not in a
+   * disconnected/failed/closed ICE state.
+   */
+  public isSendTransportHealthy(): boolean {
+    if (!this.sendTransport || (this.sendTransport as any).closed) return false;
+    const state = this._getSendTransportState();
+    return state === 'connected' || state === 'completed' || state === 'new' || state === 'connecting';
+  }
+
+  /**
+   * Explicitly reactivates iOS AVAudioSession via native KonnIosAudioSession module.
+   * Needed because react-native-incall-manager's start() is a no-op on iOS after first init.
+   */
+  private _reactivateIosAudioSession(mode?: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const rn = require('react-native');
+      if (rn?.Platform?.OS === 'ios') {
+        const iosAudio = rn?.NativeModules?.KonnIosAudioSession;
+        if (iosAudio && typeof iosAudio.reactivateAudioSession === 'function') {
+          void iosAudio.reactivateAudioSession(mode || this.audioOutputMode || 'speaker');
+        }
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Monitors the active mic track for OS-level mute/ended events (e.g. iOS AVAudioSession
+   * interruption, Siri, Bluetooth route drop) and auto-recovers when the user is unmuted.
+   */
+  private _attachMicTrackHealthListeners(audioTrack: MediaStreamTrack): void {
+    if (!audioTrack || (audioTrack as any)._konnMicHealthAttached) return;
+    (audioTrack as any)._konnMicHealthAttached = true;
+
+    const triggerRecovery = (eventType: 'ended' | 'mute') => {
+      if (this._intentionalDisconnect) return;
+      if (this._lastAudioTrack !== audioTrack && this.localAudioProducer?.track !== (audioTrack as any)) {
+        return;
+      }
+      console.warn(`[MicHealth] Local audio track fired '${eventType}' (muted=${this._desiredMicMuted}, enabled=${this._desiredMicEnabled})`);
+      this._micNeedsFreshTrackAfterInterruption = true;
+      if (!this._desiredMicEnabled || this._desiredMicMuted || this._isRebuildingMedia) {
+        return;
+      }
+      const now = Date.now();
+      if (now - this._lastMicTrackRecoveryAt < 3000) return;
+      this._lastMicTrackRecoveryAt = now;
+      this.restoreAudioRouteAfterInterruption(`mic_track_${eventType}`);
+      void this._refreshActiveMicAfterInterruption();
+    };
+
+    try {
+      audioTrack.addEventListener?.('ended', () => triggerRecovery('ended'));
+      audioTrack.addEventListener?.('mute', () => triggerRecovery('mute'));
+    } catch (_) {
+      (audioTrack as any).onended = () => triggerRecovery('ended');
+      (audioTrack as any).onmute = () => triggerRecovery('mute');
+    }
+  }
+
   public async enableMic(audioTrack: MediaStreamTrack, startMuted: boolean = false) {
     // Update authoritative desired state FIRST so existing-producer path uses current intent
     this._desiredMicEnabled = !startMuted || !!this.localAudioProducer;
     this._desiredMicMuted = startMuted;
     this._lastAudioTrack = audioTrack;
     this._micNeedsFreshTrackAfterInterruption = false;
+    this._attachMicTrackHealthListeners(audioTrack);
+    this._reactivateIosAudioSession(this.audioOutputMode);
 
     const sendState = this._getSendTransportState();
     const isSendTransportDead =
       !this.sendTransport ||
       (this.sendTransport as any).closed ||
       sendState === 'failed' ||
-      sendState === 'closed';
+      sendState === 'closed' ||
+      sendState === 'disconnected';
 
     if (isSendTransportDead) {
       if (this.device?.loaded && this.ws?.readyState === WebSocket.OPEN && !this._isRebuildingMedia) {
@@ -2593,11 +2662,34 @@ export class MediasoupService {
    */
   public async resumeMic(fallbackTrack?: MediaStreamTrack): Promise<void> {
     const version = this.setDesiredMicMuted(false, 'resumeMic');
+    this._desiredMicEnabled = true;
     const track = fallbackTrack || this._lastAudioTrack;
+
+    // Ensure iOS AVAudioSession is active before resuming the mic
+    this._reactivateIosAudioSession(this.audioOutputMode);
+
+    // If sendTransport is disconnected/failed/closed, rebuild transport instead of silently toggling a dead producer
+    if (!this.isSendTransportHealthy()) {
+      console.warn(`[resumeMic] sendTransport unhealthy (${this._getSendTransportState()}) — recovering before unmute`);
+      if (this.device?.loaded && this.ws?.readyState === WebSocket.OPEN && !this._isRebuildingMedia) {
+        const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+        this._activeRecoveryId = recoveryId;
+        await this.rebuildMediaSession('resume_mic_transport_recovery', recoveryId);
+        if (this.localAudioProducer && !this.localAudioProducer.closed && !this._desiredMicMuted) {
+          this.sendMuteState(false);
+          this.setAudioConnectionStatus('connected');
+          return;
+        }
+      } else if (!this._isReconnecting && !this._intentionalDisconnect) {
+        this.preserveMediaState();
+        this._forceReconnect();
+        return;
+      }
+    }
 
     if (this.localAudioProducer && !this.localAudioProducer.closed) {
       const producerTrack = this.localAudioProducer.track as MediaStreamTrack | null;
-      if (producerTrack && producerTrack.readyState === 'live') {
+      if (producerTrack && producerTrack.readyState === 'live' && !producerTrack.muted && !this._micNeedsFreshTrackAfterInterruption) {
         producerTrack.enabled = true;
         try { this.localAudioProducer.resume(); } catch (_) {}
         if (this._micIntentVersion === version) {
@@ -2606,12 +2698,14 @@ export class MediasoupService {
         }
         return;
       }
-      if (track && track.readyState === 'live') {
+      if (track && track.readyState === 'live' && !track.muted) {
         track.enabled = true;
         this._lastAudioTrack = track;
+        this._attachMicTrackHealthListeners(track);
         try {
           await this.localAudioProducer.replaceTrack({ track: track as any });
           this.localAudioProducer.resume();
+          this._micNeedsFreshTrackAfterInterruption = false;
         } catch (err) {
           console.warn('[resumeMic] replaceTrack failed, re-enabling mic:', err);
         }
@@ -2624,9 +2718,13 @@ export class MediasoupService {
         }
         return;
       }
+
+      // Producer track is ended or OS-muted (common on iOS after interruption) — re-acquire fresh mic track
+      await this._refreshActiveMicAfterInterruption();
+      return;
     }
 
-    if (track && track.readyState === 'live') {
+    if (track && track.readyState === 'live' && !track.muted) {
       track.enabled = true;
       await this.enableMic(track, false);
       if (this._desiredMicMuted && this.localAudioProducer) {
@@ -2634,6 +2732,8 @@ export class MediasoupService {
         this.sendMuteState(true);
         this.setAudioConnectionStatus('muted');
       }
+    } else {
+      await this._refreshActiveMicAfterInterruption();
     }
   }
 
@@ -2793,6 +2893,8 @@ export class MediasoupService {
     try {
       MeetingService?.enforceAudioRoute?.(mode);
     } catch (_) {}
+    // Explicitly reactivate & route iOS AVAudioSession (InCallManager.start() is a no-op after first init on iOS)
+    this._reactivateIosAudioSession(mode);
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const InCallManager = require('react-native-incall-manager')?.default;
@@ -2847,6 +2949,7 @@ export class MediasoupService {
 
     const applyRoute = () => {
       if (this._intentionalDisconnect) return;
+      this._reactivateIosAudioSession(this.audioOutputMode);
       try {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const InCallManager = require('react-native-incall-manager')?.default;
@@ -3259,6 +3362,14 @@ export class MediasoupService {
     }
     this._intentionalDisconnect = true;
     this._clearAudioRouteRestoreTimers();
+    if (this._iceDisconnectedTimers.send) {
+      clearTimeout(this._iceDisconnectedTimers.send);
+      this._iceDisconnectedTimers.send = undefined;
+    }
+    if (this._iceDisconnectedTimers.recv) {
+      clearTimeout(this._iceDisconnectedTimers.recv);
+      this._iceDisconnectedTimers.recv = undefined;
+    }
     if (this.pingInterval) clearInterval(this.pingInterval);
     this._stopNetworkMonitor();
     this._stopClientStatsTelemetry();
@@ -4086,15 +4197,93 @@ export class MediasoupService {
 
   /**
    * Handle ICE connection state changes for send/recv transports, including active recovery
-   * while in Picture-in-Picture (PiP) mode so audio/video self-heal without exiting PiP.
+   * on prolonged `disconnected` states (common on iOS network handoffs) and `failed` states
+   * for both muted listeners (`recv`) and active speakers (`send`).
    */
   private _handleTransportIceStateChange(direction: 'send' | 'recv', state: string): void {
-    if (state === 'disconnected' && this._connectionState === 'connected') {
-      this._setConnectionState('temporarily_disconnected');
+    const clearDisconnectTimer = () => {
+      if (this._iceDisconnectedTimers[direction]) {
+        clearTimeout(this._iceDisconnectedTimers[direction]);
+        this._iceDisconnectedTimers[direction] = undefined;
+      }
+    };
+
+    if (state === 'disconnected') {
+      if (this._connectionState === 'connected') {
+        this._setConnectionState('temporarily_disconnected');
+      }
+      const shouldRecoverDirection =
+        direction === 'recv' ||
+        this._desiredMicEnabled ||
+        this._desiredCameraEnabled ||
+        this.isScreenSharing ||
+        this._isInPiP;
+
+      if (shouldRecoverDirection && !this._intentionalDisconnect && !this._isReconnecting && !this._isRebuildingMedia) {
+        clearDisconnectTimer();
+        // Give ICE 4s to self-heal before triggering ICE restart / transport rebuild
+        this._iceDisconnectedTimers[direction] = setTimeout(() => {
+          this._iceDisconnectedTimers[direction] = undefined;
+          if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
+          const currentIceState =
+            direction === 'send' ? this._getSendTransportState() : this._getRecvTransportState();
+          if (currentIceState !== 'disconnected' && currentIceState !== 'failed') return;
+
+          console.warn(`[Transport] ${direction} transport still ${currentIceState} after 4s — auto-recovering`);
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            this.preserveMediaState();
+            void this.attemptReconnect();
+            return;
+          }
+
+          const targetTransport = direction === 'send' ? this.sendTransport : this.recvTransport;
+          const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+          this._activeRecoveryId = recoveryId;
+
+          const fallbackRebuild = () => {
+            if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
+            void this.rebuildMediaSession(`ice_${direction}_disconnected`, recoveryId).then(() => {
+              if (this._activeRecoveryId === recoveryId) {
+                this._setConnectionState('connected');
+              }
+            });
+          };
+
+          if (targetTransport && typeof (targetTransport as any).restartIce === 'function') {
+            void this.request('restart_ice', 'ice_restarted', { transportId: targetTransport.id })
+              .then(async (iceRes) => {
+                if (this._intentionalDisconnect || this._activeRecoveryId !== recoveryId) return;
+                if (Array.isArray(iceRes?.iceServers) && iceRes.iceServers.length > 0) {
+                  this.extractAndScheduleTurnRefresh(iceRes);
+                  await this.updateTransportsIceServers(iceRes.iceServers);
+                }
+                await targetTransport.restartIce({ iceParameters: iceRes.iceParameters });
+                setTimeout(() => {
+                  if (this._intentionalDisconnect || this._activeRecoveryId !== recoveryId) return;
+                  const afterState =
+                    direction === 'send' ? this._getSendTransportState() : this._getRecvTransportState();
+                  if (afterState !== 'connected' && afterState !== 'completed') {
+                    fallbackRebuild();
+                  }
+                }, 2500);
+              })
+              .catch(() => fallbackRebuild());
+          } else {
+            fallbackRebuild();
+          }
+        }, 4000);
+      }
     } else if (state === 'failed' && !this._isReconnecting) {
+      clearDisconnectTimer();
       console.warn(`[Transport] ${direction} transport ICE failed (inPiP=${this._isInPiP})`);
       this._setConnectionState('temporarily_disconnected');
-      if ((this._isInPiP || this.isScreenSharing || this._desiredMicEnabled) && !this._isRebuildingMedia && !this._intentionalDisconnect) {
+      const shouldRecover =
+        direction === 'recv' ||
+        this._isInPiP ||
+        this.isScreenSharing ||
+        this._desiredMicEnabled ||
+        this._desiredCameraEnabled;
+      if (shouldRecover && !this._isRebuildingMedia && !this._intentionalDisconnect) {
         setTimeout(() => {
           if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
           const currentIceState =
@@ -4106,7 +4295,7 @@ export class MediasoupService {
           } else {
             const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
             this._activeRecoveryId = recoveryId;
-            void this.rebuildMediaSession(`pip_${direction}_ice_failed`, recoveryId).then(() => {
+            void this.rebuildMediaSession(`ice_${direction}_failed`, recoveryId).then(() => {
               if (this._activeRecoveryId === recoveryId) {
                 this._setConnectionState('connected');
               }
@@ -4114,10 +4303,13 @@ export class MediasoupService {
           }
         }, 1500);
       }
-    } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
-      const otherState = direction === 'send' ? this._getRecvTransportState() : this._getSendTransportState();
-      if (otherState === 'connected' || otherState === 'new') {
-        this._setConnectionState('connected');
+    } else if (state === 'connected' || state === 'completed') {
+      clearDisconnectTimer();
+      if (this._connectionState === 'temporarily_disconnected') {
+        const otherState = direction === 'send' ? this._getRecvTransportState() : this._getSendTransportState();
+        if (otherState === 'connected' || otherState === 'completed' || otherState === 'new') {
+          this._setConnectionState('connected');
+        }
       }
     }
   }

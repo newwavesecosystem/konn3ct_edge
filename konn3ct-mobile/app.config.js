@@ -52,6 +52,7 @@ module.exports = {
       associatedDomains: IOS_ASSOCIATED_DOMAINS,
       infoPlist: {
         ITSAppUsesNonExemptEncryption: false,
+        UIBackgroundModes: ['audio'],
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
         NSMicrophoneUsageDescription: `Allow ${APP_NAME} to access your microphone for video meetings.`,
         NSPhotoLibraryUsageDescription: `Allow ${APP_NAME} to access your photo library to upload event images.`,
@@ -117,6 +118,7 @@ module.exports = {
       './plugins/withPiP',
       './plugins/withDeepLinks',
       './plugins/withScreenShare',
+      './plugins/withIosAudioSession',
       './plugins/withMeetingService',
       './plugins/withNotificationSound',
       './plugins/withFirebase',

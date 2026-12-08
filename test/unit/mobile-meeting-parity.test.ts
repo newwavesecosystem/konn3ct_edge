@@ -4113,4 +4113,43 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(stageViewSrc).toContain('data-testid="screenshare-reconnecting-overlay"');
     expect(stageViewSrc).toContain('Reconnecting screen share...');
   });
+
+  it('configures iOS background audio, native AVAudioSession interruption recovery, ICE disconnected auto-recovery, and unmute transport/track checks', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.ios.infoPlist.UIBackgroundModes).toContain('audio');
+    expect(appConfig.expo.plugins).toContain('./plugins/withIosAudioSession');
+
+    const iosAudioPlugin = require('../../konn3ct-mobile/plugins/withIosAudioSession.js');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('RCT_EXPORT_MODULE(KonnIosAudioSession)');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('AVAudioSessionInterruptionNotification');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('AVAudioSessionMediaServicesWereResetNotification');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('AVAudioSessionRouteChangeNotification');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('reactivateAudioSession:');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('setActive:YES');
+
+    const serviceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(serviceSrc).toContain('public isSendTransportHealthy(): boolean');
+    expect(serviceSrc).toContain('_reactivateIosAudioSession');
+    expect(serviceSrc).toContain('_attachMicTrackHealthListeners');
+    expect(serviceSrc).toContain("if (state === 'disconnected')");
+    expect(serviceSrc).toContain("ice_${direction}_disconnected");
+    expect(serviceSrc).toContain('!producerTrack.muted');
+    expect(serviceSrc).toContain("resume_mic_transport_recovery");
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('KonnIosAudioInterruption');
+    expect(meetingSrc).toContain('KonnIosAudioRouteChanged');
+    expect(meetingSrc).toContain('NativeModules.KonnIosAudioSession?.reactivateAudioSession');
+    expect(meetingSrc).toContain('isSendTransportHealthy');
+    expect(meetingSrc).toContain('!existingTrack.muted');
+  });
 });
