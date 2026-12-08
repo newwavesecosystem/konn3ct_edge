@@ -1,11 +1,12 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Switch, Platform } from 'react-native';
-import { Settings, Camera, Video, Volume2, X, MessageSquare, Globe, Wifi } from 'lucide-react-native';
+import { Settings, Camera, Video, Volume2, X, MessageSquare, Globe, Wifi, Shield } from 'lucide-react-native';
 import { MediasoupService } from '../../webrtc/MediasoupService';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSettingsStore, AudioOutputMode, VideoQualityMode } from '../../store/useSettingsStore';
+import { APP_CONFIG } from '../../config/appConfig';
 
 const AUDIO_OUTPUT_OPTIONS: { value: AudioOutputMode; label: string; desc: string }[] = [
   { value: 'speaker', label: 'Speaker', desc: 'Speakerphone (Loudspeaker)' },
@@ -104,6 +105,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
   const setSpokenLanguage = useMeetingStore(state => state.setSpokenLanguage);
   const isVoiceTranslationEnabled = useMeetingStore(state => state.isVoiceTranslationEnabled);
   const setIsVoiceTranslationEnabled = useMeetingStore(state => state.setIsVoiceTranslationEnabled);
+  const isHost = useMeetingStore(state => state.isHost);
+  const currentUserRole = useMeetingStore(state => state.currentUserRole);
+  const bypassWaitingRoom = useMeetingStore(state => state.bypassWaitingRoom);
+  const waitingRoom = useMeetingStore(state => state.waitingRoom);
+  const canManageWaitingRoom =
+    isHost || currentUserRole === 'host' || currentUserRole === 'co-host';
+
+  const handleToggleWaitingRoom = (enabled: boolean) => {
+    const nextBypass = !enabled;
+    useMeetingStore.getState().setRoomSettings({ bypassWaitingRoom: nextBypass });
+    service?.updateRoomSettings({
+      bypassWaitingRoom: nextBypass,
+      waitingRoomEnabled: enabled,
+    });
+  };
 
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
@@ -232,6 +248,67 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
       </View>
 
       <ScrollView style={styles.scrollContent} contentContainerStyle={[styles.scrollInner, { paddingBottom: safeBottom + 40 }]}>
+        {canManageWaitingRoom && (
+          <View style={styles.section} testID="settings-waiting-room-section">
+            <Text style={styles.sectionTitle}>WAITING ROOM (HOST)</Text>
+            <View style={styles.cardGroup}>
+              <View style={styles.settingRow}>
+                <View style={styles.settingInfo}>
+                  <View
+                    style={[
+                      styles.iconWrapper,
+                      { backgroundColor: !bypassWaitingRoom ? tokens.bgActiveBadge : tokens.border },
+                    ]}
+                  >
+                    <Shield
+                      size={20}
+                      color={!bypassWaitingRoom ? tokens.primary : tokens.textSecondary}
+                    />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>Enable Waiting Room</Text>
+                    <Text style={styles.settingDesc}>
+                      {!bypassWaitingRoom
+                        ? 'Guests & attendees wait for host approval to enter'
+                        : 'Off — anyone with the link enters immediately'}
+                    </Text>
+                  </View>
+                </View>
+                <Switch
+                  value={!bypassWaitingRoom}
+                  onValueChange={handleToggleWaitingRoom}
+                  trackColor={{ false: tokens.border, true: tokens.primary }}
+                  thumbColor="#fff"
+                  accessibilityLabel="Toggle waiting room"
+                  testID="settings-waiting-room-switch"
+                />
+              </View>
+
+              {waitingRoom.length > 0 && (
+                <>
+                  <View style={styles.divider} />
+                  <TouchableOpacity
+                    style={styles.settingRow}
+                    activeOpacity={0.75}
+                    onPress={() => setActivePane('participants')}
+                    testID="settings-open-waiting-room-btn"
+                  >
+                    <View style={styles.settingInfo}>
+                      <View style={styles.textContainer}>
+                        <Text style={[styles.settingTitle, { color: tokens.primary }]}>
+                          {waitingRoom.length} {waitingRoom.length === 1 ? 'person' : 'people'} waiting
+                        </Text>
+                        <Text style={styles.settingDesc}>
+                          Tap to review, admit, or deny waiting participants
+                        </Text>
+                      </View>
+                    </View>
+                  </TouchableOpacity>
+                </>
+              )}
+            </View>
+          </View>
+        )}
         
         {/* Notifications Settings */}
         <View style={styles.section}>
@@ -281,111 +358,113 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
         </View>
 
         {/* Captions & Multi-Language Translation */}
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>CAPTIONS & TRANSLATION</Text>
-          <View style={styles.cardGroup}>
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <MessageSquare size={20} color={isCaptionsEnabled ? tokens.primary : tokens.textSecondary} />
+        {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+          <View style={styles.section}>
+            <Text style={styles.sectionTitle}>CAPTIONS & TRANSLATION</Text>
+            <View style={styles.cardGroup}>
+              <View style={styles.settingRow}>
+                <View style={styles.settingInfo}>
+                  <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                    <MessageSquare size={20} color={isCaptionsEnabled ? tokens.primary : tokens.textSecondary} />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>Live Captions</Text>
+                    <Text style={styles.settingDesc}>
+                      Show real-time speech captions on screen
+                    </Text>
+                  </View>
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>Live Captions</Text>
-                  <Text style={styles.settingDesc}>
-                    Show real-time speech captions on screen
-                  </Text>
+                <Switch
+                  value={isCaptionsEnabled}
+                  onValueChange={setIsCaptionsEnabled}
+                  trackColor={{ false: tokens.border, true: tokens.primary }}
+                  thumbColor="#fff"
+                  accessibilityLabel="Toggle live captions"
+                  testID="live-captions-switch"
+                />
+              </View>
+
+              <View style={styles.dividerFull} />
+
+              <View style={styles.langBlock}>
+                <View style={styles.langHeaderRow}>
+                  <Globe size={16} color={tokens.primary} />
+                  <Text style={styles.settingTitle}>Translate Captions Into</Text>
                 </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
+                  {CAPTION_LANGUAGES.map(lang => {
+                    const active = translationLanguage === lang.code;
+                    return (
+                      <TouchableOpacity
+                        key={lang.code}
+                        style={[styles.langPill, active && styles.langPillActive]}
+                        onPress={() => handleSelectTranslationLang(lang.code)}
+                        testID={`caption-lang-${lang.code}`}
+                      >
+                        <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                          {lang.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
               </View>
-              <Switch
-                value={isCaptionsEnabled}
-                onValueChange={setIsCaptionsEnabled}
-                trackColor={{ false: tokens.border, true: tokens.primary }}
-                thumbColor="#fff"
-                accessibilityLabel="Toggle live captions"
-                testID="live-captions-switch"
-              />
-            </View>
 
-            <View style={styles.dividerFull} />
+              <View style={styles.dividerFull} />
 
-            <View style={styles.langBlock}>
-              <View style={styles.langHeaderRow}>
-                <Globe size={16} color={tokens.primary} />
-                <Text style={styles.settingTitle}>Translate Captions Into</Text>
-              </View>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
-                {CAPTION_LANGUAGES.map(lang => {
-                  const active = translationLanguage === lang.code;
-                  return (
-                    <TouchableOpacity
-                      key={lang.code}
-                      style={[styles.langPill, active && styles.langPillActive]}
-                      onPress={() => handleSelectTranslationLang(lang.code)}
-                      testID={`caption-lang-${lang.code}`}
-                    >
-                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
-                        {lang.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            </View>
-
-            <View style={styles.dividerFull} />
-
-            <View style={styles.langBlock}>
-              <View style={styles.langHeaderRow}>
-                <Globe size={16} color={tokens.textSecondary} />
-                <Text style={styles.settingTitle}>My Spoken Language</Text>
-              </View>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
-                {SPOKEN_LANGUAGES.map(lang => {
-                  const active = spokenLanguage === lang.code;
-                  return (
-                    <TouchableOpacity
-                      key={lang.code}
-                      style={[styles.langPill, active && styles.langPillActive]}
-                      onPress={() => handleSelectSpokenLang(lang.code)}
-                      testID={`spoken-lang-${lang.code}`}
-                    >
-                      <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
-                        {lang.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-              <Text style={[styles.settingDesc, { marginTop: 8 }]}>
-                Auto-detect supports English, Hindi, Spanish, French, German, Italian, Japanese, Dutch, Portuguese, and Russian. For other regional or local languages (e.g., Tamil, Bengali, Yoruba), select your spoken language directly.
-              </Text>
-            </View>
-
-            <View style={styles.dividerFull} />
-
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <Volume2 size={20} color={isVoiceTranslationEnabled ? tokens.primary : tokens.textSecondary} />
+              <View style={styles.langBlock}>
+                <View style={styles.langHeaderRow}>
+                  <Globe size={16} color={tokens.textSecondary} />
+                  <Text style={styles.settingTitle}>My Spoken Language</Text>
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>Translate to Speech (Voice Interpreter)</Text>
-                  <Text style={styles.settingDesc}>
-                    Speaks translated captions aloud in your selected language
-                  </Text>
-                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.langPillsRow}>
+                  {SPOKEN_LANGUAGES.map(lang => {
+                    const active = spokenLanguage === lang.code;
+                    return (
+                      <TouchableOpacity
+                        key={lang.code}
+                        style={[styles.langPill, active && styles.langPillActive]}
+                        onPress={() => handleSelectSpokenLang(lang.code)}
+                        testID={`spoken-lang-${lang.code}`}
+                      >
+                        <Text style={[styles.langPillText, active && styles.langPillTextActive]}>
+                          {lang.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+                <Text style={[styles.settingDesc, { marginTop: 8 }]}>
+                  Auto-detect supports English, Hindi, Spanish, French, German, Italian, Japanese, Dutch, Portuguese, and Russian. For other regional or local languages (e.g., Tamil, Bengali, Yoruba), select your spoken language directly.
+                </Text>
               </View>
-              <Switch
-                value={isVoiceTranslationEnabled}
-                onValueChange={handleToggleVoiceTranslation}
-                trackColor={{ false: tokens.border, true: tokens.primary }}
-                thumbColor="#fff"
-                accessibilityLabel="Toggle live voice translation"
-                testID="voice-translation-switch"
-              />
+
+              <View style={styles.dividerFull} />
+
+              <View style={styles.settingRow}>
+                <View style={styles.settingInfo}>
+                  <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                    <Volume2 size={20} color={isVoiceTranslationEnabled ? tokens.primary : tokens.textSecondary} />
+                  </View>
+                  <View style={styles.textContainer}>
+                    <Text style={styles.settingTitle}>Translate to Speech (Voice Interpreter)</Text>
+                    <Text style={styles.settingDesc}>
+                      Speaks translated captions aloud in your selected language
+                    </Text>
+                  </View>
+                </View>
+                <Switch
+                  value={isVoiceTranslationEnabled}
+                  onValueChange={handleToggleVoiceTranslation}
+                  trackColor={{ false: tokens.border, true: tokens.primary }}
+                  thumbColor="#fff"
+                  accessibilityLabel="Toggle live voice translation"
+                  testID="voice-translation-switch"
+                />
+              </View>
             </View>
           </View>
-        </View>
+        )}
 
         {/* Network & Survival Modes */}
         <View style={styles.section}>
@@ -410,26 +489,30 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
               />
             </View>
 
-            <View style={styles.divider} />
+            {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+              <>
+                <View style={styles.divider} />
 
-            <View style={styles.settingRow}>
-              <View style={styles.settingInfo}>
-                <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
-                  <MessageSquare size={20} color={tokens.textSecondary} />
+                <View style={styles.settingRow}>
+                  <View style={styles.settingInfo}>
+                    <View style={[styles.iconWrapper, { backgroundColor: tokens.border }]}>
+                      <MessageSquare size={20} color={tokens.textSecondary} />
+                    </View>
+                    <View style={styles.textContainer}>
+                      <Text style={styles.settingTitle}>Transcript-Only Survival Mode</Text>
+                      <Text style={styles.settingDesc}>Ultra-low bandwidth live text captions only</Text>
+                    </View>
+                  </View>
+                  <Switch
+                    value={degradationStage === 'transcript_only'}
+                    onValueChange={handleToggleTranscriptOnly}
+                    trackColor={{ false: tokens.border, true: tokens.primary }}
+                    thumbColor="#fff"
+                    testID="transcript-only-mode-switch"
+                  />
                 </View>
-                <View style={styles.textContainer}>
-                  <Text style={styles.settingTitle}>Transcript-Only Survival Mode</Text>
-                  <Text style={styles.settingDesc}>Ultra-low bandwidth live text captions only</Text>
-                </View>
-              </View>
-              <Switch
-                value={degradationStage === 'transcript_only'}
-                onValueChange={handleToggleTranscriptOnly}
-                trackColor={{ false: tokens.border, true: tokens.primary }}
-                thumbColor="#fff"
-                testID="transcript-only-mode-switch"
-              />
-            </View>
+              </>
+            )}
           </View>
         </View>
 

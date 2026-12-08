@@ -58,7 +58,7 @@ const GRID_ITEMS = [
 const FILTERED_GRID_ITEMS = GRID_ITEMS.filter((item) => {
   if (item.id === 'payments' && !APP_CONFIG.SHOW_PAYMENTS) return false;
   if (item.id === 'events' && !APP_CONFIG.SHOW_ADDONS_TAB) return false;
-  if (item.id === 'donations' && APP_CONFIG.GOV_LOGIN) return false;
+  if (item.id === 'donations' && (!APP_CONFIG.SHOW_DONATIONS || APP_CONFIG.GOV_LOGIN)) return false;
   if (item.id === 'referees' && APP_CONFIG.GOV_LOGIN) return false;
   return true;
 });

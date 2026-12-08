@@ -21,6 +21,7 @@ import { meetingThemeTokens } from "../../theme/meetingTheme";
 import { useMeetingStore } from "../../store/useMeetingStore";
 import { MediasoupService } from "../../webrtc/MediasoupService";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { useResponsiveLayout } from "../../hooks/useResponsiveLayout";
 
 interface Props {
   service: MediasoupService | null;
@@ -33,7 +34,9 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
   const videoLocked = useMeetingStore((state) => state.videoLocked);
   const chatLocked = useMeetingStore((state) => state.chatLocked);
   const bypassWaitingRoom = useMeetingStore((state) => state.bypassWaitingRoom);
+  const waitingRoom = useMeetingStore((state) => state.waitingRoom);
   const screenSharePolicyMode = useMeetingStore((state) => state.screenSharePolicyMode);
+  const { isTablet } = useResponsiveLayout();
 
   const tokens = meetingThemeTokens[theme];
   const styles = getStyles(tokens);
@@ -48,13 +51,19 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
       videoLocked: boolean;
       chatLocked: boolean;
       bypassWaitingRoom: boolean;
+      waitingRoomEnabled: boolean;
     }>
   ) => {
-    if (!service) return;
+    const normalized = { ...setting };
+    if (normalized.waitingRoomEnabled !== undefined && normalized.bypassWaitingRoom === undefined) {
+      normalized.bypassWaitingRoom = !normalized.waitingRoomEnabled;
+    } else if (normalized.bypassWaitingRoom !== undefined && normalized.waitingRoomEnabled === undefined) {
+      normalized.waitingRoomEnabled = !normalized.bypassWaitingRoom;
+    }
     // Optimistically update store immediately so toggle reflects instantly
-    useMeetingStore.getState().setRoomSettings(setting);
+    useMeetingStore.getState().setRoomSettings(normalized);
     // Send to server — server will echo back room_settings_updated to confirm
-    service.updateRoomSettings(setting);
+    service?.updateRoomSettings(normalized);
   };
 
   const handleSetScreenSharePolicy = (mode: 'EVERYONE' | 'HOSTS_ONLY' | 'SELECTED') => {
@@ -98,9 +107,9 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, isTablet && styles.tabletContainer]}>
       {/* Drag Handle */}
-      <View style={styles.handle} />
+      {!isTablet && <View style={styles.handle} />}
 
       {/* Header */}
       <View style={styles.header}>
@@ -154,6 +163,79 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
           </TouchableOpacity>
         </View>
 
+        {/* Waiting Room Controls */}
+        <View style={styles.toggleCard}>
+          <View style={styles.toggleRow}>
+            <View style={styles.toggleInfo}>
+              <Text style={styles.toggleTitle}>Enable Waiting Room</Text>
+              <Text style={styles.toggleDesc}>
+                Hold attendees in lobby until host admits them
+              </Text>
+            </View>
+            <Switch
+              value={!bypassWaitingRoom}
+              onValueChange={(enabled) =>
+                handleUpdateSetting({
+                  waitingRoomEnabled: enabled,
+                  bypassWaitingRoom: !enabled,
+                })
+              }
+              trackColor={{ false: tokens.border, true: tokens.primary }}
+              thumbColor="#fff"
+              testID="enable-waiting-room-switch"
+            />
+          </View>
+
+          <View style={[styles.toggleRow, waitingRoom.length === 0 && styles.toggleRowNoBorder]}>
+            <View style={styles.toggleInfo}>
+              <Text style={styles.toggleTitle}>Bypass Waiting Room</Text>
+              <Text style={styles.toggleDesc}>Allow direct entry for all</Text>
+            </View>
+            <Switch
+              value={bypassWaitingRoom}
+              onValueChange={(val) =>
+                handleUpdateSetting({
+                  bypassWaitingRoom: val,
+                  waitingRoomEnabled: !val,
+                })
+              }
+              trackColor={{ false: tokens.border, true: tokens.primary }}
+              thumbColor="#fff"
+              testID="bypass-waiting-room-switch"
+            />
+          </View>
+
+          {waitingRoom.length > 0 && (
+            <View style={[styles.toggleRow, styles.toggleRowNoBorder]}>
+              <View style={styles.toggleInfo}>
+                <Text style={styles.toggleTitle}>
+                  Waiting ({waitingRoom.length})
+                </Text>
+                <Text style={styles.toggleDesc}>
+                  Admit all waiting participants now
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => {
+                  service?.admitAllUsers();
+                  useMeetingStore.getState().clearWaitingRoom();
+                }}
+                style={{
+                  backgroundColor: tokens.primary,
+                  paddingHorizontal: 14,
+                  paddingVertical: 8,
+                  borderRadius: 10,
+                }}
+                testID="security-admit-all-btn"
+              >
+                <Text style={{ color: "#fff", fontWeight: "700", fontSize: 12 }}>
+                  Admit All
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+
         {/* Toggle Rows */}
         <View style={styles.toggleCard}>
           <View style={styles.toggleRow}>
@@ -190,7 +272,7 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
         </View>
 
         <View style={styles.toggleCard}>
-          <View style={styles.toggleRow}>
+          <View style={[styles.toggleRow, styles.toggleRowNoBorder]}>
             <View style={styles.toggleInfo}>
               <Text style={styles.toggleTitle}>Lock Chat</Text>
               <Text style={styles.toggleDesc}>
@@ -203,22 +285,6 @@ export function SecurityControlsPanel({ service, onClose }: Props) {
               trackColor={{ false: tokens.border, true: tokens.primary }}
               thumbColor="#fff"
               testID="lock-chat-switch"
-            />
-          </View>
-
-          <View style={[styles.toggleRow, styles.toggleRowNoBorder]}>
-            <View style={styles.toggleInfo}>
-              <Text style={styles.toggleTitle}>Bypass Waiting Room</Text>
-              <Text style={styles.toggleDesc}>Allow direct entry for all</Text>
-            </View>
-            <Switch
-              value={bypassWaitingRoom}
-              onValueChange={(val) =>
-                handleUpdateSetting({ bypassWaitingRoom: val })
-              }
-              trackColor={{ false: tokens.border, true: tokens.primary }}
-              thumbColor="#fff"
-              testID="bypass-waiting-room-switch"
             />
           </View>
         </View>
@@ -285,6 +351,16 @@ const getStyles = (t: any) =>
       shadowRadius: 10,
       elevation: 20,
       zIndex: 100,
+    },
+    tabletContainer: {
+      left: undefined,
+      right: 16,
+      bottom: 92,
+      width: 400,
+      height: "76%",
+      borderRadius: 22,
+      borderWidth: 1,
+      borderColor: t.border,
     },
     handle: {
       width: 40,

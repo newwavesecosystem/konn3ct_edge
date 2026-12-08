@@ -205,7 +205,7 @@ import NotificationsScreen from './src/screens/NotificationsScreen';
 import HistoryScreen from './src/screens/HistoryScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
 import { useAuthStore, registerForPushNotificationsAsync } from './src/store/useAuthStore';
-import { APP_LOGO, APP_SPLASH, IS_GOV_BRAND } from './src/config/appConfig';
+import { APP_CONFIG, APP_LOGO, APP_SPLASH, IS_GOV_BRAND } from './src/config/appConfig';
 import { useSettingsStore } from './src/store/useSettingsStore';
 import { useLanguageStore } from './src/store/useLanguageStore';
 import NotificationSoundService from './src/services/NotificationSoundService';
@@ -407,7 +407,26 @@ export default function App() {
       });
 
       responseSub = Notifications.addNotificationResponseReceivedListener((response: any) => {
+        const actionId = response?.actionIdentifier;
+        const notificationId = response?.notification?.request?.identifier;
         const data = response?.notification?.request?.content?.data;
+
+        if (actionId === 'DISMISS_REMINDER') {
+          if (notificationId) {
+            Notifications.dismissNotificationAsync?.(notificationId)?.catch?.(() => {});
+          }
+          return;
+        }
+
+        if (actionId === 'SNOOZE_5M') {
+          const { snoozeMeetingReminder } = require('./src/services/MeetingReminderService');
+          void snoozeMeetingReminder(data || {});
+          if (notificationId) {
+            Notifications.dismissNotificationAsync?.(notificationId)?.catch?.(() => {});
+          }
+          return;
+        }
+
         const targetRoomId = typeof data?.roomId === 'string' ? data.roomId.trim() : '';
         if (
           targetRoomId &&
@@ -496,13 +515,20 @@ export default function App() {
               <Stack.Screen 
                 name="Meeting" 
                 component={MeetingScreen} 
-                options={{ title: 'Meeting Room', headerShown: false }} 
+                options={{
+                  title: 'Meeting Room',
+                  headerShown: false,
+                  gestureEnabled: false,
+                  fullScreenGestureEnabled: false,
+                }} 
               />
-              <Stack.Screen 
-                name="MeetingSummary" 
-                component={MeetingSummaryScreen} 
-                options={{ title: 'AI Intelligence', headerShown: true, headerStyle: { backgroundColor: '#1e293b' }, headerTintColor: 'white' }} 
-              />
+              {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                <Stack.Screen 
+                  name="MeetingSummary" 
+                  component={MeetingSummaryScreen} 
+                  options={{ title: 'AI Intelligence', headerShown: true, headerStyle: { backgroundColor: '#1e293b' }, headerTintColor: 'white' }} 
+                />
+              )}
               <Stack.Screen 
                 name="Streaming" 
                 component={StreamingScreen} 
@@ -528,11 +554,13 @@ export default function App() {
                 component={PaymentsScreen} 
                 options={{ headerShown: false }} 
               />
-              <Stack.Screen 
-                name="Donations" 
-                component={DonationsScreen} 
-                options={{ headerShown: false }} 
-              />
+              {APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && (
+                <Stack.Screen 
+                  name="Donations" 
+                  component={DonationsScreen} 
+                  options={{ headerShown: false }} 
+                />
+              )}
               <Stack.Screen 
                 name="Referees" 
                 component={RefereesScreen} 

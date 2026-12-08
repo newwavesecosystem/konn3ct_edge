@@ -192,4 +192,8 @@ extension SocketConnection: StreamDelegate {
             break
         }
     }
+
+    func stream(_ aStream: Stream, handleEvent eventCode: Stream.Event) {
+        stream(aStream, handle: eventCode)
+    }
 }
