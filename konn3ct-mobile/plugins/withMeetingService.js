@@ -284,6 +284,12 @@ class KonnMeetingForegroundService : Service() {
             "Active meeting • Tap to return to meeting"
         }
 
+        val appLabel = try {
+            applicationInfo.loadLabel(packageManager).toString().ifBlank { "Meeting" }
+        } catch (_: Exception) {
+            "Meeting"
+        }
+
         // Android 12+ (API 31+): Use native Google Meet CallStyle with pill-shaped Red Leave button
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
@@ -303,7 +309,7 @@ class KonnMeetingForegroundService : Service() {
                     .setSmallIcon(R.drawable.ic_pip_mic_on)
                     .setContentTitle(title)
                     .setContentText(subtitle)
-                    .setSubText("Konn3ct Live")
+                    .setSubText("$appLabel Live")
                     .setContentIntent(openAppPendingIntent)
                     .setStyle(callStyle)
                     .addAction(muteAction)
@@ -329,7 +335,7 @@ class KonnMeetingForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_pip_mic_on)
             .setContentTitle(title)
             .setContentText(subtitle)
-            .setSubText("Konn3ct Live")
+            .setSubText("$appLabel Live")
             .setContentIntent(openAppPendingIntent)
             .setUsesChronometer(true)
             .setWhen(if (meetingStartedAtMs > 0L) meetingStartedAtMs else System.currentTimeMillis())

@@ -143,24 +143,47 @@ export default function ScheduleScreen({ navigation, route }: Props) {
       const endDate = new Date(date);
       endDate.setHours(endDate.getHours() + 1);
 
+      // Format local YYYY-MM-DD and HH:mm without UTC date-shift
+      const pad2 = (n: number) => String(n).padStart(2, '0');
+      const localDateStr = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+      const localFromTime = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+      const localToTime = `${pad2(endDate.getHours())}:${pad2(endDate.getMinutes())}`;
+
       await createSchedule({
         title: title.trim(),
         hostname: hostname.trim(),
         description: additional.trim(),
         room_id: roomId,
         recurrence: recurrence,
-        date: date.toISOString().split('T')[0],
-        fromtime: date.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }),
-        totime: endDate.toLocaleTimeString('en-US', { hour12: false, hour: '2-digit', minute: '2-digit' }),
+        date: localDateStr,
+        fromtime: localFromTime,
+        totime: localToTime,
         timezone,
         guest: guests.length > 0 ? guests.join(',') : (user?.email || 'host@konn3ct.net'),
       });
+
+      // Immediately schedule offline 30m & 5m reminders including the newly created session
+      const selectedRoomObj = rooms.find((r) => String(r.id) === String(roomId));
+      const newlyScheduledMeeting = {
+        id: `local-${Date.now()}`,
+        title: title.trim(),
+        hostname: hostname.trim(),
+        room_id: roomId,
+        roomId: selectedRoomObj?.url || String(roomId),
+        roomname: selectedRoomObj?.name || '',
+        date: localDateStr,
+        time: localFromTime,
+      };
+      void syncMeetingReminders([newlyScheduledMeeting, ...meetings]);
 
       // Clean success path
       setModalVisible(false);
       resetForm();
       fetchData();
-      Alert.alert("Success", "Session scheduled successfully!");
+      Alert.alert(
+        "Success",
+        "Session scheduled successfully! Offline reminders are set for 30 mins and 5 mins before start."
+      );
     } catch (e: any) {
       const status: number = e.response?.status ?? 0;
 

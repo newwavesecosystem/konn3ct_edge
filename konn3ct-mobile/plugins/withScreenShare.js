@@ -293,7 +293,8 @@ const withIosBroadcastExtensionXcodeTarget = (config) => {
       cfg.buildSettings.CODE_SIGN_ENTITLEMENTS = `"${extensionName}/${extensionName}.entitlements"`;
       cfg.buildSettings.SWIFT_VERSION = '5.0';
       cfg.buildSettings.TARGETED_DEVICE_FAMILY = '"1,2"';
-      cfg.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = '15.1';
+      cfg.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = '16.4';
+      cfg.buildSettings.DEVELOPMENT_TEAM = '"Y7QBSMGG9Z"';
       cfg.buildSettings.APPLICATION_EXTENSION_API_ONLY = 'YES';
       cfg.buildSettings.SKIP_INSTALL = 'YES';
       cfg.buildSettings.MARKETING_VERSION = `"${version}"`;

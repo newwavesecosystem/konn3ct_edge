@@ -20,6 +20,7 @@ import { useMeetingStore } from '../../store/useMeetingStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { MediasoupService, SIGNAL_SERVER_DOMAIN } from '../../webrtc/MediasoupService';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
+import { APP_CONFIG } from '../../config/appConfig';
 
 interface DonationPanelProps {
   service?: MediasoupService | null;
@@ -83,7 +84,9 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
   }, [paystackPublicKey]);
 
   useEffect(() => {
-    void fetchPaystackPublicKey();
+    if (APP_CONFIG.SHOW_DONATIONS) {
+      void fetchPaystackPublicKey();
+    }
   }, [fetchPaystackPublicKey]);
 
   const parsedAmount = useMemo(() => {
@@ -238,6 +241,8 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
   </body>
 </html>`;
   }, [isCheckoutOpen, parsedAmount, checkoutReference, donorEmail, currency, paystackPublicKey]);
+
+  if (!APP_CONFIG.SHOW_DONATIONS) return null;
 
   return (
     <KeyboardAvoidingView

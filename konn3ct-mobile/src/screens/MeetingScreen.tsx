@@ -15,6 +15,7 @@ import {
   Alert,
   Platform,
   NativeModules,
+  NativeEventEmitter,
   DeviceEventEmitter,
   Modal,
   TouchableWithoutFeedback,
@@ -145,7 +146,10 @@ import { ReactionsLayer } from "../components/meeting/ReactionsLayer";
 import { CaptionsOverlay } from "../components/meeting/CaptionsOverlay";
 import { APP_CONFIG } from "../config/appConfig";
 import { useNetworkQuality } from "../hooks/useNetworkQuality";
-import { useResponsiveLayout } from "../hooks/useResponsiveLayout";
+import {
+  useResponsiveLayout,
+  computeMultiParticipantTileLayout,
+} from "../hooks/useResponsiveLayout";
 import { ReconnectionOverlay } from "../components/meeting/ReconnectionOverlay";
 import { ChatToast, ChatToastMessage } from "../components/meeting/ChatToast";
 import { ImagePreviewModal } from "../components/meeting/ImagePreviewModal";
@@ -168,11 +172,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isMicMuted, setIsMicMuted] = useState(!initialMicOn);
   const [isCameraOff, setIsCameraOff] = useState(!initialCameraOn);
   const [cameraKey, setCameraKey] = useState(0); // bumped on every toggle to force RTCView remount
+  const [mediaRecoveryKey, setMediaRecoveryKey] = useState(0); // bumped on reconnect/media-restore to remount RTCView surfaces
   const [isRecording, setIsRecording] = useState(false);
   const [recordingTime, setRecordingTime] = useState(0);
   const [meetingElapsedSeconds, setMeetingElapsedSeconds] = useState(0);
   const [idleCountdown, setIdleCountdown] = useState<number | null>(null);
-  const [isPipMode, setIsPipMode] = useState(false);
+  const [nativePipMode, setNativePipMode] = useState(false);
   const [isMoreMenuVisible, setIsMoreMenuVisible] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
@@ -201,7 +206,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const chatToastEnabled = useSettingsStore((s) => s.chatToastEnabled);
 
   const insets = useSafeAreaInsets();
-  const { isTablet, isLandscape } = useResponsiveLayout();
+  const { isTablet, isLandscape, width: winWidth, height: winHeight } = useResponsiveLayout();
+  const isCompactPipDimensions =
+    Platform.OS === "android" &&
+    winWidth > 0 &&
+    winHeight > 0 &&
+    (winHeight < 300 || Math.min(winWidth, winHeight) < 260);
+  const isPipMode = nativePipMode || isCompactPipDimensions;
   const isTabletLandscape = isTablet && isLandscape;
   const serviceRef = useRef<MediasoupService | null>(null);
   const localStreamRef = useRef<MediaStream | null>(null); // Fix 10: ref for cleanup
@@ -246,6 +257,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     pinnedParticipants,
     roomName,
     brandingImage,
+    isFrontCamera,
   } = useMeetingStore();
   const [brandingImageFailed, setBrandingImageFailed] = useState(false);
   const [isBrandingModalVisible, setIsBrandingModalVisible] = useState(false);
@@ -496,7 +508,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
     service: serviceRef.current,
     isConnected,
     onQualityBad: () => {
-      useMeetingStore.getState().setIsCaptionsEnabled(true);
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        useMeetingStore.getState().setIsCaptionsEnabled(true);
+      }
       Alert.alert(
         "Poor Connection",
         "Your network connection is unstable. Video quality may be reduced.",
@@ -892,7 +906,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       PipService.setMeetingActive(true);
       pipListener = PipService.onModeChanged((isInPip: boolean) => {
         if (isMounted) {
-          setIsPipMode(isInPip);
+          setNativePipMode(isInPip);
           if (isInPip) {
             // Notify service BEFORE setting PiP mode so the transition window is
             // established before any AppState change events arrive
@@ -974,6 +988,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
           if (isMounted) {
             setIsReconnecting(false);
             setReconnectAttempt(0);
+            setMediaRecoveryKey((prev) => prev + 1);
+            setCameraKey((prev) => prev + 1);
           }
         };
         service.onReconnectFailed = () => {
@@ -1010,6 +1026,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
               setCameraKey(prev => prev + 1);
             }
             setLocalStream(localStreamRef.current);
+          }
+          if (isMounted) {
+            setMediaRecoveryKey((prev) => prev + 1);
+            setCameraKey((prev) => prev + 1);
           }
           // Reassert communication audio mode and configured audio output route after interruption/call
           try {
@@ -1126,6 +1146,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           translations,
           senderNameFromServer,
         ) => {
+          if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
           const storeState = useMeetingStore.getState();
           const sender = storeState.participants.find((p) => p.userId === userId);
           const senderName =
@@ -1428,7 +1449,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
         // Donation status & live donation celebration notifications (matches Web meeting-context.tsx)
         service.onDonationStatusReceived = (active) => {
-          if (!isMounted) return;
+          if (!isMounted || !APP_CONFIG.SHOW_DONATIONS || APP_CONFIG.GOV_LOGIN) return;
           const toastMsg: ChatToastMessage = {
             id: `donation-status-${Date.now()}`,
             senderName: "Support & Offering 🎁",
@@ -1443,7 +1464,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         };
 
         service.onDonationSuccessReceived = (userId, name, amount, currency) => {
-          if (!isMounted) return;
+          if (!isMounted || !APP_CONFIG.SHOW_DONATIONS || APP_CONFIG.GOV_LOGIN) return;
           const toastMsg: ChatToastMessage = {
             id: `donation-success-${Date.now()}`,
             senderName: "New Donation 🎁",
@@ -1516,6 +1537,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               if (track) {
                 localStreamRef.current.addTrack(track);
                 await serviceRef.current.enableCamera(track);
+                useMeetingStore.getState().setIsFrontCamera(true);
                 setIsCameraOff(false);
                 setCameraKey((k) => k + 1);
                 videoTrack = track;
@@ -1530,7 +1552,12 @@ export default function MeetingScreen({ route, navigation }: Props) {
           if (isMounted && !leavingRef.current) {
             let serviceFlags = FG_TYPE_MEDIA_PLAYBACK | FG_TYPE_MICROPHONE;
             if (videoTrack) serviceFlags |= FG_TYPE_CAMERA;
-            MeetingService.start(roomId ? `Konn3ct • ${roomId}` : 'Konn3ct Meeting', serviceFlags);
+            MeetingService.start(
+              displayedMeetingTitle
+                ? `${APP_CONFIG.APP_NAME} • ${displayedMeetingTitle}`
+                : `${APP_CONFIG.APP_NAME} Meeting`,
+              serviceFlags,
+            );
             MeetingService.updateMuteState(!audioTrack);
           }
         };
@@ -1695,11 +1722,46 @@ export default function MeetingScreen({ route, navigation }: Props) {
       },
     );
 
+    // iOS AVAudioSession interruption, media-services reset & route-change recovery
+    let iosAudioInterruptionSub: { remove?: () => void } | null = null;
+    let iosAudioRouteSub: { remove?: () => void } | null = null;
+    if (Platform.OS === 'ios' && NativeModules.KonnIosAudioSession) {
+      try {
+        const iosAudioEmitter = new NativeEventEmitter(NativeModules.KonnIosAudioSession);
+        iosAudioInterruptionSub = iosAudioEmitter.addListener(
+          'KonnIosAudioInterruption',
+          (data?: { state?: string; reason?: string }) => {
+            if (leavingRef.current || !serviceRef.current) return;
+            if (data?.state === 'began') {
+              serviceRef.current.notifyExternalAudioInterruption(
+                data.reason || 'ios_av_interruption_began',
+              );
+            } else if (data?.state === 'ended' || data?.state === 'reset') {
+              void serviceRef.current.handleExternalAudioInterruptionEnded(
+                data.reason || 'ios_av_interruption_ended',
+              );
+            }
+          },
+        );
+        iosAudioRouteSub = iosAudioEmitter.addListener(
+          'KonnIosAudioRouteChanged',
+          () => {
+            if (leavingRef.current || !serviceRef.current) return;
+            serviceRef.current.restoreAudioRouteAfterInterruption('ios_route_change');
+          },
+        );
+      } catch (err) {
+        console.warn('[MeetingScreen] Failed to attach iOS audio session listeners:', err);
+      }
+    }
+
     return () => {
       subscription.remove();
       audioFocusSub?.remove?.();
       audioModeSub?.remove?.();
       heartbeatSub?.remove?.();
+      iosAudioInterruptionSub?.remove?.();
+      iosAudioRouteSub?.remove?.();
     };
   }, []);
 
@@ -1814,6 +1876,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
   // Intercept hardware back (Android) and swipe-back gesture to show leave dialog
   useEffect(() => {
+    if (isPipMode) {
+      serviceRef.current?.notifyPipEntered();
+      setIsMoreMenuVisible(false);
+      setActivePane("none");
+    }
+  }, [isPipMode, setActivePane]);
+
+  useEffect(() => {
+    // Disable iOS native edge swipe-back gesture so UIKit cannot visually pop the
+    // meeting screen behind React's back while audio/WebRTC stays connected
+    navigation.setOptions?.({
+      gestureEnabled: false,
+      fullScreenGestureEnabled: false,
+    });
+
     // React Navigation: fires before the screen is removed by gesture or header back button
     const unsubscribe = navigation.addListener("beforeRemove", (e) => {
       if (leavingRef.current) return; // doLeave set this — let the navigation through
@@ -1853,7 +1930,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
     const shareMeetingInvite = async () => {
       const inviter = localUserName && localUserName !== "Me" ? localUserName : "Your colleague";
       const shareMessage =
-        `🎥 You're invited to join a live Konn3ct Meeting!\n\n` +
+        `🎥 You're invited to join a live ${APP_CONFIG.APP_NAME} Meeting!\n\n` +
         `✨ Room: ${roomId}\n` +
         `👤 Invited by: ${inviter}\n` +
         `🟢 Status: Live now — we're waiting for you!\n\n` +
@@ -1886,7 +1963,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
   };
 
   const toggleMic = async () => {
-    if (!localStream) return;
+    const activeStream = localStream || localStreamRef.current || new MediaStream();
+    if (!localStream) {
+      localStreamRef.current = activeStream;
+      setLocalStream(activeStream);
+    }
 
     if (isMicMuted) {
       // Turning ON
@@ -1904,22 +1985,29 @@ export default function MeetingScreen({ route, navigation }: Props) {
       }
 
       try {
-        // Re-assert audio session & route in case an OS/cellular phone call preempted AudioManager
+        // Re-assert audio session & route (explicitly reactivates iOS AVAudioSession)
+        const currentAudioMode = useSettingsStore.getState().audioOutputMode;
         try {
+          if (Platform.OS === "ios" && NativeModules.KonnIosAudioSession?.reactivateAudioSession) {
+            await NativeModules.KonnIosAudioSession.reactivateAudioSession(currentAudioMode);
+          }
           InCallManager.start({ media: "video" });
-          serviceRef.current?.setAudioOutput(useSettingsStore.getState().audioOutputMode);
+          serviceRef.current?.setAudioOutput(currentAudioMode);
         } catch (_) {}
 
-        // Fast-path: if an audio producer already exists, its track is live, and no interruption
-        // invalidated the native AudioRecord, resume it directly
-        const existingTrack = localStream.getAudioTracks()[0];
+        // Fast-path: only resume existing producer when no interruption occurred,
+        // the track is live & not OS-muted, AND sendTransport ICE is healthy.
+        const existingTrack = activeStream.getAudioTracks()[0];
         const needsFreshTrack = serviceRef.current?.needsFreshMicTrack?.() ?? false;
+        const isTransportHealthy = serviceRef.current?.isSendTransportHealthy?.() ?? false;
         if (
           !needsFreshTrack &&
+          isTransportHealthy &&
           serviceRef.current?.localAudioProducer &&
           !serviceRef.current.localAudioProducer.closed &&
           existingTrack &&
-          existingTrack.readyState === "live"
+          existingTrack.readyState === "live" &&
+          !existingTrack.muted
         ) {
           await serviceRef.current.resumeMic(existingTrack as any);
           setIsMicMuted(false);
@@ -1927,10 +2015,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
           return;
         }
 
-        // Stop and remove any stale pre-call audio tracks before requesting a new AudioRecord
-        localStream.getAudioTracks().forEach((t) => {
+        // Stop and remove any stale pre-call/interrupted audio tracks before requesting a new mic track
+        activeStream.getAudioTracks().forEach((t) => {
           try { t.stop(); } catch (_) {}
-          localStream.removeTrack(t);
+          activeStream.removeTrack(t);
         });
 
         let stream: any;
@@ -1947,7 +2035,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
         }
         const track = stream.getAudioTracks()[0];
         if (track) {
-          localStream.addTrack(track);
+          activeStream.addTrack(track);
           if (serviceRef.current) await serviceRef.current.enableMic(track, false);
           setIsMicMuted(false);
           if (PipService.isAvailable()) PipService.updateMuteState(false);
@@ -1964,10 +2052,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
       ) {
         serviceRef.current.pauseMic();
       } else {
-        const track = localStream.getAudioTracks()[0];
+        const track = activeStream.getAudioTracks()[0];
         if (track) {
           track.stop();
-          localStream.removeTrack(track);
+          activeStream.removeTrack(track);
         }
         if (serviceRef.current) serviceRef.current.disableMic();
       }
@@ -1993,13 +2081,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
       try {
         const qualityMode = useSettingsStore.getState().videoQualityMode;
+        const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? "user" : "environment";
         const videoConstraints =
           qualityMode === "sd"
             ? {
                 width: { ideal: 640 },
                 height: { ideal: 360 },
                 frameRate: { ideal: 20, max: 24 },
-                facingMode: "user",
+                facingMode: desiredFacingMode,
               }
             : {
                 width: { ideal: 1280 },
@@ -2008,7 +2097,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   ideal: qualityMode === "hd" ? 30 : 24,
                   max: 30,
                 },
-                facingMode: "user",
+                facingMode: desiredFacingMode,
               };
         const stream = await mediaDevices.getUserMedia({
           video: videoConstraints,
@@ -2321,6 +2410,18 @@ export default function MeetingScreen({ route, navigation }: Props) {
     getVisibleHumanParticipants(participants).length,
     totalItems,
   );
+  const multiParticipantTileLayout = useMemo(() => {
+    const stageTop = safeTop + 62;
+    const stageBottom = safeBottom + (isScreenSharing ? 144 : isTablet ? 104 : 92);
+    return computeMultiParticipantTileLayout({
+      totalItems,
+      isTablet,
+      isLandscape,
+      stageWidth: Math.max(300, winWidth - 16),
+      stageHeight: Math.max(320, winHeight - stageTop - stageBottom),
+    });
+  }, [totalItems, isTablet, isLandscape, winWidth, winHeight, safeTop, safeBottom, isScreenSharing]);
+
   const getCardStyle = (index?: number) => {
     if (activeScreenShare) {
       if (isTabletLandscape) return styles.cardTabletSidebar;
@@ -2341,7 +2442,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
       case 4:
         return styles.cardQuad;
       default:
-        return isTablet ? styles.cardTabletGrid : styles.cardGrid;
+        return [
+          isTablet ? styles.cardTabletGrid : styles.cardGrid,
+          {
+            width: multiParticipantTileLayout.widthPercent,
+            height: multiParticipantTileLayout.height,
+            margin: multiParticipantTileLayout.marginPercent,
+          },
+        ];
     }
   };
 
@@ -2465,7 +2573,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     streamURL={localStream.toURL ? localStream.toURL() : ""}
                     style={styles.rtcView}
                     objectFit="cover"
-                    mirror={true}
+                    mirror={isFrontCamera}
                     zOrder={0}
                   />
                 ) : (
@@ -2632,9 +2740,17 @@ export default function MeetingScreen({ route, navigation }: Props) {
           }
 
           const p = tile.participant;
-          // Check if stream has an active, enabled, unmuted video track
+          const isPeerReconnecting =
+            p.networkQuality === "reconnecting" ||
+            p.degradationMode === "reconnecting" ||
+            p.degradationMode === "disconnected";
+
+          // Check if stream has an active, enabled, unmuted video track and neither
+          // local nor remote connection is reconnecting (prevents black RTCView surface on network drop)
           const videoTrack = p.stream?.getVideoTracks()?.[0];
           const hasVideo =
+            !isReconnecting &&
+            !isPeerReconnecting &&
             !!videoTrack &&
             videoTrack.enabled &&
             !videoTrack.muted &&
@@ -2647,11 +2763,6 @@ export default function MeetingScreen({ route, navigation }: Props) {
             p.isMuted !== undefined
               ? p.isMuted
               : !p.stream || p.stream.getAudioTracks().length === 0;
-
-          const isPeerReconnecting =
-            p.networkQuality === "reconnecting" ||
-            p.degradationMode === "reconnecting" ||
-            p.degradationMode === "disconnected";
 
           const audioStatus =
             p.audioConnectionStatus || (isRemoteMicMuted ? "muted" : "connected");
@@ -2684,7 +2795,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 </View>
               ) : (
                 <RTCView
-                  key={`remote-video-${p.userId}-${p.stream!.id}`}
+                  key={`remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}`}
                   streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
                   style={styles.rtcView}
                   objectFit="cover"
@@ -2863,6 +2974,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
       pipScreenShare ||
       firstRemoteWithVideo?.stream ||
       (localHasVideo ? localStream : null);
+    const isPipShowingLocalCam =
+      !pipScreenShare && !firstRemoteWithVideo?.stream && Boolean(localHasVideo && localStream);
     const pipName = firstRemoteWithVideo?.name || localUserName;
 
     return (
@@ -2873,6 +2986,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
             streamURL={pipStream.toURL ? pipStream.toURL() : ""}
             style={{ flex: 1 }}
             objectFit={pipScreenShare ? "contain" : "cover"}
+            mirror={isPipShowingLocalCam && isFrontCamera}
             zOrder={0}
           />
         ) : (
@@ -2982,17 +3096,37 @@ export default function MeetingScreen({ route, navigation }: Props) {
               },
             ]}
           >
-            <RTCView
-              key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-fullscreen`}
-              streamURL={
-                activeScreenShare.screenStream.toURL
-                  ? activeScreenShare.screenStream.toURL()
-                  : ""
-              }
-              style={{ flex: 1, width: "100%", height: "100%", backgroundColor: "#000000" }}
-              objectFit={screenShareFitMode}
-              zOrder={0}
-            />
+            {isReconnecting ? (
+              <View
+                testID="screenshare-fullscreen-reconnecting"
+                style={{
+                  flex: 1,
+                  width: "100%",
+                  height: "100%",
+                  backgroundColor: "#0f172a",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 12,
+                }}
+              >
+                <ActivityIndicator size="large" color="#38bdf8" />
+                <Text style={{ color: "#f8fafc", fontSize: 15, fontWeight: "600" }}>
+                  Reconnecting screen share...
+                </Text>
+              </View>
+            ) : (
+              <RTCView
+                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-fullscreen-${mediaRecoveryKey}`}
+                streamURL={
+                  activeScreenShare.screenStream.toURL
+                    ? activeScreenShare.screenStream.toURL()
+                    : ""
+                }
+                style={{ flex: 1, width: "100%", height: "100%", backgroundColor: "#000000" }}
+                objectFit={screenShareFitMode}
+                zOrder={0}
+              />
+            )}
           </View>
         </View>
 
@@ -3069,7 +3203,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           </View>
         )}
 
-        <CaptionsOverlay />
+        {APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
       </View>
     );
   }
@@ -3092,23 +3226,52 @@ export default function MeetingScreen({ route, navigation }: Props) {
           onPress={() => setShowCameraFullScreenChrome((prev) => !prev)}
         >
           <View style={{ flex: 1, width: "100%", height: "100%" }}>
-            <RTCView
-              key={`camera-fs-${fullScreenCameraParticipant.id}-${fullScreenCameraParticipant.stream.id}-${fullScreenCameraParticipant.isLocal ? cameraKey : "r"}`}
-              streamURL={
-                typeof fullScreenCameraParticipant.stream.toURL === "function"
-                  ? fullScreenCameraParticipant.stream.toURL()
-                  : ""
-              }
-              style={{
-                flex: 1,
-                width: "100%",
-                height: "100%",
-                backgroundColor: "#000000",
-              }}
-              objectFit={cameraFullScreenFitMode}
-              mirror={fullScreenCameraParticipant.isLocal}
-              zOrder={0}
-            />
+            {!fullScreenCameraParticipant.isLocal && isReconnecting ? (
+              <View
+                testID="camera-fullscreen-reconnecting"
+                style={{
+                  flex: 1,
+                  width: "100%",
+                  height: "100%",
+                  backgroundColor: "#0f172a",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 14,
+                }}
+              >
+                <View style={styles.avatarRing}>
+                  <View style={styles.avatarCircle}>
+                    <Text style={styles.avatarText}>
+                      {getInitials(fullScreenCameraParticipant.name)}
+                    </Text>
+                  </View>
+                </View>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <ActivityIndicator size="small" color="#38bdf8" />
+                  <Text style={{ color: "#f8fafc", fontSize: 14, fontWeight: "600" }}>
+                    Reconnecting...
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <RTCView
+                key={`camera-fs-${fullScreenCameraParticipant.id}-${fullScreenCameraParticipant.stream.id}-${fullScreenCameraParticipant.isLocal ? cameraKey : mediaRecoveryKey}`}
+                streamURL={
+                  typeof fullScreenCameraParticipant.stream.toURL === "function"
+                    ? fullScreenCameraParticipant.stream.toURL()
+                    : ""
+                }
+                style={{
+                  flex: 1,
+                  width: "100%",
+                  height: "100%",
+                  backgroundColor: "#000000",
+                }}
+                objectFit={cameraFullScreenFitMode}
+                mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}
+                zOrder={0}
+              />
+            )}
           </View>
         </TouchableWithoutFeedback>
 
@@ -3214,7 +3377,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           </View>
         )}
 
-        <CaptionsOverlay />
+        {APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
       </View>
     );
   }
@@ -3324,7 +3487,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
             {/* Actions */}
             <View style={styles.headerActions}>
-              {!APP_CONFIG.GOV_LOGIN && isDonationActive && (
+              {APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && isDonationActive && (
                 <TouchableOpacity
                   style={[
                     styles.headerInviteBtn,
@@ -3395,7 +3558,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {/* AI Catch-Up Summary Card */}
-      {!isPipMode && catchUpSummary && (
+      {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && catchUpSummary && (
         <View style={[styles.catchUpCard, { top: safeTop + 110 }]} testID="catchup-summary-card">
           <View style={styles.catchUpHeader}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -3425,7 +3588,10 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {/* Waiting Room Prompt overlay */}
-      {!isPipMode && isHost && waitingRoom && waitingRoom.length > 0 && (
+      {!isPipMode &&
+        (isHost || currentUserRole === "host" || currentUserRole === "co-host") &&
+        waitingRoom &&
+        waitingRoom.length > 0 && (
         <View style={styles.waitingRoomPrompt}>
           <View style={styles.waitingRoomPromptContent}>
             <Text style={styles.waitingRoomPromptTitle}>Waiting Room</Text>
@@ -3532,17 +3698,36 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   },
                 ]}
               >
-                <RTCView
-                  key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-tablet-split`}
-                  streamURL={
-                    activeScreenShare.screenStream.toURL
-                      ? activeScreenShare.screenStream.toURL()
-                      : ""
-                  }
-                  style={styles.screenShareView}
-                  objectFit={screenShareFitMode}
-                  zOrder={1}
-                />
+                {isReconnecting ? (
+                  <View
+                    style={[
+                      styles.screenShareView,
+                      {
+                        backgroundColor: "#0f172a",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 10,
+                      },
+                    ]}
+                  >
+                    <ActivityIndicator size="large" color="#38bdf8" />
+                    <Text style={{ color: "#f8fafc", fontSize: 14, fontWeight: "600" }}>
+                      Reconnecting screen share...
+                    </Text>
+                  </View>
+                ) : (
+                  <RTCView
+                    key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-tablet-split-${mediaRecoveryKey}`}
+                    streamURL={
+                      activeScreenShare.screenStream.toURL
+                        ? activeScreenShare.screenStream.toURL()
+                        : ""
+                    }
+                    style={styles.screenShareView}
+                    objectFit={screenShareFitMode}
+                    zOrder={1}
+                  />
+                )}
               </View>
             </View>
 
@@ -3720,17 +3905,36 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 },
               ]}
             >
-              <RTCView
-                key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-${isScreenShareFullScreen ? "full" : "portrait"}`}
-                streamURL={
-                  activeScreenShare.screenStream.toURL
-                    ? activeScreenShare.screenStream.toURL()
-                    : ""
-                }
-                style={styles.screenShareView}
-                objectFit={screenShareFitMode}
-                zOrder={1}
-              />
+              {isReconnecting ? (
+                <View
+                  style={[
+                    styles.screenShareView,
+                    {
+                      backgroundColor: "#0f172a",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: 10,
+                    },
+                  ]}
+                >
+                  <ActivityIndicator size="large" color="#38bdf8" />
+                  <Text style={{ color: "#f8fafc", fontSize: 14, fontWeight: "600" }}>
+                    Reconnecting screen share...
+                  </Text>
+                </View>
+              ) : (
+                <RTCView
+                  key={`screen-share-${activeScreenShare.id}-${activeScreenShare.screenStream.id}-${isScreenShareFullScreen ? "full" : "portrait"}-${mediaRecoveryKey}`}
+                  streamURL={
+                    activeScreenShare.screenStream.toURL
+                      ? activeScreenShare.screenStream.toURL()
+                      : ""
+                  }
+                  style={styles.screenShareView}
+                  objectFit={screenShareFitMode}
+                  zOrder={1}
+                />
+              )}
             </View>
           </View>
 
@@ -3908,7 +4112,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
               contentContainerStyle={[
                 styles.gridInnerScroll,
                 !isPipMode && {
-                  paddingBottom: safeBottom + 120,
+                  paddingBottom: isTablet && totalItems <= 6 ? 12 : safeBottom + 48,
                 },
               ]}
               showsVerticalScrollIndicator={true}
@@ -3929,20 +4133,22 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <View style={styles.tabletToolbarRow} testID="tablet-desktop-toolbar">
               {/* Left: Live Captions toggle (matches desktop bar) */}
               <View style={styles.tabletSideGroup}>
-                <TouchableOpacity
-                  style={[
-                    styles.tabletUtilityBtn,
-                    isCaptionsEnabled && styles.tabletUtilityBtnActive,
-                  ]}
-                  onPress={toggleCaptions}
-                  testID="tablet-captions-btn"
-                >
-                  <Subtitles
-                    size={21}
-                    color={isCaptionsEnabled ? tokens.textInverse : tokens.textPrimary}
-                    strokeWidth={2}
-                  />
-                </TouchableOpacity>
+                {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                  <TouchableOpacity
+                    style={[
+                      styles.tabletUtilityBtn,
+                      isCaptionsEnabled && styles.tabletUtilityBtnActive,
+                    ]}
+                    onPress={toggleCaptions}
+                    testID="tablet-captions-btn"
+                  >
+                    <Subtitles
+                      size={21}
+                      color={isCaptionsEnabled ? tokens.textInverse : tokens.textPrimary}
+                      strokeWidth={2}
+                    />
+                  </TouchableOpacity>
+                )}
               </View>
 
               {/* Center: Spacious Desktop-Style Media Controls Pill */}
@@ -4227,40 +4433,50 @@ export default function MeetingScreen({ route, navigation }: Props) {
               />
             </TouchableOpacity>
 
-            {/* Screen sharing icon (Android, iOS & iPadOS) governed by effectiveScreenSharePermission */}
-            {(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission && (
-              <TouchableOpacity
-                style={
-                  isScreenSharing
-                    ? styles.toolBtnScreenActive
-                    : styles.toolBtnNeutral
+            {/* Chat button on mobile toolbar for quick accessibility */}
+            <TouchableOpacity
+              style={
+                activePane === "chat"
+                  ? styles.toolBtnActive
+                  : styles.toolBtnNeutral
+              }
+              onPress={() =>
+                setActivePane(activePane === "chat" ? "none" : "chat")
+              }
+              testID="mobile-chat-btn"
+            >
+              <MessageSquare
+                size={20}
+                color={
+                  activePane === "chat"
+                    ? tokens.textInverse
+                    : tokens.textPrimary
                 }
-                onPress={toggleScreenShare}
-                testID="toggle-screenshare"
-              >
-                {isScreenSharing ? (
-                  <MonitorOff size={20} color="#ffffff" strokeWidth={2} />
-                ) : (
-                  <MonitorUp
-                    size={20}
-                    color={tokens.textPrimary}
-                    strokeWidth={2}
-                  />
-                )}
-              </TouchableOpacity>
-            )}
+                strokeWidth={2}
+              />
+              {unreadChatCount > 0 && activePane !== "chat" && (
+                <View style={styles.tabletCountBadge} testID="mobile-chat-unread-badge">
+                  <Text style={styles.tabletCountBadgeText}>
+                    {unreadChatCount > 99 ? "99+" : unreadChatCount}
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
 
             <TouchableOpacity
-              style={styles.toolBtnNeutral}
+              style={
+                isScreenSharing
+                  ? styles.toolBtnScreenActive
+                  : styles.toolBtnNeutral
+              }
               onPress={() => setIsMoreMenuVisible(true)}
               testID="more-button"
             >
               <MoreVertical
                 size={20}
-                color={tokens.textPrimary}
+                color={isScreenSharing ? "#ffffff" : tokens.textPrimary}
                 strokeWidth={2}
               />
-              {unreadChatCount > 0 && <View style={styles.menuBadge} />}
             </TouchableOpacity>
 
             <View style={styles.toolbarDivider} />
@@ -4296,7 +4512,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {!isPipMode && activePane === "docs" && (
         <DocsPanel service={serviceRef.current} />
       )}
-      {!isPipMode && activePane === "donation" && (
+      {!isPipMode && APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && activePane === "donation" && (
         <DonationPanel service={serviceRef.current} roomId={roomId} />
       )}
       {!isPipMode && activePane === "settings" && (
@@ -4313,8 +4529,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
       )}
 
       {/* Overlays */}
-      {!isPipMode && <CaptionsOverlay />}
-      {isVoiceTranslationEnabled && ttsWebFallbackPayload && (
+      {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />}
+      {APP_CONFIG.SHOW_AI_INTELLIGENCE && isVoiceTranslationEnabled && ttsWebFallbackPayload && (
         <View
           style={{ width: 0, height: 0, opacity: 0, position: "absolute" }}
           pointerEvents="none"
@@ -4589,26 +4805,35 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     </Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={styles.gridOption}
-                    onPress={() => {
-                      setIsMoreMenuVisible(false);
-                      setActivePane(activePane === "chat" ? "none" : "chat");
-                    }}
-                    testID="chat-menu-button"
-                  >
-                    <View style={styles.optionIconContainer}>
-                      <MessageSquare size={22} color={tokens.textSecondary} />
-                      {unreadChatCount > 0 && (
-                        <View style={styles.optionBadge}>
-                          <Text style={styles.optionBadgeText}>
-                            {unreadChatCount}
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-                    <Text style={styles.optionLabel}>Chat</Text>
-                  </TouchableOpacity>
+                  {(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission && (
+                    <TouchableOpacity
+                      style={[
+                        styles.gridOption,
+                        isScreenSharing && styles.gridOptionActive,
+                      ]}
+                      onPress={() => {
+                        setIsMoreMenuVisible(false);
+                        toggleScreenShare();
+                      }}
+                      testID="screenshare-menu-button"
+                    >
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          isScreenSharing && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        {isScreenSharing ? (
+                          <MonitorOff size={22} color={tokens.textInverse} />
+                        ) : (
+                          <MonitorUp size={22} color={tokens.textSecondary} />
+                        )}
+                      </View>
+                      <Text style={styles.optionLabel}>
+                        {isScreenSharing ? "Stop Share" : "Share Screen"}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
 
                   <TouchableOpacity
                     style={styles.gridOption}
@@ -4638,7 +4863,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     <Text style={styles.optionLabel}>Polls</Text>
                   </TouchableOpacity>
 
-                  {!APP_CONFIG.GOV_LOGIN && (
+                  {APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && (
                     <>
                       {isHost && (
                         <TouchableOpacity
@@ -4745,7 +4970,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
 
                   {/* Options items */}
 
-                  {(currentUserRole === "host" || currentUserRole === "co-host") && (
+                  {(isHost || currentUserRole === "host" || currentUserRole === "co-host") && (
                     <TouchableOpacity
                       style={styles.gridOption}
                       onPress={() => {
@@ -4798,36 +5023,38 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     </Text>
                   </TouchableOpacity>
 
-                  <TouchableOpacity
-                    style={[
-                      styles.gridOption,
-                      isCaptionsEnabled && styles.gridOptionActive,
-                    ]}
-                    onPress={() => {
-                      toggleCaptions();
-                      setIsMoreMenuVisible(false);
-                    }}
-                    testID="toggle-captions-option"
-                  >
-                    <View
+                  {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                    <TouchableOpacity
                       style={[
-                        styles.optionIconContainer,
-                        isCaptionsEnabled && styles.optionIconContainerActive,
+                        styles.gridOption,
+                        isCaptionsEnabled && styles.gridOptionActive,
                       ]}
+                      onPress={() => {
+                        toggleCaptions();
+                        setIsMoreMenuVisible(false);
+                      }}
+                      testID="toggle-captions-option"
                     >
-                      <Subtitles
-                        size={22}
-                        color={
-                          isCaptionsEnabled
-                            ? tokens.textInverse
-                            : tokens.textSecondary
-                        }
-                      />
-                    </View>
-                    <Text style={styles.optionLabel}>
-                      {isCaptionsEnabled ? "Hide Captions" : "Captions"}
-                    </Text>
-                  </TouchableOpacity>
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          isCaptionsEnabled && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        <Subtitles
+                          size={22}
+                          color={
+                            isCaptionsEnabled
+                              ? tokens.textInverse
+                              : tokens.textSecondary
+                          }
+                        />
+                      </View>
+                      <Text style={styles.optionLabel}>
+                        {isCaptionsEnabled ? "Hide Captions" : "Captions"}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
 
                   <TouchableOpacity
                     style={styles.gridOption}

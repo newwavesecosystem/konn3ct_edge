@@ -154,4 +154,81 @@ describe('ParticipantTile Network Detection', () => {
     fireEvent.click(stopBtn);
     expect(stopParticipantScreenShare).toHaveBeenCalledWith('user-1-db');
   });
+
+  it('falls back to avatar instead of rendering a black <video> when participant or local connection is reconnecting or track is muted/ended', () => {
+    const prevMediaStream = (global as any).MediaStream;
+    (global as any).MediaStream = class MockMediaStream {
+      tracks: any[];
+      constructor(tracks: any[] = []) {
+        this.tracks = tracks;
+      }
+      getVideoTracks() {
+        return this.tracks;
+      }
+    };
+    const origPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = vi.fn().mockResolvedValue(undefined);
+
+    const makeTrack = (overrides: Partial<MediaStreamTrack>) =>
+      ({
+        readyState: 'live',
+        muted: false,
+        enabled: true,
+        kind: 'video',
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        ...overrides,
+      }) as unknown as MediaStreamTrack;
+
+    try {
+      const liveTrack = makeTrack({});
+      const mutedTrack = makeTrack({ muted: true });
+      const endedTrack = makeTrack({ readyState: 'ended' });
+
+      // 1. Healthy remote video renders <video>
+      setupMockContext(true);
+      const { container, rerender } = render(
+        <ParticipantTile participant={{ ...baseParticipant, isCameraOn: true, videoTrack: liveTrack, networkQuality: 'good' }} />
+      );
+      expect(container.querySelector('video')).toBeInTheDocument();
+
+      // 2. Peer reconnecting -> unmounts <video> and shows avatar fallback
+      rerender(
+        <ParticipantTile participant={{ ...baseParticipant, isCameraOn: true, videoTrack: liveTrack, networkQuality: 'reconnecting' }} />
+      );
+      expect(container.querySelector('video')).not.toBeInTheDocument();
+
+      // 3. Muted track (ICE drop) -> unmounts <video>
+      rerender(
+        <ParticipantTile participant={{ ...baseParticipant, isCameraOn: true, videoTrack: mutedTrack, networkQuality: 'good' }} />
+      );
+      expect(container.querySelector('video')).not.toBeInTheDocument();
+
+      // 4. Ended track -> unmounts <video>
+      rerender(
+        <ParticipantTile participant={{ ...baseParticipant, isCameraOn: true, videoTrack: endedTrack, networkQuality: 'good' }} />
+      );
+      expect(container.querySelector('video')).not.toBeInTheDocument();
+
+      // 5. Local connection reconnecting -> remote tile unmounts <video>
+      mockUseMeeting.mockReturnValue({
+        currentUser: { id: 'local-user' },
+        selectedDevices: {},
+        isMirrorVideoEnabled: false,
+        pauseRemoteVideo: vi.fn(),
+        resumeRemoteVideo: vi.fn(),
+        isRecorderMode: false,
+        isOriginalRatioEnabled: false,
+        webrtcStatus: 'reconnecting',
+        roomSettings: { networkDetectionEnabled: true },
+      });
+      rerender(
+        <ParticipantTile participant={{ ...baseParticipant, isCameraOn: true, videoTrack: liveTrack, networkQuality: 'good' }} />
+      );
+      expect(container.querySelector('video')).not.toBeInTheDocument();
+    } finally {
+      (global as any).MediaStream = prevMediaStream;
+      HTMLMediaElement.prototype.play = origPlay;
+    }
+  });
 });
