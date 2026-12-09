@@ -4225,10 +4225,14 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/plugins/withPodfileFix.js'),
       'utf8'
     );
+    expect(podfileFixSrc).toContain('CLANG_ENABLE_EXPLICIT_MODULES');
+    expect(podfileFixSrc).toContain('ALWAYS_SEARCH_USER_PATHS');
+    expect(podfileFixSrc).toContain('USE_HEADERMAP');
     expect(podfileFixSrc).toContain('CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES');
     expect(podfileFixSrc).toContain('CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER');
-    expect(podfileFixSrc).toContain("target.name == 'react-native-webview'");
+    expect(podfileFixSrc).toContain("target.name == 'react-native-webview' || target.name == 'ReactCodegen'");
     expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Core');
+    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Fabric');
     expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTRequired');
     expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTTypeSafety');
   });
