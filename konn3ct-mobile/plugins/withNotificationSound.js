@@ -123,10 +123,12 @@ const withNotificationSoundKotlinFiles = (config) => {
   return withDangerousMod(config, [
     'android',
     async (config) => {
-      const dir = path.join(config.modRequest.platformProjectRoot, 'app/src/main/java/com/onegov/govmeeting/sound');
+      const pkg = config.android?.package || 'com.konn3ct';
+      const pkgPath = pkg.replace(/\./g, '/');
+      const dir = path.join(config.modRequest.platformProjectRoot, `app/src/main/java/${pkgPath}/sound`);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'NativeNotificationSoundModule.kt'), SOUND_MODULE_CODE);
-      fs.writeFileSync(path.join(dir, 'NativeNotificationSoundPackage.kt'), SOUND_PACKAGE_CODE);
+      fs.writeFileSync(path.join(dir, 'NativeNotificationSoundModule.kt'), SOUND_MODULE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'NativeNotificationSoundPackage.kt'), SOUND_PACKAGE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
 
       // Ensure raw folder and sound file exist in res/raw/
       const rawDir = path.join(config.modRequest.platformProjectRoot, 'app/src/main/res/raw');
@@ -146,10 +148,11 @@ const withNotificationSoundKotlinFiles = (config) => {
 const withNotificationSoundMainApplication = (config) => {
   return withMainApplication(config, (config) => {
     let content = config.modResults.contents;
+    const pkg = config.android?.package || 'com.konn3ct';
     if (!content.includes('NativeNotificationSoundPackage()')) {
       content = content.replace(
         'PackageList(this).packages.apply {',
-        'PackageList(this).packages.apply {\n          add(com.onegov.govmeeting.sound.NativeNotificationSoundPackage())'
+        `PackageList(this).packages.apply {\n          add(${pkg}.sound.NativeNotificationSoundPackage())`
       );
     }
     config.modResults.contents = content;

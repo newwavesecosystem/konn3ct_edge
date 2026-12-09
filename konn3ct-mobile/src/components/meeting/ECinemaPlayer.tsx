@@ -111,7 +111,8 @@ function buildYouTubePlayerHtml(videoId: string, showControls: boolean): string 
           controls: ${controlsVal},
           rel: 0,
           modestbranding: 1,
-          fs: 0
+          fs: 0,
+          origin: 'https://meet.konn3ct.com'
         },
         events: {
           onReady: function() {
@@ -230,7 +231,7 @@ export const ECinemaPlayer: React.FC<ECinemaPlayerProps> = ({
             <WebView
               key={`ecinema-${videoId}`}
               ref={webViewRef}
-              source={{ html, baseUrl: 'https://www.youtube.com' }}
+              source={{ html, baseUrl: 'https://meet.konn3ct.com' }}
               style={styles.webview}
               javaScriptEnabled={true}
               domStorageEnabled={true}

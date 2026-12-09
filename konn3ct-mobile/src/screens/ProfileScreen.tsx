@@ -137,7 +137,7 @@ export default function ProfileScreen() {
       setEditModalVisible(false);
       loadData();
     } catch (e: any) {
-      Alert.alert('Error', e.response?.data?.message || 'Failed to update profile');
+      Alert.alert('Error', e.response?.data?.message || e.message || 'Failed to update profile');
     } finally {
       setIsSubmitting(false);
     }
@@ -145,15 +145,18 @@ export default function ProfileScreen() {
 
   const submitUpdatePassword = async () => {
     if (!formCurrentPassword || !formNewPassword) return Alert.alert('Error', 'Please fill all password fields');
+    if (formNewPassword.length < 6) {
+      return Alert.alert('Error', 'New password must be at least 6 characters');
+    }
     setIsSubmitting(true);
     try {
-      await updatePassword({ current_password: formCurrentPassword, new_password: formNewPassword });
-      Alert.alert('Success', 'Password updated successfully');
+      const res = await updatePassword({ current_password: formCurrentPassword, new_password: formNewPassword });
+      Alert.alert('Success', res?.message || 'Password updated successfully');
       setPasswordModalVisible(false);
       setFormCurrentPassword('');
       setFormNewPassword('');
     } catch (e: any) {
-      Alert.alert('Error', e.response?.data?.message || 'Failed to update password');
+      Alert.alert('Error', e.response?.data?.message || e.message || 'Failed to update password');
     } finally {
       setIsSubmitting(false);
     }

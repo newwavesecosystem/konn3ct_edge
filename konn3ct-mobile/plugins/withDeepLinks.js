@@ -66,9 +66,11 @@ function withDeepLinks(config) {
 
     // 2. Ensure MainActivity has App Links and custom scheme intent-filters
     const app = manifest.application?.[0];
+    const pkg = config.android?.package || 'com.konn3ct';
     const mainActivity = app?.activity?.find(
       (a) =>
         a?.$?.['android:name'] === '.MainActivity' ||
+        a?.$?.['android:name'] === `${pkg}.MainActivity` ||
         a?.$?.['android:name'] === 'com.onegov.govmeeting.MainActivity'
     );
 

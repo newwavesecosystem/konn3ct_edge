@@ -182,7 +182,7 @@ export default function ScheduleScreen({ navigation, route }: Props) {
       fetchData();
       Alert.alert(
         "Success",
-        "Session scheduled successfully! Offline reminders are set for 30 mins and 5 mins before start."
+        "Session scheduled successfully!"
       );
     } catch (e: any) {
       const status: number = e.response?.status ?? 0;
