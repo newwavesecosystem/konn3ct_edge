@@ -36,13 +36,43 @@ export async function updateProfile(data: { firstname: string; lastname: string;
       'Content-Type': 'multipart/form-data',
     },
   });
+  if (
+    res.data &&
+    (res.data.status === false ||
+      res.data.success === false ||
+      res.data.status === 'error' ||
+      res.data.status === 'fail')
+  ) {
+    throw new Error(res.data.message || res.data.error || 'Failed to update profile');
+  }
   return res.data;
 }
 
 export async function updatePassword(data: { current_password: string; new_password: string }) {
   // Postman says PUT /update-password, raw JSON
   const res = await apiClient.put('/update-password', data);
-  return res.data;
+  const body = res.data;
+  if (
+    body &&
+    (body.status === false ||
+      body.success === false ||
+      body.status === 'error' ||
+      body.status === 'fail' ||
+      Boolean(body.error) ||
+      (body.errors && Object.keys(body.errors).length > 0))
+  ) {
+    const firstValidationErr =
+      body.errors && typeof body.errors === 'object'
+        ? Object.values(body.errors).flat().find((v: any) => typeof v === 'string')
+        : undefined;
+    throw new Error(
+      (firstValidationErr as string) ||
+        body.message ||
+        (typeof body.error === 'string' ? body.error : undefined) ||
+        'Current password is incorrect or update failed'
+    );
+  }
+  return body;
 }
 
 async function getDeletedAccountsList(): Promise<string[]> {

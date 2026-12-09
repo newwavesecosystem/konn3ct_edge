@@ -91,6 +91,7 @@ import {
   Settings,
   Users,
   Tv,
+  X,
   MessageSquare,
   Hand,
   Mic,
@@ -2442,7 +2443,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
   }, [totalItems, isTablet, isLandscape, winWidth, winHeight, safeTop, safeBottom, isScreenSharing]);
 
   const getCardStyle = (index?: number) => {
-    if (activeScreenShare) {
+    if (activeScreenShare || eCinemaLink) {
       if (isTabletLandscape) return styles.cardTabletSidebar;
       if (isTablet) return styles.cardTabletGrid;
       return styles.cardGrid;
@@ -2604,7 +2605,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                         </Text>
                       </View>
                     </View>
-                    {displayedHumanCount <= 1 && !activeScreenShare && !isPipMode && (
+                    {displayedHumanCount <= 1 && !activeScreenShare && !eCinemaLink && !isPipMode && (
                       <TouchableOpacity
                         style={styles.soloInvitePill}
                         activeOpacity={0.78}
@@ -4172,6 +4173,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
           style={[
             styles.videoGrid,
             !activeScreenShare &&
+              !eCinemaLink &&
               !isPipMode && {
                 position: "absolute",
                 top: safeTop + 62,
@@ -4181,7 +4183,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   safeBottom +
                   (isScreenSharing ? 144 : isTablet ? 104 : 92),
               },
-            activeScreenShare && styles.videoGridShrunk,
+            (activeScreenShare || !!eCinemaLink) && styles.videoGridShrunk,
           ]}
         >
           {!isPipMode && pinnedParticipants.length > 0 && (
@@ -4210,11 +4212,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
               )}
             </View>
           )}
-          {totalItems === 1 && !activeScreenShare ? (
+          {totalItems === 1 && !activeScreenShare && !eCinemaLink ? (
             <View style={styles.singleCardStage} testID="single-participant-stage">
               {renderCards()}
             </View>
-          ) : totalItems <= 4 && !activeScreenShare ? (
+          ) : totalItems <= 4 && !activeScreenShare && !eCinemaLink ? (
             <View
               style={[
                 styles.gridInner,
@@ -4873,11 +4875,16 @@ export default function MeetingScreen({ route, navigation }: Props) {
             style={{
               width: "100%",
               maxWidth: 420,
-              backgroundColor: tokens.surface,
-              borderRadius: 16,
+              backgroundColor: tokens.bgElevated,
+              borderRadius: 18,
               padding: 20,
               borderWidth: 1,
-              borderColor: tokens.border,
+              borderColor: tokens.borderStrong,
+              shadowColor: "#000",
+              shadowOffset: { width: 0, height: 8 },
+              shadowOpacity: 0.25,
+              shadowRadius: 16,
+              elevation: 12,
               gap: 14,
             }}
             testID="ecinema-setup-modal"
@@ -4885,15 +4892,15 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Tv size={18} color={tokens.primary} />
-                <Text style={{ fontSize: 16, fontWeight: "700", color: tokens.text }}>
+                <Text style={{ fontSize: 16, fontWeight: "700", color: tokens.textPrimary }}>
                   eCinema Broadcast
                 </Text>
               </View>
-              <TouchableOpacity onPress={() => setShowECinemaModal(false)}>
+              <TouchableOpacity onPress={() => setShowECinemaModal(false)} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
                 <X size={20} color={tokens.textSecondary} />
               </TouchableOpacity>
             </View>
-            <Text style={{ fontSize: 13, color: tokens.textSecondary }}>
+            <Text style={{ fontSize: 13, lineHeight: 18, color: tokens.textSecondary }}>
               Paste a YouTube link to stream synchronized video to everyone in this meeting.
             </Text>
             <TextInput
@@ -4905,13 +4912,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
               autoCorrect={false}
               style={{
                 borderWidth: 1,
-                borderColor: tokens.border,
+                borderColor: tokens.borderStrong,
                 borderRadius: 10,
                 paddingHorizontal: 12,
-                paddingVertical: 10,
+                paddingVertical: 11,
                 fontSize: 14,
-                color: tokens.text,
-                backgroundColor: tokens.bg,
+                color: tokens.textPrimary,
+                backgroundColor: tokens.inputBg,
               }}
               testID="ecinema-url-input"
             />

@@ -4173,6 +4173,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(meetingSrc).toContain('import { ECinemaPlayer } from "../components/meeting/ECinemaPlayer"');
+    expect(meetingSrc).toMatch(/import\s*\{[\s\S]*\bX\b[\s\S]*\}\s*from\s*"lucide-react-native"/);
     expect(meetingSrc).toContain('eCinemaLink,');
     expect(meetingSrc).toContain('ecinemaAction,');
     expect(meetingSrc).toContain('testID="ecinema-stage-container"');
@@ -4180,11 +4181,39 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSrc).toContain('testID="ecinema-fullscreen-container"');
     expect(meetingSrc).toContain('testID="ecinema-menu-button"');
     expect(meetingSrc).toContain('testID="ecinema-setup-modal"');
+    expect(meetingSrc).toContain('backgroundColor: tokens.bgElevated');
+    expect(meetingSrc).toContain('(activeScreenShare || !!eCinemaLink) && styles.videoGridShrunk');
 
     const stageViewSrc = fs.readFileSync(
       path.resolve(__dirname, '../../frontend/components/meeting/StageView.tsx'),
       'utf8'
     );
     expect(stageViewSrc).toContain('key={videoId}');
+
+    const reminderSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/services/MeetingReminderService.ts'),
+      'utf8'
+    );
+    expect(reminderSrc).not.toContain("sound: 'default'");
+    expect(reminderSrc).toContain('sound: true');
+  });
+
+  it('rejects HTTP 200 error payloads in updatePassword and surfaces error messages in ProfileScreen', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const profileApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/profile.ts'),
+      'utf8'
+    );
+    expect(profileApiSrc).toContain('body.status === false');
+    expect(profileApiSrc).toContain('body.success === false');
+    expect(profileApiSrc).toContain("body.status === 'error'");
+
+    const profileScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ProfileScreen.tsx'),
+      'utf8'
+    );
+    expect(profileScreenSrc).toContain("e.response?.data?.message || e.message || 'Failed to update password'");
   });
 });

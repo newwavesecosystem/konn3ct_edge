@@ -5,17 +5,17 @@
 const APP_NAME = process.env.EXPO_PUBLIC_APP_NAME || 'Konn3ct';
 const APP_SLUG = process.env.EXPO_APP_SLUG || 'konn3ct';
 const APP_SCHEME = process.env.EXPO_APP_SCHEME || 'konn3ct';
-const APP_VERSION = process.env.EXPO_APP_VERSION || '2.0.3';
+const APP_VERSION = process.env.EXPO_APP_VERSION || '2.0.4';
 const APP_ICON = process.env.EXPO_APP_ICON || './assets/konn3ct-icon.png';
 const ANDROID_ADAPTIVE_ICON = process.env.EXPO_ANDROID_ADAPTIVE_ICON || APP_ICON;
 const SPLASH_IMAGE = process.env.EXPO_SPLASH_IMAGE || './assets/konn3ct-splash.jpeg';
-const SPLASH_PLUGIN_IMAGE = process.env.EXPO_SPLASH_PLUGIN_IMAGE || './assets/konn3ct-splash.png';
+const SPLASH_PLUGIN_IMAGE = process.env.EXPO_SPLASH_PLUGIN_IMAGE || './assets/konn3ct-icon.png';
 const SPLASH_BG_COLOR = process.env.EXPO_SPLASH_BG_COLOR || '#ffffff';
 
 const IOS_BUNDLE_ID = process.env.EXPO_IOS_BUNDLE_ID || 'com.konn3ct';
 const IOS_BUILD_NUMBER = String(process.env.EXPO_IOS_BUILD_NUMBER || '7');
 const ANDROID_PACKAGE = process.env.EXPO_ANDROID_PACKAGE || 'com.konn3ct';
-const ANDROID_VERSION_CODE = Number.parseInt(process.env.EXPO_ANDROID_VERSION_CODE || '23', 10) || 23;
+const ANDROID_VERSION_CODE = Number.parseInt(process.env.EXPO_ANDROID_VERSION_CODE || '24', 10) || 24;
 const GOOGLE_SERVICES_FILE = process.env.EXPO_GOOGLE_SERVICES_FILE || './google-services.json';
 const EAS_PROJECT_ID = process.env.EXPO_EAS_PROJECT_ID || '9a37c584-561d-4e54-a152-6b8a32218f2b';
 
@@ -99,14 +99,23 @@ module.exports = {
       favicon: APP_ICON,
     },
     plugins: [
-      [
-        'expo-build-properties',
-        {
-          ios: {
-            deploymentTarget: '16.4',
-          },
-        },
-      ],
+      ...(() => {
+        try {
+          require.resolve('expo-build-properties');
+          return [
+            [
+              'expo-build-properties',
+              {
+                ios: {
+                  deploymentTarget: '16.4',
+                },
+              },
+            ],
+          ];
+        } catch (_) {
+          return [];
+        }
+      })(),
       [
         '@config-plugins/react-native-webrtc',
         {
