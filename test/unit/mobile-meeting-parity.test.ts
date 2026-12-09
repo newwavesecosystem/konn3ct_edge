@@ -4216,4 +4216,20 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     );
     expect(profileScreenSrc).toContain("e.response?.data?.message || e.message || 'Failed to update password'");
   });
+
+  it('configures Podfile post_install for Xcode 16+ react-native-webview angled React/RCT header resolution', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const podfileFixSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/withPodfileFix.js'),
+      'utf8'
+    );
+    expect(podfileFixSrc).toContain('CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES');
+    expect(podfileFixSrc).toContain('CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER');
+    expect(podfileFixSrc).toContain("target.name == 'react-native-webview'");
+    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Core');
+    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTRequired');
+    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTTypeSafety');
+  });
 });
