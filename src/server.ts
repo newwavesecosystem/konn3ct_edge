@@ -10,6 +10,7 @@ import path from 'path';
 import client from 'prom-client';
 import { initializeSignaling } from './signaling/server';
 import { startDeepTelemetry } from './telemetry';
+import { MeetingMetricsService } from './services/MeetingMetricsService';
 
 // Initialize default prometheus metrics
 client.collectDefaultMetrics();
@@ -86,10 +87,29 @@ app.use(cors({
   credentials: true,
 }));
 
-// Request logging middleware
+// Request logging & API latency metrics middleware
 app.use((req, res, next) => {
   const safeUrl = req.url.replace(/([?&])token=[^&]*/g, '$1token=[REDACTED]');
   logger.info(`${req.method} ${safeUrl}`);
+
+  const isAuthRoute = req.path.startsWith('/api/auth');
+  const isMeetingCreateRoute =
+    req.method === 'POST' &&
+    (req.path === '/api/rooms' ||
+      req.path === '/api/external/v1/meetings' ||
+      req.path === '/api/external/v1/meetings/create-and-join');
+
+  if (isAuthRoute || isMeetingCreateRoute) {
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      void MeetingMetricsService.recordApiLatency(
+        isAuthRoute ? 'auth' : 'meeting_create',
+        durationMs
+      );
+    });
+  }
+
   next();
 });
 
