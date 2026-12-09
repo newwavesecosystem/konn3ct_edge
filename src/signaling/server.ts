@@ -19,6 +19,7 @@ import { generateMeetingSummaryData, generateCatchUpSummary } from '../ai/summar
 import { translateToMultipleLanguages } from '../services/translationService';
 import { transcriberEvents } from '../media/transcriber';
 import { launchRecorderBot } from '../services/recorderLauncher';
+import { MeetingMetricsService } from '../services/MeetingMetricsService';
 import { getOrLoadRoomHistory, appendChatToCache, refreshPollsCache, refreshQaCache, refreshNoteCache, invalidateRoomHistoryCache } from './historyCache';
 import { monitorEventLoopDelay, PerformanceObserver } from 'perf_hooks';
 import { LARGE_ROOM_CONFIG, LargeRoomMode, LargeRoomSettings, validateLargeRoomConfig } from '../config/largeRoom';
@@ -698,6 +699,12 @@ async function processAdminCommand(data: any) {
     case 'end_meeting': {
       const meetingInstanceId = data.meetingInstanceId || await getActiveMeetingInstanceId(roomId, false);
       const endedStartedAt = data.startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
+      // Persist final real-time metrics snapshot (deduplicated across pods via Redis lock)
+      await MeetingMetricsService.flushMeetingMetricsToDb(slug || roomId, {
+        meetingInstanceId,
+        startedAtMs: endedStartedAt,
+        endedAtMs: Date.now(),
+      }).catch((e: any) => logger.warn('MeetingMetrics flush error on end_meeting', e));
       if (meetingInstanceId) {
         await closeActiveMeetingInstance(roomId, meetingInstanceId);
         redis.del(`meeting:${meetingInstanceId}:sessions`).catch((e: any) => logger.warn('Redis del error', e));
@@ -1803,6 +1810,11 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
         if (values.length > 0 && values.length <= LARGE_ROSTER_BROADCAST_THRESHOLD) {
           const allParticipants = values.map((v: any) => JSON.parse(v as string));
           await redis.set(`room:${roomSlug}:participants`, JSON.stringify(allParticipants), "EX", 86400);
+          void MeetingMetricsService.recordRoomActivity(roomSlug, {
+            currentParticipants: allParticipants.length,
+            activeVideoPublishers: allParticipants.filter((p: any) => p?.isCameraOn).length,
+            activeAudioPublishers: allParticipants.filter((p: any) => p?.isMuted === false).length,
+          });
         } else if (values.length === 0) {
           await redis.del(`room:${roomSlug}:participants`);
         }
@@ -4112,7 +4124,51 @@ export function initializeSignaling(server: Server) {
           quality: data.quality,
           degradationMode: data.degradationMode || undefined
         }, client.participantId);
+        {
+          const metricsRoomKey = client.roomSlug || roomId;
+          if (data.quality === 'reconnecting') {
+            void MeetingMetricsService.incrementEventCounter(metricsRoomKey, 'reconnectCount', 1);
+          }
+          if (data.degradationMode === 'audio-only' || data.degradationMode === 'audio_only') {
+            void MeetingMetricsService.incrementEventCounter(metricsRoomKey, 'audioFirstFallbackCount', 1);
+          } else if (data.degradationMode === 'reduced-video' || data.degradationMode === 'low-video') {
+            void MeetingMetricsService.incrementEventCounter(metricsRoomKey, 'abrDowngradeEvents', 1);
+          }
+        }
         break;
+
+      case 'client_metrics_join': {
+        const metricsRoomKey = client.roomSlug || roomId;
+        const joinToVideoMs = Number(data.joinToVideoMs);
+        if (Number.isFinite(joinToVideoMs) && joinToVideoMs >= 0) {
+          void MeetingMetricsService.recordJoinToVideo(metricsRoomKey, client.participantId, joinToVideoMs);
+          void MeetingMetricsService.recordRoomActivity(metricsRoomKey, {
+            currentParticipants: Math.max(1, rooms.get(roomId)?.size || 1),
+            meetingInstanceId: client.meetingInstanceId || null,
+            incrementJoinCount: true,
+          });
+        }
+        break;
+      }
+
+      case 'client_metrics_heartbeat': {
+        const metricsRoomKey = client.roomSlug || roomId;
+        void MeetingMetricsService.recordParticipantHeartbeat(metricsRoomKey, client.participantId, {
+          audioRttMs: data.audioRttMs,
+          packetLossPct: data.packetLossPct,
+          jitterMs: data.jitterMs,
+          spatialLayer: data.spatialLayer,
+          audioOnly: Boolean(data.audioOnly),
+          networkQuality: data.networkQuality,
+        });
+        if (Number(data.abrDowngradesDelta) > 0) {
+          void MeetingMetricsService.incrementEventCounter(metricsRoomKey, 'abrDowngradeEvents', Number(data.abrDowngradesDelta));
+        }
+        if (Number(data.audioFirstFallbacksDelta) > 0) {
+          void MeetingMetricsService.incrementEventCounter(metricsRoomKey, 'audioFirstFallbackCount', Number(data.audioFirstFallbacksDelta));
+        }
+        break;
+      }
 
       case 'query_participants': {
         try {

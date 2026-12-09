@@ -9,6 +9,7 @@ import {
   ConsumerMetadata, 
   QualityTier 
 } from './network-adaptation-controller';
+import { MeetingMetricsReporter, SpatialLayerLabel } from './meeting-metrics-reporter';
 
 
 export type NetworkQualityLabel = 'good' | 'unstable_network' | 'poor_network' | 'reconnecting' | 'connecting_to_media_server' | 'device_performance_issue' | 'remote_receiver_issue' | 'screen_share_performance_issue';
@@ -328,6 +329,15 @@ export class WebRTCClient {
 
   public selectedVideoInputId?: string;
   public selectedAudioInputId?: string;
+  private metricsReporter = new MeetingMetricsReporter(12000);
+
+  public reportFirstVideoRendered(): void {
+    this.metricsReporter.markFirstVideoRendered((payload) => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(payload));
+      }
+    });
+  }
 
   public getDiagnostics() {
     return {
@@ -429,6 +439,7 @@ export class WebRTCClient {
   }
 
   public async connect() {
+    this.metricsReporter.markJoinStart();
     this.onConnectionStateChange?.('connecting');
     
     // Detect mobile
@@ -1842,6 +1853,26 @@ export class WebRTCClient {
                             directionalStats.diagnosticType === 'server_recovery' ? 'media_server_recovery' : 'healthy'
           });
         }
+
+        // Throttled read-only client metrics heartbeat (12s interval) for External API real-time metrics
+        const inferredLayer: SpatialLayerLabel =
+          directionalStats.downlink === 'GOOD' ? 'high' :
+          directionalStats.downlink === 'FAIR' ? 'medium' : 'low';
+        this.metricsReporter.recordSample(
+          {
+            rttMs: directionalStats.rttMs,
+            packetLossPct: Math.max(directionalStats.downlinkLossPercent, directionalStats.uplinkLossPercent),
+            jitterMs: directionalStats.jitterMs,
+            spatialLayer: inferredLayer,
+            audioOnly: this.degradationStage === 'audio_only' || this.degradationStage === 'transcript_only',
+            networkQuality: mappedLabel,
+          },
+          (payload) => {
+            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+              this.ws.send(JSON.stringify(payload));
+            }
+          }
+        );
       } catch (e) {
       }
     }, 2000);
@@ -3866,6 +3897,7 @@ export class WebRTCClient {
         if (consumerKind === 'video' && !this.firstVideoEmitted) {
           this.firstVideoEmitted = true;
           this.emitTelemetry('time_to_first_video');
+          this.reportFirstVideoRendered();
         }
 
         this.onNewConsumer?.(consumer, producerParticipantId || producerUserId, userName);

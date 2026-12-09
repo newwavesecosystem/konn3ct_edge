@@ -10,6 +10,7 @@ import bcrypt from 'bcryptjs';
 import { redis } from '../redis';
 import { getActiveMeetingInstanceId, setMeetingInstanceWaitingRoom } from '../helpers/sessionResumption';
 import { generateMeetingSummaryData } from '../ai/summarizer';
+import { MeetingMetricsService } from '../services/MeetingMetricsService';
 
 const router = Router();
 
@@ -1071,6 +1072,119 @@ router.get('/meetings/:roomId/insights', async (req, res) => {
   } catch (error) {
     logger.error('External API /meetings/:roomId/insights error:', error);
     res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+function parseOptionalDateQuery(raw: unknown): Date | undefined | 'invalid' {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const parsed = new Date(String(raw));
+  if (Number.isNaN(parsed.getTime())) return 'invalid';
+  return parsed;
+}
+
+// 11. Global Real-Time & Historical Meeting Metrics Report
+router.get('/metrics/global', async (req, res) => {
+  try {
+    const from = parseOptionalDateQuery(req.query.from);
+    const to = parseOptionalDateQuery(req.query.to);
+    if (from === 'invalid' || to === 'invalid') {
+      return res.status(400).json({ error: 'Invalid date format for from/to query parameter' });
+    }
+
+    const ownerEmail = typeof req.query.ownerEmail === 'string' && req.query.ownerEmail.trim()
+      ? req.query.ownerEmail.trim()
+      : undefined;
+    const includeLive = req.query.includeLive !== 'false' && req.query.includeLive !== '0';
+
+    const report = await MeetingMetricsService.getGlobalMetricsReport({
+      from,
+      to,
+      ownerEmail,
+      includeLive,
+    });
+
+    return res.json(report);
+  } catch (error) {
+    logger.error('External API /metrics/global error:', error);
+    return res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 12. Room Real-Time / Latest Session Meeting Metrics
+router.get('/meetings/:roomId/metrics', async (req, res) => {
+  try {
+    const roomId = req.params.roomId;
+    if (!roomId) {
+      return res.status(400).json({ error: 'Missing roomId parameter' });
+    }
+
+    const meetingInstanceId = typeof req.query.meetingInstanceId === 'string' && req.query.meetingInstanceId.trim()
+      ? req.query.meetingInstanceId.trim()
+      : undefined;
+    const externalMeetingId = typeof req.query.externalMeetingId === 'string' && req.query.externalMeetingId.trim()
+      ? req.query.externalMeetingId.trim()
+      : undefined;
+    const includeParticipants = req.query.includeParticipants === 'true' || req.query.includeParticipants === '1';
+
+    const metrics = await MeetingMetricsService.getRoomMetrics(roomId, {
+      meetingInstanceId,
+      externalMeetingId,
+      includeParticipants,
+    });
+
+    if (!metrics) {
+      return res.status(404).json({ error: 'No meeting metrics found for this room' });
+    }
+
+    return res.json(metrics);
+  } catch (error) {
+    logger.error('External API /meetings/:roomId/metrics error:', error);
+    return res.status(500).json({ error: 'Internal Server Error' });
+  }
+});
+
+// 13. Room Historical Meeting Metrics Sessions
+router.get('/meetings/:roomId/metrics/history', async (req, res) => {
+  try {
+    const roomId = req.params.roomId;
+    if (!roomId) {
+      return res.status(400).json({ error: 'Missing roomId parameter' });
+    }
+
+    const from = parseOptionalDateQuery(req.query.from);
+    const to = parseOptionalDateQuery(req.query.to);
+    if (from === 'invalid' || to === 'invalid') {
+      return res.status(400).json({ error: 'Invalid date format for from/to query parameter' });
+    }
+
+    const externalMeetingId = typeof req.query.externalMeetingId === 'string' && req.query.externalMeetingId.trim()
+      ? req.query.externalMeetingId.trim()
+      : undefined;
+    const limit = req.query.limit !== undefined ? parseInt(String(req.query.limit), 10) : 20;
+    const offset = req.query.offset !== undefined ? parseInt(String(req.query.offset), 10) : 0;
+
+    const result = await MeetingMetricsService.getRoomMetricsHistory(roomId, {
+      externalMeetingId,
+      from,
+      to,
+      limit: Number.isNaN(limit) ? 20 : limit,
+      offset: Number.isNaN(offset) ? 0 : offset,
+    });
+
+    if (!result) {
+      return res.status(404).json({ error: 'Room not found' });
+    }
+
+    return res.json({
+      roomId,
+      metrics: result.items,
+      total: result.total,
+      limit: Math.min(Math.max(Number.isNaN(limit) ? 20 : limit, 1), 100),
+      offset: Math.max(Number.isNaN(offset) ? 0 : offset, 0),
+    });
+  } catch (error) {
+    logger.error('External API /meetings/:roomId/metrics/history error:', error);
+    return res.status(500).json({ error: 'Internal Server Error' });
   }
 });
 
