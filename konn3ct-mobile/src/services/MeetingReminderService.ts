@@ -215,7 +215,6 @@ async function ensureReminderChannelAndPermission(Notifications: any): Promise<b
       name: 'Meeting Reminders',
       description: 'Offline 30-minute and 5-minute alerts before scheduled meetings',
       importance: maxImportance,
-      sound: 'default',
       enableVibrate: true,
       vibrationPattern: [0, 250, 250, 250],
       lockscreenVisibility: publicVisibility,
@@ -224,7 +223,6 @@ async function ensureReminderChannelAndPermission(Notifications: any): Promise<b
     await Notifications.setNotificationChannelAsync('default', {
       name: 'General Notifications',
       importance: Notifications.AndroidImportance?.HIGH ?? 4,
-      sound: 'default',
       enableVibrate: true,
     }).catch(() => {});
   }
@@ -303,7 +301,7 @@ export async function syncMeetingReminders(meetings: ReminderMeetingInput[]): Pr
         content: {
           title: reminder.title,
           body: reminder.body,
-          sound: 'default',
+          sound: true,
           color: '#207450',
           categoryIdentifier: MEETING_REMINDER_CATEGORY_ID,
           priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',
@@ -341,7 +339,7 @@ export async function snoozeMeetingReminder(data: Record<string, any>): Promise<
       content: {
         title,
         body: `Snoozed reminder • Starting now${roomSuffix} • Tap Join to enter`,
-        sound: 'default',
+        sound: true,
         color: '#207450',
         categoryIdentifier: MEETING_REMINDER_CATEGORY_ID,
         priority: Notifications.AndroidNotificationPriority?.MAX ?? 'max',

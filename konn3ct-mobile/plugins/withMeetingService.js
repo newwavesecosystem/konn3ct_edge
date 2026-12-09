@@ -692,12 +692,13 @@ const withMeetingServiceKotlinFiles = (config) => {
   return withDangerousMod(config, [
     'android',
     async (config) => {
-      const dir = path.join(config.modRequest.platformProjectRoot, 'app/src/main/java/com/onegov/govmeeting/meeting');
+      const pkg = config.android?.package || 'com.konn3ct';
+      const pkgPath = pkg.replace(/\./g, '/');
+      const dir = path.join(config.modRequest.platformProjectRoot, `app/src/main/java/${pkgPath}/meeting`);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'KonnMeetingForegroundService.kt'), MEETING_SERVICE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnMeetingServiceModule.kt'), MEETING_MODULE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnMeetingPackage.kt'), MEETING_PACKAGE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnMeetingServicePackage.kt'), MEETING_PACKAGE_CODE);
+      fs.writeFileSync(path.join(dir, 'KonnMeetingForegroundService.kt'), MEETING_SERVICE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'KonnMeetingServiceModule.kt'), MEETING_MODULE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'KonnMeetingServicePackage.kt'), MEETING_PACKAGE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
 
       return config;
     },
@@ -707,10 +708,11 @@ const withMeetingServiceKotlinFiles = (config) => {
 const withMeetingServiceMainApplication = (config) => {
   return withMainApplication(config, (config) => {
     let content = config.modResults.contents;
+    const pkg = config.android?.package || 'com.konn3ct';
     if (!content.includes('KonnMeetingServicePackage()')) {
       content = content.replace(
         'PackageList(this).packages.apply {',
-        'PackageList(this).packages.apply {\n          add(com.onegov.govmeeting.meeting.KonnMeetingServicePackage())'
+        `PackageList(this).packages.apply {\n          add(${pkg}.meeting.KonnMeetingServicePackage())`
       );
     }
     config.modResults.contents = content;

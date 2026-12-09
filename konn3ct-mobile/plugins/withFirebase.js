@@ -141,7 +141,13 @@ const withFirebaseRootGradle = (config) => {
     if (!contents.includes('com.google.gms:google-services')) {
       contents = contents.replace(
         "classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')",
-        "classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')\n    classpath('com.google.gms:google-services:4.4.2')\n    classpath('com.google.firebase:firebase-crashlytics-gradle:3.0.2')"
+        "classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')\n    classpath('com.google.gms:google-services:4.4.2')"
+      );
+    }
+    if (!contents.includes('com.google.firebase:firebase-crashlytics-gradle')) {
+      contents = contents.replace(
+        "classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')",
+        "classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')\n    classpath('com.google.firebase:firebase-crashlytics-gradle:3.0.2')"
       );
     }
     config.modResults.contents = contents;
@@ -155,7 +161,13 @@ const withFirebaseAppGradle = (config) => {
     if (!contents.includes('com.google.gms.google-services')) {
       contents = contents.replace(
         'apply plugin: "com.facebook.react"',
-        'apply plugin: "com.facebook.react"\napply plugin: "com.google.gms.google-services"\napply plugin: "com.google.firebase.crashlytics"'
+        'apply plugin: "com.facebook.react"\napply plugin: "com.google.gms.google-services"'
+      );
+    }
+    if (!contents.includes('com.google.firebase.crashlytics')) {
+      contents = contents.replace(
+        'apply plugin: "com.facebook.react"',
+        'apply plugin: "com.facebook.react"\napply plugin: "com.google.firebase.crashlytics"'
       );
     }
     if (!contents.includes('com.google.firebase:firebase-bom')) {
@@ -182,10 +194,12 @@ const withFirebaseKotlinAndGoogleServices = (config) => {
         fs.copyFileSync(srcGoogleServices, destGoogleServices);
       }
 
-      const dir = path.join(platformRoot, 'app/src/main/java/com/onegov/govmeeting/firebase');
+      const pkg = config.android?.package || 'com.konn3ct';
+      const pkgPath = pkg.replace(/\./g, '/');
+      const dir = path.join(platformRoot, `app/src/main/java/${pkgPath}/firebase`);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'KonnFirebaseModule.kt'), FIREBASE_MODULE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnFirebasePackage.kt'), FIREBASE_PACKAGE_CODE);
+      fs.writeFileSync(path.join(dir, 'KonnFirebaseModule.kt'), FIREBASE_MODULE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'KonnFirebasePackage.kt'), FIREBASE_PACKAGE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
 
       return config;
     },
@@ -195,10 +209,11 @@ const withFirebaseKotlinAndGoogleServices = (config) => {
 const withFirebaseMainApplication = (config) => {
   return withMainApplication(config, (config) => {
     let content = config.modResults.contents;
+    const pkg = config.android?.package || 'com.konn3ct';
     if (!content.includes('KonnFirebasePackage()')) {
       content = content.replace(
         'PackageList(this).packages.apply {',
-        'PackageList(this).packages.apply {\n          add(com.onegov.govmeeting.firebase.KonnFirebasePackage())'
+        `PackageList(this).packages.apply {\n          add(${pkg}.firebase.KonnFirebasePackage())`
       );
     }
     config.modResults.contents = content;
