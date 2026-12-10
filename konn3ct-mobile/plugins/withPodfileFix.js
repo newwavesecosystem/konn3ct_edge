@@ -39,11 +39,16 @@ module.exports = function withPodfileFix(config) {
         header_paths = Array(config.build_settings['HEADER_SEARCH_PATHS'])
         user_header_paths = Array(config.build_settings['USER_HEADER_SEARCH_PATHS'])
         additional_paths = [
-          '"$(PODS_ROOT)/../node_modules/react-native-webrtc/ios/RCTWebRTC"',
-          '"$(PODS_ROOT)/../node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects"',
+          '"$(PODS_ROOT)/../node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens"',
           '"$(PODS_ROOT)/../node_modules/react-native-screens/common/cpp"',
           '"$(PODS_ROOT)/Headers/Public/RNScreens"',
           '"$(PODS_ROOT)/Headers/Private/RNScreens"',
+          '"$(PODS_ROOT)/../node_modules/react-native-svg/apple"',
+          '"$(PODS_ROOT)/../node_modules/react-native-svg/apple/Utils"',
+          '"$(PODS_ROOT)/Headers/Public/RNSVG"',
+          '"$(PODS_ROOT)/Headers/Private/RNSVG"',
+          '"$(PODS_ROOT)/../node_modules/react-native-webrtc/ios/RCTWebRTC"',
+          '"$(PODS_ROOT)/../node_modules/react-native-webrtc/ios/RCTWebRTC/videoEffects"',
           '"$(PODS_ROOT)/ReactNativeDependencies/Headers"',
           '"$(PODS_ROOT)/ReactNativeDependencies/framework/packages/react-native/ReactNativeDependencies.xcframework/Headers"',
           '"$(PODS_ROOT)/Headers/Public/ReactNativeDependencies"',
@@ -88,7 +93,7 @@ module.exports = function withPodfileFix(config) {
     end
 `;
 
-    if (!contents.includes("ENABLE_USER_SCRIPT_SANDBOXING")) {
+    if (!contents.includes("react-native-screens/common/cpp/react/renderer/components/rnscreens")) {
       if (contents.includes('post_install do |installer|')) {
         contents = contents.replace(
           'post_install do |installer|',
