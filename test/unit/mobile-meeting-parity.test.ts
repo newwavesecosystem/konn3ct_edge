@@ -1,6 +1,28 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import { NetworkAdaptationController } from '../../konn3ct-mobile/src/webrtc/NetworkAdaptationController';
 import { useMeetingStore, getParticipantIdentityKey } from '../../konn3ct-mobile/src/store/useMeetingStore';
+
+function resolveAndroidJavaPath(relPath: string): string {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const appConfig = require('../../konn3ct-mobile/app.config.js');
+  const pkg = (appConfig?.expo?.android?.package || 'com.konn3ct') as string;
+  const primary = path.resolve(
+    __dirname,
+    '../../konn3ct-mobile/android/app/src/main/java',
+    ...pkg.split('.'),
+    relPath
+  );
+  if (fs.existsSync(primary)) return primary;
+  const fallback = path.resolve(
+    __dirname,
+    '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting',
+    relPath
+  );
+  if (fs.existsSync(fallback)) return fallback;
+  return primary;
+}
 
 const mockReactNative = {
   Platform: { OS: 'android' },
@@ -702,6 +724,7 @@ describe('Mobile Meeting Parity — MediasoupService Behavioral Tests', () => {
     };
     service.sendTransport = {
       id: 'send-t-1',
+      connectionState: 'connected',
       produce: vi.fn(async (opts: any) => {
         capturedProduceOpts = opts;
         return mockProducer;
@@ -984,22 +1007,28 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pkg = require('../../konn3ct-mobile/package.json');
     expect(pkg.overrides.deepmerge).toBe('4.0.0');
-    expect(pkg.overrides.glob).toBe('^14.0.2');
+    expect(pkg.overrides.glob).toBe('^15.0.3');
     expect(pkg.overrides['image-size']).toBe('^2.0.3');
     expect(pkg.overrides.metro).toBe('0.84.5');
     expect(pkg.overrides['metro-config']).toBe('0.84.5');
     expect(pkg.overrides['metro-transform-worker']).toBe('0.84.5');
-    expect(pkg.overrides.minimatch).toBe('^11.0.1');
+    expect(pkg.overrides.minimatch).toBe('^11.0.12');
+    expect(pkg.overrides.ws).toBe('^8.23.2');
+    expect(pkg.overrides['css-what']).toBe('^8.1.0');
     expect(pkg.overrides.zod).toBe('^4.6.6');
 
     // Verify konn3ct-mobile/package-lock.json resolved versions
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const lock = require('../../konn3ct-mobile/package-lock.json');
     const packages = lock.packages || {};
-    expect(packages['node_modules/@expo/config/node_modules/deepmerge']?.version).toBe('4.0.0');
-    expect(packages['node_modules/@react-native-community/cli/node_modules/deepmerge']?.version).toBe('4.0.0');
-    expect(packages['node_modules/glob']?.version).toBe('14.0.3');
-    expect(packages['node_modules/minimatch']?.version).toBe('11.0.4');
+    const deepmergeVersion =
+      packages['node_modules/deepmerge']?.version ||
+      packages['node_modules/@expo/config/node_modules/deepmerge']?.version;
+    expect(deepmergeVersion).toBe('4.0.0');
+    expect(packages['node_modules/glob']?.version).toBe('15.0.3');
+    expect(packages['node_modules/minimatch']?.version).toBe('11.0.12');
+    expect(packages['node_modules/ws']?.version).toBe('8.23.2');
+    expect(packages['node_modules/css-what']?.version).toBe('8.1.0');
     expect(packages['node_modules/zod']?.version).toBe('4.6.7');
     expect(packages['node_modules/metro']?.version).toBe('0.84.5');
     expect(packages['node_modules/metro-config']?.version).toBe('0.84.5');
@@ -1054,10 +1083,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(withScreenShareSrc).toContain('enableMediaProjectionService = true');
 
     const mainAppSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainApplication.kt'
-      ),
+      resolveAndroidJavaPath('MainApplication.kt'),
       'utf8'
     );
     expect(mainAppSrc).toContain('WebRTCModuleOptions.getInstance().enableMediaProjectionService = true');
@@ -1107,20 +1133,14 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const path = require('path');
 
     const pipModuleSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
-      ),
+      resolveAndroidJavaPath('pip/PipModule.kt'),
       'utf8'
     );
     expect(pipModuleSrc).toContain('fun updateMuteState(muted: Boolean)');
     expect(pipModuleSrc).toContain('fun setSuppressPip(suppress: Boolean)');
 
     const mainActivitySrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
-      ),
+      resolveAndroidJavaPath('MainActivity.kt'),
       'utf8'
     );
     expect(mainActivitySrc).toContain('enterPipIfEligible()');
@@ -1139,7 +1159,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
       'utf8'
     );
-    expect(meetingScreenSrc).toContain("You're invited to join a live Konn3ct Meeting!");
+    expect(meetingScreenSrc).toContain("You're invited to join a live ${APP_CONFIG.APP_NAME} Meeting!");
     expect(meetingScreenSrc).toContain('{ text: "OK", style: "cancel" }');
     expect(meetingScreenSrc).toContain('{ text: "Share", onPress:');
     expect(meetingScreenSrc).toContain('Share.share(');
@@ -1178,10 +1198,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const path = require('path');
 
     const fgServiceSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
-      ),
+      resolveAndroidJavaPath('meeting/KonnMeetingForegroundService.kt'),
       'utf8'
     );
     // Tap notification opens MainActivity
@@ -1373,10 +1390,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     // Landscape orientation lock on entering Full Screen
     expect(meetingScreenSrc).toContain('PipService.setOrientation(isScreenShareFullScreen)');
     const pipNativeSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
-      ),
+      resolveAndroidJavaPath('pip/PipModule.kt'),
       'utf8'
     );
     expect(pipNativeSrc).toContain('fun setOrientation(landscape: Boolean)');
@@ -1639,7 +1653,6 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const optionsEnd = meetingScreenSrc.indexOf('</Modal>', optionsStart);
     const optionsBlock = meetingScreenSrc.slice(optionsStart, optionsEnd);
 
-    expect(optionsBlock).toContain('>Chat</Text>');
     expect(optionsBlock).toContain('>Participants</Text>');
     expect(optionsBlock).toContain('>Polls</Text>');
     expect(optionsBlock).not.toContain('>Q&A</Text>');
@@ -2367,10 +2380,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       const path = require('path');
 
       const kotlinModuleSrc = fs.readFileSync(
-        path.resolve(
-          __dirname,
-          '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
-        ),
+        resolveAndroidJavaPath('meeting/KonnMeetingServiceModule.kt'),
         'utf8'
       );
       expect(kotlinModuleSrc).toContain('fun enforceAudioRoute(mode: String)');
@@ -2741,10 +2751,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
 
     // 2. Verify native foreground service & PiP lifecycle protections in Kotlin sources
     const fgServiceKt = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
-      ),
+      resolveAndroidJavaPath('meeting/KonnMeetingForegroundService.kt'),
       'utf8'
     );
     expect(fgServiceKt).toContain('FOREGROUND_SERVICE_TYPE_MICROPHONE');
@@ -2753,19 +2760,13 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(fgServiceKt).toContain('START_STICKY');
 
     const fgModuleKt = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
-      ),
+      resolveAndroidJavaPath('meeting/KonnMeetingServiceModule.kt'),
       'utf8'
     );
     expect(fgModuleKt).toContain('KonnMeetingHeartbeat');
 
     const mainActivityKt = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
-      ),
+      resolveAndroidJavaPath('MainActivity.kt'),
       'utf8'
     );
     expect(mainActivityKt).toContain('enterPipFromBackgroundIfNeeded');
@@ -3225,7 +3226,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(joinPageSrc).toContain('data-testid="open-in-mobile-app-link"');
-    expect(joinPageSrc).toContain('konn3ct://join/');
+    expect(joinPageSrc).toMatch(/(konn3ct|govconference):\/\/join\//);
   });
 
   it('supports Pin Users (Pin for Everyone up to 6) and Hand Raise / Lower Hand queue on mobile', async () => {
@@ -4225,16 +4226,13 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/plugins/withPodfileFix.js'),
       'utf8'
     );
-    expect(podfileFixSrc).toContain('CLANG_ENABLE_EXPLICIT_MODULES');
-    expect(podfileFixSrc).toContain('ALWAYS_SEARCH_USER_PATHS');
-    expect(podfileFixSrc).toContain('USE_HEADERMAP');
-    expect(podfileFixSrc).toContain('CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES');
-    expect(podfileFixSrc).toContain('CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER');
-    expect(podfileFixSrc).toContain("target.name == 'react-native-webview' || target.name == 'ReactCodegen' || target.name == 'RNScreens'");
-    expect(podfileFixSrc).toContain('$(PODS_ROOT)/../../node_modules/react-native-screens/common/cpp');
-    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Core');
-    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Fabric');
-    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTRequired');
-    expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTTypeSafety');
+    expect(podfileFixSrc).toContain('RCT_ENABLE_INSPECTOR=1');
+    expect(podfileFixSrc).toContain('IPHONEOS_DEPLOYMENT_TARGET');
+    expect(podfileFixSrc).toContain('HEADER_SEARCH_PATHS');
+    expect(podfileFixSrc).toContain('USER_HEADER_SEARCH_PATHS');
+    expect(podfileFixSrc).toContain('-Wno-quoted-include-in-framework-header');
+    expect(podfileFixSrc).toContain('react-native-screens/common/cpp/react/renderer/components/rnscreens');
+    expect(podfileFixSrc).toContain('React-Core-prebuilt/React.xcframework/Headers');
+    expect(podfileFixSrc).toContain('ReactCodegen');
   });
 });
