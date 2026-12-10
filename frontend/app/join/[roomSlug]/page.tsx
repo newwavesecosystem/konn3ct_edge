@@ -34,8 +34,10 @@ export default function JoinPage({
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<"host" | "attendee">("attendee");
   const [isMuted, setIsMuted] = useState(false);
+  const hideSignupButton = process.env.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON === 'true';
   const [isCameraOn, setIsCameraOn] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
+  const [autoCreateAccount, setAutoCreateAccount] = useState(!hideSignupButton);
   const [showSettings, setShowSettings] = useState(false);
   const [serverStatus, setServerStatus] = useState<"checking" | "online" | "offline">("checking");
   const [vbMode, setVbMode] = useState<VirtualBackgroundMode>('none');
@@ -393,7 +395,8 @@ export default function JoinPage({
         cam: isCameraOn,
         mic: !isMuted,
         mobile: isMobileDevice,
-        isMobile: isMobileDevice
+        isMobile: isMobileDevice,
+        auto_create_account: hideSignupButton ? false : autoCreateAccount
       };
       if (accessCode.trim()) {
         payload.access_code = accessCode.trim();
@@ -917,6 +920,25 @@ export default function JoinPage({
                     "Join Meeting"
                   )}
                 </button>
+
+                {/* Auto-create account consent */}
+                {!hideSignupButton && (
+                  <label
+                    htmlFor="join-auto-create-account"
+                    className="flex items-start gap-3 rounded-xl bg-white/[0.03] border border-white/10 px-3.5 py-3 cursor-pointer hover:bg-white/[0.05] transition-colors select-none"
+                  >
+                    <input
+                      id="join-auto-create-account"
+                      type="checkbox"
+                      checked={autoCreateAccount}
+                      onChange={(e) => setAutoCreateAccount(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-white/20 bg-white/5 accent-brand-green cursor-pointer shrink-0"
+                    />
+                    <span className="text-xs text-white/60 leading-relaxed">
+                      Create a {appName} account for me automatically using my name and email.
+                    </span>
+                  </label>
+                )}
 
                 <p className="text-center text-[11px] text-white/20">
                   By joining, you agree to {appName}&apos;s{" "}
