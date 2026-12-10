@@ -4230,7 +4230,8 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(podfileFixSrc).toContain('USE_HEADERMAP');
     expect(podfileFixSrc).toContain('CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES');
     expect(podfileFixSrc).toContain('CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER');
-    expect(podfileFixSrc).toContain("target.name == 'react-native-webview' || target.name == 'ReactCodegen'");
+    expect(podfileFixSrc).toContain("target.name == 'react-native-webview' || target.name == 'ReactCodegen' || target.name == 'RNScreens'");
+    expect(podfileFixSrc).toContain('$(PODS_ROOT)/../../node_modules/react-native-screens/common/cpp');
     expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Core');
     expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/React-Fabric');
     expect(podfileFixSrc).toContain('$(PODS_ROOT)/Headers/Public/RCTRequired');
