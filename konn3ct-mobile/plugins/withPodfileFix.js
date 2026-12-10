@@ -2,9 +2,9 @@ const { withPodfile } = require('@expo/config-plugins');
 
 /**
  * Config Plugin: withPodfileFix
- * 1. Sets IPHONEOS_DEPLOYMENT_TARGET = '16.4' for all CocoaPods targets to fix Xcode 16 deployment target errors.
+ * 1. Sets IPHONEOS_DEPLOYMENT_TARGET = '16.4' for ALL CocoaPods targets (including resource bundle targets) to fix Xcode 16 deployment target errors.
  * 2. Disables resource bundle code signing (CODE_SIGNING_ALLOWED = 'NO') for all pod resource targets.
- * 3. Injects react-native-screens, react-native-safe-area-context, and all required header search paths into ALL Pod targets.
+ * 3. Injects React.xcframework prebuilt headers and all required header search paths into ALL Pod targets.
  */
 module.exports = function withPodfileFix(config) {
   return withPodfile(config, (modConfig) => {
@@ -19,6 +19,7 @@ module.exports = function withPodfileFix(config) {
         config.build_settings['ALWAYS_SEARCH_USER_PATHS'] = 'YES'
         config.build_settings['CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER'] = 'NO'
         config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
+        config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.4'
 
         # Fix RCTDefines.h preprocessor flags
         defs = Array(config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'])
@@ -27,9 +28,6 @@ module.exports = function withPodfileFix(config) {
         defs << 'RCT_PROFILE=1' unless defs.include?('RCT_PROFILE=1')
         config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] = defs
 
-        if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 16.4
-          config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '16.4'
-        end
         if target.respond_to?(:product_type) && target.product_type == "com.apple.product-type.bundle"
           config.build_settings['CODE_SIGNING_ALLOWED'] = 'NO'
           config.build_settings['CODE_SIGNING_REQUIRED'] = 'NO'
@@ -39,8 +37,14 @@ module.exports = function withPodfileFix(config) {
         header_paths = Array(config.build_settings['HEADER_SEARCH_PATHS'])
         user_header_paths = Array(config.build_settings['USER_HEADER_SEARCH_PATHS'])
         additional_paths = [
+          '"$(PODS_ROOT)/../node_modules/@react-native-community/datetimepicker/ios"',
+          '"$(PODS_ROOT)/../node_modules/@react-native-community/datetimepicker/ios/fabric"',
+          '"$(PODS_ROOT)/Headers/Public/RNDateTimePicker"',
+          '"$(PODS_ROOT)/Headers/Private/RNDateTimePicker"',
           '"$(PODS_ROOT)/../node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens"',
           '"$(PODS_ROOT)/../node_modules/react-native-screens/common/cpp"',
+          '"$(PODS_ROOT)/Headers/Public/RNScreens/react/renderer/components/rnscreens"',
+          '"$(PODS_ROOT)/Headers/Private/RNScreens/react/renderer/components/rnscreens"',
           '"$(PODS_ROOT)/Headers/Public/RNScreens"',
           '"$(PODS_ROOT)/Headers/Private/RNScreens"',
           '"$(PODS_ROOT)/../node_modules/react-native-svg/apple"',
@@ -93,7 +97,7 @@ module.exports = function withPodfileFix(config) {
     end
 `;
 
-    if (!contents.includes("react-native-screens/common/cpp/react/renderer/components/rnscreens")) {
+    if (!contents.includes("IPHONEOS_DEPLOYMENT_TARGET'] = '16.4'")) {
       if (contents.includes('post_install do |installer|')) {
         contents = contents.replace(
           'post_install do |installer|',

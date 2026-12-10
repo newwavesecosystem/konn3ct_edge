@@ -1,0 +1,16 @@
+diff --git a/node_modules/@react-native-community/datetimepicker/ios/fabric/RNDateTimePickerComponentView.mm b/node_modules/@react-native-community/datetimepicker/ios/fabric/RNDateTimePickerComponentView.mm
+index ec9d7cd..1978208 100644
+--- a/node_modules/@react-native-community/datetimepicker/ios/fabric/RNDateTimePickerComponentView.mm
++++ b/node_modules/@react-native-community/datetimepicker/ios/fabric/RNDateTimePickerComponentView.mm
+@@ -11,7 +11,11 @@
+ #import <react/renderer/components/RNDateTimePickerCGen/RCTComponentViewHelpers.h>
+ 
+ #import <React/RCTFabricComponentsPlugins.h>
++#if __has_include("../RNDateTimePicker.h")
++#import "../RNDateTimePicker.h"
++#else
+ #import "RNDateTimePicker.h"
++#endif
+ 
+ using namespace facebook::react;
+ 

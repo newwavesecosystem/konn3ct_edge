@@ -1,34 +1,455 @@
-diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
-index b92b85a..03c9b65 100644
---- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
-+++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
-@@ -5,7 +5,11 @@
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSFullWindowOverlayShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSFullWindowOverlayShadowNode.h
+index bdcca41..c766e06 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSFullWindowOverlayShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSFullWindowOverlayShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "RNSFullWindowOverlayState.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSModalScreenShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSModalScreenShadowNode.h
+index af1a193..a86b0cb 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSModalScreenShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSModalScreenShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include "RNSScreenState.h"
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewComponentDescriptor.h
+index a9fb486..2430af5 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewComponentDescriptor.h
+@@ -3,7 +3,11 @@
+ 
+ #pragma once
+ 
++#if __has_include("RNSSafeAreaViewShadowNode.h")
++#include "RNSSafeAreaViewShadowNode.h"
++#else
+ #include <react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.h>
++#endif
+ #include <react/renderer/core/ConcreteComponentDescriptor.h>
+ 
+ namespace facebook::react {
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.cpp b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.cpp
+index 23eed47..57209b1 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.cpp
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.cpp
+@@ -28,6 +28,13 @@ inline Style::Length valueFromEdges(
+   return defaultValue;
+ }
+ 
++inline float unwrapLength(const Style::Length &len) {
++  if (len.value().isDefined()) {
++    return len.value().unwrap();
++  }
++  return 0.0f;
++}
++
+ inline float getEdgeValue(bool edgeMode, float insetValue, float edgeValue) {
+   return edgeMode ? insetValue + edgeValue : edgeValue;
+ }
+@@ -66,15 +73,15 @@ void RNSSafeAreaViewShadowNode::adjustLayoutWithState() {
+       defaultMargin);
+ 
+   top = Style::Length::points(getEdgeValue(
+-      edges.top, stateData.insets.top, top.value().unwrapOrDefault(0)));
++      edges.top, stateData.insets.top, unwrapLength(top)));
+   left = Style::Length::points(getEdgeValue(
+-      edges.left, stateData.insets.left, left.value().unwrapOrDefault(0)));
++      edges.left, stateData.insets.left, unwrapLength(left)));
+   right = Style::Length::points(getEdgeValue(
+-      edges.right, stateData.insets.right, right.value().unwrapOrDefault(0)));
++      edges.right, stateData.insets.right, unwrapLength(right)));
+   bottom = Style::Length::points(getEdgeValue(
+       edges.bottom,
+       stateData.insets.bottom,
+-      bottom.value().unwrapOrDefault(0)));
++      unwrapLength(bottom)));
+ 
+   yoga::Style adjustedStyle = getConcreteProps().yogaStyle;
+   adjustedStyle.setMargin(Edge::Top, top);
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.h
+index 9660e73..30ba6e5 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewShadowNode.h
+@@ -4,9 +4,21 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
+-#include <react/renderer/components/rnscreens/EventEmitters.h>
+-#include <react/renderer/components/rnscreens/Props.h>
+-#include <react/renderer/components/rnscreens/RNSSafeAreaViewState.h>
++#if __has_include("RNSSafeAreaViewState.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#include "RNSSafeAreaViewState.h"
++#elif __has_include("rnscreens/RNSSafeAreaViewState.h")
++#include "rnscreens/EventEmitters.h"
++#include "rnscreens/Props.h"
++#include "rnscreens/RNSSafeAreaViewState.h"
++#elif __has_include("react/renderer/components/rnscreens/RNSSafeAreaViewState.h")
++#include "react/renderer/components/rnscreens/EventEmitters.h"
++#include "react/renderer/components/rnscreens/Props.h"
++#include "react/renderer/components/rnscreens/RNSSafeAreaViewState.h"
++#else
++#include "RNSSafeAreaViewState.h"
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ 
+ namespace facebook {
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewState.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewState.h
+index c7f477a..e9a09dd 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewState.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSafeAreaViewState.h
+@@ -3,7 +3,11 @@
+ 
+ #pragma once
+ 
++#if __has_include("Props.h")
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/graphics/RectangleEdges.h>
+ #include <vector>
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenComponentDescriptor.h
+index 2389f94..8725c60 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenComponentDescriptor.h
+@@ -7,7 +7,15 @@
  #endif // ANDROID
  #include <react/debug/react_native_assert.h>
  #include <react/renderer/components/rnscreens/Props.h>
-+#if __has_include(<react/renderer/components/rnscreens/utils/RectUtil.h>)
++#if __has_include("RectUtil.h")
++#include "RectUtil.h"
++#elif __has_include("utils/RectUtil.h")
++#include "utils/RectUtil.h"
++#elif __has_include(<react/renderer/components/rnscreens/utils/RectUtil.h>)
  #include <react/renderer/components/rnscreens/utils/RectUtil.h>
 +#else
-+#include "react/renderer/components/rnscreens/utils/RectUtil.h"
++#include "RectUtil.h"
++#endif
+ #include <react/renderer/components/root/RootShadowNode.h>
+ #include <react/renderer/core/ConcreteComponentDescriptor.h>
+ #include "RNSScreenShadowNode.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenShadowNode.h
+index 93c9f4b..76f3edb 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "FrameCorrectionModes.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigComponentDescriptor.h
+index e9c97bd..add191b 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigComponentDescriptor.h
+@@ -5,7 +5,15 @@
+ #endif
+ #include <react/debug/react_native_assert.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#if __has_include("RectUtil.h")
++#include "RectUtil.h"
++#elif __has_include("utils/RectUtil.h")
++#include "utils/RectUtil.h"
++#elif __has_include(<react/renderer/components/rnscreens/utils/RectUtil.h>)
+ #include <react/renderer/components/rnscreens/utils/RectUtil.h>
++#else
++#include "RectUtil.h"
++#endif
+ #include <react/renderer/core/ConcreteComponentDescriptor.h>
+ #include "RNSScreenStackHeaderConfigShadowNode.h"
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigShadowNode.h
+index 4586ad2..e4af4e6 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderConfigShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "FrameCorrectionModes.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
+index b92b85a..7484608 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
+@@ -5,7 +5,15 @@
+ #endif // ANDROID
+ #include <react/debug/react_native_assert.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#if __has_include("RectUtil.h")
++#include "RectUtil.h"
++#elif __has_include("utils/RectUtil.h")
++#include "utils/RectUtil.h"
++#elif __has_include(<react/renderer/components/rnscreens/utils/RectUtil.h>)
+ #include <react/renderer/components/rnscreens/utils/RectUtil.h>
++#else
++#include "RectUtil.h"
 +#endif
  #include <react/renderer/core/ConcreteComponentDescriptor.h>
  #include "RNSScreenStackHeaderSubviewShadowNode.h"
  
-diff --git a/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h b/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h
-index bd0db07..59f3747 100644
---- a/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h
-+++ b/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h
-@@ -3,7 +3,13 @@
- #import "RNSTabsHostComponentView.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewShadowNode.h
+index c50a629..9f14bf3 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
  
- #if defined(__cplusplus) && RCT_NEW_ARCH_ENABLED
-+#if __has_include("RNSTabsHostShadowNode.h")
- #import "RNSTabsHostShadowNode.h"
-+#elif __has_include(<react/renderer/components/rnscreens/RNSTabsHostShadowNode.h>)
-+#import <react/renderer/components/rnscreens/RNSTabsHostShadowNode.h>
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
 +#else
-+#import "RNSTabsHostShadowNode.h"
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
 +#endif
- #endif // defined(__cplusplus) && RCT_NEW_ARCH_ENABLED
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "FrameCorrectionModes.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSplitScreenShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSplitScreenShadowNode.h
+index a389353..fccafb8 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSplitScreenShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSSplitScreenShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "RNSSplitScreenState.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderConfigShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderConfigShadowNode.h
+index 6703f47..0eb9778 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderConfigShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderConfigShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include "RNSStackHeaderConfigState.h"
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderSubviewShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderSubviewShadowNode.h
+index 851ebdb..9482903 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderSubviewShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackHeaderSubviewShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "RNSStackHeaderSubviewState.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackScreenShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackScreenShadowNode.h
+index 8e64c48..a37f979 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackScreenShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSStackScreenShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include "RNSStackScreenState.h"
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryComponentDescriptor.h
+index 90d8db6..54927e3 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryComponentDescriptor.h
+@@ -1,7 +1,11 @@
+ #pragma once
+ 
+ #include <react/debug/react_native_assert.h>
++#if __has_include("Props.h")
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/core/ConcreteComponentDescriptor.h>
+ #include "RNSTabsBottomAccessoryShadowNode.h"
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryShadowNode.h
+index b57b66a..520fb5a 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsBottomAccessoryShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include <react/renderer/core/LayoutContext.h>
+ #include "RNSTabsBottomAccessoryState.h"
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostComponentDescriptor.h
+index 20f8aa1..1ac5dc2 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostComponentDescriptor.h
+@@ -4,7 +4,11 @@
+ #include <fbjni/fbjni.h>
+ #endif
+ #include <react/debug/react_native_assert.h>
++#if __has_include("Props.h")
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/core/ConcreteComponentDescriptor.h>
+ #include "RNSTabsHostShadowNode.h"
+ 
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostShadowNode.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostShadowNode.h
+index 01e2675..1553a1f 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostShadowNode.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSTabsHostShadowNode.h
+@@ -1,8 +1,13 @@
+ #pragma once
+ 
+ #include <jsi/jsi.h>
++#if __has_include("EventEmitters.h")
++#include "EventEmitters.h"
++#include "Props.h"
++#else
+ #include <react/renderer/components/rnscreens/EventEmitters.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#endif
+ #include <react/renderer/components/view/ConcreteViewShadowNode.h>
+ #include "RNSTabsHostState.h"
+ 
+diff --git a/node_modules/react-native-screens/ios/RNSModule.mm b/node_modules/react-native-screens/ios/RNSModule.mm
+index 8e89c2d..9acdc5b 100644
+--- a/node_modules/react-native-screens/ios/RNSModule.mm
++++ b/node_modules/react-native-screens/ios/RNSModule.mm
+@@ -4,7 +4,11 @@
+ #import <React/RCTUtils.h>
+ #include <jsi/jsi.h>
+ #import "RNSScreenStack.h"
++#if __has_include("../cpp/RNScreensTurboModule.h")
++#import "../cpp/RNScreensTurboModule.h"
++#else
+ #import "RNScreensTurboModule.h"
++#endif
  
  NS_ASSUME_NONNULL_BEGIN
+ 
+diff --git a/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h b/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h
+index bd0db07..d1d099a 100644
+--- a/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h
++++ b/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.h
+@@ -2,9 +2,17 @@
+ 
+ #import "RNSTabsHostComponentView.h"
+ 
+-#if defined(__cplusplus) && RCT_NEW_ARCH_ENABLED
+-#import "RNSTabsHostShadowNode.h"
+-#endif // defined(__cplusplus) && RCT_NEW_ARCH_ENABLED
++#if RCT_NEW_ARCH_ENABLED
++#ifdef __cplusplus
++#if __has_include("RNSTabsHostShadowNode.h")
++#include "RNSTabsHostShadowNode.h"
++#include "RNSTabsHostState.h"
++#elif __has_include("rnscreens/RNSTabsHostShadowNode.h")
++#include "rnscreens/RNSTabsHostShadowNode.h"
++#include "rnscreens/RNSTabsHostState.h"
++#endif
++#endif
++#endif // RCT_NEW_ARCH_ENABLED
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
+diff --git a/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.mm b/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.mm
+index 7f87fcb..099c32a 100644
+--- a/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.mm
++++ b/node_modules/react-native-screens/ios/tabs/extensions/RNSTabsHostComponentView+RNSImageLoader.mm
+@@ -3,6 +3,7 @@
+ #if RCT_NEW_ARCH_ENABLED
+ 
+ #import <React/RCTImageLoader.h>
++#import <React/RCTLog.h>
+ #import <react/utils/ManagedObjectWrapper.h>
+ 
+ @implementation RNSTabsHostComponentView (RNSImageLoader)
+@@ -10,8 +11,10 @@ @implementation RNSTabsHostComponentView (RNSImageLoader)
+ - (nullable RCTImageLoader *)retrieveImageLoaderFromState:
+     (facebook::react::RNSTabsHostShadowNode::ConcreteState::Shared)receivedState
+ {
+-  if (auto imgLoaderPtr = receivedState.get()->getData().getImageLoader().lock()) {
+-    return react::unwrapManagedObject(imgLoaderPtr);
++  if (receivedState) {
++    if (auto imgLoaderPtr = receivedState->getData().getImageLoader().lock()) {
++      return (RCTImageLoader *)react::unwrapManagedObject(imgLoaderPtr);
++    }
+   }
+ 
+   RCTLogWarn(@"[RNScreens] unable to retrieve RCTImageLoader");
