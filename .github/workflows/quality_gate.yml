@@ -182,14 +182,27 @@ jobs:
                 dangerous: []
               }
             };
-            const configPluginsShim = {
+            const configPluginsBase = {
               withAndroidManifest: (cfg, action) => { modQueue.android.manifest.push(action); return cfg; },
               withProjectBuildGradle: (cfg, action) => { modQueue.android.projectBuildGradle.push(action); return cfg; },
               withAppBuildGradle: (cfg, action) => { modQueue.android.appBuildGradle.push(action); return cfg; },
               withMainActivity: (cfg, action) => { modQueue.android.mainActivity.push(action); return cfg; },
               withMainApplication: (cfg, action) => { modQueue.android.mainApplication.push(action); return cfg; },
-              withDangerousMod: (cfg, [platform, action]) => { if (platform === "android") modQueue.android.dangerous.push(action); return cfg; }
+              withDangerousMod: (cfg, [platform, action]) => { if (platform === "android") modQueue.android.dangerous.push(action); return cfg; },
+              withInfoPlist: (cfg) => cfg,
+              withXcodeProject: (cfg) => cfg,
+              withEntitlementsPlist: (cfg) => cfg,
+              withAppDelegate: (cfg) => cfg,
+              withPodfile: (cfg) => cfg,
+              withPodfileProperties: (cfg) => cfg
             };
+            const configPluginsShim = new Proxy(configPluginsBase, {
+              get(target, prop) {
+                if (prop in target) return target[prop];
+                if (typeof prop === "string" && prop.startsWith("with")) return (cfg) => cfg;
+                return undefined;
+              }
+            });
             const Module = require("module");
             const origLoad = Module._load;
             Module._load = function(request, parent, isMain) {
