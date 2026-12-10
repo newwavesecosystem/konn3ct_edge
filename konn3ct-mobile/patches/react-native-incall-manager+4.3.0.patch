@@ -1,0 +1,40 @@
+diff --git a/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.h b/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.h
+index 9013970..14fd5e4 100644
+--- a/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.h
++++ b/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.h
+@@ -9,8 +9,13 @@
+ #import <Foundation/Foundation.h>
+ #import <AVFoundation/AVFoundation.h>
+ 
++#if __has_include(<React/RCTBridgeModule.h>)
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTEventEmitter.h>
++#else
++#import "RCTBridgeModule.h"
++#import "RCTEventEmitter.h"
++#endif
+ 
+ @interface RNInCallManager : RCTEventEmitter <RCTBridgeModule, AVAudioPlayerDelegate>
+ 
+diff --git a/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.m b/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.m
+index 7c54f6e..52a3780 100644
+--- a/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.m
++++ b/node_modules/react-native-incall-manager/ios/RNInCallManager/RNInCallManager.m
+@@ -8,10 +8,17 @@
+ 
+ #import "RNInCallManager.h"
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTConvert.h>
+ #import <React/RCTEventDispatcher.h>
+ #import <React/RCTUtils.h>
++#else
++#import "RCTBridge.h"
++#import "RCTConvert.h"
++#import "RCTEventDispatcher.h"
++#import "RCTUtils.h"
++#endif
+ 
+ //static BOOL const automatic = YES;
+ 

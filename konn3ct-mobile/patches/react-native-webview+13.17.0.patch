@@ -1,0 +1,94 @@
+diff --git a/node_modules/react-native-webview/apple/RCTConvert+WKDataDetectorTypes.m b/node_modules/react-native-webview/apple/RCTConvert+WKDataDetectorTypes.m
+index 975c2ea..514096d 100644
+--- a/node_modules/react-native-webview/apple/RCTConvert+WKDataDetectorTypes.m
++++ b/node_modules/react-native-webview/apple/RCTConvert+WKDataDetectorTypes.m
+@@ -1,6 +1,10 @@
+ #import <WebKit/WebKit.h>
+ 
++#if __has_include(<React/RCTConvert.h>)
+ #import <React/RCTConvert.h>
++#else
++#import "RCTConvert.h"
++#endif
+ 
+ #if TARGET_OS_IPHONE
+ 
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewDecisionManager.h b/node_modules/react-native-webview/apple/RNCWebViewDecisionManager.h
+index da01fba..534f13e 100644
+--- a/node_modules/react-native-webview/apple/RNCWebViewDecisionManager.h
++++ b/node_modules/react-native-webview/apple/RNCWebViewDecisionManager.h
+@@ -1,5 +1,9 @@
+ #import <Foundation/Foundation.h>
++#if __has_include(<React/RCTLog.h>)
+ #import <React/RCTLog.h>
++#else
++#import "RCTLog.h"
++#endif
+ #import <WebKit/WebKit.h>
+ 
+ typedef void (^DecisionBlock)(BOOL);
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewImpl.h b/node_modules/react-native-webview/apple/RNCWebViewImpl.h
+index 1f637c1..3ca55be 100644
+--- a/node_modules/react-native-webview/apple/RNCWebViewImpl.h
++++ b/node_modules/react-native-webview/apple/RNCWebViewImpl.h
+@@ -5,8 +5,13 @@
+  * LICENSE file in the root directory of this source tree.
+  */
+ 
++#if __has_include(<React/RCTView.h>)
+ #import <React/RCTView.h>
+ #import <React/RCTDefines.h>
++#else
++#import "RCTView.h"
++#import "RCTDefines.h"
++#endif
+ #import <WebKit/WKDataDetectorTypes.h>
+ #import <WebKit/WebKit.h>
+ 
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewImpl.m b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+index 3890426..7b1a3bc 100644
+--- a/node_modules/react-native-webview/apple/RNCWebViewImpl.m
++++ b/node_modules/react-native-webview/apple/RNCWebViewImpl.m
+@@ -6,8 +6,13 @@
+  */
+ 
+ #import "RNCWebViewImpl.h"
++#if __has_include(<React/RCTConvert.h>)
+ #import <React/RCTConvert.h>
+ #import <React/RCTAutoInsetsProtocol.h>
++#else
++#import "RCTConvert.h"
++#import "RCTAutoInsetsProtocol.h"
++#endif
+ #import "RNCWKProcessPoolManager.h"
+ #if !TARGET_OS_OSX
+ #import <UIKit/UIKit.h>
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewManager.h b/node_modules/react-native-webview/apple/RNCWebViewManager.h
+index af000be..b67c2f2 100644
+--- a/node_modules/react-native-webview/apple/RNCWebViewManager.h
++++ b/node_modules/react-native-webview/apple/RNCWebViewManager.h
+@@ -1,7 +1,11 @@
+ #ifndef RNCWebViewManager_h
+ #define RNCWebViewManager_h
+ 
++#if __has_include(<React/RCTViewManager.h>)
+ #import <React/RCTViewManager.h>
++#else
++#import "RCTViewManager.h"
++#endif
+ 
+ @interface RNCWebViewManager : RCTViewManager
+ @end
+diff --git a/node_modules/react-native-webview/apple/RNCWebViewManager.mm b/node_modules/react-native-webview/apple/RNCWebViewManager.mm
+index a510ffd..9045e20 100644
+--- a/node_modules/react-native-webview/apple/RNCWebViewManager.mm
++++ b/node_modules/react-native-webview/apple/RNCWebViewManager.mm
+@@ -1,4 +1,8 @@
++#if __has_include(<React/RCTUIManager.h>)
+ #import <React/RCTUIManager.h>
++#else
++#import "RCTUIManager.h"
++#endif
+ 
+ #import "RNCWebViewManager.h"
+ #import "RNCWebViewImpl.h"

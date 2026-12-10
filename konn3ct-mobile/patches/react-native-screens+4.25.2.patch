@@ -1,0 +1,16 @@
+diff --git a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
+index b92b85a..03c9b65 100644
+--- a/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
++++ b/node_modules/react-native-screens/common/cpp/react/renderer/components/rnscreens/RNSScreenStackHeaderSubviewComponentDescriptor.h
+@@ -5,7 +5,11 @@
+ #endif // ANDROID
+ #include <react/debug/react_native_assert.h>
+ #include <react/renderer/components/rnscreens/Props.h>
++#if __has_include(<react/renderer/components/rnscreens/utils/RectUtil.h>)
+ #include <react/renderer/components/rnscreens/utils/RectUtil.h>
++#else
++#include "react/renderer/components/rnscreens/utils/RectUtil.h"
++#endif
+ #include <react/renderer/core/ConcreteComponentDescriptor.h>
+ #include "RNSScreenStackHeaderSubviewShadowNode.h"
+ 

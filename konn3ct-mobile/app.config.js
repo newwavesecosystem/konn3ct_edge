@@ -53,9 +53,16 @@ module.exports = {
       associatedDomains: IOS_ASSOCIATED_DOMAINS,
       infoPlist: {
         UIApplicationSceneManifest: {
-          UIApplicationSupportsMultipleScenes: false,
-          UISceneConfigurations: {},
-        },
+                UIApplicationSupportsMultipleScenes: false,
+                UISceneConfigurations: {
+                  UIWindowSceneSessionRoleApplication: [
+                    {
+                      UISceneConfigurationName: 'Default Configuration',
+                      UISceneDelegateClassName: '$(PRODUCT_MODULE_NAME).SceneDelegate',
+                    },
+                  ],
+                },
+              },
         ITSAppUsesNonExemptEncryption: false,
         UIBackgroundModes: ['audio'],
         NSCameraUsageDescription: `Allow ${APP_NAME} to access your camera for video meetings.`,
