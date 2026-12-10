@@ -35,7 +35,7 @@ module.exports = function withPodfileFix(config) {
         config.build_settings['USE_HEADERMAP'] = 'YES'
         config.build_settings['CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES'] = 'YES'
         config.build_settings['CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER'] = 'NO'
-        if target.name == 'react-native-webview' || target.name == 'ReactCodegen'
+        if target.name == 'react-native-webview' || target.name == 'ReactCodegen' || target.name == 'RNScreens'
           headers = config.build_settings['HEADER_SEARCH_PATHS']
           headers = headers.is_a?(Array) ? headers : (headers ? [headers] : ['$(inherited)'])
           [
@@ -45,7 +45,8 @@ module.exports = function withPodfileFix(config) {
             '"$(PODS_ROOT)/Headers/Public/RCTRequired"',
             '"$(PODS_ROOT)/Headers/Public/RCTTypeSafety"',
             '"$(PODS_ROOT)/Headers/Public/ReactCommon"',
-            '"$(PODS_ROOT)/../build/generated/ios"'
+            '"$(PODS_ROOT)/../build/generated/ios"',
+            '"$(PODS_ROOT)/../../node_modules/react-native-screens/common/cpp"'
           ].each do |p|
             headers << p unless headers.include?(p)
           end
