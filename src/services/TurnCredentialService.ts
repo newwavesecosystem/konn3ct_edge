@@ -147,6 +147,7 @@ export function generateTurnCredentials(
   const iceServers: TurnIceServer[] = [
     {
       urls: [
+        `turns:${turnDomain}:443?transport=tcp`,
         `turn:${turnDomain}:443`,
         `turn:${turnDomain}:3478`,
       ],
