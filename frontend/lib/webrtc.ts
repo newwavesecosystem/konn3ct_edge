@@ -41,7 +41,9 @@ export class WebRTCClient {
   private isVisibilityListenerAttached: boolean = false;
   
   // NETWORK-RESILIENCE-003 Adaptive Controller
-  public adaptationController = new NetworkAdaptationController(Date.now());
+  public adaptationController = new NetworkAdaptationController(
+    typeof performance !== 'undefined' ? performance.now() : Date.now()
+  );
   public onDirectionalNetworkQualityChange?: (stats: DirectionalNetworkStats) => void;
   private consumerMetadata = new Map<string, ConsumerMetadata>();
   private consumerPauseReasons = new Map<string, Set<'NETWORK' | 'PRODUCER' | 'POLICY' | 'USER' | 'VISIBILITY'>>();
@@ -72,11 +74,17 @@ export class WebRTCClient {
   private maxReconnectAttempts = 10;
   private reconnectTimeoutId?: NodeJS.Timeout;
   private iceReconnectAttempts = 0;
+  private sendIceReconnectAttempts = 0;
+  private recvIceReconnectAttempts = 0;
   private maxIceReconnectAttempts = 5;
   private isRepublishing = false;
-  // Priority 2: Send Transport 'disconnected' ICE recovery timer (6s)
+  // Priority 2: Send & Receive Transport 'disconnected' ICE recovery timers (6s) + post-restartIce verification (2.5s)
   private sendIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
   private readonly SEND_ICE_DISCONNECTED_RECOVERY_MS = 6000;
+  private recvIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
+  private readonly RECV_ICE_DISCONNECTED_RECOVERY_MS = 6000;
+  private readonly ICE_RESTART_VERIFY_MS = 2500;
+  private iceRestartVerifyTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   // Priority 2 & 3: Zombie-track (muted > 3s) & Unmuted-Only Outbound Audio Flow Watchdog
   private rawAudioMutedSince: number | null = null;
   private readonly RAW_AUDIO_MUTED_RECOVERY_MS = 3000;
@@ -1456,8 +1464,12 @@ export class WebRTCClient {
       this.sendTransport.on('connectionstatechange', (state: any) => {
         console.log(`[WebRTC] Send Transport ICE State changed to: ${state}`);
         if (state === 'connected') {
-          this.iceReconnectAttempts = 0;
+          this.sendIceReconnectAttempts = 0;
+          if (!this.recvTransport || this.recvTransport.connectionState === 'connected') {
+            this.iceReconnectAttempts = 0;
+          }
           this.clearSendTransportDisconnectedRecovery();
+          this.clearIceRestartVerifyTimer(this.sendTransport?.id);
         } else if (state === 'disconnected') {
           console.warn('[WebRTC] Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
           this.scheduleSendTransportDisconnectedRecovery(this.sendTransport);
@@ -1467,6 +1479,7 @@ export class WebRTCClient {
           this.restartTransportIce(this.sendTransport);
         } else if (state === 'closed') {
           this.clearSendTransportDisconnectedRecovery();
+          this.clearIceRestartVerifyTimer(this.sendTransport?.id);
         }
       });
     }
@@ -1496,12 +1509,22 @@ export class WebRTCClient {
     this.recvTransport.on('connectionstatechange', (state: any) => {
       console.log(`[WebRTC] Receive Transport ICE State changed to: ${state}`);
       if (state === 'connected') {
-        this.iceReconnectAttempts = 0;
+        this.recvIceReconnectAttempts = 0;
+        if (!this.sendTransport || this.sendTransport.connectionState === 'connected') {
+          this.iceReconnectAttempts = 0;
+        }
+        this.clearRecvTransportDisconnectedRecovery();
+        this.clearIceRestartVerifyTimer(this.recvTransport?.id);
       } else if (state === 'disconnected') {
-        console.warn('[WebRTC] Receive Transport ICE State disconnected. Waiting for auto-recovery...');
+        console.warn('[WebRTC] Receive Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
+        this.scheduleRecvTransportDisconnectedRecovery(this.recvTransport);
       } else if (state === 'failed') {
-        console.error('[WebRTC] Receive Transport connection failed! (Possible firewall/UDP port issue). Forcing republish...');
+        this.clearRecvTransportDisconnectedRecovery();
+        console.error('[WebRTC] Receive Transport connection failed! (Possible firewall/UDP port issue). Forcing ICE restart...');
         this.restartTransportIce(this.recvTransport);
+      } else if (state === 'closed') {
+        this.clearRecvTransportDisconnectedRecovery();
+        this.clearIceRestartVerifyTimer(this.recvTransport?.id);
       }
     });
 
@@ -1689,7 +1712,12 @@ export class WebRTCClient {
         let framesDropped = 0;
         let framesEncoded = 0;
         let availableOutgoingBitrate: number | null = null;
-        let iceState = this.sendTransport?.connectionState || this.recvTransport?.connectionState || 'new';
+        const sendState = this.sendTransport?.connectionState;
+        const recvState = this.recvTransport?.connectionState;
+        let iceState =
+          (sendState === 'failed' || recvState === 'failed') ? 'failed' :
+          (sendState === 'disconnected' || recvState === 'disconnected') ? 'disconnected' :
+          (sendState || recvState || 'new');
 
         if (this.sendTransport) {
           const sendStats = await this.sendTransport.getStats();
@@ -1954,6 +1982,13 @@ export class WebRTCClient {
       if (this.degradationStage !== 'audio_only') {
         this.setDegradationStage('audio_only', 'Weak connection — video paused to keep voice clear');
       }
+    } else if (directionalStats.overall === 'FAIR') {
+      this.criticalStrikeCount = 0;
+      if (this.degradationStage === 'transcript_only') {
+        // Never leave inbound audio paused when connection recovers to FAIR
+        this.resumePausedAudioConsumers();
+        this.setDegradationStage('audio_only', 'Connection stabilizing — audio restored');
+      }
     } else if (directionalStats.overall === 'GOOD') {
       this.criticalStrikeCount = 0;
       if (this.degradationStage !== 'normal') {
@@ -2212,6 +2247,42 @@ export class WebRTCClient {
     }, this.SEND_ICE_DISCONNECTED_RECOVERY_MS);
   }
 
+  private clearRecvTransportDisconnectedRecovery() {
+    if (this.recvIceDisconnectedTimer) {
+      clearTimeout(this.recvIceDisconnectedTimer);
+      this.recvIceDisconnectedTimer = undefined;
+    }
+  }
+
+  private scheduleRecvTransportDisconnectedRecovery(transport: any) {
+    this.clearRecvTransportDisconnectedRecovery();
+    if (!transport || this.isIntentionalDisconnect) return;
+    this.recvIceDisconnectedTimer = setTimeout(() => {
+      this.recvIceDisconnectedTimer = undefined;
+      if (this.isIntentionalDisconnect) return;
+      if (this.recvTransport === transport && transport.connectionState === 'disconnected') {
+        console.warn(`[WebRTC] Receive Transport remained disconnected for ${this.RECV_ICE_DISCONNECTED_RECOVERY_MS}ms. Triggering ICE restart...`);
+        this.restartTransportIce(transport);
+      }
+    }, this.RECV_ICE_DISCONNECTED_RECOVERY_MS);
+  }
+
+  private clearIceRestartVerifyTimer(transportId?: string) {
+    if (!transportId) return;
+    const timer = this.iceRestartVerifyTimers.get(transportId);
+    if (timer) {
+      clearTimeout(timer);
+      this.iceRestartVerifyTimers.delete(transportId);
+    }
+  }
+
+  private clearAllIceRestartVerifyTimers() {
+    for (const timer of this.iceRestartVerifyTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.iceRestartVerifyTimers.clear();
+  }
+
   private resetAudioFlowWatchdog(resetRetryCap = false) {
     this.lastAudioPacketsSent = null;
     this.audioStallConsecutiveTicks = 0;
@@ -2348,6 +2419,11 @@ export class WebRTCClient {
 
   private async restartTransportIce(transport: any) {
     if (!transport) return;
+    const isSend = transport === this.sendTransport;
+    const isRecv = transport === this.recvTransport;
+    if (isSend) this.sendIceReconnectAttempts++;
+    if (isRecv) this.recvIceReconnectAttempts++;
+
     try {
       if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
         await this.refreshTurnCredentials().catch(() => false);
@@ -2361,9 +2437,24 @@ export class WebRTCClient {
       if (res.iceParameters) {
         await transport.restartIce({ iceParameters: res.iceParameters });
         console.log(`[WebRTC] ICE Restart successful for transport ${transport.id}`);
+
+        // Verify ICE actually reconnects; if still disconnected/failed after 2.5s, fall back to republishMedia()
+        this.clearIceRestartVerifyTimer(transport.id);
+        const verifyTimer = setTimeout(() => {
+          this.iceRestartVerifyTimers.delete(transport.id);
+          if (this.isIntentionalDisconnect || this.isRepublishing) return;
+          const stillActive = this.sendTransport === transport || this.recvTransport === transport;
+          const state = transport.connectionState;
+          if (stillActive && (state === 'disconnected' || state === 'failed')) {
+            console.warn(`[WebRTC] Transport ${transport.id} remained ${state} ${this.ICE_RESTART_VERIFY_MS}ms after ICE restart. Falling back to republishMedia()...`);
+            this.republishMedia().catch(console.error);
+          }
+        }, this.ICE_RESTART_VERIFY_MS);
+        this.iceRestartVerifyTimers.set(transport.id, verifyTimer);
       }
     } catch (err) {
       console.error(`[WebRTC] ICE Restart failed for transport ${transport.id}:`, err);
+      this.clearIceRestartVerifyTimer(transport.id);
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         // reset_webrtc_state is sent and awaited inside republishMedia()
       }
@@ -2449,8 +2540,12 @@ export class WebRTCClient {
       this.sendTransport.on('connectionstatechange', (state: any) => {
         console.log(`[WebRTC] Republish Send Transport ICE State changed to: ${state}`);
         if (state === 'connected') {
-          this.iceReconnectAttempts = 0;
+          this.sendIceReconnectAttempts = 0;
+          if (!this.recvTransport || this.recvTransport.connectionState === 'connected') {
+            this.iceReconnectAttempts = 0;
+          }
           this.clearSendTransportDisconnectedRecovery();
+          this.clearIceRestartVerifyTimer(this.sendTransport?.id);
         } else if (state === 'disconnected') {
           console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
           this.scheduleSendTransportDisconnectedRecovery(this.sendTransport);
@@ -2460,6 +2555,7 @@ export class WebRTCClient {
           this.restartTransportIce(this.sendTransport);
         } else if (state === 'closed') {
           this.clearSendTransportDisconnectedRecovery();
+          this.clearIceRestartVerifyTimer(this.sendTransport?.id);
         }
       });
     }
@@ -2481,12 +2577,22 @@ export class WebRTCClient {
     this.recvTransport.on('connectionstatechange', (state: any) => {
       console.log(`[WebRTC] Republish Receive Transport ICE State changed to: ${state}`);
       if (state === 'connected') {
-        this.iceReconnectAttempts = 0;
+        this.recvIceReconnectAttempts = 0;
+        if (!this.sendTransport || this.sendTransport.connectionState === 'connected') {
+          this.iceReconnectAttempts = 0;
+        }
+        this.clearRecvTransportDisconnectedRecovery();
+        this.clearIceRestartVerifyTimer(this.recvTransport?.id);
       } else if (state === 'disconnected') {
-        console.warn('[WebRTC] Republish Receive Transport ICE State disconnected. Waiting for auto-recovery...');
+        console.warn('[WebRTC] Republish Receive Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
+        this.scheduleRecvTransportDisconnectedRecovery(this.recvTransport);
       } else if (state === 'failed') {
-        console.error('[WebRTC] Receive Transport connection failed! Forcing republish...');
+        this.clearRecvTransportDisconnectedRecovery();
+        console.error('[WebRTC] Receive Transport connection failed! Forcing ICE restart...');
         this.restartTransportIce(this.recvTransport);
+      } else if (state === 'closed') {
+        this.clearRecvTransportDisconnectedRecovery();
+        this.clearIceRestartVerifyTimer(this.recvTransport?.id);
       }
     });
 
@@ -2694,6 +2800,22 @@ export class WebRTCClient {
           await this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData);
         } catch (err) {
           console.error(`Failed to consume producer ${p.producerId}:`, err);
+        }
+      }
+
+      // Drain any newProducer events queued while recvTransport was null during republishMedia()
+      if (this.pendingConsumes.length > 0) {
+        const queued = this.pendingConsumes.splice(0, this.pendingConsumes.length);
+        console.log(`[WebRTC] Draining ${queued.length} queued consume requests after republishMedia()...`);
+        for (const req of queued) {
+          if (this.producerToConsumer.has(req.producerId) || this.inFlightConsumes.has(req.producerId)) {
+            continue;
+          }
+          try {
+            await this.consumeRemoteStream(req.producerId, req.producerParticipantId, req.producerUserId, req.userName, req.kind, req.appData);
+          } catch (err) {
+            console.error(`Failed to consume queued producer ${req.producerId}:`, err);
+          }
         }
       }
     } catch (e) {
@@ -3993,6 +4115,8 @@ export class WebRTCClient {
       this.reconnectTimeoutId = undefined;
     }
     this.clearSendTransportDisconnectedRecovery();
+    this.clearRecvTransportDisconnectedRecovery();
+    this.clearAllIceRestartVerifyTimers();
     this.resetAudioFlowWatchdog(true);
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.networkInterval) clearInterval(this.networkInterval);

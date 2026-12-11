@@ -5052,31 +5052,55 @@ export function AudioRenderer({
         audioRef.current.srcObject = new MediaStream([track]);
       }
       
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let abortRetryCount = 0;
+      const MAX_ABORT_RETRIES = 3;
+
       const attemptPlay = () => {
         if (!audioRef.current || !track || isLocalTrack || assignmentGenRef.current !== currentGen) return;
         audioRef.current.play().then(() => {
+          abortRetryCount = 0;
           if (assignmentGenRef.current === currentGen) {
             setAudioPlaybackError(false);
             onPlaybackErrorChange?.(errorKey, false);
           }
         }).catch((e) => {
           if (assignmentGenRef.current !== currentGen) return;
-          if (e.name === 'NotAllowedError') {
+          if (e.name === 'AbortError') {
+            if (abortRetryCount < MAX_ABORT_RETRIES) {
+              abortRetryCount += 1;
+              if (retryTimer) clearTimeout(retryTimer);
+              retryTimer = setTimeout(() => {
+                retryTimer = null;
+                attemptPlay();
+              }, 150);
+            }
+          } else if (e.name === 'NotAllowedError') {
             console.warn("Autoplay blocked for global audio:", e);
-            setTimeout(() => {
-              if (assignmentGenRef.current !== currentGen) return;
-              const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
-                .some(a => !(a as HTMLAudioElement).paused);
-              
-              if (!anyPlaying) {
-                setAudioPlaybackError(true);
-                onPlaybackErrorChange?.(errorKey, true);
-              } else {
-                setAudioPlaybackError(false);
-                onPlaybackErrorChange?.(errorKey, false);
-              }
+            if (retryTimer) clearTimeout(retryTimer);
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              if (!audioRef.current || assignmentGenRef.current !== currentGen) return;
+              // Retry play() on THIS blocked element rather than assuming another playing element means this one succeeded
+              audioRef.current.play().then(() => {
+                if (assignmentGenRef.current === currentGen) {
+                  setAudioPlaybackError(false);
+                  onPlaybackErrorChange?.(errorKey, false);
+                }
+              }).catch(() => {
+                if (assignmentGenRef.current !== currentGen) return;
+                const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
+                  .some(a => !(a as HTMLAudioElement).paused);
+                if (!anyPlaying) {
+                  setAudioPlaybackError(true);
+                  onPlaybackErrorChange?.(errorKey, true);
+                } else {
+                  setAudioPlaybackError(false);
+                  onPlaybackErrorChange?.(errorKey, false);
+                }
+              });
             }, 300);
-          } else if (e.name !== 'AbortError') {
+          } else {
             console.warn("Global audio play failed:", e);
           }
         });
@@ -5104,6 +5128,7 @@ export function AudioRenderer({
       window.addEventListener('pageshow', handleVisibility);
 
       return () => {
+        if (retryTimer) clearTimeout(retryTimer);
         if (audioEl) audioEl.removeEventListener('pause', onPause);
         document.removeEventListener('visibilitychange', handleVisibility);
         window.removeEventListener('pageshow', handleVisibility);
