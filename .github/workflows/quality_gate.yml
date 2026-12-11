@@ -145,6 +145,11 @@ jobs:
             writeStub("expo-secure-store/index.js", "expo-secure-store");
             writeStub("expo-notifications/index.js", "expo-notifications");
             writeStub("expo-notifications/build/DevicePushTokenAutoRegistration.fx.js");
+            writeStub("@expo/config-plugins/index.js", "@expo/config-plugins");
+            fs.writeFileSync(
+              path.join(base, "@expo/config-plugins/index.js"),
+              "module.exports = new Proxy({}, { get: (_, prop) => (typeof prop === \"string\" && prop.startsWith(\"with\") ? (cfg) => cfg : undefined) });\n"
+            );
             fs.writeFileSync(
               path.join(base, "expo/tsconfig.base.json"),
               JSON.stringify({

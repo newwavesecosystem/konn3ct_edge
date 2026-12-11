@@ -16,6 +16,7 @@ describe('quality_gate.yml mobile config-plugins shim', () => {
     expect(qualityGateYml).toContain('withEntitlementsPlist');
     expect(qualityGateYml).toContain('withPodfile');
     expect(qualityGateYml).toContain('new Proxy(configPluginsBase');
+    expect(qualityGateYml).toContain('writeStub("@expo/config-plugins/index.js", "@expo/config-plugins")');
 
     const mobileRoot = path.join(repoRoot, 'konn3ct-mobile');
     const modQueue = {
