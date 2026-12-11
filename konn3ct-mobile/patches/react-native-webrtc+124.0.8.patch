@@ -1,0 +1,257 @@
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.h
+index d73abc2..65180b2 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.h
+@@ -1,4 +1,8 @@
++#if __has_include(<React/RCTConvert.h>)
+ #import <React/RCTConvert.h>
++#else
++#import "RCTConvert.h"
++#endif
+ #import <WebRTC/RTCConfiguration.h>
+ #import <WebRTC/RTCDataChannelConfiguration.h>
+ #import <WebRTC/RTCIceCandidate.h>
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.m
+index 9035b43..7dce9f3 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/RCTConvert+WebRTC.m
+@@ -1,4 +1,8 @@
++#if __has_include(<React/RCTLog.h>)
+ #import <React/RCTLog.h>
++#else
++#import "RCTLog.h"
++#endif
+ #import <WebRTC/RTCCertificate.h>
+ #import <WebRTC/RTCDataChannelConfiguration.h>
+ #import <WebRTC/RTCIceServer.h>
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.h
+index 7fd4a41..0e4dc2a 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.h
+@@ -1,5 +1,9 @@
+ #import <Foundation/Foundation.h>
++#if __has_include(<React/RCTViewManager.h>)
+ #import <React/RCTViewManager.h>
++#else
++#import "RCTViewManager.h"
++#endif
+ 
+ /**
+  * In the fashion of
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.m
+index e64005d..525bcc4 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/RTCVideoViewManager.m
+@@ -1,9 +1,15 @@
+ #import <AVFoundation/AVFoundation.h>
+ #import <objc/runtime.h>
+ 
++#if __has_include(<React/RCTLog.h>)
+ #import <React/RCTLog.h>
+ #import <React/RCTUIManager.h>
+ #import <React/RCTView.h>
++#else
++#import "RCTLog.h"
++#import "RCTUIManager.h"
++#import "RCTView.h"
++#endif
+ 
+ #import <WebRTC/RTCMediaStream.h>
+ #if TARGET_OS_OSX
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/SampleBufferVideoCallView.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/SampleBufferVideoCallView.h
+index 6f7e5a2..c2db4b0 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/SampleBufferVideoCallView.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/SampleBufferVideoCallView.h
+@@ -1,6 +1,10 @@
+ #import <AVKit/AVKit.h>
+ #import <Foundation/Foundation.h>
++#if __has_include(<React/RCTViewManager.h>)
+ #import <React/RCTViewManager.h>
++#else
++#import "RCTViewManager.h"
++#endif
+ #import <WebRTC/RTCVideoRenderer.h>
+ 
+ @interface SampleBufferVideoCallView : UIView<RTCVideoRenderer>
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.h
+index a8b42d6..649d523 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.h
+@@ -1,5 +1,9 @@
+ #import <Foundation/Foundation.h>
++#if __has_include(<React/RCTViewManager.h>)
+ #import <React/RCTViewManager.h>
++#else
++#import "RCTViewManager.h"
++#endif
+ 
+ API_AVAILABLE(ios(12))
+ @interface ScreenCapturePickerViewManager : RCTViewManager
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.m
+index 91e0c4c..2b3cdcf 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/ScreenCapturePickerViewManager.m
+@@ -1,6 +1,10 @@
+ #if TARGET_OS_IOS
+ 
++#if __has_include(<React/RCTLog.h>)
+ #import <React/RCTLog.h>
++#else
++#import "RCTLog.h"
++#endif
+ #import <ReplayKit/ReplayKit.h>
+ 
+ #import "ScreenCapturePickerViewManager.h"
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/VideoCaptureController.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/VideoCaptureController.m
+index 0450ebc..5a90c17 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/VideoCaptureController.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/VideoCaptureController.m
+@@ -2,7 +2,11 @@
+ 
+ #import "VideoCaptureController.h"
+ 
++#if __has_include(<React/RCTLog.h>)
+ #import <React/RCTLog.h>
++#else
++#import "RCTLog.h"
++#endif
+ 
+ @interface VideoCaptureController ()
+ 
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCAudioSession.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCAudioSession.m
+index cd4fa13..04c3b9d 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCAudioSession.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCAudioSession.m
+@@ -1,7 +1,12 @@
+ #import <objc/runtime.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTBridgeModule.h>
++#else
++#import "RCTBridge.h"
++#import "RCTBridgeModule.h"
++#endif
+ 
+ #import "WebRTCModule.h"
+ 
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m
+index 1c5678b..c73a28c 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m
+@@ -1,8 +1,14 @@
+ #import <objc/runtime.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTEventDispatcher.h>
++#else
++#import "RCTBridge.h"
++#import "RCTBridgeModule.h"
++#import "RCTEventDispatcher.h"
++#endif
+ 
+ #import <WebRTC/RTCDataChannelConfiguration.h>
+ #import "WebRTCModule+RTCDataChannel.h"
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCPeerConnection.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCPeerConnection.m
+index 9dd5543..8805795 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCPeerConnection.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+RTCPeerConnection.m
+@@ -1,10 +1,17 @@
+ #import <objc/runtime.h>
+ 
+ #import <CommonCrypto/CommonDigest.h>
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTEventDispatcher.h>
+ #import <React/RCTLog.h>
+ #import <React/RCTUtils.h>
++#else
++#import "RCTBridge.h"
++#import "RCTEventDispatcher.h"
++#import "RCTLog.h"
++#import "RCTUtils.h"
++#endif
+ 
+ #import <WebRTC/RTCCertificate.h>
+ #import <WebRTC/RTCConfiguration.h>
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+Transceivers.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+Transceivers.m
+index a8b51ea..6e63998 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+Transceivers.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+Transceivers.m
+@@ -1,7 +1,12 @@
+ #import <objc/runtime.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTBridgeModule.h>
++#else
++#import "RCTBridge.h"
++#import "RCTBridgeModule.h"
++#endif
+ 
+ #import <WebRTC/RTCRtpCodecCapability.h>
+ #import <WebRTC/RTCRtpReceiver.h>
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+VideoTrackAdapter.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+VideoTrackAdapter.m
+index af4e610..469279c 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+VideoTrackAdapter.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule+VideoTrackAdapter.m
+@@ -4,9 +4,15 @@
+ #import <objc/runtime.h>
+ #import <stdatomic.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTEventDispatcher.h>
+ #import <React/RCTLog.h>
++#else
++#import "RCTBridge.h"
++#import "RCTEventDispatcher.h"
++#import "RCTLog.h"
++#endif
+ 
+ #import <WebRTC/RTCVideoRenderer.h>
+ #import <WebRTC/RTCVideoTrack.h>
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h
+index e1f5554..0a81dee 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.h
+@@ -1,9 +1,15 @@
+ #import <AVFoundation/AVFoundation.h>
+ #import <Foundation/Foundation.h>
+ 
++#if __has_include(<React/RCTBridgeModule.h>)
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTConvert.h>
+ #import <React/RCTEventEmitter.h>
++#else
++#import "RCTBridgeModule.h"
++#import "RCTConvert.h"
++#import "RCTEventEmitter.h"
++#endif
+ 
+ #import <WebRTC/WebRTC.h>
+ 
+diff --git a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m
+index 93ff750..527b387 100644
+--- a/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m
++++ b/node_modules/react-native-webrtc/ios/RCTWebRTC/WebRTCModule.m
+@@ -2,10 +2,17 @@
+ #import <UIKit/UIKit.h>
+ #endif
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTEventDispatcher.h>
+ #import <React/RCTLog.h>
+ #import <React/RCTUtils.h>
++#else
++#import "RCTBridge.h"
++#import "RCTEventDispatcher.h"
++#import "RCTLog.h"
++#import "RCTUtils.h"
++#endif
+ 
+ #import "WebRTCModule+RTCPeerConnection.h"
+ #import "WebRTCModule.h"

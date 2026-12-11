@@ -1,0 +1,581 @@
+diff --git a/node_modules/react-native/React/Base/RCTAssert.h b/node_modules/react-native/React/Base/RCTAssert.h
+index 409db6b..d8750fc 100644
+--- a/node_modules/react-native/React/Base/RCTAssert.h
++++ b/node_modules/react-native/React/Base/RCTAssert.h
+@@ -7,7 +7,11 @@
+ 
+ #import <Foundation/Foundation.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTDefines.h>
++#else
++#import "RCTDefines.h"
++#endif
+ 
+ /*
+  * Defined in RCTUtils.m
+diff --git a/node_modules/react-native/React/Base/RCTBridge.h b/node_modules/react-native/React/Base/RCTBridge.h
+index 04a7541..ae59ccc 100644
+--- a/node_modules/react-native/React/Base/RCTBridge.h
++++ b/node_modules/react-native/React/Base/RCTBridge.h
+@@ -7,12 +7,21 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTBridgeDelegate.h>)
+ #import <React/RCTBridgeDelegate.h>
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTBridgeModuleDecorator.h>
+ #import <React/RCTDefines.h>
+ #import <React/RCTFrameUpdate.h>
+ #import <React/RCTInvalidating.h>
++#else
++#import "RCTBridgeDelegate.h"
++#import "RCTBridgeModule.h"
++#import "RCTBridgeModuleDecorator.h"
++#import "RCTDefines.h"
++#import "RCTFrameUpdate.h"
++#import "RCTInvalidating.h"
++#endif
+ 
+ #import "RCTBridgeConstants.h"
+ #import "RCTConstants.h"
+diff --git a/node_modules/react-native/React/Base/RCTBridgeConstants.h b/node_modules/react-native/React/Base/RCTBridgeConstants.h
+index 13a1d0e..0b469b7 100644
+--- a/node_modules/react-native/React/Base/RCTBridgeConstants.h
++++ b/node_modules/react-native/React/Base/RCTBridgeConstants.h
+@@ -5,7 +5,11 @@
+  * LICENSE file in the root directory of this source tree.
+  */
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTDefines.h>
++#else
++#import "RCTDefines.h"
++#endif
+ 
+ /**
+  * RCTBridgeConstants are constants that are only used in the legacy architecture.
+diff --git a/node_modules/react-native/React/Base/RCTBridgeDelegate.h b/node_modules/react-native/React/Base/RCTBridgeDelegate.h
+index 7e79558..feb5778 100644
+--- a/node_modules/react-native/React/Base/RCTBridgeDelegate.h
++++ b/node_modules/react-native/React/Base/RCTBridgeDelegate.h
+@@ -5,7 +5,11 @@
+  * LICENSE file in the root directory of this source tree.
+  */
+ 
++#if __has_include(<React/RCTJavaScriptLoader.h>)
+ #import <React/RCTJavaScriptLoader.h>
++#else
++#import "RCTJavaScriptLoader.h"
++#endif
+ 
+ @class RCTBridge;
+ @protocol RCTBridgeModule;
+diff --git a/node_modules/react-native/React/Base/RCTBridgeModule.h b/node_modules/react-native/React/Base/RCTBridgeModule.h
+index 940e64f..a3bbd97 100644
+--- a/node_modules/react-native/React/Base/RCTBridgeModule.h
++++ b/node_modules/react-native/React/Base/RCTBridgeModule.h
+@@ -8,10 +8,15 @@
+ #import <Foundation/Foundation.h>
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTDefines.h>
+ #import <React/RCTJSThread.h>
+-
+ #import <RCTDeprecation/RCTDeprecation.h>
++#else
++#import "RCTDefines.h"
++#import "RCTJSThread.h"
++#import "RCTDeprecation.h"
++#endif
+ 
+ #import "RCTBundleManager.h"
+ 
+diff --git a/node_modules/react-native/React/Base/RCTConstants.h b/node_modules/react-native/React/Base/RCTConstants.h
+index 72bbb0f..1564be4 100644
+--- a/node_modules/react-native/React/Base/RCTConstants.h
++++ b/node_modules/react-native/React/Base/RCTConstants.h
+@@ -5,7 +5,11 @@
+  * LICENSE file in the root directory of this source tree.
+  */
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTDefines.h>
++#else
++#import "RCTDefines.h"
++#endif
+ 
+ RCT_EXTERN NSString *const RCTPlatformName;
+ 
+diff --git a/node_modules/react-native/React/Base/RCTConvert.h b/node_modules/react-native/React/Base/RCTConvert.h
+index 85b2b72..4b01038 100644
+--- a/node_modules/react-native/React/Base/RCTConvert.h
++++ b/node_modules/react-native/React/Base/RCTConvert.h
+@@ -8,6 +8,7 @@
+ #import <QuartzCore/QuartzCore.h>
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTAnimationType.h>
+ #import <React/RCTBorderCurve.h>
+ #import <React/RCTBorderStyle.h>
+@@ -17,6 +18,17 @@
+ #import <React/RCTPointerEvents.h>
+ #import <React/RCTTextDecorationLineType.h>
+ #import <yoga/Yoga.h>
++#else
++#import "RCTAnimationType.h"
++#import "RCTBorderCurve.h"
++#import "RCTBorderStyle.h"
++#import "RCTCursor.h"
++#import "RCTDefines.h"
++#import "RCTLog.h"
++#import "RCTPointerEvents.h"
++#import "RCTTextDecorationLineType.h"
++#import "Yoga.h"
++#endif
+ 
+ typedef NS_ENUM(NSInteger, RCTColorSpace) {
+   RCTColorSpaceSRGB,
+diff --git a/node_modules/react-native/React/Base/RCTEventDispatcherProtocol.h b/node_modules/react-native/React/Base/RCTEventDispatcherProtocol.h
+index 170135b..1b5d39b 100644
+--- a/node_modules/react-native/React/Base/RCTEventDispatcherProtocol.h
++++ b/node_modules/react-native/React/Base/RCTEventDispatcherProtocol.h
+@@ -7,8 +7,13 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTBridgeProxy.h>
++#else
++#import "RCTBridge.h"
++#import "RCTBridgeProxy.h"
++#endif
+ 
+ /**
+  * The threshold at which text inputs will start warning that the JS thread
+diff --git a/node_modules/react-native/React/Base/RCTJSThread.h b/node_modules/react-native/React/Base/RCTJSThread.h
+index 57503e4..e6a8c8e 100644
+--- a/node_modules/react-native/React/Base/RCTJSThread.h
++++ b/node_modules/react-native/React/Base/RCTJSThread.h
+@@ -8,7 +8,11 @@
+ #import <Foundation/Foundation.h>
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTDefines.h>
++#else
++#import "RCTDefines.h"
++#endif
+ 
+ /**
+  * This constant can be returned from +methodQueue to force module
+diff --git a/node_modules/react-native/React/Base/RCTJavaScriptLoader.h b/node_modules/react-native/React/Base/RCTJavaScriptLoader.h
+index f6fcfc5..e20ad95 100755
+--- a/node_modules/react-native/React/Base/RCTJavaScriptLoader.h
++++ b/node_modules/react-native/React/Base/RCTJavaScriptLoader.h
+@@ -7,7 +7,11 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTDefines.h>
++#else
++#import "RCTDefines.h"
++#endif
+ 
+ extern NSString *const RCTJavaScriptLoaderErrorDomain;
+ 
+diff --git a/node_modules/react-native/React/Base/RCTLog.h b/node_modules/react-native/React/Base/RCTLog.h
+index f33362e..65efe26 100644
+--- a/node_modules/react-native/React/Base/RCTLog.h
++++ b/node_modules/react-native/React/Base/RCTLog.h
+@@ -7,9 +7,15 @@
+ 
+ #import <Foundation/Foundation.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTAssert.h>
+ #import <React/RCTDefines.h>
+ #import <React/RCTUtils.h>
++#else
++#import "RCTAssert.h"
++#import "RCTDefines.h"
++#import "RCTUtils.h"
++#endif
+ 
+ @class RCTModuleRegistry;
+ @class RCTCallableJSModules;
+diff --git a/node_modules/react-native/React/Base/RCTRootView.h b/node_modules/react-native/React/Base/RCTRootView.h
+index 8acf009..3cf6039 100644
+--- a/node_modules/react-native/React/Base/RCTRootView.h
++++ b/node_modules/react-native/React/Base/RCTRootView.h
+@@ -7,9 +7,15 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTEventDispatcherProtocol.h>
++#else
++#import "RCTBridge.h"
++#import "RCTBridgeModule.h"
++#import "RCTEventDispatcherProtocol.h"
++#endif
+ 
+ @protocol RCTRootViewDelegate;
+ 
+diff --git a/node_modules/react-native/React/Base/RCTUtils.h b/node_modules/react-native/React/Base/RCTUtils.h
+index aaa0bd2..6a3b8ca 100644
+--- a/node_modules/react-native/React/Base/RCTUtils.h
++++ b/node_modules/react-native/React/Base/RCTUtils.h
+@@ -9,8 +9,13 @@
+ #import <Foundation/Foundation.h>
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTDefines.h>)
+ #import <React/RCTAssert.h>
+ #import <React/RCTDefines.h>
++#else
++#import "RCTAssert.h"
++#import "RCTDefines.h"
++#endif
+ 
+ NS_ASSUME_NONNULL_BEGIN
+ 
+diff --git a/node_modules/react-native/React/CoreModules/RCTEventDispatcher.h b/node_modules/react-native/React/CoreModules/RCTEventDispatcher.h
+index 3b31791..1deb917 100644
+--- a/node_modules/react-native/React/CoreModules/RCTEventDispatcher.h
++++ b/node_modules/react-native/React/CoreModules/RCTEventDispatcher.h
+@@ -7,9 +7,15 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTEventDispatcherProtocol.h>
+ #import <React/RCTInitializing.h>
++#else
++#import "RCTBridge.h"
++#import "RCTEventDispatcherProtocol.h"
++#import "RCTInitializing.h"
++#endif
+ /**
+  * This class wraps the -[RCTBridge enqueueJSCall:args:] method, and
+  * provides some convenience methods for generating event calls.
+diff --git a/node_modules/react-native/React/Modules/RCTEventEmitter.h b/node_modules/react-native/React/Modules/RCTEventEmitter.h
+index 82fbf40..b1551fc 100644
+--- a/node_modules/react-native/React/Modules/RCTEventEmitter.h
++++ b/node_modules/react-native/React/Modules/RCTEventEmitter.h
+@@ -5,7 +5,11 @@
+  * LICENSE file in the root directory of this source tree.
+  */
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
++#else
++#import "RCTBridge.h"
++#endif
+ 
+ /**
+  * RCTEventEmitter is an abstract base class to be used for modules that emit
+diff --git a/node_modules/react-native/React/Modules/RCTUIManager.h b/node_modules/react-native/React/Modules/RCTUIManager.h
+index cd882d9..ca25dec 100644
+--- a/node_modules/react-native/React/Modules/RCTUIManager.h
++++ b/node_modules/react-native/React/Modules/RCTUIManager.h
+@@ -7,12 +7,21 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTBridge.h>)
+ #import <React/RCTBridge.h>
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTBridgeProxy.h>
+ #import <React/RCTInvalidating.h>
+ #import <React/RCTRootView.h>
+ #import <React/RCTViewManager.h>
++#else
++#import "RCTBridge.h"
++#import "RCTBridgeModule.h"
++#import "RCTBridgeProxy.h"
++#import "RCTInvalidating.h"
++#import "RCTRootView.h"
++#import "RCTViewManager.h"
++#endif
+ 
+ /**
+  * Posted right before re-render happens. This is a chance for views to invalidate their state so
+diff --git a/node_modules/react-native/React/Views/RCTView.h b/node_modules/react-native/React/Views/RCTView.h
+index 8abda6e..e2ea573 100644
+--- a/node_modules/react-native/React/Views/RCTView.h
++++ b/node_modules/react-native/React/Views/RCTView.h
+@@ -7,11 +7,19 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTComponent.h>)
+ #import <React/RCTBorderCurve.h>
+ #import <React/RCTBorderStyle.h>
+ #import <React/RCTComponent.h>
+ #import <React/RCTCursor.h>
+ #import <React/RCTPointerEvents.h>
++#else
++#import "RCTBorderCurve.h"
++#import "RCTBorderStyle.h"
++#import "RCTComponent.h"
++#import "RCTCursor.h"
++#import "RCTPointerEvents.h"
++#endif
+ 
+ extern const UIAccessibilityTraits SwitchAccessibilityTrait;
+ 
+diff --git a/node_modules/react-native/React/Views/RCTViewManager.h b/node_modules/react-native/React/Views/RCTViewManager.h
+index ed17a43..e2aa27c 100644
+--- a/node_modules/react-native/React/Views/RCTViewManager.h
++++ b/node_modules/react-native/React/Views/RCTViewManager.h
+@@ -7,12 +7,21 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTBridgeModule.h>)
+ #import <React/RCTBridgeModule.h>
+ #import <React/RCTConvert.h>
+ #import <React/RCTDefines.h>
+ #import <React/RCTEventDispatcherProtocol.h>
+ #import <React/RCTLog.h>
+ #import <React/UIView+React.h>
++#else
++#import "RCTBridgeModule.h"
++#import "RCTConvert.h"
++#import "RCTDefines.h"
++#import "RCTEventDispatcherProtocol.h"
++#import "RCTLog.h"
++#import "UIView+React.h"
++#endif
+ 
+ @class RCTBridge;
+ @class RCTShadowView;
+diff --git a/node_modules/react-native/React/Views/UIView+React.h b/node_modules/react-native/React/Views/UIView+React.h
+index fbc8ca0..d823fa4 100644
+--- a/node_modules/react-native/React/Views/UIView+React.h
++++ b/node_modules/react-native/React/Views/UIView+React.h
+@@ -7,9 +7,15 @@
+ 
+ #import <UIKit/UIKit.h>
+ 
++#if __has_include(<React/RCTComponent.h>)
+ #import <React/RCTComponent.h>
+ #import <React/RCTConvert.h>
+ #import <yoga/YGEnums.h>
++#else
++#import "RCTComponent.h"
++#import "RCTConvert.h"
++#import "YGEnums.h"
++#endif
+ 
+ @class RCTShadowView;
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGConfig.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGConfig.h
+index 12f6e20..dedc4fe 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGConfig.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGConfig.h
+@@ -11,8 +11,13 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ 
++#if __has_include(<yoga/YGMacros.h>)
+ #include <yoga/YGEnums.h>
+ #include <yoga/YGMacros.h>
++#else
++#include "YGEnums.h"
++#include "YGMacros.h"
++#endif
+ 
+ YG_EXTERN_C_BEGIN
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGEnums.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGEnums.h
+index bb83bcf..0da550a 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGEnums.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGEnums.h
+@@ -8,7 +8,11 @@
+ // @generated by enums.py
+ // clang-format off
+ #pragma once
++#if __has_include(<yoga/YGMacros.h>)
+ #include <yoga/YGMacros.h>
++#else
++#include "YGMacros.h"
++#endif
+ 
+ YG_EXTERN_C_BEGIN
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGNode.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGNode.h
+index de797b8..84c2b73 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGNode.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGNode.h
+@@ -10,9 +10,15 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ 
++#if __has_include(<yoga/YGMacros.h>)
+ #include <yoga/YGConfig.h>
+ #include <yoga/YGEnums.h>
+ #include <yoga/YGMacros.h>
++#else
++#include "YGConfig.h"
++#include "YGEnums.h"
++#include "YGMacros.h"
++#endif
+ 
+ YG_EXTERN_C_BEGIN
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeLayout.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeLayout.h
+index 4f25af2..eec5723 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeLayout.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeLayout.h
+@@ -9,9 +9,15 @@
+ 
+ #include <stdbool.h>
+ 
++#if __has_include(<yoga/YGMacros.h>)
+ #include <yoga/YGConfig.h>
+ #include <yoga/YGEnums.h>
+ #include <yoga/YGMacros.h>
++#else
++#include "YGConfig.h"
++#include "YGEnums.h"
++#include "YGMacros.h"
++#endif
+ 
+ YG_EXTERN_C_BEGIN
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeStyle.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeStyle.h
+index 21b8326..48e93dc 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeStyle.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGNodeStyle.h
+@@ -9,8 +9,13 @@
+ 
+ #include <stddef.h>
+ 
++#if __has_include(<yoga/YGNode.h>)
+ #include <yoga/YGNode.h>
+ #include <yoga/YGValue.h>
++#else
++#include "YGNode.h"
++#include "YGValue.h"
++#endif
+ 
+ YG_EXTERN_C_BEGIN
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGPixelGrid.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGPixelGrid.h
+index e2a6aeb..4b2c88c 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGPixelGrid.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGPixelGrid.h
+@@ -9,9 +9,15 @@
+ 
+ #include <stdbool.h>
+ 
++#if __has_include(<yoga/YGMacros.h>)
+ #include <yoga/YGConfig.h>
+ #include <yoga/YGEnums.h>
+ #include <yoga/YGMacros.h>
++#else
++#include "YGConfig.h"
++#include "YGEnums.h"
++#include "YGMacros.h"
++#endif
+ 
+ YG_EXTERN_C_BEGIN
+ 
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/YGValue.h b/node_modules/react-native/ReactCommon/yoga/yoga/YGValue.h
+index 1381352..ad13155 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/YGValue.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/YGValue.h
+@@ -9,8 +9,13 @@
+ 
+ #include <stdbool.h>
+ 
++#if __has_include(<yoga/YGMacros.h>)
+ #include <yoga/YGEnums.h>
+ #include <yoga/YGMacros.h>
++#else
++#include "YGEnums.h"
++#include "YGMacros.h"
++#endif
+ 
+ /**
+  * Float value to represent "undefined" in style values.
+diff --git a/node_modules/react-native/ReactCommon/yoga/yoga/Yoga.h b/node_modules/react-native/ReactCommon/yoga/yoga/Yoga.h
+index 97f05ed..5d1857d 100644
+--- a/node_modules/react-native/ReactCommon/yoga/yoga/Yoga.h
++++ b/node_modules/react-native/ReactCommon/yoga/yoga/Yoga.h
+@@ -11,6 +11,7 @@
+  * `#include <yoga/Yoga.h>` includes all of Yoga's public headers.
+  */
+ 
++#if __has_include(<yoga/YGConfig.h>)
+ #include <yoga/YGConfig.h> // IWYU pragma: export
+ #include <yoga/YGEnums.h> // IWYU pragma: export
+ #include <yoga/YGMacros.h> // IWYU pragma: export
+@@ -19,3 +20,13 @@
+ #include <yoga/YGNodeStyle.h> // IWYU pragma: export
+ #include <yoga/YGPixelGrid.h> // IWYU pragma: export
+ #include <yoga/YGValue.h> // IWYU pragma: export
++#else
++#include "YGConfig.h" // IWYU pragma: export
++#include "YGEnums.h" // IWYU pragma: export
++#include "YGMacros.h" // IWYU pragma: export
++#include "YGNode.h" // IWYU pragma: export
++#include "YGNodeLayout.h" // IWYU pragma: export
++#include "YGNodeStyle.h" // IWYU pragma: export
++#include "YGPixelGrid.h" // IWYU pragma: export
++#include "YGValue.h" // IWYU pragma: export
++#endif
+diff --git a/node_modules/react-native/scripts/cocoapods/rncore.rb b/node_modules/react-native/scripts/cocoapods/rncore.rb
+index 09cd883..de79d9e 100644
+--- a/node_modules/react-native/scripts/cocoapods/rncore.rb
++++ b/node_modules/react-native/scripts/cocoapods/rncore.rb
+@@ -160,7 +160,7 @@ class ReactNativeCoreUtils
+         rncore_log("  #{Pathname.new(destinationDebug).relative_path_from(Pathname.pwd).to_s}")
+         rncore_log("  #{Pathname.new(destinationRelease).relative_path_from(Pathname.pwd).to_s}")
+ 
+-        return {:http => URI::File.build(path: destinationDebug).to_s }
++        return {:http => "file://" + URI::DEFAULT_PARSER.escape(destinationDebug) }
+     end
+ 
+     def self.podspec_source_download_prebuilt_nightly_tarball()
+@@ -196,7 +196,7 @@ class ReactNativeCoreUtils
+         rncore_log("Resolved nightly ReactNativeCore-prebuilt version:")
+         rncore_log("  #{Pathname.new(destinationDebug).relative_path_from(Pathname.pwd).to_s}")
+         rncore_log("  #{Pathname.new(destinationRelease).relative_path_from(Pathname.pwd).to_s}")
+-        return {:http => URI::File.build(path: destinationDebug).to_s }
++        return {:http => "file://" + URI::DEFAULT_PARSER.escape(destinationDebug) }
+     end
+ 
+     def self.process_dsyms(frameworkTarball, dSymsTarball)
+diff --git a/node_modules/react-native/scripts/cocoapods/rndependencies.rb b/node_modules/react-native/scripts/cocoapods/rndependencies.rb
+index a901840..e69c1ee 100644
+--- a/node_modules/react-native/scripts/cocoapods/rndependencies.rb
++++ b/node_modules/react-native/scripts/cocoapods/rndependencies.rb
+@@ -161,7 +161,7 @@ class ReactNativeDependenciesUtils
+         destinationDebug = download_stable_rndeps(@@react_native_path, @@react_native_version, :debug)
+         download_stable_rndeps(@@react_native_path, @@react_native_version, :release)
+ 
+-        return {:http => URI::File.build(path: destinationDebug).to_s }
++        return {:http => "file://" + URI::DEFAULT_PARSER.escape(destinationDebug) }
+     end
+ 
+     def self.release_tarball_url(version, build_type)
+@@ -228,7 +228,7 @@ class ReactNativeDependenciesUtils
+         destinationDebug = download_nightly_rndeps(@@react_native_path, @@react_native_version, :debug)
+         download_nightly_rndeps(@@react_native_path, @@react_native_version, :release)
+ 
+-        return {:http => URI::File.build(path: destinationDebug).to_s }
++        return {:http => "file://" + URI::DEFAULT_PARSER.escape(destinationDebug) }
+         return {:http => url}
+     end
+ 
