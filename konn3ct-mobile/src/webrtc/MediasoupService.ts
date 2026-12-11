@@ -2871,10 +2871,40 @@ export class MediasoupService {
     }
   }
 
-  public audioOutputMode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth' = 'speaker';
+  public audioOutputMode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth' = 'auto';
   public videoQualityMode: 'auto' | 'hd' | 'sd' = 'auto';
   private _audioRouteRestoreTimers: ReturnType<typeof setTimeout>[] = [];
   private _wasInterruptedByExternalCall: boolean = false;
+  private _btPermissionRequested: boolean = false;
+
+  /**
+   * Requests Android 12+ (API 31+) BLUETOOTH_CONNECT runtime permission once per session
+   * so AudioManager.availableCommunicationDevices can enumerate and route to Bluetooth headsets.
+   */
+  public async ensureAndroidBluetoothPermission(): Promise<boolean> {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const rn = require('react-native');
+      if (rn?.Platform?.OS !== 'android') return true;
+      if (Number(rn?.Platform?.Version) < 31) return true;
+      const PermissionsAndroid = rn?.PermissionsAndroid;
+      const perm = PermissionsAndroid?.PERMISSIONS?.BLUETOOTH_CONNECT || 'android.permission.BLUETOOTH_CONNECT';
+      if (!PermissionsAndroid) return false;
+      const alreadyGranted = await PermissionsAndroid.check?.(perm);
+      if (alreadyGranted) return true;
+      if (this._btPermissionRequested) return false;
+      this._btPermissionRequested = true;
+      const result = await PermissionsAndroid.request?.(perm, {
+        title: 'Bluetooth Audio Permission',
+        message: 'Allow Bluetooth access so meeting audio can automatically route to your Bluetooth headset or earbuds.',
+        buttonPositive: 'Allow',
+        buttonNegative: 'Not Now',
+      });
+      return result === PermissionsAndroid.RESULTS?.GRANTED;
+    } catch {
+      return false;
+    }
+  }
 
   public getVideoEncodingForQuality(mode: 'auto' | 'hd' | 'sd'): { maxBitrate: number; maxFramerate: number; scaleResolutionDownBy?: number } {
     if (mode === 'hd') {
@@ -2889,6 +2919,9 @@ export class MediasoupService {
   public setAudioOutput(mode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
     this.audioOutputMode = mode;
     this._lastAudioRoute = mode;
+    if (mode === 'bluetooth' || mode === 'auto') {
+      void this.ensureAndroidBluetoothPermission();
+    }
     // Always enforce on native Android AudioManager (handles MODE_IN_COMMUNICATION + Android 12+ setCommunicationDevice)
     try {
       MeetingService?.enforceAudioRoute?.(mode);
@@ -2920,9 +2953,9 @@ export class MediasoupService {
           InCallManager.setForceSpeakerphoneOn?.(null);
           InCallManager.chooseAudioRoute?.('BLUETOOTH');
         } else {
-          // 'auto' — default to speakerphone for video meetings unless headset is active
+          // 'auto' — let native MeetingService / KonnIosAudioSession prefer Bluetooth/wired headset
+          // when connected and fall back to loudspeaker when no external headset is attached.
           InCallManager.setForceSpeakerphoneOn?.(null);
-          InCallManager.setSpeakerphoneOn?.(true);
         }
       }
       console.log(`[AudioOutput] Switched audio output route to: ${mode}`);

@@ -102,6 +102,8 @@ import {
   Phone,
   Radio,
   Volume2,
+  Bluetooth,
+  Headphones,
   BarChart2,
   Disc,
   Square,
@@ -171,6 +173,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const initialCameraOn = cameraOn ?? true;
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const audioOutputMode = useSettingsStore((s) => s.audioOutputMode);
+  const setAudioOutputMode = useSettingsStore((s) => s.setAudioOutputMode);
   const [remoteStreams, setRemoteStreams] = useState<RemoteParticipant[]>([]);
   const [isConnected, setIsConnected] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(!initialMicOn);
@@ -830,14 +834,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const expoAudio = require("expo-audio");
         if (expoAudio && typeof expoAudio.createAudioPlayer === "function") {
-          const isEarpiece = useSettingsStore.getState().audioOutputMode === "earpiece";
+          const currentOutputMode = useSettingsStore.getState().audioOutputMode;
+          const isEarpiece = currentOutputMode === "earpiece";
           try {
             await expoAudio.setAudioModeAsync?.({
               playsInSilentMode: true,
               interruptionMode: "mixWithOthers",
               shouldRouteThroughEarpiece: isEarpiece,
             });
-            InCallManager.setForceSpeakerphoneOn(isEarpiece ? false : true);
+            if (currentOutputMode === "speaker") {
+              InCallManager.setForceSpeakerphoneOn(true);
+            } else if (currentOutputMode === "earpiece") {
+              InCallManager.setForceSpeakerphoneOn(false);
+            } else {
+              InCallManager.setForceSpeakerphoneOn(null);
+            }
           } catch (_) {}
 
           let playUri = `data:${mimeType};base64,${base64Audio}`;
@@ -1732,6 +1743,24 @@ export default function MeetingScreen({ route, navigation }: Props) {
       },
     );
 
+    // Android Bluetooth / wired headset hot-plug route change recovery
+    const androidAudioRouteSub = DeviceEventEmitter.addListener(
+      'KonnAudioRouteChanged',
+      (data?: { action?: string; desiredRoute?: string }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        if (data?.action === 'added') {
+          const currentMode = useSettingsStore.getState().audioOutputMode;
+          if (currentMode === 'speaker') {
+            useSettingsStore.getState().setAudioOutputMode('auto');
+            serviceRef.current.setAudioOutput('auto');
+            return;
+          }
+        }
+        serviceRef.current.restoreAudioRouteAfterInterruption(`android_route_${data?.action || 'change'}`);
+        void serviceRef.current._refreshActiveMicAfterInterruption?.();
+      },
+    );
+
     // Native foreground-service heartbeat (fires every 8s on Android main Looper even when
     // JS timers are throttled while viewing a PDF or another app during screen share)
     const heartbeatSub = DeviceEventEmitter.addListener(
@@ -1765,9 +1794,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
         );
         iosAudioRouteSub = iosAudioEmitter.addListener(
           'KonnIosAudioRouteChanged',
-          () => {
+          (data?: { reason?: number; reasonName?: string }) => {
             if (leavingRef.current || !serviceRef.current) return;
-            serviceRef.current.restoreAudioRouteAfterInterruption('ios_route_change');
+            // When AirPods/Bluetooth/wired headset is newly connected on iOS, avoid overriding it
+            // back to loudspeaker if the user was on default 'speaker' mode.
+            if (data?.reasonName === 'new_device') {
+              const currentMode = useSettingsStore.getState().audioOutputMode;
+              if (currentMode === 'speaker') {
+                useSettingsStore.getState().setAudioOutputMode('auto');
+                serviceRef.current.setAudioOutput('auto');
+                return;
+              }
+            }
+            serviceRef.current.restoreAudioRouteAfterInterruption(
+              `ios_route_${data?.reasonName || 'change'}`,
+            );
           },
         );
       } catch (err) {
@@ -1779,6 +1820,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       subscription.remove();
       audioFocusSub?.remove?.();
       audioModeSub?.remove?.();
+      androidAudioRouteSub?.remove?.();
       heartbeatSub?.remove?.();
       iosAudioInterruptionSub?.remove?.();
       iosAudioRouteSub?.remove?.();
@@ -3561,6 +3603,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 onPress={copyMeetingLink}
               >
                 <UserPlus size={14} color={tokens.primary} strokeWidth={2.5} />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.headerIconBtn}
+                activeOpacity={0.7}
+                testID="header-audio-output-btn"
+                accessibilityLabel={`Audio output: ${audioOutputMode}`}
+                onPress={() => {
+                  const order: Array<"auto" | "speaker" | "bluetooth" | "earpiece"> = [
+                    "auto",
+                    "speaker",
+                    "bluetooth",
+                    "earpiece",
+                  ];
+                  const next = order[(order.indexOf(audioOutputMode) + 1) % order.length];
+                  setAudioOutputMode(next);
+                  serviceRef.current?.setAudioOutput(next);
+                }}
+              >
+                {audioOutputMode === "bluetooth" ? (
+                  <Bluetooth size={14} color={tokens.primary} strokeWidth={2.2} />
+                ) : audioOutputMode === "earpiece" ? (
+                  <Phone size={14} color={tokens.textPrimary} strokeWidth={2} />
+                ) : audioOutputMode === "auto" ? (
+                  <Headphones size={14} color={tokens.primary} strokeWidth={2.2} />
+                ) : (
+                  <Volume2 size={14} color={tokens.textPrimary} strokeWidth={2} />
+                )}
               </TouchableOpacity>
               <TouchableOpacity
                 style={styles.headerIconBtn}

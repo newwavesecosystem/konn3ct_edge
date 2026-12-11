@@ -18,7 +18,7 @@ interface SettingsState {
   chatNotificationSound: boolean;
   /** Show an in-app toast/banner for incoming chat messages. Default: true */
   chatToastEnabled: boolean;
-  /** Preferred audio output routing during meetings. Default: 'speaker' */
+  /** Preferred audio output routing during meetings. Default: 'auto' (headset/Bluetooth if connected, otherwise loudspeaker) */
   audioOutputMode: AudioOutputMode;
   /** Preferred outgoing/incoming video quality mode. Default: 'auto' */
   videoQualityMode: VideoQualityMode;
@@ -50,7 +50,7 @@ const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
 export const useSettingsStore = create<SettingsState>((set, get) => ({
   chatNotificationSound: true,
   chatToastEnabled: true,
-  audioOutputMode: 'speaker',
+  audioOutputMode: 'auto',
   videoQualityMode: 'auto',
   isHydrated: false,
 
