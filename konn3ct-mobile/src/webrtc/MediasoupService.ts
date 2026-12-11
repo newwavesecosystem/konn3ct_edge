@@ -3340,13 +3340,7 @@ export class MediasoupService {
       // Resume the consumer natively (Mobile requires explicit resume)
       consumer.resume();
       
-      try {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: 'resume', consumerId: consumer.id }));
-        }
-      } catch (err) {
-        console.error('Failed to notify server of consumer resume', err);
-      }
+      await this._resumeConsumerOnServer(consumer.id);
       
       this.notifyStreamUpdate();
       return true;
@@ -3354,6 +3348,29 @@ export class MediasoupService {
       console.error('Failed to consume', err);
       return false;
     }
+  }
+
+  /**
+   * Sends a server-side consumer resume request and waits for 'resumed' ack
+   * with short backoff retries so transient WS/RPC drops don't leave audio permanently paused.
+   */
+  private async _resumeConsumerOnServer(consumerId: string, maxAttempts = 3): Promise<boolean> {
+    const delays = [400, 1000];
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      try {
+        await this.request('resume', 'resumed', { consumerId });
+        return true;
+      } catch (err) {
+        console.warn(`[MediasoupService] Failed to resume consumer ${consumerId} (attempt ${attempt}/${maxAttempts}):`, err);
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, delays[attempt - 1] ?? 1000));
+        }
+      }
+    }
+    return false;
   }
 
   public disconnect() {
@@ -3514,6 +3531,12 @@ export class MediasoupService {
             errback(e as Error);
           }
         });
+
+        // Re-attach Recv Transport ICE connection state listener so subsequent drops are detected
+        this.recvTransport.on('connectionstatechange', (state: string) => {
+          console.log(`[Transport] Restored recv transport ICE state: ${state}`);
+          this._handleTransportIceStateChange('recv', state);
+        });
       } else {
         // Transport is present and transitional/connected — show banner only for actual consumer repair
         const health = this._getMeetingHealth();
@@ -3544,19 +3567,17 @@ export class MediasoupService {
         await this.consumeRemote(p.producerId, p.userId, p.kind, p.appData);
       }
 
-      // 4. Resume all remote audio consumers
-      this.consumers.forEach((consumer) => {
+      // 4. Resume all remote audio consumers (with ack & retry)
+      for (const consumer of Array.from(this.consumers.values())) {
         if (consumer.kind === 'audio') {
           try {
             consumer.resume();
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.ws.send(JSON.stringify({ type: 'resume', consumerId: consumer.id }));
-            }
+            await this._resumeConsumerOnServer(consumer.id);
           } catch (err) {
             console.warn(`[MediaRecovery] Error resuming consumer ${consumer.id}:`, err);
           }
         }
-      });
+      }
 
       this.notifyStreamUpdate();
 

@@ -4235,4 +4235,23 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(podfileFixSrc).toContain('React-Core-prebuilt/React.xcframework/Headers');
     expect(podfileFixSrc).toContain('ReactCodegen');
   });
+
+  it('retries server-side consumer resume with ack in MediasoupService._resumeConsumerOnServer', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-mobile-resume-retry');
+    (globalThis as any).WebSocket = { OPEN: 1 };
+    svc.ws = { readyState: 1, send: vi.fn(), close: vi.fn() };
+
+    let calls = 0;
+    svc.request = vi.fn(async () => {
+      calls++;
+      if (calls === 1) throw new Error('Transient WS timeout');
+      return { type: 'resumed' };
+    });
+
+    const ok = await svc._resumeConsumerOnServer('consumer-audio-99', 3);
+    expect(ok).toBe(true);
+    expect(svc.request).toHaveBeenCalledTimes(2);
+    expect(svc.request).toHaveBeenCalledWith('resume', 'resumed', { consumerId: 'consumer-audio-99' });
+  });
 });
