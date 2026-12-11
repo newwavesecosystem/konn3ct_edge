@@ -222,6 +222,7 @@ function ResilienceStageOverlay() {
     degradationReason,
     enterTranscriptOnlyMode,
     exitTranscriptOnlyMode,
+    exitAudioOnlyMode,
     catchUpSummary,
     dismissCatchUpSummary,
     captions,
@@ -287,15 +288,23 @@ function ResilienceStageOverlay() {
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
             <span>
-              {degradationReason || "Weak connection detected — video paused automatically to keep your voice crystal clear."}
+              {degradationReason || "Weak internet — video paused to keep your audio clear."}
             </span>
           </div>
-          <button
-            onClick={enterTranscriptOnlyMode}
-            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium transition-colors"
-          >
-            Audio breaking up? Switch to Live Transcript Mode
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={exitAudioOnlyMode}
+              className="px-2.5 py-1 rounded-lg bg-brand-green hover:bg-brand-green/90 text-white font-semibold transition-colors"
+            >
+              Restore Video
+            </button>
+            <button
+              onClick={enterTranscriptOnlyMode}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium transition-colors"
+            >
+              Audio breaking up? Switch to Live Transcript Mode
+            </button>
+          </div>
         </div>
       )}
 
@@ -306,7 +315,7 @@ function ResilienceStageOverlay() {
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
               <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                Ultra-Low Bandwidth • Live Transcript Survival Mode (&lt;1 kbps)
+                Very Weak Internet • Live Captions Mode
               </span>
             </div>
             <button
@@ -318,7 +327,7 @@ function ResilienceStageOverlay() {
           </div>
 
           <p className="text-xs text-zinc-400">
-            Your link is currently too weak for voice packets, so broken audio has been muted. Follow every word live below and reply via text—we&apos;ll also summarize everything when your signal recovers.
+            Your internet is currently too weak for audio, so we&apos;ve switched to live captions. Follow along below and reply in chat — we&apos;ll restore audio automatically once your signal improves.
           </p>
 
           {activeSpeakers.length > 0 && (

@@ -4907,11 +4907,30 @@ export class MediasoupService {
 
   // ── Adaptive Network Controller & Survival Degradation Ladder ──────────────
 
+  private _adaptationEpoch: number = 0;
+  private _manualDegradationCooldownUntil: number = 0;
+
+  private _sendConsumerAdaptationChanges(changes: Array<{
+    consumerId: string;
+    spatialLayer?: number;
+    temporalLayer?: number;
+    priority?: number;
+    pausedByNetwork?: boolean;
+  }>): void {
+    if (!changes.length || this.ws?.readyState !== WebSocket.OPEN) return;
+    this._adaptationEpoch += 1;
+    this.ws.send(JSON.stringify({
+      type: 'set_consumer_adaptation',
+      adaptationEpoch: this._adaptationEpoch,
+      changes,
+    }));
+  }
+
   private _setDegradationStage(stage: 'normal' | 'audio_only' | 'transcript_only', reason?: string) {
     if (this.degradationStage === stage) return;
     this.degradationStage = stage;
     useMeetingStore.getState().setDegradationStage(stage, reason || null);
-    if ((stage === 'transcript_only' || stage === 'audio_only') && APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+    if (stage === 'transcript_only' && APP_CONFIG.SHOW_AI_INTELLIGENCE) {
       useMeetingStore.getState().setIsCaptionsEnabled(true);
     }
     this.onDegradationStageChange?.(stage, reason);
@@ -4920,9 +4939,9 @@ export class MediasoupService {
   /**
    * Enter Audio-Only Mode (low bandwidth): suspends outgoing camera and pauses remote camera consumers.
    */
-  public enterAudioOnlyMode(reason: string = 'Low bandwidth mode enabled'): void {
+  public enterAudioOnlyMode(reason: string = 'Weak internet — video paused to keep your audio clear'): void {
     if (this.degradationStage === 'transcript_only') {
-      this.exitTranscriptOnlyMode();
+      this.exitTranscriptOnlyMode(false);
     }
     this._setDegradationStage('audio_only', reason);
     this._degradedSinceTimestamp = Date.now();
@@ -4935,25 +4954,26 @@ export class MediasoupService {
     }
 
     // Pause remote camera consumers (keep audio & screen share)
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       if (consumer.kind === 'video' && !this.screenConsumerIds.has(cid)) {
         try { consumer.pause(); } catch (_) {}
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
-            consumerId: cid,
-            pause: true
-          }));
-        }
+        changes.push({ consumerId: cid, pausedByNetwork: true });
       }
     });
+    this._sendConsumerAdaptationChanges(changes);
   }
 
   /**
    * Exit Audio-Only Mode and restore normal video.
    */
-  public exitAudioOnlyMode(): void {
+  public exitAudioOnlyMode(manual: boolean = true): void {
     if (this.degradationStage !== 'audio_only') return;
+    if (manual) {
+      this._manualDegradationCooldownUntil = Date.now() + 60_000;
+    }
+    this._severeAudioLossWindows = 0;
+    this._goodAudioRecoveryWindows = 0;
     this._setDegradationStage('normal');
     this._cameraSuppressedByNetwork = false;
 
@@ -4962,18 +4982,17 @@ export class MediasoupService {
       this.sendCameraState(true, false, null);
     }
 
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       if (consumer.kind === 'video' && !this.screenConsumerIds.has(cid) && consumer.paused) {
         try { consumer.resume(); } catch (_) {}
+        changes.push({ consumerId: cid, pausedByNetwork: false });
         if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
-            consumerId: cid,
-            pause: false
-          }));
+          this.ws.send(JSON.stringify({ type: 'resume', consumerId: cid }));
         }
       }
     });
+    this._sendConsumerAdaptationChanges(changes);
 
     if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
       if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
@@ -4997,7 +5016,7 @@ export class MediasoupService {
     }
     this._setDegradationStage(
       'transcript_only',
-      reason || (manual ? 'Transcript-Only Mode enabled manually' : 'Severe packet loss — switched to Transcript-Only Survival Mode')
+      reason || (manual ? 'Live captions mode is on' : 'Very weak internet — showing live captions so you don\'t miss anything')
     );
 
     if (this.localVideoProducer && !this.localVideoProducer.closed) {
@@ -5006,23 +5025,22 @@ export class MediasoupService {
       this.sendCameraState(false, true, 'network_auto');
     }
 
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       try { consumer.pause(); } catch (_) {}
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({
-          type: 'set_consumer_adaptation',
-          consumerId: cid,
-          pause: true
-        }));
-      }
+      changes.push({ consumerId: cid, pausedByNetwork: true });
     });
+    this._sendConsumerAdaptationChanges(changes);
   }
 
   /**
    * Exit Transcript-Only Survival Mode and request an AI Catch-Up Summary of missed speech.
    */
-  public exitTranscriptOnlyMode(): void {
+  public exitTranscriptOnlyMode(manual: boolean = true): void {
     this._manualTranscriptOnly = false;
+    if (manual) {
+      this._manualDegradationCooldownUntil = Date.now() + 60_000;
+    }
     this._severeAudioLossWindows = 0;
     this._goodAudioRecoveryWindows = 0;
     this._cameraSuppressedByNetwork = false;
@@ -5033,17 +5051,15 @@ export class MediasoupService {
       this.sendCameraState(true, false, null);
     }
 
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       try { consumer.resume(); } catch (_) {}
+      changes.push({ consumerId: cid, pausedByNetwork: false });
       if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({
-          type: 'set_consumer_adaptation',
-          consumerId: cid,
-          pause: false
-        }));
         this.ws.send(JSON.stringify({ type: 'resume', consumerId: cid }));
       }
     });
+    this._sendConsumerAdaptationChanges(changes);
 
     if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
       if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
@@ -5277,10 +5293,6 @@ export class MediasoupService {
       const downlink = this.adaptationController.getDownlinkStats();
       const overallQuality = this.adaptationController.getOverallQualityIndicator();
 
-      if (overallQuality === 'poor_network' && APP_CONFIG.SHOW_AI_INTELLIGENCE) {
-        useMeetingStore.getState().setIsCaptionsEnabled(true);
-      }
-
       // Report network quality to server so remote badges update
       this.ws.send(JSON.stringify({
         type: 'network_quality',
@@ -5293,39 +5305,51 @@ export class MediasoupService {
         degradationMode: this.degradationStage === 'normal' ? null : this.degradationStage
       }));
 
-      // Downlink consumer adaptation
+      // Downlink consumer adaptation (batched in exact SFU `changes` schema)
       if (this.degradationStage === 'normal') {
         const actions = this.adaptationController.computeDownlinkActions();
-        for (const action of actions) {
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
+        this._sendConsumerAdaptationChanges(
+          actions.map((action) => ({
             consumerId: action.consumerId,
             spatialLayer: action.maxSpatialLayer,
             temporalLayer: action.maxTemporalLayer,
-            pause: action.paused
-          }));
-        }
+            priority: action.priority,
+            pausedByNetwork: action.paused,
+          }))
+        );
       }
 
-      // Automatic survival ladder for extreme packet loss (>35% sustained over 3 windows)
-      if (!this._manualTranscriptOnly) {
+      // Automatic survival ladder for extreme packet loss (>35% sustained over 3 windows),
+      // respecting a 60s cooldown after manual Exit and stepping smoothly back up through audio_only.
+      const inManualCooldown = Date.now() < this._manualDegradationCooldownUntil;
+      if (!this._manualTranscriptOnly && !inManualCooldown) {
         if (downlink.packetLossPercent > 35 || uplink.packetLossPercent > 35) {
           this._severeAudioLossWindows++;
           this._goodAudioRecoveryWindows = 0;
           if (this._severeAudioLossWindows >= 3 && this.degradationStage === 'normal') {
-            this.enterAudioOnlyMode('High packet loss detected — video paused to protect audio');
+            this.enterAudioOnlyMode('Weak internet — video paused to keep your audio clear');
           } else if (APP_CONFIG.SHOW_AI_INTELLIGENCE && this._severeAudioLossWindows >= 6 && this.degradationStage === 'audio_only') {
-            this.enterTranscriptOnlyMode(false, 'Extreme packet loss — switched to Live Transcript Survival Mode');
+            this.enterTranscriptOnlyMode(false, 'Very weak internet — showing live captions so you don\'t miss anything');
           }
-        } else if (downlink.packetLossPercent < 8 && uplink.packetLossPercent < 8 && rttMs < 300) {
+        } else if (this.degradationStage === 'transcript_only' && downlink.packetLossPercent < 20 && uplink.packetLossPercent < 20) {
+          // Step up from transcript_only -> audio_only as soon as loss drops below 20% (regardless of RTT)
+          // so users are never trapped in silence on 300ms+ mobile networks.
+          this._severeAudioLossWindows = 0;
+          this._goodAudioRecoveryWindows++;
+          if (this._goodAudioRecoveryWindows >= 2) {
+            this._goodAudioRecoveryWindows = 0;
+            this.enterAudioOnlyMode('Connection improving — audio is back');
+          }
+        } else if (downlink.packetLossPercent < 10 && uplink.packetLossPercent < 10 && rttMs < 450) {
           this._severeAudioLossWindows = 0;
           if (this.degradationStage !== 'normal') {
             this._goodAudioRecoveryWindows++;
             if (this._goodAudioRecoveryWindows >= 4) {
+              this._goodAudioRecoveryWindows = 0;
               if (this.degradationStage === 'transcript_only') {
-                this.exitTranscriptOnlyMode();
+                this.exitTranscriptOnlyMode(false);
               } else if (this.degradationStage === 'audio_only') {
-                this.exitAudioOnlyMode();
+                this.exitAudioOnlyMode(false);
               }
             }
           }

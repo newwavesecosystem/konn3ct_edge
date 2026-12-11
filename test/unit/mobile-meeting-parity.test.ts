@@ -3765,7 +3765,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
       'utf8'
     );
-    expect(mediasoupSrc).toContain("overallQuality === 'poor_network' && APP_CONFIG.SHOW_AI_INTELLIGENCE");
+    expect(mediasoupSrc).toContain("stage === 'transcript_only' && APP_CONFIG.SHOW_AI_INTELLIGENCE");
     expect(mediasoupSrc).toContain('if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;');
 
     // Runtime check: temporarily flip APP_CONFIG.SHOW_AI_INTELLIGENCE to false and verify store refuses caption activation

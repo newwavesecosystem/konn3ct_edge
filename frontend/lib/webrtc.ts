@@ -198,6 +198,8 @@ export class WebRTCClient {
   private criticalStrikeCount: number = 0;
   private recoveryStrikeCount: number = 0;
   private manualTranscriptSurvivalMode: boolean = false;
+  private manualDegradationCooldownUntil: number = 0;
+  private cameraWasOnBeforeTranscriptOnly: boolean = false;
   public onDegradationStageChange?: (stage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected', reason?: string) => void;
   public onCatchUpSummaryReceived?: (summary: { bullets: string[]; mentionedYou: boolean; mentionSnippets: string[]; utteranceCount: number; awayDurationSec: number; sinceTimestamp: number }) => void;
   public onRoleChanged?: (userId: string, role: string, participantId?: string) => void;
@@ -1952,16 +1954,18 @@ export class WebRTCClient {
 
   private evaluateDegradationLadder(directionalStats: DirectionalNetworkStats, iceState: string) {
     if (this.manualTranscriptSurvivalMode) return;
+    if (Date.now() < this.manualDegradationCooldownUntil) return;
 
+    // Only auto-enter transcript_only (which mutes broken remote audio) on sustained
+    // catastrophic packet loss (>= 30% for 5 consecutive ticks = ~10s) — never on a
+    // brief 4s RTT spike or transient ICE disconnected event where Opus FEC is still intelligible.
     const isAudioBreaking =
-      (directionalStats.overall === 'CRITICAL' && (directionalStats.downlinkLossPercent >= 22 || directionalStats.rttMs >= 650)) ||
-      iceState === 'disconnected' ||
-      iceState === 'failed';
+      directionalStats.overall === 'CRITICAL' && directionalStats.downlinkLossPercent >= 30;
 
     if (isAudioBreaking) {
       this.criticalStrikeCount++;
       this.recoveryStrikeCount = 0;
-      if (this.criticalStrikeCount >= 2 && this.degradationStage !== 'transcript_only') {
+      if (this.criticalStrikeCount >= 5 && this.degradationStage !== 'transcript_only') {
         if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
         // Mute broken remote audio consumers so user isn't subjected to robotic/choppy noise
         for (const [, consumer] of this.consumers.entries()) {
@@ -1971,7 +1975,7 @@ export class WebRTCClient {
         }
         this.setDegradationStage('transcript_only', 'Severe packet loss — switched to Live Transcript Survival Mode');
       }
-    } else if (directionalStats.overall === 'POOR' || directionalStats.overall === 'CRITICAL') {
+    } else if (directionalStats.overall === 'POOR' || directionalStats.overall === 'CRITICAL' || iceState === 'disconnected' || iceState === 'failed') {
       this.criticalStrikeCount = 0;
       this.recoveryStrikeCount = 0;
       if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
@@ -1986,8 +1990,28 @@ export class WebRTCClient {
       this.criticalStrikeCount = 0;
       if (this.degradationStage === 'transcript_only') {
         // Never leave inbound audio paused when connection recovers to FAIR
+        this.recoveryStrikeCount = 0;
         this.resumePausedAudioConsumers();
         this.setDegradationStage('audio_only', 'Connection stabilizing — audio restored');
+      } else if (this.degradationStage === 'audio_only') {
+        // Allow audio_only -> normal recovery after 4 consecutive FAIR ticks (~8s)
+        // so users on normal 4G/international links never get trapped in audio_only.
+        this.recoveryStrikeCount++;
+        if (this.recoveryStrikeCount >= 4) {
+          this.recoveryStrikeCount = 0;
+          this.resumePausedAudioConsumers();
+          if (this.isAudioOnlyMode) {
+            this.disableAudioOnlyMode();
+          }
+          if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
+            const sinceTs = this.degradedSinceTimestamp;
+            this.degradedSinceTimestamp = null;
+            this.requestCatchUpSummary(sinceTs);
+          } else {
+            this.degradedSinceTimestamp = null;
+          }
+          this.setDegradationStage('normal', 'Connection restored');
+        }
       }
     } else if (directionalStats.overall === 'GOOD') {
       this.criticalStrikeCount = 0;
@@ -1996,6 +2020,9 @@ export class WebRTCClient {
         if (this.recoveryStrikeCount >= 2) {
           this.recoveryStrikeCount = 0;
           this.resumePausedAudioConsumers();
+          if (this.isAudioOnlyMode) {
+            this.disableAudioOnlyMode();
+          }
           if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
             const sinceTs = this.degradedSinceTimestamp;
             this.degradedSinceTimestamp = null;
@@ -2011,6 +2038,9 @@ export class WebRTCClient {
 
   public enterTranscriptOnlyMode() {
     this.manualTranscriptSurvivalMode = true;
+    this.cameraWasOnBeforeTranscriptOnly = Boolean(
+      this.desiredCameraOn || (this.localVideoProducer && !this.localVideoProducer.closed && !this.localVideoProducer.paused)
+    );
     if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
     for (const [, consumer] of this.consumers.entries()) {
       if (consumer.kind === 'audio' && !consumer.paused) {
@@ -2021,11 +2051,35 @@ export class WebRTCClient {
     this.setDegradationStage('transcript_only', 'Transcript-Only Survival Mode active');
   }
 
-  public exitTranscriptOnlyMode() {
-    this.manualTranscriptSurvivalMode = false;
+  public exitAudioOnlyMode() {
+    this.manualDegradationCooldownUntil = Date.now() + 60_000;
     this.criticalStrikeCount = 0;
+    this.recoveryStrikeCount = 0;
     this.resumePausedAudioConsumers();
     this.disableAudioOnlyMode();
+    if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 10000)) {
+      const sinceTs = this.degradedSinceTimestamp;
+      this.degradedSinceTimestamp = null;
+      this.requestCatchUpSummary(sinceTs);
+    } else {
+      this.degradedSinceTimestamp = null;
+    }
+    this.setDegradationStage('normal', 'Video restored');
+  }
+
+  public exitTranscriptOnlyMode() {
+    this.manualTranscriptSurvivalMode = false;
+    this.manualDegradationCooldownUntil = Date.now() + 60_000;
+    this.criticalStrikeCount = 0;
+    this.recoveryStrikeCount = 0;
+    this.resumePausedAudioConsumers();
+    this.disableAudioOnlyMode();
+    if (this.cameraWasOnBeforeTranscriptOnly && !this.hostCameraBlocked) {
+      this.cameraWasOnBeforeTranscriptOnly = false;
+      this.enableCamera().catch(() => {});
+    } else {
+      this.cameraWasOnBeforeTranscriptOnly = false;
+    }
     if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 10000)) {
       const sinceTs = this.degradedSinceTimestamp;
       this.degradedSinceTimestamp = null;

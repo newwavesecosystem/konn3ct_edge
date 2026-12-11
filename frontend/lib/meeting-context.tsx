@@ -231,6 +231,7 @@ interface MeetingContextValue {
   degradationReason: string | null;
   enterTranscriptOnlyMode: () => void;
   exitTranscriptOnlyMode: () => void;
+  exitAudioOnlyMode: () => void;
   catchUpSummary: {
     bullets: string[];
     mentionedYou: boolean;
@@ -659,6 +660,7 @@ export function MeetingProvider({
   const lastUserInteractionRef = useRef<number>(Date.now());
   const aloneSinceRef = useRef<number | null>(null);
   const peerPoorLinkToastRef = useRef<Map<string, number>>(new Map());
+  const lastDegradationToastAtRef = useRef<number>(0);
 
   const confirmStillHere = useCallback(() => {
     lastUserInteractionRef.current = Date.now();
@@ -681,6 +683,10 @@ export function MeetingProvider({
         el.play().catch(e => console.warn("Resume play failed:", e));
       }
     });
+  }, []);
+
+  const exitAudioOnlyMode = useCallback(() => {
+    webrtcClient.current?.exitAudioOnlyMode();
   }, []);
 
   const dismissCatchUpSummary = useCallback(() => {
@@ -1685,19 +1691,24 @@ export function MeetingProvider({
           setDegradationStage(stage);
           setDegradationReason(reason || null);
           if (webrtcStatusRef.current !== 'connected') return;
+          const now = Date.now();
+          const canShowToast = (now - lastDegradationToastAtRef.current) >= 15_000;
           if (stage === 'transcript_only') {
             setIsCaptionsEnabled(true);
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              lastDegradationToastAtRef.current = now;
               toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
             }
           } else if (stage === 'audio_only') {
             resumeAudioPlayback();
-            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+            if (canShowToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              lastDegradationToastAtRef.current = now;
               toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
             }
           } else if (stage === 'normal') {
             resumeAudioPlayback();
-            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+            if (canShowToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              lastDegradationToastAtRef.current = now;
               toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
             }
           }
@@ -4675,6 +4686,7 @@ export function MeetingProvider({
         degradationReason,
         enterTranscriptOnlyMode,
         exitTranscriptOnlyMode,
+        exitAudioOnlyMode,
         catchUpSummary,
         dismissCatchUpSummary,
         totalParticipantCount,

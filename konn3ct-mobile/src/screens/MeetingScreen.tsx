@@ -3659,8 +3659,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <Text style={styles.survivalBannerText} numberOfLines={2}>
               {degradationReason ||
                 (degradationStage === "transcript_only"
-                  ? "Transcript-Only Survival Mode active"
-                  : "Audio-Only Low Bandwidth Mode active")}
+                  ? "Very weak internet — showing live captions so you don't miss anything"
+                  : "Weak internet — video paused to keep your audio clear")}
             </Text>
           </View>
           <TouchableOpacity
@@ -3674,7 +3674,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
             }}
             testID="exit-survival-mode-btn"
           >
-            <Text style={styles.survivalExitBtnText}>Exit</Text>
+            <Text style={styles.survivalExitBtnText}>
+              {degradationStage === "transcript_only" ? "Restore Audio" : "Restore Video"}
+            </Text>
           </TouchableOpacity>
         </View>
       )}

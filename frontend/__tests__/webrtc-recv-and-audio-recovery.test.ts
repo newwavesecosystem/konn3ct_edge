@@ -144,9 +144,16 @@ describe('Batch B — Receive Transport Recovery, Degradation Ladder & AudioRend
       epoch: 1,
     };
 
-    // 2 critical strikes -> transcript_only (pauses audio consumer)
-    (client as any).evaluateDegradationLadder(criticalStats, 'disconnected');
-    (client as any).evaluateDegradationLadder(criticalStats, 'disconnected');
+    // 2 critical ticks must NOT prematurely mute remote audio
+    (client as any).evaluateDegradationLadder(criticalStats, 'connected');
+    (client as any).evaluateDegradationLadder(criticalStats, 'connected');
+    expect((client as any).degradationStage).toBe('normal');
+    expect(audioConsumer.pause).not.toHaveBeenCalled();
+
+    // 5 consecutive catastrophic loss (>=30%) ticks -> transcript_only (pauses audio consumer)
+    (client as any).evaluateDegradationLadder(criticalStats, 'connected');
+    (client as any).evaluateDegradationLadder(criticalStats, 'connected');
+    (client as any).evaluateDegradationLadder(criticalStats, 'connected');
     expect((client as any).degradationStage).toBe('transcript_only');
     expect(audioConsumer.pause).toHaveBeenCalledTimes(1);
 
@@ -155,6 +162,23 @@ describe('Batch B — Receive Transport Recovery, Degradation Ladder & AudioRend
     (client as any).evaluateDegradationLadder(fairStats, 'connected');
     expect(resumeSpy).toHaveBeenCalledTimes(1);
     expect((client as any).degradationStage).toBe('audio_only');
+
+    // 4 consecutive FAIR ticks -> recovers all the way to normal (never stuck in audio_only)
+    for (let i = 0; i < 4; i++) {
+      (client as any).evaluateDegradationLadder(fairStats, 'connected');
+    }
+    expect((client as any).degradationStage).toBe('normal');
+
+    // Manual exitAudioOnlyMode() restores normal and enforces a 60s anti-fight cooldown
+    const poorStats: any = { ...criticalStats, overall: 'POOR', downlink: 'POOR', downlinkLossPercent: 6 };
+    (client as any).evaluateDegradationLadder(poorStats, 'connected');
+    expect((client as any).degradationStage).toBe('audio_only');
+    client.exitAudioOnlyMode();
+    expect((client as any).degradationStage).toBe('normal');
+
+    // Immediate POOR ticks during 60s cooldown must NOT push user back into audio_only
+    (client as any).evaluateDegradationLadder(poorStats, 'connected');
+    expect((client as any).degradationStage).toBe('normal');
 
     client.disconnect();
   });

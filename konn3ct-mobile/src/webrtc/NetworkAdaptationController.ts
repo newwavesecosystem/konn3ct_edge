@@ -497,7 +497,23 @@ export class NetworkAdaptationController {
     }
 
     if (uplinkTier === 'FAIR') {
-      this.cameraStableGoodSince = 0;
+      if (this.cameraSuppressedByNetwork) {
+        if (this.cameraStableGoodSince === 0) {
+          this.cameraStableGoodSince = now;
+        } else if (now - this.cameraStableGoodSince >= this.config.cameraReenableHoldWindowMs) {
+          this.cameraSuppressedByNetwork = false;
+          this.cameraStableGoodSince = 0;
+          return {
+            suppressCamera: false,
+            restoreCamera: true,
+            maxBitrateBps: 380_000,
+            scaleResolutionDownBy: 2,
+            maxFramerate: 20,
+            reason: 'uplink_recovered_fair_restore_camera',
+          };
+        }
+        return null;
+      }
       return {
         suppressCamera: false,
         restoreCamera: false,
