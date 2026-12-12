@@ -258,6 +258,7 @@ export default function App() {
   const navigationRef = useRef<NavigationContainerRef<RootStackParamList>>(null);
   const routeNameRef  = useRef<string | undefined>(undefined);
   const pendingDeepLinkRef = useRef<string | null>(null);
+  const lastHandledDeepLinkRef = useRef<{ url: string; at: number } | null>(null);
   const isNavigationReadyRef = useRef(false);
 
   const handleIncomingDeepLinkUrl = useCallback((rawUrl?: string | null) => {
@@ -269,6 +270,35 @@ export default function App() {
       return;
     }
 
+    // Deduplicate identical deep-link URLs delivered back-to-back by getInitialURL() + Linking 'url'
+    const normalizedUrl = (rawUrl || '').trim();
+    const now = Date.now();
+    if (
+      lastHandledDeepLinkRef.current &&
+      lastHandledDeepLinkRef.current.url === normalizedUrl &&
+      now - lastHandledDeepLinkRef.current.at < 5000
+    ) {
+      return;
+    }
+
+    // Never re-navigate into Lobby/GuestJoin if the user is ALREADY in Lobby or Meeting for this exact room
+    // (otherwise popping/replacing Meeting triggers MeetingScreen's beforeRemove "Leave meeting?" dialog)
+    const currentRoute = navigationRef.current.getCurrentRoute?.() as
+      | { name?: string; params?: { roomId?: string } }
+      | undefined;
+    const currentRoomId = (currentRoute?.params?.roomId || '').trim().toLowerCase();
+    const incomingRoomId = parsed.roomId.trim().toLowerCase();
+    if (
+      currentRoute?.name &&
+      ['Meeting', 'GuestMeeting', 'Lobby', 'GuestLobby'].includes(currentRoute.name) &&
+      currentRoomId === incomingRoomId
+    ) {
+      pendingDeepLinkRef.current = null;
+      lastHandledDeepLinkRef.current = { url: normalizedUrl, at: now };
+      return;
+    }
+
+    lastHandledDeepLinkRef.current = { url: normalizedUrl, at: now };
     pendingDeepLinkRef.current = null;
     const hasAuthToken = Boolean(useAuthStore.getState().token);
 
