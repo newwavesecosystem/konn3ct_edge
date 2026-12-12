@@ -1734,7 +1734,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LobbyScreen.tsx'),
       'utf8'
     );
-    expect(lobbyScreenSrc).toContain('meetingToken: service.getSessionToken() || meetingToken');
+    expect(lobbyScreenSrc).toContain('meetingToken: service.getSessionToken() || tokenOverride || meetingToken');
 
     // 5. Verify MediasoupService.getSessionToken() returns the session token passed to connect()
     (globalThis as any).WebSocket = class MockWS {
@@ -4286,5 +4286,30 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE && activePane === "ai"');
     expect(meetingSrc).toContain('testID="ai-chat-menu-button"');
     expect(meetingSrc).toContain('testID="tablet-ai-chat-btn"');
+  });
+
+  it('prevents local camera from getting stuck on black after poor network or reconnection (Google Meet / Zoom style)', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const serviceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(serviceSrc).toContain('_attachCameraTrackHealthListeners');
+    expect(serviceSrc).toContain('public async _restoreCameraAfterRecovery');
+    expect(serviceSrc).toContain("void this._restoreCameraAfterRecovery('exit_audio_only_mode')");
+    expect(serviceSrc).toContain('enable_camera_transport_recovery');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('const hasLiveLocalVideo =');
+    expect(meetingSrc).toContain('localVideoTrack.enabled === true');
+    expect(meetingSrc).toContain('!localVideoTrack.muted');
+    expect(meetingSrc).toContain('Video paused (poor network)');
+    expect(meetingSrc).toContain('const refreshedStream = new MediaStream();');
+    expect(meetingSrc).toContain('key={`local-cam-${cameraKey}-${localStream!.id}`}');
   });
 });

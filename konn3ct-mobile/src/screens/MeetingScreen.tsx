@@ -1084,15 +1084,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
               localStreamRef.current.addTrack(newAudioTrack);
             }
             if (newVideoTrack) {
-              // Replace video track and bump cameraKey to remount RTCView
+              // Stop stale video tracks, replace with fresh track, and create a new MediaStream
+              // so streamURL changes and Android/iOS RTCView binds a fresh hardware surface.
               if (localStreamRef.current) {
                 const oldVideoTracks = localStreamRef.current.getVideoTracks();
-                oldVideoTracks.forEach(t => localStreamRef.current?.removeTrack(t));
+                oldVideoTracks.forEach(t => {
+                  if (t !== newVideoTrack) {
+                    try { t.stop(); } catch (_) {}
+                  }
+                  localStreamRef.current?.removeTrack(t);
+                });
                 localStreamRef.current.addTrack(newVideoTrack);
               }
-              setCameraKey(prev => prev + 1);
             }
-            setLocalStream(localStreamRef.current);
+            if (localStreamRef.current) {
+              const refreshedStream = new MediaStream();
+              localStreamRef.current.getTracks().forEach((t) => refreshedStream.addTrack(t));
+              localStreamRef.current = refreshedStream;
+              setLocalStream(refreshedStream);
+            }
+          } else if (localStreamRef.current && isMounted) {
+            // Even when reusing an existing track (e.g. exitAudioOnlyMode resume),
+            // mint a fresh MediaStream reference so React + RTCView always rebind cleanly.
+            const refreshedStream = new MediaStream();
+            localStreamRef.current.getTracks().forEach((t) => refreshedStream.addTrack(t));
+            localStreamRef.current = refreshedStream;
+            setLocalStream(refreshedStream);
           }
           if (isMounted) {
             setMediaRecoveryKey((prev) => prev + 1);
@@ -2654,6 +2671,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
       <>
         {tiles.map((tile, tileIndex) => {
           if (tile.kind === "local") {
+            const localVideoTrack = localStream?.getVideoTracks?.()?.[0];
+            const isLocalVideoPausedByNetwork =
+              !isCameraOff &&
+              (degradationStage === "audio_only" || degradationStage === "transcript_only");
+            const hasLiveLocalVideo =
+              !!localStream &&
+              !isCameraOff &&
+              !isReconnecting &&
+              !isLocalVideoPausedByNetwork &&
+              !!localVideoTrack &&
+              localVideoTrack.enabled === true &&
+              !localVideoTrack.muted &&
+              localVideoTrack.readyState === "live";
+
             return (
               <View
                 key="__local__"
@@ -2663,12 +2694,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   isLocalUserSpeaking && styles.activeSpeakerBorder,
                 ]}
               >
-                {localStream && !isCameraOff ? (
-                  // key forces a full unmount+remount on Android every toggle.
-                  // Without this, the GL surface freezes green and won't recover.
+                {hasLiveLocalVideo ? (
+                  // key includes stream.id + cameraKey to guarantee a fresh GL/Metal surface on every recovery.
                   <RTCView
-                    key={`local-cam-${cameraKey}`}
-                    streamURL={localStream.toURL ? localStream.toURL() : ""}
+                    key={`local-cam-${cameraKey}-${localStream!.id}`}
+                    streamURL={localStream!.toURL ? localStream!.toURL() : ""}
                     style={styles.rtcView}
                     objectFit="cover"
                     mirror={isFrontCamera}
@@ -2683,6 +2713,23 @@ export default function MeetingScreen({ route, navigation }: Props) {
                         </Text>
                       </View>
                     </View>
+                    {!isCameraOff && !isReconnecting && (
+                      <View
+                        style={styles.audioOnlyPill}
+                        testID={
+                          isLocalVideoPausedByNetwork
+                            ? "local-video-paused-network-pill"
+                            : "local-video-restoring-pill"
+                        }
+                      >
+                        <WifiOff size={10} color="#fbbf24" />
+                        <Text style={styles.audioOnlyPillText}>
+                          {isLocalVideoPausedByNetwork
+                            ? "Video paused (poor network)"
+                            : "Restoring camera..."}
+                        </Text>
+                      </View>
+                    )}
                     {displayedHumanCount <= 1 && !activeScreenShare && !eCinemaLink && !isPipMode && (
                       <TouchableOpacity
                         style={styles.soloInvitePill}
@@ -2698,7 +2745,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     )}
                   </View>
                 )}
-                {localStream && !isCameraOff && (
+                {hasLiveLocalVideo && (
                   <LinearGradient
                     colors={["transparent", "rgba(0,0,0,0.6)"]}
                     style={styles.videoGradient}

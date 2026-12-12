@@ -85,6 +85,8 @@ export class MediasoupService {
     recv?: ReturnType<typeof setTimeout>;
   } = {};
   private _lastMicTrackRecoveryAt = 0;
+  private _lastCameraTrackRecoveryAt = 0;
+  private _isRestoringCamera = false;
 
   // Adaptive Network Controller, Survival Degradation Ladder & Telemetry
   public adaptationController = new NetworkAdaptationController();
@@ -2297,13 +2299,22 @@ export class MediasoupService {
         }
       }
 
-      // Camera: republish only if desired and track is usable
+      // Camera: republish if desired and not suppressed by network.
+      // Reacquire a fresh track whenever the old track ended, was OS-muted, or was disabled
+      // (prevents Android Camera2 / iOS black GL surfaces after transport rebuilds).
       if (this._desiredCameraEnabled && !this._cameraSuppressedByNetwork) {
         let videoTrack = this._lastVideoTrack;
-        if (!videoTrack || videoTrack.readyState !== 'live') {
-          // Track ended during background — reacquire
-          console.log('[RebuildMedia] Video track ended, reacquiring...');
+        const needsFreshVideo =
+          !videoTrack ||
+          videoTrack.readyState !== 'live' ||
+          videoTrack.muted ||
+          !videoTrack.enabled;
+        if (needsFreshVideo) {
+          console.log('[RebuildMedia] Video track stale/muted/ended — reacquiring fresh camera track...');
           try {
+            if (videoTrack) {
+              try { videoTrack.stop(); } catch (_) {}
+            }
             const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? 'user' : 'environment';
             const stream = await (mediaDevices as any).getUserMedia({
               video: { facingMode: desiredFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } }
@@ -2318,6 +2329,7 @@ export class MediasoupService {
           }
         }
         if (videoTrack && videoTrack.readyState === 'live') {
+          videoTrack.enabled = true;
           await this.enableCamera(videoTrack);
         }
       }
@@ -2371,15 +2383,101 @@ export class MediasoupService {
     }
   }
 
-  public async enableCamera(videoTrack: MediaStreamTrack) {
-    if (!this.sendTransport) {
-      console.error('[enableCamera] sendTransport is NULL — cannot produce.');
-      return;
-    }
+  /**
+   * Monitors the active local camera track for OS-level ended/mute events (e.g. Android Camera2
+   * eviction or iOS interruption) and auto-recovers a fresh camera track when the user wants camera on.
+   */
+  private _attachCameraTrackHealthListeners(videoTrack: MediaStreamTrack): void {
+    if (!videoTrack || (videoTrack as any)._konnCamHealthAttached) return;
+    (videoTrack as any)._konnCamHealthAttached = true;
 
-    // Update authoritative desired state
+    const triggerCameraRecovery = (eventType: 'ended' | 'mute') => {
+      if (this._intentionalDisconnect) return;
+      if (this._lastVideoTrack !== videoTrack && this.localVideoProducer?.track !== (videoTrack as any)) {
+        return;
+      }
+      if (!this._desiredCameraEnabled || this._cameraSuppressedByNetwork || this._isRebuildingMedia) {
+        return;
+      }
+      const now = Date.now();
+      if (now - this._lastCameraTrackRecoveryAt < 3500) return;
+      this._lastCameraTrackRecoveryAt = now;
+      console.warn(`[CameraHealth] Local video track fired '${eventType}' — auto-recovering fresh camera track`);
+      void this._restoreCameraAfterRecovery(`camera_track_${eventType}`);
+    };
+
+    try {
+      videoTrack.addEventListener?.('ended', () => triggerCameraRecovery('ended'));
+      videoTrack.addEventListener?.('mute', () => triggerCameraRecovery('mute'));
+    } catch (_) {
+      (videoTrack as any).onended = () => triggerCameraRecovery('ended');
+      (videoTrack as any).onmute = () => triggerCameraRecovery('mute');
+    }
+  }
+
+  /**
+   * Re-acquires a fresh camera track and republishes it (Google Meet / Zoom style self-healing)
+   * so the local user's camera is never left stuck on a black surface after poor network or reconnect.
+   */
+  public async _restoreCameraAfterRecovery(reason: string = 'recovery'): Promise<void> {
+    if (this._intentionalDisconnect || this._isRebuildingMedia || this._isRestoringCamera) return;
+    if (!this._desiredCameraEnabled || this._cameraSuppressedByNetwork) return;
+    if (!this.isSendTransportHealthy()) return;
+
+    this._isRestoringCamera = true;
+    try {
+      const previousTrack = this._lastVideoTrack;
+      if (previousTrack) {
+        try { previousTrack.stop(); } catch (_) {}
+      }
+      const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? 'user' : 'environment';
+      const stream = await (mediaDevices as any).getUserMedia({
+        video: {
+          facingMode: desiredFacingMode,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+      const freshTrack = stream?.getVideoTracks?.()?.[0] || null;
+      if (freshTrack && !this._intentionalDisconnect && this._desiredCameraEnabled && !this._cameraSuppressedByNetwork) {
+        freshTrack.enabled = true;
+        this._lastVideoTrack = freshTrack;
+        await this.enableCamera(freshTrack);
+        const replacementStream = new MediaStream();
+        replacementStream.addTrack(freshTrack as any);
+        console.log(`[CameraRecovery] Restored fresh camera track (${reason})`);
+        if (this.onMediaRestored) this.onMediaRestored(replacementStream);
+      }
+    } catch (e) {
+      console.warn(`[CameraRecovery] Failed to restore camera (${reason}):`, e);
+    } finally {
+      this._isRestoringCamera = false;
+    }
+  }
+
+  public async enableCamera(videoTrack: MediaStreamTrack) {
+    // Update authoritative desired state first
     this._desiredCameraEnabled = true;
+    this._cameraSuppressedByNetwork = false;
     this._lastVideoTrack = videoTrack;
+    videoTrack.enabled = true;
+    this._attachCameraTrackHealthListeners(videoTrack);
+
+    if (!this.isSendTransportHealthy()) {
+      if (this.device?.loaded && this.ws?.readyState === WebSocket.OPEN && !this._isRebuildingMedia) {
+        console.warn(`[enableCamera] sendTransport unhealthy (${this._getSendTransportState()}) — rebuilding media session`);
+        const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+        this._activeRecoveryId = recoveryId;
+        await this.rebuildMediaSession('enable_camera_transport_recovery', recoveryId);
+        if (this.localVideoProducer && !this.localVideoProducer.closed) {
+          return;
+        }
+      }
+      if (!this.sendTransport || (this.sendTransport as any).closed) {
+        console.error('[enableCamera] sendTransport is NULL — cannot produce.');
+        return;
+      }
+    }
 
     if (this.localVideoProducer && !this.localVideoProducer.closed) {
       console.log('[enableCamera] Replacing track on existing video producer...');
@@ -4977,9 +5075,25 @@ export class MediasoupService {
     this._setDegradationStage('normal');
     this._cameraSuppressedByNetwork = false;
 
-    if (this.localVideoProducer && !this.localVideoProducer.closed && this._desiredCameraEnabled) {
-      try { this.localVideoProducer.resume(); } catch (_) {}
-      this.sendCameraState(true, false, null);
+    if (this._desiredCameraEnabled) {
+      const producerTrack = this.localVideoProducer?.track as MediaStreamTrack | null | undefined;
+      if (
+        this.localVideoProducer &&
+        !this.localVideoProducer.closed &&
+        producerTrack &&
+        producerTrack.readyState === 'live' &&
+        !producerTrack.muted
+      ) {
+        producerTrack.enabled = true;
+        try { this.localVideoProducer.resume(); } catch (_) {}
+        this.sendCameraState(true, false, null);
+        // Notify UI to remount local RTCView surface cleanly
+        if (this.onMediaRestored) this.onMediaRestored(undefined);
+      } else {
+        // Producer was closed during a mid-degradation reconnect or hardware track stalled:
+        // re-acquire a fresh camera track and republish automatically.
+        void this._restoreCameraAfterRecovery('exit_audio_only_mode');
+      }
     }
 
     const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
@@ -5046,9 +5160,25 @@ export class MediasoupService {
     this._cameraSuppressedByNetwork = false;
     this._setDegradationStage('normal');
 
-    if (this.localVideoProducer && !this.localVideoProducer.closed && this._desiredCameraEnabled) {
-      try { this.localVideoProducer.resume(); } catch (_) {}
-      this.sendCameraState(true, false, null);
+    if (this._desiredCameraEnabled) {
+      const producerTrack = this.localVideoProducer?.track as MediaStreamTrack | null | undefined;
+      if (
+        this.localVideoProducer &&
+        !this.localVideoProducer.closed &&
+        producerTrack &&
+        producerTrack.readyState === 'live' &&
+        !producerTrack.muted
+      ) {
+        producerTrack.enabled = true;
+        try { this.localVideoProducer.resume(); } catch (_) {}
+        this.sendCameraState(true, false, null);
+        // Notify UI to remount local RTCView surface cleanly
+        if (this.onMediaRestored) this.onMediaRestored(undefined);
+      } else {
+        // Producer was closed during a mid-degradation reconnect or hardware track stalled:
+        // re-acquire a fresh camera track and republish automatically.
+        void this._restoreCameraAfterRecovery('exit_audio_only_mode');
+      }
     }
 
     const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
