@@ -192,6 +192,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isMoreMenuVisible, setIsMoreMenuVisible] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [isFixingAudio, setIsFixingAudio] = useState(false);
+  const [isAudioStuckReconnecting, setIsAudioStuckReconnecting] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const screenCapturePickerRef = useRef<any>(null);
   const [selectedScreenShareUserId, setSelectedScreenShareUserId] = useState<string | null>(null);
@@ -2077,6 +2079,30 @@ export default function MeetingScreen({ route, navigation }: Props) {
     );
   };
 
+  const handleManualAudioFix = useCallback(async () => {
+    if (!serviceRef.current || isFixingAudio) return;
+    setIsFixingAudio(true);
+    setIsAudioStuckReconnecting(false);
+    try {
+      await serviceRef.current.forceResetAudio();
+    } finally {
+      setIsFixingAudio(false);
+    }
+  }, [isFixingAudio]);
+
+  const localAudioStatusForWatchdog = useMeetingStore(
+    (s) => s.participants.find((p) => p.userId === s.currentUserId)?.audioConnectionStatus,
+  );
+  useEffect(() => {
+    if (localAudioStatusForWatchdog === "connecting" || localAudioStatusForWatchdog === "reconnecting") {
+      const timer = setTimeout(() => {
+        setIsAudioStuckReconnecting(true);
+      }, 8000);
+      return () => clearTimeout(timer);
+    }
+    setIsAudioStuckReconnecting(false);
+  }, [localAudioStatusForWatchdog]);
+
   const toggleMic = async () => {
     const activeStream = localStream || localStreamRef.current || new MediaStream();
     if (!localStream) {
@@ -2853,26 +2879,38 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   </View>
                 )}
                 {localParticipantEntry?.audioConnectionStatus === "failed" ? (
-                  <View
+                  <TouchableOpacity
                     style={styles.audioIssueBadge}
                     testID="tile-audio-issue-local"
+                    onPress={handleManualAudioFix}
+                    disabled={isFixingAudio}
+                    activeOpacity={0.8}
                   >
                     <AlertTriangle size={12} color="#f87171" />
-                    <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
-                  </View>
+                    <Text style={styles.audioIssueBadgeText}>
+                      {isFixingAudio ? "Fixing Audio..." : "Audio Issue • Fix"}
+                    </Text>
+                  </TouchableOpacity>
                 ) : localParticipantEntry?.audioConnectionStatus === "connecting" ||
                   localParticipantEntry?.audioConnectionStatus === "reconnecting" ? (
-                  <View
+                  <TouchableOpacity
                     style={styles.audioReconnectingBadge}
                     testID="tile-audio-reconnecting-local"
+                    onPress={handleManualAudioFix}
+                    disabled={isFixingAudio}
+                    activeOpacity={0.8}
                   >
                     <Mic size={12} color="#fbbf24" />
                     <Text style={styles.audioReconnectingBadgeText}>
-                      {localParticipantEntry.audioConnectionStatus === "connecting"
-                        ? "Connecting Audio..."
-                        : "Reconnecting Audio..."}
+                      {isFixingAudio
+                        ? "Fixing Audio..."
+                        : isAudioStuckReconnecting
+                          ? "Audio Stuck • Tap to Fix"
+                          : localParticipantEntry.audioConnectionStatus === "connecting"
+                            ? "Connecting Audio..."
+                            : "Reconnecting Audio..."}
                     </Text>
-                  </View>
+                  </TouchableOpacity>
                 ) : (
                   isMicMuted && (
                     <View style={styles.mutedBadge}>
@@ -3793,6 +3831,42 @@ export default function MeetingScreen({ route, navigation }: Props) {
           ))}
         </View>
       )}
+
+      {/* Manual One-Tap Fix Audio Banner when audio fails or stalls in Reconnecting */}
+      {!isPipMode &&
+        (localAudioStatusForWatchdog === "failed" || isAudioStuckReconnecting) && (
+          <View
+            style={[
+              styles.survivalBanner,
+              {
+                top: safeTop + (degradationStage !== "normal" ? 112 : 64),
+                backgroundColor: "rgba(127, 29, 29, 0.94)",
+                borderColor: "rgba(248, 113, 113, 0.55)",
+              },
+            ]}
+            testID="fix-audio-banner"
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+              <AlertTriangle size={15} color="#fca5a5" />
+              <Text style={styles.survivalBannerText} numberOfLines={2}>
+                Audio connection issue detected
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[
+                styles.survivalExitBtn,
+                { backgroundColor: "#ef4444", opacity: isFixingAudio ? 0.65 : 1 },
+              ]}
+              onPress={handleManualAudioFix}
+              disabled={isFixingAudio}
+              testID="fix-audio-banner-btn"
+            >
+              <Text style={[styles.survivalExitBtnText, { color: "#ffffff" }]}>
+                {isFixingAudio ? "Fixing..." : "Fix Audio"}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
 
       {/* Waiting Room Prompt overlay */}
       {!isPipMode &&
@@ -5304,6 +5378,23 @@ export default function MeetingScreen({ route, navigation }: Props) {
                       </Text>
                     </TouchableOpacity>
                   )}
+
+                  <TouchableOpacity
+                    style={styles.gridOption}
+                    onPress={() => {
+                      setIsMoreMenuVisible(false);
+                      void handleManualAudioFix();
+                    }}
+                    disabled={isFixingAudio}
+                    testID="reset-audio-menu-btn"
+                  >
+                    <View style={styles.optionIconContainer}>
+                      <Volume2 size={22} color={tokens.textSecondary} />
+                    </View>
+                    <Text style={styles.optionLabel}>
+                      {isFixingAudio ? "Fixing..." : "Fix Audio"}
+                    </Text>
+                  </TouchableOpacity>
 
                   <TouchableOpacity
                     style={styles.gridOption}

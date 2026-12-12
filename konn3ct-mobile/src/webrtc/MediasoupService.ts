@@ -87,6 +87,10 @@ export class MediasoupService {
   private _lastMicTrackRecoveryAt = 0;
   private _lastCameraTrackRecoveryAt = 0;
   private _isRestoringCamera = false;
+  private _audioAutoRecoveryAttempts = 0;
+  private readonly MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS = 3;
+  private _audioAutoRecoveryCooldownUntil = 0;
+  private _isResettingAudio = false;
 
   // Adaptive Network Controller, Survival Degradation Ladder & Telemetry
   public adaptationController = new NetworkAdaptationController();
@@ -2558,6 +2562,10 @@ export class MediasoupService {
   }
 
   public setAudioConnectionStatus(status: 'connected' | 'connecting' | 'reconnecting' | 'failed' | 'muted'): void {
+    if (status === 'connected' || status === 'muted') {
+      this._audioAutoRecoveryAttempts = 0;
+      this._audioAutoRecoveryCooldownUntil = 0;
+    }
     if (this.audioConnectionStatus === status) return;
     this.audioConnectionStatus = status;
     if (this.currentUserId) {
@@ -2631,8 +2639,13 @@ export class MediasoupService {
       if (!this._desiredMicEnabled || this._desiredMicMuted || this._isRebuildingMedia) {
         return;
       }
+      if (this._audioAutoRecoveryAttempts >= this.MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS) {
+        console.warn('[MicHealth] Max auto-recovery attempts reached — awaiting manual Fix Audio');
+        this.setAudioConnectionStatus('failed');
+        return;
+      }
       const now = Date.now();
-      if (now - this._lastMicTrackRecoveryAt < 3000) return;
+      if (now - this._lastMicTrackRecoveryAt < 3000 || now < this._audioAutoRecoveryCooldownUntil) return;
       this._lastMicTrackRecoveryAt = now;
       this.restoreAudioRouteAfterInterruption(`mic_track_${eventType}`);
       void this._refreshActiveMicAfterInterruption();
@@ -2729,7 +2742,105 @@ export class MediasoupService {
       }
     } catch (err) {
       console.error('[enableMic] FAILED to produce audio:', err);
+      this._audioAutoRecoveryAttempts++;
+      const backoffMs = Math.min(3000 * Math.pow(2, Math.max(0, this._audioAutoRecoveryAttempts - 1)), 15000);
+      this._audioAutoRecoveryCooldownUntil = Date.now() + backoffMs;
       this.setAudioConnectionStatus('failed');
+    }
+  }
+
+  /**
+   * Manual one-tap full audio reset ("Fix Audio"):
+   * Breaks out of any stuck "Audio Issue" / "Reconnecting Audio" state by resetting retry counters,
+   * re-asserting native audio session/route, rebuilding unhealthy transports, acquiring a fresh mic track,
+   * and resuming remote audio consumers.
+   */
+  public async forceResetAudio(): Promise<boolean> {
+    if (this._intentionalDisconnect || this._isResettingAudio) return false;
+    this._isResettingAudio = true;
+    this._audioAutoRecoveryAttempts = 0;
+    this._audioAutoRecoveryCooldownUntil = 0;
+    this._micNeedsFreshTrackAfterInterruption = true;
+    this.setAudioConnectionStatus('reconnecting');
+
+    try {
+      // 1. Re-assert native iOS/Android audio session & output route
+      this._reactivateIosAudioSession(this.audioOutputMode);
+      this.restoreAudioRouteAfterInterruption('manual_audio_reset');
+
+      // 2. If signaling WS is dead, trigger full reconnect
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.preserveMediaState();
+        this._forceReconnect();
+        return true;
+      }
+
+      // 3. Close stale local audio producer before rebuilding/reproducing
+      if (this.localAudioProducer) {
+        try { this.localAudioProducer.close(); } catch (_) {}
+        this.localAudioProducer = null;
+      }
+
+      // 4. Rebuild media transports if send or recv transport is unhealthy
+      const sendHealthy = this.isSendTransportHealthy();
+      const recvState = this._getRecvTransportState();
+      const recvHealthy =
+        !!this.recvTransport &&
+        !(this.recvTransport as any).closed &&
+        (recvState === 'connected' || recvState === 'completed' || recvState === 'new' || recvState === 'connecting');
+
+      if ((!sendHealthy || !recvHealthy) && this.device?.loaded && !this._isRebuildingMedia) {
+        const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+        this._activeRecoveryId = recoveryId;
+        await this.rebuildMediaSession('manual_audio_reset', recoveryId);
+      }
+
+      // 5. Resume any paused remote audio consumers so incoming audio recovers too
+      this.consumers.forEach((consumer, cid) => {
+        if (consumer.kind === 'audio' && !consumer.closed && consumer.paused) {
+          try { consumer.resume(); } catch (_) {}
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'resume', consumerId: cid }));
+          }
+        }
+      });
+
+      // 6. Acquire a fresh microphone track and publish (respecting muted state)
+      let stream: any;
+      try {
+        stream = await (mediaDevices as any).getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (_firstErr) {
+        stream = await (mediaDevices as any).getUserMedia({ audio: true });
+      }
+      const freshTrack = stream?.getAudioTracks?.()?.[0] || null;
+      if (freshTrack) {
+        const prevTrack = this._lastAudioTrack;
+        if (prevTrack && prevTrack !== freshTrack) {
+          try { prevTrack.stop(); } catch (_) {}
+        }
+        this._lastAudioTrack = freshTrack;
+        this._desiredMicEnabled = true;
+        await this.enableMic(freshTrack, this._desiredMicMuted);
+        const replacementStream = new MediaStream();
+        replacementStream.addTrack(freshTrack as any);
+        if (this.onMediaRestored) this.onMediaRestored(replacementStream);
+        return this.audioConnectionStatus === 'connected' || this.audioConnectionStatus === 'muted';
+      }
+
+      this.setAudioConnectionStatus('failed');
+      return false;
+    } catch (err) {
+      console.error('[forceResetAudio] Manual audio reset failed:', err);
+      this.setAudioConnectionStatus('failed');
+      return false;
+    } finally {
+      this._isResettingAudio = false;
     }
   }
 
@@ -3943,6 +4054,8 @@ export class MediasoupService {
    */
   public async _refreshActiveMicAfterInterruption(): Promise<void> {
     if (!this._desiredMicEnabled || this._desiredMicMuted || this._isRebuildingMedia) return;
+    if (this._audioAutoRecoveryAttempts >= this.MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS) return;
+    if (Date.now() < this._audioAutoRecoveryCooldownUntil) return;
     if (!this.sendTransport || this._classifyTransportState(this._getSendTransportState()) === 'unhealthy') return;
 
     try {

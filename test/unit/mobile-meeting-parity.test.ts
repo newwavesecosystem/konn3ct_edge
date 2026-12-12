@@ -4312,4 +4312,41 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSrc).toContain('const refreshedStream = new MediaStream();');
     expect(meetingSrc).toContain('key={`local-cam-${cameraKey}-${localStream!.id}`}');
   });
+
+  it('caps infinite audio reconnecting loops and provides manual one-tap Fix Audio resolution', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const serviceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(serviceSrc).toContain('MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS = 3');
+    expect(serviceSrc).toContain('public async forceResetAudio(): Promise<boolean>');
+    expect(serviceSrc).toContain("this.rebuildMediaSession('manual_audio_reset', recoveryId)");
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('const handleManualAudioFix = useCallback');
+    expect(meetingSrc).toContain('await serviceRef.current.forceResetAudio()');
+    expect(meetingSrc).toContain('testID="fix-audio-banner-btn"');
+    expect(meetingSrc).toContain('testID="reset-audio-menu-btn"');
+    expect(meetingSrc).toContain('Audio Issue • Fix');
+  });
+
+  it('applies top safe-area insets on iOS across all full-screen modal headers (no Android-only insets.top bypass)', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const screensDir = path.resolve(__dirname, '../../konn3ct-mobile/src/screens');
+    const files = fs.readdirSync(screensDir).filter((f: string) => f.endsWith('.tsx'));
+    for (const file of files) {
+      const src = fs.readFileSync(path.join(screensDir, file), 'utf8');
+      expect(src, `${file} should apply insets.top on iOS as well as Android`).not.toMatch(
+        /Platform\.OS === 'android' \? Math\.max\(insets\.top/
+      );
+    }
+  });
 });
