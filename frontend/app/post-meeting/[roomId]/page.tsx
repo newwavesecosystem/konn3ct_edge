@@ -2,7 +2,8 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Star, ArrowLeft, LogIn, LayoutDashboard } from "lucide-react";
+import { Star, ArrowLeft, LogIn, LayoutDashboard, Video } from "lucide-react";
+import { parseMeetingDestination } from "@/lib/parse-meeting-destination";
 
 export default function PostMeetingPage({ params }: { params: Promise<{ roomId: string }> }) {
   const resolvedParams = React.use(params);
@@ -16,6 +17,8 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
   
   const [role, setRole] = useState<string>("guest");
   const [logoutUrl, setLogoutUrl] = useState<string | null>(null);
+  const [joinInput, setJoinInput] = useState("");
+  const [joinError, setJoinError] = useState<string | null>(null);
 
   useEffect(() => {
     // Read parameters passed from the exit logic
@@ -52,6 +55,33 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
     } else {
       router.push("/dashboard");
     }
+  };
+
+  
+  const handleReturnToSignup = () => {
+    const signup=process.env.NEXT_PUBLIC_SIGNIN_URL?.toString().replace("login","register") || "";
+    if (logoutUrl) {
+      window.location.href = signup;
+    } else {
+      router.push("/signup");
+    }
+  };
+
+  const handleJoinAnotherMeeting = (e: React.FormEvent) => {
+    e.preventDefault();
+    const allowedHosts = [
+      typeof window !== "undefined" ? window.location.hostname : "",
+      process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || "",
+      process.env.NEXT_PUBLIC_FRONTEND_URL || "",
+    ].filter(Boolean);
+
+    const parsed = parseMeetingDestination(joinInput, allowedHosts);
+    if (!parsed.ok) {
+      setJoinError(parsed.error);
+      return;
+    }
+    setJoinError(null);
+    router.push(parsed.path);
   };
 
   const isGuest = role === "guest" || role === "attendee";
@@ -127,31 +157,63 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
             </div>
           )}
 
-          <div className="mt-10 pt-8 border-t border-white/10 flex flex-col sm:flex-row gap-4 justify-center">
-            <button
-              onClick={() => router.push(`/meeting/${resolvedParams.roomId}`)}
-              className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-white/5 hover:bg-white/10 transition-colors"
-            >
-              <ArrowLeft className="w-4 h-4" /> Rejoin Session
-            </button>
-
-            {isGuest ? (
-              process.env.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON === 'true' ? null : (
-                <button
-                  onClick={() => router.push('/register')}
-                  className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-blue-600 hover:bg-blue-500 transition-colors shadow-lg shadow-blue-500/20"
-                >
-                  <LogIn className="w-4 h-4" /> Sign Up Free
-                </button>
-              )
-            ) : (
+          <div className="mt-10 pt-8 border-t border-white/10 space-y-6">
+            <div className="flex flex-col sm:flex-row gap-4 justify-center">
               <button
-                onClick={handleReturnToDashboard}
+                onClick={() => router.push(`/meeting/${resolvedParams.roomId}`)}
                 className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-white/5 hover:bg-white/10 transition-colors"
               >
-                <LayoutDashboard className="w-4 h-4" /> Return to Dashboard
+                <ArrowLeft className="w-4 h-4" /> Rejoin Session
               </button>
-            )}
+
+              {isGuest ? (
+                process.env.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON === 'true' ? null : (
+                  <button
+                    onClick={handleReturnToSignup}
+                    className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-blue-600 hover:bg-blue-500 transition-colors shadow-lg shadow-blue-500/20"
+                  >
+                    <LogIn className="w-4 h-4" /> Sign Up Free
+                  </button>
+                )
+              ) : (
+                <button
+                  onClick={handleReturnToDashboard}
+                  className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg font-medium bg-white/5 hover:bg-white/10 transition-colors"
+                >
+                  <LayoutDashboard className="w-4 h-4" /> Return to Dashboard
+                </button>
+              )}
+            </div>
+
+            <form onSubmit={handleJoinAnotherMeeting} className="pt-6 border-t border-white/10 space-y-2">
+              <label htmlFor="join-another-meeting" className="block text-sm font-medium text-white/80">
+                Join Another Meeting
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  id="join-another-meeting"
+                  type="text"
+                  value={joinInput}
+                  onChange={(e) => {
+                    setJoinInput(e.target.value);
+                    if (joinError) setJoinError(null);
+                  }}
+                  placeholder="Enter meeting link or room code..."
+                  className="flex-1 bg-white/5 border border-white/10 rounded-xl px-4 py-2.5 text-sm text-white placeholder-white/30 focus:outline-none focus:ring-2 focus:ring-brand-green/50"
+                />
+                <button
+                  type="submit"
+                  className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-brand-green hover:bg-green-600 text-white transition-colors shadow-lg shadow-brand-green/20 shrink-0"
+                >
+                  <Video className="w-4 h-4" /> Join
+                </button>
+              </div>
+              {joinError && (
+                <p className="text-xs text-red-400" role="alert">
+                  {joinError}
+                </p>
+              )}
+            </form>
           </div>
         </div>
       </div>

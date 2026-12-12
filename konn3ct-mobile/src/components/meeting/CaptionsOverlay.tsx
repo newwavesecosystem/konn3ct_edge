@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { View, Text, StyleSheet, Animated, TouchableOpacity } from 'react-native';
 import { Globe, Volume2, VolumeX, Headphones, X } from 'lucide-react-native';
 import { useMeetingStore } from '../../store/useMeetingStore';
+import { APP_CONFIG } from '../../config/appConfig';
 
 export const CaptionsOverlay: React.FC = () => {
   const captions = useMeetingStore(state => state.captions);
@@ -31,6 +32,7 @@ export const CaptionsOverlay: React.FC = () => {
     return () => clearTimeout(timeout);
   }, [captions, activeInterpretingSpeaker, fadeAnim]);
 
+  if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return null;
   if (!isCaptionsEnabled) return null;
   if (captions.length === 0 && !activeInterpretingSpeaker) return null;
 

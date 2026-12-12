@@ -284,6 +284,12 @@ class KonnMeetingForegroundService : Service() {
             "Active meeting • Tap to return to meeting"
         }
 
+        val appLabel = try {
+            applicationInfo.loadLabel(packageManager).toString().ifBlank { "Meeting" }
+        } catch (_: Exception) {
+            "Meeting"
+        }
+
         // Android 12+ (API 31+): Use native Google Meet CallStyle with pill-shaped Red Leave button
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
@@ -303,7 +309,7 @@ class KonnMeetingForegroundService : Service() {
                     .setSmallIcon(R.drawable.ic_pip_mic_on)
                     .setContentTitle(title)
                     .setContentText(subtitle)
-                    .setSubText("Konn3ct Live")
+                    .setSubText("$appLabel Live")
                     .setContentIntent(openAppPendingIntent)
                     .setStyle(callStyle)
                     .addAction(muteAction)
@@ -329,7 +335,7 @@ class KonnMeetingForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_pip_mic_on)
             .setContentTitle(title)
             .setContentText(subtitle)
-            .setSubText("Konn3ct Live")
+            .setSubText("$appLabel Live")
             .setContentIntent(openAppPendingIntent)
             .setUsesChronometer(true)
             .setWhen(if (meetingStartedAtMs > 0L) meetingStartedAtMs else System.currentTimeMillis())
@@ -392,7 +398,10 @@ const MEETING_MODULE_CODE = `package com.onegov.govmeeting.meeting
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
@@ -406,10 +415,13 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 
 class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
-    @Volatile private var desiredAudioRoute: String = "speaker"
+    @Volatile private var desiredAudioRoute: String = "auto"
     @Volatile private var isMeetingActive: Boolean = false
     @Volatile private var wasInExternalCall: Boolean = false
     private var modeChangedListener: AudioManager.OnModeChangedListener? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val heartbeatIntervalMs = 8000L
     private val heartbeatRunnable = object : Runnable {
@@ -426,6 +438,8 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     fun start(title: String, serviceTypeFlags: Int) {
         isMeetingActive = true
         registerAudioModeWatchdog()
+        registerAudioFocusWatchdog()
+        registerAudioDeviceWatchdog()
         startNativeHeartbeat()
         val intent = Intent(reactContext, KonnMeetingForegroundService::class.java).apply {
             putExtra("title", title)
@@ -451,6 +465,8 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
         wasInExternalCall = false
         stopNativeHeartbeat()
         unregisterAudioModeWatchdog()
+        unregisterAudioFocusWatchdog()
+        unregisterAudioDeviceWatchdog()
         KonnMeetingForegroundService.stopNow(reactContext)
     }
 
@@ -479,6 +495,32 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
     @ReactMethod(isBlockingSynchronousMethod = true)
     fun isAvailable(): Boolean = true
 
+    private fun stopLegacyBluetoothSco(audioManager: AudioManager) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+            try {
+                @Suppress("DEPRECATION")
+                if (audioManager.isBluetoothScoOn) {
+                    audioManager.isBluetoothScoOn = false
+                    audioManager.stopBluetoothSco()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun routeToSpeaker(audioManager: AudioManager) {
+        stopLegacyBluetoothSco(audioManager)
+        @Suppress("DEPRECATION")
+        audioManager.isSpeakerphoneOn = true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val speaker = audioManager.availableCommunicationDevices.firstOrNull {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+            }
+            if (speaker != null) {
+                audioManager.setCommunicationDevice(speaker)
+            }
+        }
+    }
+
     private fun applyAudioRouteInternal(mode: String) {
         try {
             val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -491,17 +533,11 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
 
             when (mode) {
                 "speaker" -> {
-                    audioManager.isSpeakerphoneOn = true
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        val speaker = audioManager.availableCommunicationDevices.firstOrNull {
-                            it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                        }
-                        if (speaker != null) {
-                            audioManager.setCommunicationDevice(speaker)
-                        }
-                    }
+                    routeToSpeaker(audioManager)
                 }
                 "earpiece" -> {
+                    stopLegacyBluetoothSco(audioManager)
+                    @Suppress("DEPRECATION")
                     audioManager.isSpeakerphoneOn = false
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         val earpiece = audioManager.availableCommunicationDevices.firstOrNull {
@@ -513,7 +549,6 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
                     }
                 }
                 "bluetooth" -> {
-                    audioManager.isSpeakerphoneOn = false
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         val bt = audioManager.availableCommunicationDevices.firstOrNull {
                             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -521,7 +556,21 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
                             it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER
                         }
                         if (bt != null) {
+                            @Suppress("DEPRECATION")
+                            audioManager.isSpeakerphoneOn = false
                             audioManager.setCommunicationDevice(bt)
+                        } else {
+                            // Never strand user on silent earpiece if BT headset is disconnected/unauthorized
+                            routeToSpeaker(audioManager)
+                        }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        if (audioManager.isBluetoothScoAvailableOffCall) {
+                            audioManager.isSpeakerphoneOn = false
+                            audioManager.startBluetoothSco()
+                            audioManager.isBluetoothScoOn = true
+                        } else {
+                            routeToSpeaker(audioManager)
                         }
                     }
                 }
@@ -535,21 +584,165 @@ class KonnMeetingServiceModule(private val reactContext: ReactApplicationContext
                             it.type == AudioDeviceInfo.TYPE_USB_HEADSET
                         }
                         if (externalDevice != null) {
+                            @Suppress("DEPRECATION")
                             audioManager.isSpeakerphoneOn = false
                             audioManager.setCommunicationDevice(externalDevice)
                         } else {
-                            audioManager.isSpeakerphoneOn = true
-                            val speaker = audioManager.availableCommunicationDevices.firstOrNull {
-                                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                            }
-                            if (speaker != null) {
-                                audioManager.setCommunicationDevice(speaker)
-                            }
+                            routeToSpeaker(audioManager)
                         }
                     } else {
-                        audioManager.isSpeakerphoneOn = true
+                        @Suppress("DEPRECATION")
+                        val hasBt = audioManager.isBluetoothScoAvailableOffCall &&
+                            (audioManager.isBluetoothA2dpOn || audioManager.isBluetoothScoOn)
+                        @Suppress("DEPRECATION")
+                        val hasWired = audioManager.isWiredHeadsetOn
+                        if (hasBt) {
+                            @Suppress("DEPRECATION")
+                            audioManager.isSpeakerphoneOn = false
+                            @Suppress("DEPRECATION")
+                            audioManager.startBluetoothSco()
+                            @Suppress("DEPRECATION")
+                            audioManager.isBluetoothScoOn = true
+                        } else if (hasWired) {
+                            stopLegacyBluetoothSco(audioManager)
+                            @Suppress("DEPRECATION")
+                            audioManager.isSpeakerphoneOn = false
+                        } else {
+                            routeToSpeaker(audioManager)
+                        }
                     }
                 }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun registerAudioFocusWatchdog() {
+        if (audioFocusListener != null) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val listener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+                if (!isMeetingActive) return@OnAudioFocusChangeListener
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                        wasInExternalCall = true
+                        emitAudioModeEvent(audioManager.mode, "call_active")
+                    }
+                    AudioManager.AUDIOFOCUS_GAIN -> {
+                        if (wasInExternalCall) {
+                            wasInExternalCall = false
+                            mainHandler.postDelayed({
+                                if (isMeetingActive) {
+                                    applyAudioRouteInternal(desiredAudioRoute)
+                                    emitAudioModeEvent(audioManager.mode, "call_ended")
+                                }
+                            }, 250L)
+                        }
+                    }
+                }
+            }
+            audioFocusListener = listener
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(listener, mainHandler)
+                    .build()
+                audioFocusRequest = req
+                audioManager.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    listener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterAudioFocusWatchdog() {
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                audioFocusListener?.let { audioManager?.abandonAudioFocus(it) }
+            }
+        } catch (_: Exception) {}
+        audioFocusRequest = null
+        audioFocusListener = null
+    }
+
+    private fun isExternalHeadsetDevice(device: AudioDeviceInfo): Boolean {
+        val t = device.type
+        return t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            t == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            t == AudioDeviceInfo.TYPE_USB_HEADSET ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (t == AudioDeviceInfo.TYPE_BLE_HEADSET || t == AudioDeviceInfo.TYPE_BLE_SPEAKER))
+    }
+
+    private fun registerAudioDeviceWatchdog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || audioDeviceCallback != null) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val callback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                    if (!isMeetingActive || addedDevices == null) return
+                    if (addedDevices.any { isExternalHeadsetDevice(it) }) {
+                        mainHandler.postDelayed({
+                            if (isMeetingActive) {
+                                applyAudioRouteInternal(desiredAudioRoute)
+                                emitAudioRouteEvent("added")
+                            }
+                        }, 200L)
+                    }
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    if (!isMeetingActive || removedDevices == null) return
+                    if (removedDevices.any { isExternalHeadsetDevice(it) }) {
+                        mainHandler.postDelayed({
+                            if (isMeetingActive) {
+                                applyAudioRouteInternal(desiredAudioRoute)
+                                emitAudioRouteEvent("removed")
+                            }
+                        }, 200L)
+                    }
+                }
+            }
+            audioManager.registerAudioDeviceCallback(callback, mainHandler)
+            audioDeviceCallback = callback
+        } catch (_: Exception) {}
+    }
+
+    private fun unregisterAudioDeviceWatchdog() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+        try {
+            val audioManager = reactContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            audioDeviceCallback?.let { audioManager?.unregisterAudioDeviceCallback(it) }
+        } catch (_: Exception) {}
+        audioDeviceCallback = null
+    }
+
+    private fun emitAudioRouteEvent(action: String) {
+        try {
+            if (reactContext.hasActiveCatalystInstance()) {
+                val params = Arguments.createMap().apply {
+                    putString("action", action)
+                    putString("desiredRoute", desiredAudioRoute)
+                }
+                reactContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("KonnAudioRouteChanged", params)
             }
         } catch (_: Exception) {}
     }
@@ -641,6 +834,7 @@ function addMeetingServiceSupport(androidManifest) {
     'android.permission.POST_NOTIFICATIONS',
     'android.permission.WAKE_LOCK',
     'android.permission.ACCESS_WIFI_STATE',
+    'android.permission.BLUETOOTH_CONNECT',
   ];
 
   for (const perm of requiredPermissions) {
@@ -650,6 +844,19 @@ function addMeetingServiceSupport(androidManifest) {
     if (!exists) {
       permissions.push({ $: { 'android:name': perm } });
     }
+  }
+
+  // Legacy Bluetooth permission for Android 11 and below (API <= 30)
+  const hasLegacyBt = permissions.some(
+    (p) => p.$?.['android:name'] === 'android.permission.BLUETOOTH'
+  );
+  if (!hasLegacyBt) {
+    permissions.push({
+      $: {
+        'android:name': 'android.permission.BLUETOOTH',
+        'android:maxSdkVersion': '30',
+      },
+    });
   }
 
   // ── 2. Register KonnMeetingForegroundService inside <application> ──────
@@ -686,12 +893,13 @@ const withMeetingServiceKotlinFiles = (config) => {
   return withDangerousMod(config, [
     'android',
     async (config) => {
-      const dir = path.join(config.modRequest.platformProjectRoot, 'app/src/main/java/com/onegov/govmeeting/meeting');
+      const pkg = config.android?.package || 'com.konn3ct';
+      const pkgPath = pkg.replace(/\./g, '/');
+      const dir = path.join(config.modRequest.platformProjectRoot, `app/src/main/java/${pkgPath}/meeting`);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'KonnMeetingForegroundService.kt'), MEETING_SERVICE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnMeetingServiceModule.kt'), MEETING_MODULE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnMeetingPackage.kt'), MEETING_PACKAGE_CODE);
-      fs.writeFileSync(path.join(dir, 'KonnMeetingServicePackage.kt'), MEETING_PACKAGE_CODE);
+      fs.writeFileSync(path.join(dir, 'KonnMeetingForegroundService.kt'), MEETING_SERVICE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'KonnMeetingServiceModule.kt'), MEETING_MODULE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'KonnMeetingServicePackage.kt'), MEETING_PACKAGE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
 
       return config;
     },
@@ -701,10 +909,11 @@ const withMeetingServiceKotlinFiles = (config) => {
 const withMeetingServiceMainApplication = (config) => {
   return withMainApplication(config, (config) => {
     let content = config.modResults.contents;
+    const pkg = config.android?.package || 'com.konn3ct';
     if (!content.includes('KonnMeetingServicePackage()')) {
       content = content.replace(
         'PackageList(this).packages.apply {',
-        'PackageList(this).packages.apply {\n          add(com.onegov.govmeeting.meeting.KonnMeetingServicePackage())'
+        `PackageList(this).packages.apply {\n          add(${pkg}.meeting.KonnMeetingServicePackage())`
       );
     }
     config.modResults.contents = content;

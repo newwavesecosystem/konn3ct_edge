@@ -6,6 +6,7 @@ import {
   StyleSheet,
   Animated,
   Image,
+  ScrollView,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
@@ -22,7 +23,7 @@ import { AuthBackdrop, AUTH_COLORS } from '../components/auth/AuthBackdrop';
 
 const FEATURE_PILLS = [
   { icon: Video, label: 'HD Video' },
-  { icon: Sparkles, label: 'AI Summaries' },
+  ...(APP_CONFIG.SHOW_AI_INTELLIGENCE ? [{ icon: Sparkles, label: 'AI Summaries' }] : []),
   { icon: ShieldCheck, label: 'Encrypted' },
 ];
 
@@ -49,23 +50,26 @@ export default function WelcomeScreen() {
   }, []);
 
   return (
-    <View
-      style={[
-        styles.pageContainer,
-        {
-          paddingTop: Math.max(insets.top + 20, 44),
-          paddingBottom: Math.max(insets.bottom + 20, 28),
-        },
-      ]}
-    >
+    <View style={styles.pageContainer}>
       <AuthBackdrop />
 
+      <ScrollView
+        showsVerticalScrollIndicator={false}
+        bounces={false}
+        contentContainerStyle={[
+          styles.scrollContent,
+          {
+            paddingTop: Math.max(insets.top + 20, 44),
+            paddingBottom: Math.max(insets.bottom + 28, 36),
+          },
+        ]}
+      >
       {/* Top Brand Header on clean light canvas */}
       <Animated.View style={[styles.brandHeader, { opacity: fadeAnim }]}>
         <Image source={APP_LOGO} style={styles.logo} resizeMode="contain" />
         <View style={styles.taglinePill}>
           <View style={styles.taglineDot} />
-          <Text style={styles.taglineText}>Connection Freedom</Text>
+          <Text style={styles.taglineText} maxFontSizeMultiplier={1.15}>Connection Freedom</Text>
         </View>
       </Animated.View>
 
@@ -76,11 +80,11 @@ export default function WelcomeScreen() {
           { opacity: fadeAnim, transform: [{ translateY: slideAnim }] },
         ]}
       >
-        <Text style={styles.heroTitle}>
+        <Text style={styles.heroTitle} maxFontSizeMultiplier={1.15}>
           Seamless meetings,{'\n'}
-          <Text style={styles.heroTitleAccent}>without limits.</Text>
+          <Text style={styles.heroTitleAccent} maxFontSizeMultiplier={1.15}>without limits.</Text>
         </Text>
-        <Text style={styles.heroSubtitle}>
+        <Text style={styles.heroSubtitle} maxFontSizeMultiplier={1.15}>
           Host crystal-clear video meetings, collaborate in real time, or join
           instantly with a room ID.
         </Text>
@@ -90,7 +94,7 @@ export default function WelcomeScreen() {
           {FEATURE_PILLS.map(({ icon: Icon, label }) => (
             <View key={label} style={styles.featurePill}>
               <Icon size={14} color={AUTH_COLORS.brandGreen} strokeWidth={2.2} />
-              <Text style={styles.featurePillText}>{label}</Text>
+              <Text style={styles.featurePillText} maxFontSizeMultiplier={1.15}>{label}</Text>
             </View>
           ))}
         </View>
@@ -114,8 +118,8 @@ export default function WelcomeScreen() {
             <LogIn size={20} color={AUTH_COLORS.white} strokeWidth={2.2} />
           </View>
           <View style={styles.btnTextGroup}>
-            <Text style={styles.signInBtnTitle}>Sign In</Text>
-            <Text style={styles.signInBtnSub}>Access your workspace & rooms</Text>
+            <Text style={styles.signInBtnTitle} maxFontSizeMultiplier={1.15}>Sign In</Text>
+            <Text style={styles.signInBtnSub} maxFontSizeMultiplier={1.15}>Access your workspace & rooms</Text>
           </View>
           <ChevronRight size={20} color="rgba(255,255,255,0.85)" strokeWidth={2.2} />
         </TouchableOpacity>
@@ -131,8 +135,8 @@ export default function WelcomeScreen() {
             <Users size={20} color={AUTH_COLORS.brandGreen} strokeWidth={2.2} />
           </View>
           <View style={styles.btnTextGroup}>
-            <Text style={styles.guestBtnTitle}>Join as Guest</Text>
-            <Text style={styles.guestBtnSub}>No account needed — enter a room ID</Text>
+            <Text style={styles.guestBtnTitle} maxFontSizeMultiplier={1.15}>Join as Guest</Text>
+            <Text style={styles.guestBtnSub} maxFontSizeMultiplier={1.15}>No account needed — enter a room ID</Text>
           </View>
           <ChevronRight size={20} color={AUTH_COLORS.textMuted} strokeWidth={2.2} />
         </TouchableOpacity>
@@ -140,17 +144,18 @@ export default function WelcomeScreen() {
         {/* Footer link */}
         {APP_CONFIG.SHOW_SIGNUP_LINK && (
           <View style={styles.footerRow}>
-            <Text style={styles.footerNote}>New to {APP_CONFIG.APP_NAME}? </Text>
+            <Text style={styles.footerNote} maxFontSizeMultiplier={1.15}>New to {APP_CONFIG.APP_NAME}? </Text>
             <TouchableOpacity
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               onPress={() => navigation.navigate('Signup')}
               testID="welcome-signup-link"
             >
-              <Text style={styles.footerLink}>Create an account</Text>
+              <Text style={styles.footerLink} maxFontSizeMultiplier={1.15}>Create an account</Text>
             </TouchableOpacity>
           </View>
         )}
       </Animated.View>
+      </ScrollView>
     </View>
   );
 }
@@ -159,8 +164,12 @@ const styles = StyleSheet.create({
   pageContainer: {
     flex: 1,
     backgroundColor: AUTH_COLORS.bgMid,
+  },
+  scrollContent: {
+    flexGrow: 1,
     paddingHorizontal: 24,
     justifyContent: 'space-between',
+    gap: 20,
   },
   brandHeader: {
     alignItems: 'center',

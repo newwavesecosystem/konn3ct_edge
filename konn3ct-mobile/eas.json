@@ -28,7 +28,6 @@
         "resourceClass": "m-medium"
       },
       "env": {
-        "EXPO_NO_CAPABILITY_SYNC": "1",
         "EXPO_PUBLIC_API_URL": "https://backend-api.konn3ct.ng/api/app",
         "EXPO_PUBLIC_BACKEND_DOMAIN": "meetingapi.konn3ct.net",
         "EXPO_PUBLIC_EDGE_FRONTEND_URL": "https://meet.konn3ct.net",
@@ -37,6 +36,7 @@
         "EXPO_PUBLIC_SHOW_ADDONS_TAB": "false",
         "EXPO_PUBLIC_SHOW_AI": "true",
         "EXPO_PUBLIC_SHOW_PAYMENTS": "true",
+        "EXPO_PUBLIC_SHOW_DONATIONS": "true",
         "EXPO_PUBLIC_SHOW_PREMIUM_PROMO": "true",
         "EXPO_PUBLIC_SHOW_NOTIFICATIONS": "true",
         "EXPO_PUBLIC_SHOW_HELP_ICON": "true",
@@ -64,13 +64,15 @@
         "EXPO_PUBLIC_SHOW_ADDONS_TAB": "false",
         "EXPO_PUBLIC_SHOW_AI": "true",
         "EXPO_PUBLIC_SHOW_PAYMENTS": "true",
+        "EXPO_PUBLIC_SHOW_DONATIONS": "true",
         "EXPO_PUBLIC_SHOW_PREMIUM_PROMO": "true",
         "EXPO_PUBLIC_SHOW_NOTIFICATIONS": "true",
         "EXPO_PUBLIC_SHOW_HELP_ICON": "true",
         "EXPO_PUBLIC_SKIP_EMAIL_VERIFY": "false",
         "EXPO_PUBLIC_SHOW_SIGNUP": "true",
         "EXPO_PUBLIC_SHOW_FORGOT_PASSWORD": "true",
-        "EXPO_PUBLIC_GOV_LOGIN": "false"
+        "EXPO_PUBLIC_GOV_LOGIN": "false",
+        "EXPO_PUBLIC_PAYSTACK_PUBLIC_KEY": "pk_live_c5a52808d60c946dddeb553da6605ce8b7e87208"
       }
     }
   },

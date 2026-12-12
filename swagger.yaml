@@ -326,3 +326,115 @@ paths:
       responses:
         '200':
           description: Room meeting insights retrieved
+
+  /external/v1/metrics/global:
+    get:
+      summary: Get global average real-time and historical meeting metrics across all meetings
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: ownerEmail
+          schema:
+            type: string
+        - in: query
+          name: includeLive
+          schema:
+            type: boolean
+            default: true
+      responses:
+        '200':
+          description: Global meeting metrics report retrieved
+
+  /external/v1/meetings/{roomId}/metrics:
+    get:
+      summary: Get live (Redis) or latest historical (PostgreSQL) real-time metrics for a room
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: roomId
+          schema:
+            type: string
+          required: true
+        - in: query
+          name: meetingInstanceId
+          schema:
+            type: string
+        - in: query
+          name: externalMeetingId
+          schema:
+            type: string
+        - in: query
+          name: includeParticipants
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Meeting metrics retrieved
+        '404':
+          description: No meeting metrics found for this room
+
+  /external/v1/meetings/{roomId}/metrics/history:
+    get:
+      summary: Get paginated historical meeting metrics sessions for a room
+      tags: [External API]
+      parameters:
+        - in: header
+          name: x-api-key
+          schema:
+            type: string
+          required: true
+        - in: path
+          name: roomId
+          schema:
+            type: string
+          required: true
+        - in: query
+          name: externalMeetingId
+          schema:
+            type: string
+        - in: query
+          name: from
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: to
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: limit
+          schema:
+            type: integer
+            default: 20
+        - in: query
+          name: offset
+          schema:
+            type: integer
+            default: 0
+      responses:
+        '200':
+          description: Room historical meeting metrics retrieved
+        '404':
+          description: Room not found

@@ -10,6 +10,7 @@ import path from 'path';
 import client from 'prom-client';
 import { initializeSignaling } from './signaling/server';
 import { startDeepTelemetry } from './telemetry';
+import { MeetingMetricsService } from './services/MeetingMetricsService';
 
 // Initialize default prometheus metrics
 client.collectDefaultMetrics();
@@ -37,6 +38,7 @@ import { internalRecordingsRouter } from './routes/internalRecordings';
 import { odooRouter } from './routes/odoo';
 import { marketingRouter } from './routes/marketing';
 import { kv4Router } from './routes/kv4';
+import { localeRouter } from './routes/locale';
 
 // Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
 validateSecurityConfig();
@@ -86,10 +88,29 @@ app.use(cors({
   credentials: true,
 }));
 
-// Request logging middleware
+// Request logging & API latency metrics middleware
 app.use((req, res, next) => {
   const safeUrl = req.url.replace(/([?&])token=[^&]*/g, '$1token=[REDACTED]');
   logger.info(`${req.method} ${safeUrl}`);
+
+  const isAuthRoute = req.path.startsWith('/api/auth');
+  const isMeetingCreateRoute =
+    req.method === 'POST' &&
+    (req.path === '/api/rooms' ||
+      req.path === '/api/external/v1/meetings' ||
+      req.path === '/api/external/v1/meetings/create-and-join');
+
+  if (isAuthRoute || isMeetingCreateRoute) {
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1e6;
+      void MeetingMetricsService.recordApiLatency(
+        isAuthRoute ? 'auth' : 'meeting_create',
+        durationMs
+      );
+    });
+  }
+
   next();
 });
 
@@ -121,6 +142,7 @@ app.use('/api/odoo', odooRouter);
 app.use('/api/odoo/marketing', marketingRouter);
 app.use('/api/app/kv4', publicMeetingLimiter, kv4Router);
 app.use('/api/kv4', publicMeetingLimiter, kv4Router);
+app.use('/api/locale', localeRouter);
 
 // Prometheus metrics endpoint for Phase 0 Baseline
 app.get('/metrics', async (req, res) => {

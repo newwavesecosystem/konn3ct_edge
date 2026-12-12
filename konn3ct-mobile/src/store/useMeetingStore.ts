@@ -1,4 +1,8 @@
 import { create } from 'zustand';
+import { APP_CONFIG } from '../config/appConfig';
+import { detectDeviceCaptionLanguages } from '../utils/localeLanguage';
+
+const INITIAL_CAPTION_LANGS = detectDeviceCaptionLanguages();
 
 export interface ChatMessage {
   id: string;
@@ -157,10 +161,25 @@ export type ConnectionState =
   | 'reconnected'
   | 'failed';
 
+export interface AIChatMessage {
+  id: string;
+  role: 'user' | 'ai';
+  content: string;
+  timestamp: number;
+}
+
+const DEFAULT_AI_WELCOME_MESSAGE: AIChatMessage = {
+  id: 'ai-welcome',
+  role: 'ai',
+  content:
+    "Hi! I'm Konn3ct AI. Ask me anything about this meeting — summaries, action items, or whether your name was mentioned.",
+  timestamp: 0,
+};
+
 /** All possible side-panel panes (includes 'manage' for host controls) */
 export type ActivePane =
   | 'none' | 'chat' | 'participants' | 'polls' | 'settings'
-  | 'streaming' | 'whiteboard' | 'docs' | 'donation' | 'manage' | 'security' | 'qa';
+  | 'streaming' | 'whiteboard' | 'docs' | 'donation' | 'manage' | 'security' | 'qa' | 'ai';
 
 let consecutiveShrinkSnapshots = 0;
 
@@ -205,6 +224,7 @@ interface MeetingState {
 
   /** Synchronized timer & adaptive survival states */
   roomName: string | null;
+  brandingImage: string | null;
   meetingStartedAt: number | null;
   degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected';
   degradationReason: string | null;
@@ -223,6 +243,9 @@ interface MeetingState {
   queriedParticipants: Participant[] | null;
   queriedParticipantsTotal: number;
 
+  /** Camera facing state (true = front/selfie mirrored, false = back/environment unmirrored) */
+  isFrontCamera: boolean;
+
   /** Captions & collaboration panels */
   isCaptionsEnabled: boolean;
   captionLanguage: string;
@@ -232,6 +255,7 @@ interface MeetingState {
   activeInterpretingSpeaker: string | null;
   sharedNoteContent: string;
   qaMessages: QAMessage[];
+  aiMessages: AIChatMessage[];
   eCinemaLink: string | null;
   ecinemaAction: { action: 'play' | 'pause'; time?: number } | null;
   isDonationActive: boolean;
@@ -316,6 +340,7 @@ interface MeetingState {
   setChatLocked: (locked: boolean) => void;
   setRoomSettings: (settings: Partial<{ micLocked: boolean; videoLocked: boolean; chatLocked: boolean; bypassWaitingRoom: boolean }>) => void;
   setRoomName: (roomName: string | null) => void;
+  setBrandingImage: (brandingImage: string | null) => void;
   setMeetingStartedAt: (ts: number | null) => void;
   setDegradationStage: (
     stage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected',
@@ -337,6 +362,7 @@ interface MeetingState {
   setMicExempted: (exempted: boolean) => void;
   setAskToUnmuteHostName: (hostName: string | null) => void;
   setQueriedParticipants: (participants: Participant[] | null, total?: number) => void;
+  setIsFrontCamera: (isFrontCamera: boolean) => void;
   setIsCaptionsEnabled: (enabled: boolean) => void;
   toggleCaptions: () => void;
   setCaptionLanguage: (lang: string) => void;
@@ -346,6 +372,8 @@ interface MeetingState {
   setActiveInterpretingSpeaker: (speaker: string | null) => void;
   setSharedNoteContent: (content: string) => void;
   setQaMessages: (msgs: QAMessage[]) => void;
+  addAiMessage: (msg: AIChatMessage) => void;
+  clearAiMessages: () => void;
   handleQaUpdated: (msg: { action: string; message?: QAMessage; questionId?: string }) => void;
   setECinemaLink: (link: string | null) => void;
   setEcinemaAction: (action: { action: 'play' | 'pause'; time?: number } | null) => void;
@@ -397,6 +425,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   screenSharingUserId: null,
   meetingStartedAt: null,
   roomName: null,
+  brandingImage: null,
   degradationStage: 'normal',
   degradationReason: null,
   catchUpSummary: null,
@@ -409,14 +438,16 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   isLargeRoomRosterTruncated: false,
   queriedParticipants: null,
   queriedParticipantsTotal: 0,
+  isFrontCamera: true,
   isCaptionsEnabled: false,
   captionLanguage: 'en-US',
-  translationLanguage: 'original',
-  spokenLanguage: 'auto',
+  translationLanguage: INITIAL_CAPTION_LANGS.translationLanguage,
+  spokenLanguage: INITIAL_CAPTION_LANGS.spokenLanguage,
   isVoiceTranslationEnabled: false,
   activeInterpretingSpeaker: null,
   sharedNoteContent: '',
   qaMessages: [],
+  aiMessages: [DEFAULT_AI_WELCOME_MESSAGE],
   eCinemaLink: null,
   ecinemaAction: null,
   isDonationActive: false,
@@ -735,16 +766,19 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   setChatLocked: (chatLocked) => set({ chatLocked }),
   setRoomSettings: (settings) => set((state) => ({ ...state, ...settings })),
   setRoomName: (roomName) => set({ roomName }),
+  setBrandingImage: (brandingImage) => set({ brandingImage }),
   setMeetingStartedAt: (meetingStartedAt) => set({ meetingStartedAt }),
   setDegradationStage: (degradationStage, degradationReason = null) =>
     set((state) => ({
       degradationStage,
       degradationReason,
-      ...(degradationStage === 'transcript_only' || degradationStage === 'audio_only'
+      ...((degradationStage === 'transcript_only' || degradationStage === 'audio_only') &&
+      APP_CONFIG.SHOW_AI_INTELLIGENCE
         ? { isCaptionsEnabled: true }
         : {}),
     })),
-  setCatchUpSummary: (catchUpSummary) => set({ catchUpSummary }),
+  setCatchUpSummary: (catchUpSummary) =>
+    set({ catchUpSummary: APP_CONFIG.SHOW_AI_INTELLIGENCE ? catchUpSummary : null }),
   setSleepDisconnectReason: (sleepDisconnectReason) => set({ sleepDisconnectReason }),
   setScreenSharePolicyMode: (screenSharePolicyMode) => set({ screenSharePolicyMode }),
   setParticipantScreenSharePermissionState: (targetId, permission, allPerms) => set((state) => {
@@ -769,12 +803,22 @@ export const useMeetingStore = create<MeetingState>((set) => ({
     queriedParticipants,
     queriedParticipantsTotal,
   }),
-  setIsCaptionsEnabled: (isCaptionsEnabled) => set({ isCaptionsEnabled }),
-  toggleCaptions: () => set((state) => ({ isCaptionsEnabled: !state.isCaptionsEnabled })),
+  setIsFrontCamera: (isFrontCamera) => set({ isFrontCamera }),
+  setIsCaptionsEnabled: (isCaptionsEnabled) =>
+    set({ isCaptionsEnabled: APP_CONFIG.SHOW_AI_INTELLIGENCE ? isCaptionsEnabled : false }),
+  toggleCaptions: () =>
+    set((state) => ({
+      isCaptionsEnabled: APP_CONFIG.SHOW_AI_INTELLIGENCE ? !state.isCaptionsEnabled : false,
+    })),
   setCaptionLanguage: (captionLanguage) => set({ captionLanguage }),
   setTranslationLanguage: (translationLanguage) => set({ translationLanguage }),
   setSpokenLanguage: (spokenLanguage) => set({ spokenLanguage }),
-  setIsVoiceTranslationEnabled: (isVoiceTranslationEnabled) => set({ isVoiceTranslationEnabled }),
+  setIsVoiceTranslationEnabled: (isVoiceTranslationEnabled) =>
+    set({
+      isVoiceTranslationEnabled: APP_CONFIG.SHOW_AI_INTELLIGENCE
+        ? isVoiceTranslationEnabled
+        : false,
+    }),
   setActiveInterpretingSpeaker: (activeInterpretingSpeaker) => set({ activeInterpretingSpeaker }),
   setSharedNoteContent: (sharedNoteContent) => set({ sharedNoteContent }),
   setQaMessages: (qaMessages) => set({ qaMessages }),
@@ -799,7 +843,13 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   }),
   setECinemaLink: (eCinemaLink) => set({ eCinemaLink }),
   setEcinemaAction: (ecinemaAction) => set({ ecinemaAction }),
-  setIsDonationActive: (isDonationActive) => set({ isDonationActive }),
+  addAiMessage: (msg) =>
+    set((state) => ({
+      aiMessages: [...state.aiMessages, msg],
+    })),
+  clearAiMessages: () => set({ aiMessages: [DEFAULT_AI_WELCOME_MESSAGE] }),
+  setIsDonationActive: (isDonationActive) =>
+    set({ isDonationActive: APP_CONFIG.SHOW_DONATIONS ? isDonationActive : false }),
   addDonationAmount: (amount) => set((state) => ({ totalDonations: state.totalDonations + amount })),
   setGroupPhotoCountdown: (groupPhotoCountdown) => set({ groupPhotoCountdown }),
   setSharedGroupPhoto: (sharedGroupPhoto) => set({ sharedGroupPhoto }),
@@ -829,6 +879,7 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isLocalUserSpeaking: false,
       screenSharingUserId: null,
       roomName: null,
+      brandingImage: null,
       meetingStartedAt: null,
       degradationStage: 'normal',
       degradationReason: null,
@@ -842,14 +893,16 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isLargeRoomRosterTruncated: false,
       queriedParticipants: null,
       queriedParticipantsTotal: 0,
+      isFrontCamera: true,
       isCaptionsEnabled: false,
       captionLanguage: 'en-US',
-      translationLanguage: 'original',
-      spokenLanguage: 'auto',
+      translationLanguage: detectDeviceCaptionLanguages().translationLanguage,
+      spokenLanguage: detectDeviceCaptionLanguages().spokenLanguage,
       isVoiceTranslationEnabled: false,
       activeInterpretingSpeaker: null,
       sharedNoteContent: '',
       qaMessages: [],
+      aiMessages: [DEFAULT_AI_WELCOME_MESSAGE],
       eCinemaLink: null,
       ecinemaAction: null,
       isDonationActive: false,

@@ -222,6 +222,7 @@ function ResilienceStageOverlay() {
     degradationReason,
     enterTranscriptOnlyMode,
     exitTranscriptOnlyMode,
+    exitAudioOnlyMode,
     catchUpSummary,
     dismissCatchUpSummary,
     captions,
@@ -287,15 +288,23 @@ function ResilienceStageOverlay() {
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
             <span>
-              {degradationReason || "Weak connection detected — video paused automatically to keep your voice crystal clear."}
+              {degradationReason || "Weak internet — video paused to keep your audio clear."}
             </span>
           </div>
-          <button
-            onClick={enterTranscriptOnlyMode}
-            className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium transition-colors"
-          >
-            Audio breaking up? Switch to Live Transcript Mode
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={exitAudioOnlyMode}
+              className="px-2.5 py-1 rounded-lg bg-brand-green hover:bg-brand-green/90 text-white font-semibold transition-colors"
+            >
+              Restore Video
+            </button>
+            <button
+              onClick={enterTranscriptOnlyMode}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium transition-colors"
+            >
+              Audio breaking up? Switch to Live Transcript Mode
+            </button>
+          </div>
         </div>
       )}
 
@@ -306,7 +315,7 @@ function ResilienceStageOverlay() {
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
               <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                Ultra-Low Bandwidth • Live Transcript Survival Mode (&lt;1 kbps)
+                Very Weak Internet • Live Captions Mode
               </span>
             </div>
             <button
@@ -318,7 +327,7 @@ function ResilienceStageOverlay() {
           </div>
 
           <p className="text-xs text-zinc-400">
-            Your link is currently too weak for voice packets, so broken audio has been muted. Follow every word live below and reply via text—we&apos;ll also summarize everything when your signal recovers.
+            Your internet is currently too weak for audio, so we&apos;ve switched to live captions. Follow along below and reply in chat — we&apos;ll restore audio automatically once your signal improves.
           </p>
 
           {activeSpeakers.length > 0 && (
@@ -1051,7 +1060,7 @@ function ScreenShareLayout({
   currentUserId: string;
   clientParticipantId?: string | null;
 }) {
-  const { webrtcClientRef, currentUser, activePanel } = useMeeting();
+  const { webrtcClientRef, currentUser, activePanel, webrtcStatus } = useMeeting();
   const [isFullscreen, setIsFullscreen] = React.useState(false);
   const sidebarConfig = getSidebarFilmstripConfig(participants.length, Boolean(activePanel), isFullscreen);
   const [rotation, setRotation] = React.useState<0 | 90 | 180 | 270>(0);
@@ -1155,6 +1164,14 @@ function ScreenShareLayout({
     track: screenSharer?.screenTrack,
     isVisible: true
   });
+
+  const isScreenReconnecting = Boolean(
+    webrtcStatus === "reconnecting" ||
+    webrtcStatus === "disconnected" ||
+    screenSharer?.networkQuality === "reconnecting" ||
+    screenSharer?.screenTrack?.muted === true ||
+    screenSharer?.screenTrack?.readyState === "ended"
+  );
 
   const lastVideoElRef = React.useRef<HTMLVideoElement | null>(null);
 
@@ -1530,7 +1547,17 @@ function ScreenShareLayout({
               ) : (
                 // Show actual video feed for viewers
                 <div className="relative w-full h-full">
-                  {(!screenSharer?.screenStats?.consumerExists || !screenSharer?.screenTrack) && (
+                  {isScreenReconnecting ? (
+                    <div
+                      data-testid="screenshare-reconnecting-overlay"
+                      className="absolute inset-0 flex items-center justify-center bg-slate-950/90 backdrop-blur-sm z-30"
+                    >
+                      <div className="flex flex-col items-center gap-3 text-white text-center px-4">
+                        <RefreshCw className="w-6 h-6 animate-spin text-blue-400" />
+                        <span className="text-sm font-medium">Reconnecting screen share...</span>
+                      </div>
+                    </div>
+                  ) : (!screenSharer?.screenStats?.consumerExists || !screenSharer?.screenTrack) && (
                     <div className="absolute inset-0 flex items-center justify-center bg-black/80 z-30">
                       <div className="flex flex-col items-center gap-3 text-white">
                         <RefreshCw className="w-6 h-6 animate-spin text-blue-400" />
@@ -1538,7 +1565,7 @@ function ScreenShareLayout({
                       </div>
                     </div>
                   )}
-                  {screenSharer?.screenTrack && (health === 'recovering' || screenTimeoutState === 'recovering') && screenTimeoutState !== 'failed' && (
+                  {!isScreenReconnecting && screenSharer?.screenTrack && (health === 'recovering' || screenTimeoutState === 'recovering') && screenTimeoutState !== 'failed' && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
                       <div className="flex items-center gap-2 px-3 py-2 bg-black/60 backdrop-blur-md rounded-lg text-white">
                         <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />
@@ -1548,7 +1575,7 @@ function ScreenShareLayout({
                       </div>
                     </div>
                   )}
-                  {screenSharer?.screenTrack && screenTimeoutState === 'failed' && (
+                  {!isScreenReconnecting && screenSharer?.screenTrack && screenTimeoutState === 'failed' && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20">
                       <div className="flex items-center gap-2 px-4 py-3 bg-red-900/80 backdrop-blur-md rounded-lg text-white border border-red-500/50">
                         <span className="text-sm font-medium drop-shadow-md">
@@ -1566,11 +1593,12 @@ function ScreenShareLayout({
                     muted
                     className={cn(
                       "w-full h-full object-contain",
-                      health === 'recovering' && "opacity-50"
+                      isScreenReconnecting && "opacity-0",
+                      !isScreenReconnecting && health === 'recovering' && "opacity-50"
                     )}
                   />
                   
-                  {health === 'stalled' && (
+                  {!isScreenReconnecting && health === 'stalled' && (
                     <div className="absolute bottom-4 left-1/2 -translate-x-1/2 pointer-events-none z-20">
                       <div className="flex items-center gap-2 px-3 py-2 bg-yellow-900/80 border border-yellow-500/50 rounded-lg text-yellow-100 shadow-lg">
                         <AlertTriangle className="w-4 h-4 text-yellow-400" />
@@ -1579,7 +1607,7 @@ function ScreenShareLayout({
                     </div>
                   )}
                   
-                  {health === 'black' && (
+                  {!isScreenReconnecting && health === 'black' && (
                     <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-20 bg-black/80">
                       <div className="flex flex-col items-center gap-2 px-6 py-4 bg-red-900/40 rounded-lg text-white border border-red-500/50">
                         <AlertTriangle className="w-6 h-6 text-red-500" />
@@ -1642,6 +1670,10 @@ function ECinemaLayout({ eCinemaLink, participants }: { eCinemaLink: string; par
   };
 
   const videoId = extractVideoId(eCinemaLink);
+
+  React.useEffect(() => {
+    setIsPlayerReady(false);
+  }, [videoId]);
 
   // Sync player when receiving remote actions
   React.useEffect(() => {
@@ -1731,6 +1763,7 @@ function ECinemaLayout({ eCinemaLink, participants }: { eCinemaLink: string; par
         <div className="flex-1 w-full h-full bg-black">
           {videoId ? (
             <YouTube
+              key={videoId}
               videoId={videoId}
               opts={{
                 width: '100%',

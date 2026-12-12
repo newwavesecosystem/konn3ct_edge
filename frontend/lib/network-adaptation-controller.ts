@@ -79,10 +79,11 @@ export class NetworkAdaptationController {
   private downlinkRecoverStreak: number = 0;
   private lastDownlinkTransitionTime: number = 0;
   private lastUplinkTransitionTime: number = 0;
-  private readonly MIN_DWELL_TIME_MS = 3000; // Minimum 3s between tier shifts
+  private readonly MIN_DWELL_TIME_MS = 8000; // Minimum 8s between tier shifts to prevent borderline flapping
 
-  // EWMA Smoothed Values
+  // EWMA Smoothed Values & Baseline RTT (Google Meet / Zoom RTT-inflation model)
   private smoothedRtt: number = 50;
+  private baselineRttMs: number | null = null;
   private smoothedJitter: number = 5;
   private smoothedUplinkLoss: number = 0;
   private smoothedDownlinkLoss: number = 0;
@@ -220,15 +221,26 @@ export class NetworkAdaptationController {
     const effectiveJitterMs = hasActivePacketSample ? rawStats.jitterMs : Math.min(rawStats.jitterMs, 10);
 
     this.smoothedRtt = this.applyEwma(this.smoothedRtt, rawStats.rttMs);
+    if (rawStats.rttMs > 0) {
+      if (this.baselineRttMs === null) {
+        this.baselineRttMs = rawStats.rttMs;
+      } else if (rawStats.rttMs < this.baselineRttMs) {
+        // Track new lower baseline quickly (e.g., switching from 4G to fiber)
+        this.baselineRttMs = rawStats.rttMs;
+      } else if (instantDownlinkLoss === 0 && instantUplinkLoss === 0) {
+        // Slowly adapt baseline upward only during zero-loss windows (e.g., switching from fiber to 4G)
+        this.baselineRttMs = this.baselineRttMs * 0.98 + rawStats.rttMs * 0.02;
+      }
+    }
     this.smoothedJitter = this.applyEwma(this.smoothedJitter, effectiveJitterMs);
     this.smoothedDownlinkLoss = this.applyEwma(this.smoothedDownlinkLoss, instantDownlinkLoss);
     this.smoothedUplinkLoss = this.applyEwma(this.smoothedUplinkLoss, instantUplinkLoss);
 
     // 4. Demand-Aware Directional Evaluation (Google Meet / Zoom standard):
-    // When camera is OFF (audio-only / muted, low bitrate with ~0% packet loss), do not mistake
-    // low media demand (~0-32 kbps Opus) for low available network capacity (< 400 kbps).
+    // Never mistake low received video bitrate (e.g. a 250 kbps 360p webcam on 100 Mbps fiber)
+    // for low available network capacity when packet loss is ~0%.
     const isSendingVideo = dFramesEncoded > 0 || sendBitrateBps > 100000;
-    const isReceivingVideo = recvBitrateBps > 100000;
+    const hasDownlinkLoss = instantDownlinkLoss > 0 || this.smoothedDownlinkLoss >= 1.0;
 
     const availableUplinkBps = rawStats.availableOutgoingBitrate
       ? (isSendingVideo || instantUplinkLoss > 0 || this.smoothedUplinkLoss >= 1.0
@@ -236,9 +248,13 @@ export class NetworkAdaptationController {
           : Math.max(rawStats.availableOutgoingBitrate, 1500000))
       : (isSendingVideo ? Math.max(sendBitrateBps, 150000) : 1500000);
 
-    const availableDownlinkBps = isReceivingVideo || instantDownlinkLoss > 0 || this.smoothedDownlinkLoss >= 1.0
+    const availableDownlinkBps = hasDownlinkLoss
       ? Math.max(recvBitrateBps, 200000)
       : 2000000;
+
+    const rttInflationMs = this.baselineRttMs !== null
+      ? Math.max(0, this.smoothedRtt - this.baselineRttMs)
+      : 0;
 
     const targetDownlinkTier = this.classifyDownlinkTier(
       this.smoothedRtt, 
@@ -248,7 +264,8 @@ export class NetworkAdaptationController {
       rawStats.rttMs,
       availableDownlinkBps,
       rawStats.iceState, 
-      rawStats.isRepublishing
+      rawStats.isRepublishing,
+      rttInflationMs
     );
     const targetUplinkTier = this.classifyUplinkTier(
       this.smoothedRtt, 
@@ -256,7 +273,8 @@ export class NetworkAdaptationController {
       availableUplinkBps,
       instantUplinkLoss,
       rawStats.iceState, 
-      rawStats.isRepublishing
+      rawStats.isRepublishing,
+      rttInflationMs
     );
 
     // 5. Update State Machines with Hysteresis
@@ -454,41 +472,47 @@ export class NetworkAdaptationController {
     instantRttMs: number = 0,
     availableDownlinkBps: number = 2000000,
     iceState?: string,
-    isRepublishing?: boolean
+    isRepublishing?: boolean,
+    rttInflationMs: number = 0
   ): QualityTier {
     if (iceState === 'disconnected' || iceState === 'failed' || isRepublishing) {
       return 'CRITICAL';
     }
 
-    // Critical fast-path: severe RTT (>600ms), catastrophic packet loss (>6%), or severe jitter accompanied by loss/latency
+    const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
+
+    // Critical fast-path: severe packet loss, extreme queueing delay (RTT inflation >= 450ms),
+    // or extreme RTT (>= 700ms) accompanied by packet loss
     if (
       smoothedLossPercent >= 6.0 ||
       instantLossPercent >= 8.0 ||
-      smoothedRttMs >= 600 ||
-      instantRttMs >= 600 ||
-      (smoothedJitterMs >= 60 && (smoothedLossPercent >= 1.0 || instantLossPercent > 0 || smoothedRttMs >= 250))
+      rttInflationMs >= 450 ||
+      ((smoothedRttMs >= 700 || instantRttMs >= 750) && hasLoss) ||
+      (smoothedJitterMs >= 60 && hasLoss)
     ) {
       return 'CRITICAL';
     }
 
-    // Poor thresholds: requires loss >= 3.0%, bandwidth < 400 kbps, or severe RTT/jitter with packet loss
+    // Poor thresholds: packet loss >= 3%, severe RTT inflation (>= 250ms),
+    // or low downlink bitrate ONLY when accompanied by actual packet loss
     if (
       smoothedLossPercent >= 3.0 ||
       instantLossPercent >= 3.5 ||
-      availableDownlinkBps < 400000 ||
-      (smoothedRttMs >= 350 && smoothedLossPercent > 0) ||
-      (smoothedJitterMs >= 35 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0 || smoothedRttMs >= 250))
+      rttInflationMs >= 250 ||
+      (availableDownlinkBps < 400000 && hasLoss) ||
+      (smoothedJitterMs >= 35 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0))
     ) {
       return 'POOR';
     }
 
-    // Fair thresholds: requires loss >= 1%, bandwidth < 800 kbps, or moderate RTT/jitter with loss
+    // Fair thresholds: packet loss >= 1%, moderate RTT inflation (>= 130ms),
+    // or constrained bitrate with loss
     if (
       smoothedLossPercent >= 1.0 ||
       instantLossPercent >= 1.5 ||
-      availableDownlinkBps < 800000 ||
-      (smoothedRttMs >= 180 && smoothedLossPercent > 0) ||
-      (smoothedJitterMs >= 15 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0 || smoothedRttMs >= 150))
+      rttInflationMs >= 130 ||
+      (availableDownlinkBps < 800000 && (smoothedLossPercent >= 0.5 || instantLossPercent >= 1.0)) ||
+      (smoothedJitterMs >= 15 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0))
     ) {
       return 'FAIR';
     }
@@ -502,21 +526,43 @@ export class NetworkAdaptationController {
     availableUplinkBps: number,
     instantLossPercent: number = 0,
     iceState?: string,
-    isRepublishing?: boolean
+    isRepublishing?: boolean,
+    rttInflationMs: number = 0
   ): QualityTier {
     if (iceState === 'disconnected' || iceState === 'failed' || isRepublishing) {
       return 'CRITICAL';
     }
 
-    if (smoothedLossPercent >= 6.0 || instantLossPercent >= 8.0 || availableUplinkBps < 100000) {
+    const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
+
+    if (
+      smoothedLossPercent >= 6.0 ||
+      instantLossPercent >= 8.0 ||
+      (availableUplinkBps < 100000 && hasLoss) ||
+      rttInflationMs >= 450 ||
+      (smoothedRttMs >= 800 && hasLoss)
+    ) {
       return 'CRITICAL';
     }
 
-    if (smoothedLossPercent >= 3.0 || instantLossPercent >= 3.5 || availableUplinkBps < 400000 || smoothedRttMs >= 250) {
+    // Use RTT inflation (queueing delay) rather than raw geography RTT so steady 140-260ms
+    // cross-continent fiber links with 0% loss are never misclassified as POOR/FAIR.
+    if (
+      smoothedLossPercent >= 3.0 ||
+      instantLossPercent >= 3.5 ||
+      (availableUplinkBps < 400000 && hasLoss) ||
+      rttInflationMs >= 250 ||
+      (smoothedRttMs >= 450 && smoothedLossPercent >= 0.5)
+    ) {
       return 'POOR';
     }
 
-    if (smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5 || availableUplinkBps < 800000 || smoothedRttMs >= 130) {
+    if (
+      smoothedLossPercent >= 1.0 ||
+      instantLossPercent >= 1.5 ||
+      (availableUplinkBps < 800000 && (smoothedLossPercent >= 0.5 || instantLossPercent >= 1.0)) ||
+      rttInflationMs >= 130
+    ) {
       return 'FAIR';
     }
 

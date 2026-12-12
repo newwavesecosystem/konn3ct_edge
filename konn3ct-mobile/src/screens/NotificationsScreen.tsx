@@ -72,7 +72,7 @@ export default function NotificationsScreen() {
   return (
     <View style={styles.container}>
       {/* ===== HEADER ===== */}
-      <View style={[styles.modalHeaderTop, { paddingTop: Platform.OS === 'android' ? Math.max(insets.top, 24) : 24 }]}>
+      <View style={[styles.modalHeaderTop, { paddingTop: Math.max(insets.top + 8, 24) }]}>
         <View style={{ flex: 1, paddingRight: 16 }}>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
             <View style={styles.headerIconBox}>

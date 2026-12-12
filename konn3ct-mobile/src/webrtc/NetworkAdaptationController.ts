@@ -72,12 +72,12 @@ export const DEFAULT_ADAPTATION_CONFIG: AdaptationConfig = {
   cameraReenableHoldWindowMs: 8000,
   perSpeakerAudioBitrateBps: 42000, // ~32kbps Opus + RTP/SRTP/UDP/IP overhead
   baseControlReserveBps: 35000,     // Signaling + RTCP + safety reserve
-  fairRttMs: 240,
-  poorRttMs: 420,
-  criticalRttMs: 650,
-  fairLossPercent: 3,
-  poorLossPercent: 8,
-  criticalLossPercent: 15,
+  fairRttMs: 380,
+  poorRttMs: 750,
+  criticalRttMs: 1200,
+  fairLossPercent: 4,
+  poorLossPercent: 10,
+  criticalLossPercent: 18,
 };
 
 const TIER_SEVERITY: Record<NetworkQualityTier, number> = {
@@ -294,9 +294,9 @@ export class NetworkAdaptationController {
     if (
       lossPercent >= this.config.poorLossPercent ||
       rttMs >= this.config.poorRttMs ||
-      (rttMs >= 320 && lossPercent >= 2.0 && activeLoss > 0) ||
-      (jitterMs >= 100 && lossPercent >= 2.0 && activeLoss > 0) ||
-      (jitterMs >= 65 && lossPercent >= 3.0 && activeLoss > 0) ||
+      (rttMs >= 380 && lossPercent >= 4.0 && activeLoss > 0) ||
+      (jitterMs >= 120 && lossPercent >= 5.0 && activeLoss > 0) ||
+      (jitterMs >= 90 && lossPercent >= 6.0 && activeLoss > 0) ||
       (availableBitrateBps !== undefined && availableBitrateBps > 0 && availableBitrateBps < requiredAudioReserveBps + 180_000)
     ) {
       return 'POOR';
@@ -497,7 +497,23 @@ export class NetworkAdaptationController {
     }
 
     if (uplinkTier === 'FAIR') {
-      this.cameraStableGoodSince = 0;
+      if (this.cameraSuppressedByNetwork) {
+        if (this.cameraStableGoodSince === 0) {
+          this.cameraStableGoodSince = now;
+        } else if (now - this.cameraStableGoodSince >= this.config.cameraReenableHoldWindowMs) {
+          this.cameraSuppressedByNetwork = false;
+          this.cameraStableGoodSince = 0;
+          return {
+            suppressCamera: false,
+            restoreCamera: true,
+            maxBitrateBps: 380_000,
+            scaleResolutionDownBy: 2,
+            maxFramerate: 20,
+            reason: 'uplink_recovered_fair_restore_camera',
+          };
+        }
+        return null;
+      }
       return {
         suppressCamera: false,
         restoreCamera: false,

@@ -1,6 +1,28 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import { NetworkAdaptationController } from '../../konn3ct-mobile/src/webrtc/NetworkAdaptationController';
 import { useMeetingStore, getParticipantIdentityKey } from '../../konn3ct-mobile/src/store/useMeetingStore';
+
+function resolveAndroidJavaPath(relPath: string): string {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const appConfig = require('../../konn3ct-mobile/app.config.js');
+  const pkg = (appConfig?.expo?.android?.package || 'com.konn3ct') as string;
+  const primary = path.resolve(
+    __dirname,
+    '../../konn3ct-mobile/android/app/src/main/java',
+    ...pkg.split('.'),
+    relPath
+  );
+  if (fs.existsSync(primary)) return primary;
+  const fallback = path.resolve(
+    __dirname,
+    '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting',
+    relPath
+  );
+  if (fs.existsSync(fallback)) return fallback;
+  return primary;
+}
 
 const mockReactNative = {
   Platform: { OS: 'android' },
@@ -702,6 +724,7 @@ describe('Mobile Meeting Parity — MediasoupService Behavioral Tests', () => {
     };
     service.sendTransport = {
       id: 'send-t-1',
+      connectionState: 'connected',
       produce: vi.fn(async (opts: any) => {
         capturedProduceOpts = opts;
         return mockProducer;
@@ -984,22 +1007,28 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const pkg = require('../../konn3ct-mobile/package.json');
     expect(pkg.overrides.deepmerge).toBe('4.0.0');
-    expect(pkg.overrides.glob).toBe('^14.0.2');
+    expect(pkg.overrides.glob).toBe('^15.0.3');
     expect(pkg.overrides['image-size']).toBe('^2.0.3');
     expect(pkg.overrides.metro).toBe('0.84.5');
     expect(pkg.overrides['metro-config']).toBe('0.84.5');
     expect(pkg.overrides['metro-transform-worker']).toBe('0.84.5');
-    expect(pkg.overrides.minimatch).toBe('^11.0.1');
+    expect(pkg.overrides.minimatch).toBe('^11.0.12');
+    expect(pkg.overrides.ws).toBe('^8.23.2');
+    expect(pkg.overrides['css-what']).toBe('^8.1.0');
     expect(pkg.overrides.zod).toBe('^4.6.6');
 
     // Verify konn3ct-mobile/package-lock.json resolved versions
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const lock = require('../../konn3ct-mobile/package-lock.json');
     const packages = lock.packages || {};
-    expect(packages['node_modules/@expo/config/node_modules/deepmerge']?.version).toBe('4.0.0');
-    expect(packages['node_modules/@react-native-community/cli/node_modules/deepmerge']?.version).toBe('4.0.0');
-    expect(packages['node_modules/glob']?.version).toBe('14.0.3');
-    expect(packages['node_modules/minimatch']?.version).toBe('11.0.4');
+    const deepmergeVersion =
+      packages['node_modules/deepmerge']?.version ||
+      packages['node_modules/@expo/config/node_modules/deepmerge']?.version;
+    expect(deepmergeVersion).toBe('4.0.0');
+    expect(packages['node_modules/glob']?.version).toBe('15.0.3');
+    expect(packages['node_modules/minimatch']?.version).toBe('11.0.12');
+    expect(packages['node_modules/ws']?.version).toBe('8.23.2');
+    expect(packages['node_modules/css-what']?.version).toBe('8.1.0');
     expect(packages['node_modules/zod']?.version).toBe('4.6.7');
     expect(packages['node_modules/metro']?.version).toBe('0.84.5');
     expect(packages['node_modules/metro-config']?.version).toBe('0.84.5');
@@ -1054,10 +1083,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(withScreenShareSrc).toContain('enableMediaProjectionService = true');
 
     const mainAppSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainApplication.kt'
-      ),
+      resolveAndroidJavaPath('MainApplication.kt'),
       'utf8'
     );
     expect(mainAppSrc).toContain('WebRTCModuleOptions.getInstance().enableMediaProjectionService = true');
@@ -1107,20 +1133,14 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const path = require('path');
 
     const pipModuleSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
-      ),
+      resolveAndroidJavaPath('pip/PipModule.kt'),
       'utf8'
     );
     expect(pipModuleSrc).toContain('fun updateMuteState(muted: Boolean)');
     expect(pipModuleSrc).toContain('fun setSuppressPip(suppress: Boolean)');
 
     const mainActivitySrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
-      ),
+      resolveAndroidJavaPath('MainActivity.kt'),
       'utf8'
     );
     expect(mainActivitySrc).toContain('enterPipIfEligible()');
@@ -1139,7 +1159,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
       'utf8'
     );
-    expect(meetingScreenSrc).toContain("You're invited to join a live Konn3ct Meeting!");
+    expect(meetingScreenSrc).toContain("You're invited to join a live ${APP_CONFIG.APP_NAME} Meeting!");
     expect(meetingScreenSrc).toContain('{ text: "OK", style: "cancel" }');
     expect(meetingScreenSrc).toContain('{ text: "Share", onPress:');
     expect(meetingScreenSrc).toContain('Share.share(');
@@ -1178,10 +1198,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const path = require('path');
 
     const fgServiceSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
-      ),
+      resolveAndroidJavaPath('meeting/KonnMeetingForegroundService.kt'),
       'utf8'
     );
     // Tap notification opens MainActivity
@@ -1373,10 +1390,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     // Landscape orientation lock on entering Full Screen
     expect(meetingScreenSrc).toContain('PipService.setOrientation(isScreenShareFullScreen)');
     const pipNativeSrc = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/pip/PipModule.kt'
-      ),
+      resolveAndroidJavaPath('pip/PipModule.kt'),
       'utf8'
     );
     expect(pipNativeSrc).toContain('fun setOrientation(landscape: Boolean)');
@@ -1639,7 +1653,6 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     const optionsEnd = meetingScreenSrc.indexOf('</Modal>', optionsStart);
     const optionsBlock = meetingScreenSrc.slice(optionsStart, optionsEnd);
 
-    expect(optionsBlock).toContain('>Chat</Text>');
     expect(optionsBlock).toContain('>Participants</Text>');
     expect(optionsBlock).toContain('>Polls</Text>');
     expect(optionsBlock).not.toContain('>Q&A</Text>');
@@ -1721,7 +1734,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       path.resolve(__dirname, '../../konn3ct-mobile/src/screens/LobbyScreen.tsx'),
       'utf8'
     );
-    expect(lobbyScreenSrc).toContain('meetingToken: service.getSessionToken() || meetingToken');
+    expect(lobbyScreenSrc).toContain('meetingToken: service.getSessionToken() || tokenOverride || meetingToken');
 
     // 5. Verify MediasoupService.getSessionToken() returns the session token passed to connect()
     (globalThis as any).WebSocket = class MockWS {
@@ -2367,10 +2380,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       const path = require('path');
 
       const kotlinModuleSrc = fs.readFileSync(
-        path.resolve(
-          __dirname,
-          '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
-        ),
+        resolveAndroidJavaPath('meeting/KonnMeetingServiceModule.kt'),
         'utf8'
       );
       expect(kotlinModuleSrc).toContain('fun enforceAudioRoute(mode: String)');
@@ -2741,10 +2751,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
 
     // 2. Verify native foreground service & PiP lifecycle protections in Kotlin sources
     const fgServiceKt = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingForegroundService.kt'
-      ),
+      resolveAndroidJavaPath('meeting/KonnMeetingForegroundService.kt'),
       'utf8'
     );
     expect(fgServiceKt).toContain('FOREGROUND_SERVICE_TYPE_MICROPHONE');
@@ -2753,19 +2760,13 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(fgServiceKt).toContain('START_STICKY');
 
     const fgModuleKt = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/meeting/KonnMeetingServiceModule.kt'
-      ),
+      resolveAndroidJavaPath('meeting/KonnMeetingServiceModule.kt'),
       'utf8'
     );
     expect(fgModuleKt).toContain('KonnMeetingHeartbeat');
 
     const mainActivityKt = fs.readFileSync(
-      path.resolve(
-        __dirname,
-        '../../konn3ct-mobile/android/app/src/main/java/com/onegov/govmeeting/MainActivity.kt'
-      ),
+      resolveAndroidJavaPath('MainActivity.kt'),
       'utf8'
     );
     expect(mainActivityKt).toContain('enterPipFromBackgroundIfNeeded');
@@ -3177,14 +3178,11 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     });
 
     // 2. Verify app.config.js includes scheme, associatedDomains, intentFilters, and withDeepLinks plugin
-    const appConfigSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
-      'utf8'
-    );
-    expect(appConfigSrc).toContain("scheme: 'konn3ct'");
-    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.com'");
-    expect(appConfigSrc).toContain("'applinks:meet.konn3ct.net'");
-    expect(appConfigSrc).toContain("'./plugins/withDeepLinks'");
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.scheme).toBe('konn3ct');
+    expect(appConfig.expo.ios.associatedDomains).toContain('applinks:meet.konn3ct.com');
+    expect(appConfig.expo.ios.associatedDomains).toContain('applinks:meet.konn3ct.net');
+    expect(appConfig.expo.plugins).toContain('./plugins/withDeepLinks');
 
     // 3. Verify App.tsx deep link parser and incoming URL handlers for Prod & Staging
     const appTsxSrc = fs.readFileSync(
@@ -3196,6 +3194,16 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appTsxSrc).toContain("Linking.addEventListener('url'");
     expect(appTsxSrc).toContain("host === 'meet.konn3ct.com'");
     expect(appTsxSrc).toContain("host === 'meet.konn3ct.net'");
+    expect(appTsxSrc).toContain("host === 'meetingapp2.1gov.ng'");
+    expect(appTsxSrc).toContain('govconference');
+
+    const withDeepLinks = require('../../konn3ct-mobile/plugins/withDeepLinks.js');
+    const govDeepLinkCfg = withDeepLinks.resolveDeepLinkConfig({
+      scheme: 'govconference',
+      ios: { associatedDomains: ['applinks:meetingapp2.1gov.ng'] },
+    });
+    expect(govDeepLinkCfg.scheme).toBe('govconference');
+    expect(govDeepLinkCfg.hosts).toEqual(['meetingapp2.1gov.ng']);
 
     // 4. Verify Web /.well-known/assetlinks.json and /.well-known/apple-app-site-association routes & JoinPage banner
     const assetLinksSrc = fs.readFileSync(
@@ -3218,7 +3226,7 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(joinPageSrc).toContain('data-testid="open-in-mobile-app-link"');
-    expect(joinPageSrc).toContain('konn3ct://join/');
+    expect(joinPageSrc).toMatch(/(konn3ct|govconference):\/\/join\//);
   });
 
   it('supports Pin Users (Pin for Everyone up to 6) and Hand Raise / Lower Hand queue on mobile', async () => {
@@ -3308,9 +3316,12 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingScreenSrc).toContain('testID="tile-pinned-badge-local"');
     expect(meetingScreenSrc).toContain('testID="solo-invite-hint-pill"');
     expect(meetingScreenSrc).toContain('testID="meeting-header-title"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-branding-image"');
     expect(meetingScreenSrc).toContain('testID="single-participant-stage"');
     expect(meetingScreenSrc).toContain('{displayedMeetingTitle}');
-    expect(meetingScreenSrc).toContain('alignContent: "center"');
+    expect(meetingScreenSrc).toContain('isScreenSharing ? 144 : isTablet ? 104 : 92');
+    expect(meetingScreenSrc).toContain('cardTripleFull');
+    expect(meetingScreenSrc).toContain('top: safeTop + 62');
     expect(meetingScreenSrc).toContain('maxWidth: "72%"');
     expect(meetingScreenSrc).toContain('clearAllPinnedParticipants()');
   });
@@ -3332,12 +3343,9 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(appTsxSrc).toContain('testID="mobile-splash-image"');
     expect(appTsxSrc).toContain('resizeMode="cover"');
 
-    const appConfigSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../konn3ct-mobile/app.config.js'),
-      'utf8'
-    );
-    expect(appConfigSrc).toContain("image: './assets/konn3ct-splash.jpeg'");
-    expect(appConfigSrc).toContain("resizeMode: 'cover'");
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.splash.image).toBe('./assets/konn3ct-splash.jpeg');
+    expect(appConfig.expo.splash.resizeMode).toBe('cover');
   });
 
   it('uses the cohesive airy splash-aligned UI across Welcome, GuestJoin, Login, and Signup screens', () => {
@@ -3459,5 +3467,886 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
       'utf8'
     );
     expect(loginSrc).toContain('maxWidth: 460');
+  });
+
+  it('provides full-screen camera expansion button on camera-on tiles and full-screen camera viewer', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('testID="tile-fullscreen-btn-local"');
+    expect(meetingScreenSrc).toContain('testID={`tile-fullscreen-btn-${p.userId}`}');
+    expect(meetingScreenSrc).toContain('testID="camera-fullscreen-container"');
+    expect(meetingScreenSrc).toContain('testID="toggle-camera-fullscreen-fit"');
+    expect(meetingScreenSrc).toContain('testID="exit-camera-fullscreen-btn"');
+    expect(meetingScreenSrc).toContain('testID="meeting-header-branding-btn"');
+    expect(meetingScreenSrc).toContain('testID="branding-modal-image"');
+    expect(meetingScreenSrc).toContain('testID="branding-modal-close-btn"');
+  });
+
+  it('configures iOS/iPadOS ReplayKit Broadcast Upload Extension and enables iOS screen sharing', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const withScreenShare = require('../../konn3ct-mobile/plugins/withScreenShare.js');
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+
+    const iosCfg = withScreenShare.getIosScreenShareConfig(appConfig.expo);
+    expect(iosCfg.appGroupIdentifier).toBe('group.com.konn3ct');
+    expect(iosCfg.extensionBundleIdentifier).toBe('com.konn3ct.BroadcastExtension');
+
+    const extPlist = withScreenShare.buildExtensionInfoPlist({
+      appName: 'Konn3ct',
+      version: '2.0.2',
+      buildNumber: '3',
+      appGroupIdentifier: iosCfg.appGroupIdentifier,
+    });
+    expect(extPlist).toContain('com.apple.broadcast-services-upload');
+    expect(extPlist).toContain('$(PRODUCT_MODULE_NAME).SampleHandler');
+    expect(extPlist).toContain('RPBroadcastProcessModeSampleBuffer');
+    expect(extPlist).toContain('group.com.konn3ct');
+
+    const extEntitlements = withScreenShare.buildExtensionEntitlements(iosCfg.appGroupIdentifier);
+    expect(extEntitlements).toContain('com.apple.security.application-groups');
+    expect(extEntitlements).toContain('group.com.konn3ct');
+
+    const sampleHandlerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/ios-broadcast-extension/SampleHandler.swift'),
+      'utf8'
+    );
+    expect(sampleHandlerSrc).toContain('RPBroadcastSampleHandler');
+    expect(sampleHandlerSrc).toContain('rtc_SSFD');
+    expect(sampleHandlerSrc).toContain('Buffer-Width:');
+    expect(sampleHandlerSrc).toContain('Buffer-Height:');
+    expect(sampleHandlerSrc).toContain('Buffer-Orientation:');
+
+    const socketConnSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/ios-broadcast-extension/SocketConnection.swift'),
+      'utf8'
+    );
+    expect(socketConnSrc).toContain('AF_UNIX');
+    expect(socketConnSrc).toContain('SO_NOSIGPIPE');
+
+    const easExtensions = appConfig.expo.extra?.eas?.build?.experimental?.ios?.appExtensions;
+    expect(Array.isArray(easExtensions)).toBe(true);
+    expect(easExtensions[0].bundleIdentifier).toBe('com.konn3ct.BroadcastExtension');
+    expect(easExtensions[0].entitlements['com.apple.security.application-groups']).toContain('group.com.konn3ct');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('ScreenCapturePickerView');
+    expect(meetingScreenSrc).toContain('NativeModules.ScreenCapturePickerViewManager?.show');
+    expect(meetingScreenSrc).toContain('testID="ios-screencapture-picker"');
+    expect(meetingScreenSrc).toContain('(Platform.OS === "android" || Platform.OS === "ios") && effectiveScreenSharePermission');
+  });
+
+  it('fetches live Paystack publicKey from /api/payments/config instead of hardcoding pk_test_ in DonationPanel', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const donationPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/DonationPanel.tsx'),
+      'utf8'
+    );
+    expect(donationPanelSrc).toContain('/api/payments/config');
+    expect(donationPanelSrc).not.toContain('pk_test_');
+    expect(donationPanelSrc).toContain('useSafeAreaInsets');
+
+    const paymentsRouteSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../src/routes/payments.ts'),
+      'utf8'
+    );
+    expect(paymentsRouteSrc).toContain('NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY');
+    expect(paymentsRouteSrc).toContain('PAYSTACK_PUBLIC_KEY');
+
+    const signalingDeploySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../k8s/base/signaling-deployment.yaml'),
+      'utf8'
+    );
+    expect(signalingDeploySrc).toContain('NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY');
+
+    const dashboardApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/dashboard.ts'),
+      'utf8'
+    );
+    expect(dashboardApiSrc).toContain("apiClient.get('/upcoming-meetings')");
+
+    const dashboardScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    expect(dashboardScreenSrc).toContain('fetchUpcomingMeetings()');
+
+    const scheduleScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ScheduleScreen.tsx'),
+      'utf8'
+    );
+    expect(scheduleScreenSrc).toContain('fetchUpcomingMeetings()');
+
+    expect(dashboardApiSrc).toContain("apiClient.get('/ai-summaries')");
+    expect(dashboardScreenSrc).toContain('fetchAiSummaries()');
+
+    const meetingSummarySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingSummaryScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSummarySrc).toContain('fetchAiSummaries');
+    expect(meetingSummarySrc).toContain('insight?.highlights');
+    expect(meetingSummarySrc).toContain('insight?.actionPoints');
+    expect(meetingSummarySrc).toContain('insight?.minutes');
+
+    const { normalizeRecordingItem } = await import('../../konn3ct-mobile/src/api/recordings');
+    const normalizedRec = normalizeRecordingItem({
+      id: 'cmx5zygek0001cz0i92nql6tk',
+      title: 'Standup Meeting - Recording',
+      url: 'https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4',
+      createdAt: '2026-12-02T10:42:32.204Z',
+      playbackUrl: 'https://meet.konn3ct.com/recordings/cmx5zygek0001cz0i92nql6tk',
+      download_url: 'https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4',
+    });
+    expect(normalizedRec.playbackUrl).toBe('https://meet.konn3ct.com/recordings/cmx5zygek0001cz0i92nql6tk');
+    expect(normalizedRec.download_url).toBe('https://kslas.nyc3.digitaloceanspaces.com/recordings/test.mp4');
+    expect(normalizedRec.startTime).toBe('2026-12-02T10:42:32.204Z');
+
+    const recordingsScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/RecordingsScreen.tsx'),
+      'utf8'
+    );
+    expect(recordingsScreenSrc).toContain('rec.playbackUrl');
+    expect(recordingsScreenSrc).toContain('rec.download_url');
+
+    const { SUPPORTED_LANGUAGES, isSupportedLangCode, t } = await import('../../konn3ct-mobile/src/config/translations');
+    expect(SUPPORTED_LANGUAGES.length).toBeGreaterThanOrEqual(15);
+    expect(isSupportedLangCode('es')).toBe(true);
+    expect(isSupportedLangCode('yo')).toBe(true);
+    expect(isSupportedLangCode('ha')).toBe(true);
+    expect(isSupportedLangCode('ig')).toBe(true);
+    expect(isSupportedLangCode('ar')).toBe(true);
+    expect(isSupportedLangCode('zh')).toBe(true);
+    expect(t('es', 'settings')).toBe('Configuración');
+    expect(t('yo', 'settings')).toBe('Àwọn Ètò');
+  });
+
+  it('schedules offline 30-minute and 5-minute local meeting reminders and wires push tap navigation', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const {
+      buildReminderSchedule,
+      REMINDER_OFFSETS_MINUTES,
+      REMINDER_ID_PREFIX,
+    } = await import('../../konn3ct-mobile/src/services/MeetingReminderService');
+
+    expect(REMINDER_OFFSETS_MINUTES).toEqual([30, 5]);
+
+    // Fixed reference time: 2026-12-02 10:00:00 local
+    const now = new Date(2026, 11, 2, 10, 0, 0, 0).getTime();
+    const planned = buildReminderSchedule(
+      [
+        {
+          id: 101,
+          title: 'Board Review',
+          roomname: 'Executive Room',
+          roomlink: 'https://meet.konn3ct.com/join/board-review',
+          date: '2026-12-02',
+          time: '11:00', // 60 mins from now -> both 30m (10:30) and 5m (10:55) should schedule
+        },
+        {
+          id: 102,
+          title: 'Quick Standup',
+          roomname: 'Standup',
+          roomlink: 'https://meet.konn3ct.com/join/standup',
+          date: '2026-12-02',
+          time: '10:20', // 20 mins from now -> 30m already passed, only 5m (10:15) should schedule
+        },
+        {
+          id: 103,
+          title: 'Past Meeting',
+          date: '2026-12-02',
+          time: '09:00', // Already in the past -> 0 reminders
+        },
+      ],
+      now
+    );
+
+    expect(planned).toHaveLength(3);
+    expect(planned[0].identifier).toBe(`${REMINDER_ID_PREFIX}102-5m`);
+    expect(planned[0].offsetMinutes).toBe(5);
+    expect(planned[0].data.roomId).toBe('standup');
+
+    expect(planned[1].identifier).toBe(`${REMINDER_ID_PREFIX}101-30m`);
+    expect(planned[1].offsetMinutes).toBe(30);
+    expect(planned[1].data.roomId).toBe('board-review');
+
+    expect(planned[2].identifier).toBe(`${REMINDER_ID_PREFIX}101-5m`);
+    expect(planned[2].offsetMinutes).toBe(5);
+
+    const appSrc = fs.readFileSync(path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'), 'utf8');
+    expect(appSrc).toContain('syncMeetingReminders');
+    expect(appSrc).toContain('addNotificationResponseReceivedListener');
+  });
+
+  it('does not falsely broadcast Weak Link (poor_network) to desktop on normal 4G cellular RTT (450ms) with 0% loss', async () => {
+    const { NetworkAdaptationController } = await import(
+      '../../konn3ct-mobile/src/webrtc/NetworkAdaptationController'
+    );
+    const ctrl = new NetworkAdaptationController();
+    const baseNow = 1_000_000;
+    for (let i = 0; i < 6; i++) {
+      ctrl.ingestSample({
+        rttMs: 450,
+        uplinkLossPercent: 0,
+        downlinkLossPercent: 0,
+        uplinkBitrateBps: 0,
+        downlinkBitrateBps: 0,
+        jitterMs: 12,
+        activeUnmutedSpeakerCount: 1,
+        now: baseNow + i * 3000,
+      });
+    }
+    expect(ctrl.getOverallQualityIndicator()).not.toBe('poor_network');
+
+    // Also verify typical 4G cellular (360ms RTT + 2.5% loss + 45ms jitter) does not falsely trigger Weak Link
+    const ctrl4g = new NetworkAdaptationController();
+    for (let i = 0; i < 6; i++) {
+      ctrl4g.ingestSample({
+        rttMs: 360,
+        uplinkLossPercent: 2.5,
+        downlinkLossPercent: 2.5,
+        uplinkBitrateBps: 0,
+        downlinkBitrateBps: 0,
+        jitterMs: 45,
+        activeUnmutedSpeakerCount: 1,
+        now: baseNow + i * 3000,
+      });
+    }
+    expect(ctrl4g.getOverallQualityIndicator()).not.toBe('poor_network');
+
+    const fs = require('fs');
+    const path = require('path');
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain('<ScrollView');
+    expect(welcomeSrc).toContain('maxFontSizeMultiplier');
+
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('maxFontSizeMultiplier: 1.2');
+  });
+
+  it('completely hides captions UI and disables weak-link auto-captions when EXPO_PUBLIC_SHOW_AI=false', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const captionsOverlaySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/CaptionsOverlay.tsx'),
+      'utf8'
+    );
+    expect(captionsOverlaySrc).toContain('if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return null;');
+
+    const settingsPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsPanelSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE');
+
+    const meetingScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingScreenSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE && <CaptionsOverlay />');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain("stage === 'transcript_only' && APP_CONFIG.SHOW_AI_INTELLIGENCE");
+    expect(mediasoupSrc).toContain('if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;');
+
+    // Runtime check: temporarily flip APP_CONFIG.SHOW_AI_INTELLIGENCE to false and verify store refuses caption activation
+    const { APP_CONFIG } = await import('../../konn3ct-mobile/src/config/appConfig');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const prevShowAi = APP_CONFIG.SHOW_AI_INTELLIGENCE;
+    try {
+      APP_CONFIG.SHOW_AI_INTELLIGENCE = false;
+      useMeetingStore.getState().reset();
+
+      useMeetingStore.getState().setIsCaptionsEnabled(true);
+      expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+      useMeetingStore.getState().toggleCaptions();
+      expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+      useMeetingStore.getState().setDegradationStage('audio_only', 'Weak link');
+      expect(useMeetingStore.getState().isCaptionsEnabled).toBe(false);
+
+      useMeetingStore.getState().setCatchUpSummary({
+        type: 'catchup_summary',
+        awayDurationSec: 45,
+        utteranceCount: 3,
+        mentionedYou: true,
+        bullets: ['Discussed budget'],
+      });
+      expect(useMeetingStore.getState().catchUpSummary).toBeNull();
+
+      useMeetingStore.getState().setIsVoiceTranslationEnabled(true);
+      expect(useMeetingStore.getState().isVoiceTranslationEnabled).toBe(false);
+    } finally {
+      APP_CONFIG.SHOW_AI_INTELLIGENCE = prevShowAi;
+      useMeetingStore.getState().reset();
+    }
+
+    const dashboardSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/DashboardScreen.tsx'),
+      'utf8'
+    );
+    expect(dashboardSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE ? fetchAiSummaries()');
+
+    const welcomeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/WelcomeScreen.tsx'),
+      'utf8'
+    );
+    expect(welcomeSrc).toContain("APP_CONFIG.SHOW_AI_INTELLIGENCE ? [{ icon: Sparkles, label: 'AI Summaries' }] : []");
+  });
+
+  it('disables RTCView mirroring when switched to the back camera and restores it on front camera', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    useMeetingStore.getState().reset();
+    expect(useMeetingStore.getState().isFrontCamera).toBe(true);
+
+    let switchedCount = 0;
+    const mockTrack = {
+      _switchCamera: () => {
+        switchedCount++;
+      },
+    };
+    const mockLocalStream = {
+      getVideoTracks: () => [mockTrack],
+    };
+
+    const svc = new MediasoupService();
+    svc.switchCamera(mockLocalStream);
+    expect(switchedCount).toBe(1);
+    expect(useMeetingStore.getState().isFrontCamera).toBe(false);
+
+    svc.switchCamera(mockLocalStream);
+    expect(switchedCount).toBe(2);
+    expect(useMeetingStore.getState().isFrontCamera).toBe(true);
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('mirror={isFrontCamera}');
+    expect(meetingSrc).toContain('mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}');
+    expect(meetingSrc).toContain('mirror={isPipShowingLocalCam && isFrontCamera}');
+    expect(meetingSrc).not.toContain('mirror={true}');
+  });
+
+  it('hides all donation UI and disables donation signaling when EXPO_PUBLIC_SHOW_DONATIONS=false', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const { APP_CONFIG } = await import('../../konn3ct-mobile/src/config/appConfig');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    const appConfigSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/config/appConfig.ts'),
+      'utf8'
+    );
+    expect(appConfigSrc).toContain('EXPO_PUBLIC_SHOW_DONATIONS');
+    expect(appConfigSrc).toContain('SHOW_DONATIONS:');
+
+    const moreSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MoreScreen.tsx'),
+      'utf8'
+    );
+    expect(moreSrc).toContain('!APP_CONFIG.SHOW_DONATIONS');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && (');
+    expect(meetingSrc).toContain('APP_CONFIG.SHOW_DONATIONS && !APP_CONFIG.GOV_LOGIN && isDonationActive');
+
+    const prevShowDonations = APP_CONFIG.SHOW_DONATIONS;
+    try {
+      APP_CONFIG.SHOW_DONATIONS = false;
+      useMeetingStore.getState().reset();
+
+      useMeetingStore.getState().setIsDonationActive(true);
+      expect(useMeetingStore.getState().isDonationActive).toBe(false);
+
+      const sent: any[] = [];
+      const svc: any = new MediasoupService('room-no-donations');
+      svc.ws = { readyState: 1, send: (raw: string) => sent.push(JSON.parse(raw)) };
+      svc.sendDonationStatus(true);
+      svc.sendDonationSuccess(5000, 'NGN');
+      expect(sent).toHaveLength(0);
+      expect(useMeetingStore.getState().isDonationActive).toBe(false);
+      expect(useMeetingStore.getState().totalDonations).toBe(0);
+    } finally {
+      APP_CONFIG.SHOW_DONATIONS = prevShowDonations;
+      useMeetingStore.getState().reset();
+    }
+  });
+
+  it('exposes host Waiting Room settings in ParticipantsPanel, SettingsPanel, and SecurityControlsPanel and syncs isWaitingRoomEnabled from session_status', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const { useMeetingStore } = await import('../../konn3ct-mobile/src/store/useMeetingStore');
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+
+    useMeetingStore.getState().reset();
+    const sent: any[] = [];
+    const svc: any = new MediasoupService('room-waiting-test');
+    svc.ws = { readyState: 1, send: (raw: string) => sent.push(JSON.parse(raw)) };
+
+    // Toggling waiting room sends both bypassWaitingRoom and waitingRoomEnabled
+    svc.updateRoomSettings({ waitingRoomEnabled: true });
+    expect(useMeetingStore.getState().bypassWaitingRoom).toBe(false);
+    expect(sent[0]).toEqual({
+      type: 'update_room_settings',
+      settings: { waitingRoomEnabled: true, bypassWaitingRoom: false },
+    });
+
+    svc.updateRoomSettings({ bypassWaitingRoom: true });
+    expect(useMeetingStore.getState().bypassWaitingRoom).toBe(true);
+    expect(sent[1]).toEqual({
+      type: 'update_room_settings',
+      settings: { bypassWaitingRoom: true, waitingRoomEnabled: false },
+    });
+
+    const participantsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ParticipantsPanel.tsx'),
+      'utf8'
+    );
+    expect(participantsSrc).toContain('testID="participants-waiting-room-switch"');
+
+    const settingsSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SettingsPanel.tsx'),
+      'utf8'
+    );
+    expect(settingsSrc).toContain('testID="settings-waiting-room-switch"');
+
+    const securitySrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/SecurityControlsPanel.tsx'),
+      'utf8'
+    );
+    expect(securitySrc).toContain('testID="enable-waiting-room-switch"');
+    expect(securitySrc).toContain('testID="bypass-waiting-room-switch"');
+  });
+
+  it('places Chat icon with unread badge on the mobile bottom toolbar and moves Share Screen into the More options menu', () => {
+    const fs = require('fs');
+    const path = require('path');
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('testID="mobile-chat-btn"');
+    expect(meetingSrc).toContain('testID="mobile-chat-unread-badge"');
+    expect(meetingSrc).toContain('testID="screenshare-menu-button"');
+  });
+
+  it('creates Android meeting-reminders notification channel, requests permission, and parses 12h AM/PM & fromtime schedules', async () => {
+    const fs = require('fs');
+    const path = require('path');
+    const {
+      parseMeetingStartDate,
+      MEETING_REMINDER_CHANNEL_ID,
+    } = await import('../../konn3ct-mobile/src/services/MeetingReminderService');
+
+    expect(MEETING_REMINDER_CHANNEL_ID).toBe('meeting-reminders');
+
+    const pmDate = parseMeetingStartDate({ date: '2026-12-10', fromtime: '04:30 PM' });
+    expect(pmDate?.getHours()).toBe(16);
+    expect(pmDate?.getMinutes()).toBe(30);
+
+    const amDate = parseMeetingStartDate({ date: '2026-12-10', time: '12:15 AM' });
+    expect(amDate?.getHours()).toBe(0);
+    expect(amDate?.getMinutes()).toBe(15);
+
+    const reminderSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/services/MeetingReminderService.ts'),
+      'utf8'
+    );
+    expect(reminderSrc).toContain('setNotificationChannelAsync(MEETING_REMINDER_CHANNEL_ID');
+    expect(reminderSrc).toContain('setNotificationCategoryAsync(MEETING_REMINDER_CATEGORY_ID');
+    expect(reminderSrc).toContain("buttonTitle: 'Join Meeting'");
+    expect(reminderSrc).toContain("buttonTitle: 'Snooze 5 min'");
+    expect(reminderSrc).toContain('requestPermissionsAsync');
+
+    const manifestSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/android/app/src/main/AndroidManifest.xml'),
+      'utf8'
+    );
+    expect(manifestSrc).toContain('android.permission.SCHEDULE_EXACT_ALARM');
+  });
+
+  it('disables iOS swipe-back dismissal on Meeting/GuestMeeting and enforces single active MediasoupService instance', async () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const appSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/App.tsx'),
+      'utf8'
+    );
+    expect(appSrc).toContain('gestureEnabled: false');
+    expect(appSrc).toContain('fullScreenGestureEnabled: false');
+
+    const authStackSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/navigation/AuthStackNavigator.tsx'),
+      'utf8'
+    );
+    expect(authStackSrc).toContain('gestureEnabled: false');
+    expect(authStackSrc).toContain('fullScreenGestureEnabled: false');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('navigation.setOptions?.({');
+
+    const mediasoupSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(mediasoupSrc).toContain('private static activeInstance: MediasoupService | null = null;');
+    expect(mediasoupSrc).toContain('MediasoupService.activeInstance.disconnect();');
+  });
+
+  it('prevents squished full-screen UI inside Android PiP using compact window-dimension fallback and native event sync', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('const isCompactPipDimensions =');
+    expect(meetingSrc).toContain('const isPipMode = nativePipMode || isCompactPipDimensions;');
+
+    const withPipSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/withPiP.js'),
+      'utf8'
+    );
+    expect(withPipSrc).toContain('override fun onConfigurationChanged');
+    expect(withPipSrc).toContain('emitPipModeToJs(isInPictureInPictureMode)');
+  });
+
+  it('uses well-proportioned 3-column 4:3 tiles for 5-6 participants on iPad landscape so cameras never squish into thin strips', async () => {
+    const { computeMultiParticipantTileLayout } = await import(
+      '../../konn3ct-mobile/src/hooks/useResponsiveLayout'
+    );
+
+    // iPad 10.9" landscape (1180x820, stage ~1164x630) with 5 participants -> 3 cols x 2 rows
+    const ipad5 = computeMultiParticipantTileLayout({
+      totalItems: 5,
+      isTablet: true,
+      isLandscape: true,
+      stageWidth: 1164,
+      stageHeight: 630,
+    });
+    expect(ipad5.columns).toBe(3);
+    expect(ipad5.widthPercent).toBe('31.3%');
+    expect(ipad5.height).toBeGreaterThanOrEqual(240);
+    // Aspect ratio width/height should stay comfortable (< 1.6), not a thin > 2.5 letterbox
+    const approxWidth = 1164 * 0.313;
+    expect(approxWidth / ipad5.height).toBeLessThan(1.6);
+
+    // iPad portrait (768x1024, stage ~752x830) with 5 participants -> 2 cols x 3 rows
+    const ipadPortrait5 = computeMultiParticipantTileLayout({
+      totalItems: 5,
+      isTablet: true,
+      isLandscape: false,
+      stageWidth: 752,
+      stageHeight: 830,
+    });
+    expect(ipadPortrait5.columns).toBe(2);
+    expect(ipadPortrait5.height).toBeGreaterThanOrEqual(240);
+
+    // iPad landscape with 10 participants -> 4 columns
+    const ipad10 = computeMultiParticipantTileLayout({
+      totalItems: 10,
+      isTablet: true,
+      isLandscape: true,
+      stageWidth: 1164,
+      stageHeight: 630,
+    });
+    expect(ipad10.columns).toBe(4);
+    expect(ipad10.height).toBeGreaterThanOrEqual(185);
+  });
+
+  it('prevents black screen rendering on network drop across mobile RTCView and web screen share', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    // Mobile tracks mediaRecoveryKey and bumps it on reconnect & media restore
+    expect(meetingSrc).toContain('const [mediaRecoveryKey, setMediaRecoveryKey] = useState(0);');
+    expect(meetingSrc).toContain('setMediaRecoveryKey((prev) => prev + 1);');
+    // Remote tile falls back to avatar while local or peer connection is reconnecting
+    expect(meetingSrc).toContain('!isReconnecting &&');
+    expect(meetingSrc).toContain('!isPeerReconnecting &&');
+    expect(meetingSrc).toContain('remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}');
+    // Full-screen screen share and full-screen camera render non-black reconnecting overlays
+    expect(meetingSrc).toContain('testID="screenshare-fullscreen-reconnecting"');
+    expect(meetingSrc).toContain('testID="camera-fullscreen-reconnecting"');
+
+    const stageViewSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/StageView.tsx'),
+      'utf8'
+    );
+    expect(stageViewSrc).toContain('data-testid="screenshare-reconnecting-overlay"');
+    expect(stageViewSrc).toContain('Reconnecting screen share...');
+  });
+
+  it('configures iOS background audio, native AVAudioSession interruption recovery, ICE disconnected auto-recovery, and unmute transport/track checks', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const appConfig = require('../../konn3ct-mobile/app.config.js');
+    expect(appConfig.expo.ios.infoPlist.UIBackgroundModes).toContain('audio');
+    expect(appConfig.expo.plugins).toContain('./plugins/withIosAudioSession');
+
+    const iosAudioPlugin = require('../../konn3ct-mobile/plugins/withIosAudioSession.js');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('RCT_EXPORT_MODULE(KonnIosAudioSession)');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('AVAudioSessionInterruptionNotification');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('AVAudioSessionMediaServicesWereResetNotification');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('AVAudioSessionRouteChangeNotification');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('reactivateAudioSession:');
+    expect(iosAudioPlugin.IOS_AUDIO_SESSION_OBJC).toContain('setActive:YES');
+
+    const serviceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(serviceSrc).toContain('public isSendTransportHealthy(): boolean');
+    expect(serviceSrc).toContain('_reactivateIosAudioSession');
+    expect(serviceSrc).toContain('_attachMicTrackHealthListeners');
+    expect(serviceSrc).toContain("if (state === 'disconnected')");
+    expect(serviceSrc).toContain("ice_${direction}_disconnected");
+    expect(serviceSrc).toContain('!producerTrack.muted');
+    expect(serviceSrc).toContain("resume_mic_transport_recovery");
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('KonnIosAudioInterruption');
+    expect(meetingSrc).toContain('KonnIosAudioRouteChanged');
+    expect(meetingSrc).toContain('NativeModules.KonnIosAudioSession?.reactivateAudioSession');
+    expect(meetingSrc).toContain('isSendTransportHealthy');
+    expect(meetingSrc).toContain('!existingTrack.muted');
+  });
+
+  it('renders live eCinema broadcasts on mobile without restart and remounts web YouTube player on videoId change', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const playerSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/ECinemaPlayer.tsx'),
+      'utf8'
+    );
+    expect(playerSrc).toContain('export function extractYouTubeVideoId');
+    expect(playerSrc).toContain('key={`ecinema-${videoId}`}');
+    expect(playerSrc).toContain('window.__konnApplyECinemaSync');
+    expect(playerSrc).toContain('testID="ecinema-player-container"');
+    expect(playerSrc).toContain('testID="ecinema-fullscreen-toggle"');
+    expect(playerSrc).toContain('testID="ecinema-stop-btn"');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('import { ECinemaPlayer } from "../components/meeting/ECinemaPlayer"');
+    expect(meetingSrc).toMatch(/import\s*\{[\s\S]*\bX\b[\s\S]*\}\s*from\s*"lucide-react-native"/);
+    expect(meetingSrc).toContain('eCinemaLink,');
+    expect(meetingSrc).toContain('ecinemaAction,');
+    expect(meetingSrc).toContain('testID="ecinema-stage-container"');
+    expect(meetingSrc).toContain('testID="tablet-ecinema-split-stage"');
+    expect(meetingSrc).toContain('testID="ecinema-fullscreen-container"');
+    expect(meetingSrc).toContain('testID="ecinema-menu-button"');
+    expect(meetingSrc).toContain('testID="ecinema-setup-modal"');
+    expect(meetingSrc).toContain('backgroundColor: tokens.bgElevated');
+    expect(meetingSrc).toContain('(activeScreenShare || !!eCinemaLink) && styles.videoGridShrunk');
+
+    const stageViewSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../frontend/components/meeting/StageView.tsx'),
+      'utf8'
+    );
+    expect(stageViewSrc).toContain('key={videoId}');
+
+    const reminderSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/services/MeetingReminderService.ts'),
+      'utf8'
+    );
+    expect(reminderSrc).not.toContain("sound: 'default'");
+    expect(reminderSrc).toContain('sound: true');
+  });
+
+  it('rejects HTTP 200 error payloads in updatePassword and surfaces error messages in ProfileScreen', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const profileApiSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/api/profile.ts'),
+      'utf8'
+    );
+    expect(profileApiSrc).toContain('body.status === false');
+    expect(profileApiSrc).toContain('body.success === false');
+    expect(profileApiSrc).toContain("body.status === 'error'");
+
+    const profileScreenSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/ProfileScreen.tsx'),
+      'utf8'
+    );
+    expect(profileScreenSrc).toContain("e.response?.data?.message || e.message || 'Failed to update password'");
+  });
+
+  it('configures Podfile post_install for Xcode 16+ react-native-webview angled React/RCT header resolution', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const podfileFixSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/plugins/withPodfileFix.js'),
+      'utf8'
+    );
+    expect(podfileFixSrc).toContain('RCT_ENABLE_INSPECTOR=1');
+    expect(podfileFixSrc).toContain('IPHONEOS_DEPLOYMENT_TARGET');
+    expect(podfileFixSrc).toContain('HEADER_SEARCH_PATHS');
+    expect(podfileFixSrc).toContain('USER_HEADER_SEARCH_PATHS');
+    expect(podfileFixSrc).toContain('-Wno-quoted-include-in-framework-header');
+    expect(podfileFixSrc).toContain('react-native-screens/common/cpp/react/renderer/components/rnscreens');
+    expect(podfileFixSrc).toContain('React-Core-prebuilt/React.xcframework/Headers');
+    expect(podfileFixSrc).toContain('ReactCodegen');
+  });
+
+  it('retries server-side consumer resume with ack in MediasoupService._resumeConsumerOnServer', async () => {
+    const { MediasoupService } = await import('../../konn3ct-mobile/src/webrtc/MediasoupService');
+    const svc: any = new MediasoupService('room-mobile-resume-retry');
+    (globalThis as any).WebSocket = { OPEN: 1 };
+    svc.ws = { readyState: 1, send: vi.fn(), close: vi.fn() };
+
+    let calls = 0;
+    svc.request = vi.fn(async () => {
+      calls++;
+      if (calls === 1) throw new Error('Transient WS timeout');
+      return { type: 'resumed' };
+    });
+
+    const ok = await svc._resumeConsumerOnServer('consumer-audio-99', 3);
+    expect(ok).toBe(true);
+    expect(svc.request).toHaveBeenCalledTimes(2);
+    expect(svc.request).toHaveBeenCalledWith('resume', 'resumed', { consumerId: 'consumer-audio-99' });
+  });
+
+  it('provides in-meeting Konn3ct AI Chat panel gated behind APP_CONFIG.SHOW_AI_INTELLIGENCE', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/store/useMeetingStore.ts'),
+      'utf8'
+    );
+    expect(storeSrc).toContain("'qa' | 'ai'");
+    expect(storeSrc).toContain('aiMessages: AIChatMessage[]');
+    expect(storeSrc).toContain('addAiMessage:');
+
+    const aiPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/AIChatPanel.tsx'),
+      'utf8'
+    );
+    expect(aiPanelSrc).toContain('/api/ai/chat/');
+    expect(aiPanelSrc).toContain('Summarize the meeting so far');
+    expect(aiPanelSrc).toContain('Has my name been mentioned?');
+    expect(aiPanelSrc).toContain('testID="ai-chat-panel"');
+    expect(aiPanelSrc).toContain('testID="ai-chat-input"');
+    expect(aiPanelSrc).toContain('testID="ai-chat-send-btn"');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('import { AIChatPanel } from "../components/meeting/AIChatPanel"');
+    expect(meetingSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE && activePane === "ai"');
+    expect(meetingSrc).toContain('testID="ai-chat-menu-button"');
+    expect(meetingSrc).toContain('testID="tablet-ai-chat-btn"');
+  });
+
+  it('prevents local camera from getting stuck on black after poor network or reconnection (Google Meet / Zoom style)', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const serviceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(serviceSrc).toContain('_attachCameraTrackHealthListeners');
+    expect(serviceSrc).toContain('public async _restoreCameraAfterRecovery');
+    expect(serviceSrc).toContain("void this._restoreCameraAfterRecovery('exit_audio_only_mode')");
+    expect(serviceSrc).toContain('enable_camera_transport_recovery');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('const hasLiveLocalVideo =');
+    expect(meetingSrc).toContain('localVideoTrack.enabled === true');
+    expect(meetingSrc).toContain('!localVideoTrack.muted');
+    expect(meetingSrc).toContain('Video paused (poor network)');
+    expect(meetingSrc).toContain('const refreshedStream = new MediaStream();');
+    expect(meetingSrc).toContain('key={`local-cam-${cameraKey}-${localStream!.id}`}');
+  });
+
+  it('caps infinite audio reconnecting loops and provides manual one-tap Fix Audio resolution', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const serviceSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/webrtc/MediasoupService.ts'),
+      'utf8'
+    );
+    expect(serviceSrc).toContain('MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS = 3');
+    expect(serviceSrc).toContain('public async forceResetAudio(): Promise<boolean>');
+    expect(serviceSrc).toContain("this.rebuildMediaSession('manual_audio_reset', recoveryId)");
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('const handleManualAudioFix = useCallback');
+    expect(meetingSrc).toContain('await serviceRef.current.forceResetAudio()');
+    expect(meetingSrc).toContain('testID="fix-audio-banner-btn"');
+    expect(meetingSrc).toContain('testID="reset-audio-menu-btn"');
+    expect(meetingSrc).toContain('Audio Issue • Fix');
+  });
+
+  it('applies top safe-area insets on iOS across all full-screen modal headers (no Android-only insets.top bypass)', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const screensDir = path.resolve(__dirname, '../../konn3ct-mobile/src/screens');
+    const files = fs.readdirSync(screensDir).filter((f: string) => f.endsWith('.tsx'));
+    for (const file of files) {
+      const src = fs.readFileSync(path.join(screensDir, file), 'utf8');
+      expect(src, `${file} should apply insets.top on iOS as well as Android`).not.toMatch(
+        /Platform\.OS === 'android' \? Math\.max\(insets\.top/
+      );
+    }
   });
 });

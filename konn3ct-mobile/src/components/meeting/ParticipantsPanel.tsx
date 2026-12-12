@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, ScrollView, TextInput,
-  StyleSheet, Platform, Modal, TouchableWithoutFeedback, Alert
+  StyleSheet, Platform, Modal, TouchableWithoutFeedback, Alert, Switch
 } from 'react-native';
 import {
    useMeetingStore, getVisibleHumanParticipants, isSystemParticipant, MAX_GLOBAL_PINNED_PARTICIPANTS
@@ -58,6 +58,7 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   const isLargeRoomRosterTruncated = useMeetingStore(state => state.isLargeRoomRosterTruncated);
   const queriedParticipants = useMeetingStore(state => state.queriedParticipants);
   const waitingRoom   = useMeetingStore(state => state.waitingRoom);
+  const bypassWaitingRoom = useMeetingStore(state => state.bypassWaitingRoom);
   const setActivePane = useMeetingStore(state => state.setActivePane);
   const isHost        = useMeetingStore(state => state.isHost);
   const currentUserId = useMeetingStore(state => state.currentUserId);
@@ -108,6 +109,21 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
   const handleDenyAll = () => {
     service?.denyAllUsers();
     useMeetingStore.getState().clearWaitingRoom();
+  };
+  const handleToggleWaitingRoom = (enabled: boolean) => {
+    const nextBypass = !enabled;
+    useMeetingStore.getState().setRoomSettings({ bypassWaitingRoom: nextBypass });
+    if (service?.updateRoomSettings) {
+      service.updateRoomSettings({
+        bypassWaitingRoom: nextBypass,
+        waitingRoomEnabled: enabled,
+      });
+    } else {
+      sendWs(service, {
+        type: 'update_room_settings',
+        settings: { bypassWaitingRoom: nextBypass, waitingRoomEnabled: enabled },
+      });
+    }
   };
 
   const handleMuteUser = (userId: string) => {
@@ -640,42 +656,87 @@ export const ParticipantsPanel: React.FC<ParticipantsPanelProps> = ({ service })
 
       <ScrollView style={styles.listContainer} contentContainerStyle={{ paddingBottom: safeBottom + 16 }}>
 
-        {/* Waiting Room */}
-        {canManage && waitingRoom.length > 0 && (
-          <View style={styles.section}>
-            <View style={styles.waitingHeaderRow}>
-              <Text style={styles.sectionTitle}>Waiting Room ({waitingRoom.length})</Text>
-              {waitingRoom.length > 1 && (
-                <View style={styles.bulkWaitingActions}>
-                  <TouchableOpacity onPress={handleDenyAll} style={[styles.actionBtn, styles.denyBtn]} testID="deny-all-btn">
-                    <Text style={styles.denyText}>Deny All</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity onPress={handleAdmitAll} style={[styles.actionBtn, styles.admitBtn]} testID="admit-all-btn">
-                    <Text style={styles.admitText}>Admit All</Text>
-                  </TouchableOpacity>
+        {/* Host Waiting Room Settings & Admission Queue */}
+        {canManage && (
+          <View style={styles.section} testID="participants-waiting-room-section">
+            <View style={styles.waitingToggleCard}>
+              <View style={styles.waitingToggleLeft}>
+                <View style={styles.waitingToggleTitleRow}>
+                  <Shield
+                    size={15}
+                    color={!bypassWaitingRoom ? tokens.primary : tokens.textMuted}
+                  />
+                  <Text style={styles.waitingToggleTitle}>Waiting Room</Text>
+                  <View
+                    style={[
+                      styles.roleBadge,
+                      !bypassWaitingRoom
+                        ? { backgroundColor: 'rgba(16,185,129,0.16)' }
+                        : { backgroundColor: 'rgba(148,163,184,0.16)' },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        fontWeight: '700',
+                        color: !bypassWaitingRoom ? tokens.primary : tokens.textMuted,
+                      }}
+                    >
+                      {!bypassWaitingRoom ? 'ON' : 'OFF'}
+                    </Text>
+                  </View>
                 </View>
-              )}
-            </View>
-            {sortedWaitingRoom.map(user => (
-              <View key={user.userId} style={styles.userRow}>
-                <View style={styles.avatarCircle}>
-                  <Text style={styles.avatarText}>
-                    {user.name?.trim().split(/\s+/).map((w: string) => w[0]).slice(0, 2).join('').toUpperCase()}
-                  </Text>
-                </View>
-                <View style={styles.userInfo}>
-                  <Text style={styles.userName}>{user.name}</Text>
-                </View>
-                <View style={styles.actions}>
-                  <TouchableOpacity onPress={() => handleDeny(user.userId)} style={[styles.actionBtn, styles.denyBtn]}>
-                    <Text style={styles.denyText}>Deny</Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity onPress={() => handleAdmit(user.userId)} style={[styles.actionBtn, styles.admitBtn]}>
-                    <Text style={styles.admitText}>Admit</Text>
-                  </TouchableOpacity>
-                </View>
+                <Text style={styles.waitingToggleSub}>
+                  {!bypassWaitingRoom
+                    ? 'Hold guests & attendees until admitted by a host'
+                    : 'Direct entry enabled — anyone with the link joins immediately'}
+                </Text>
               </View>
-            ))}
+              <Switch
+                value={!bypassWaitingRoom}
+                onValueChange={handleToggleWaitingRoom}
+                trackColor={{ false: tokens.border, true: tokens.primary }}
+                thumbColor="#fff"
+                accessibilityLabel="Enable or disable waiting room"
+                testID="participants-waiting-room-switch"
+              />
+            </View>
+
+            {waitingRoom.length > 0 && (
+              <View style={{ marginTop: 12 }}>
+                <View style={styles.waitingHeaderRow}>
+                  <Text style={styles.sectionTitle}>Waiting to Join ({waitingRoom.length})</Text>
+                  <View style={styles.bulkWaitingActions}>
+                    <TouchableOpacity onPress={handleDenyAll} style={[styles.actionBtn, styles.denyBtn]} testID="deny-all-btn">
+                      <Text style={styles.denyText}>Deny All</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={handleAdmitAll} style={[styles.actionBtn, styles.admitBtn]} testID="admit-all-btn">
+                      <Text style={styles.admitText}>Admit All</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+                {sortedWaitingRoom.map(user => (
+                  <View key={user.userId} style={styles.userRow}>
+                    <View style={styles.avatarCircle}>
+                      <Text style={styles.avatarText}>
+                        {user.name?.trim().split(/\s+/).map((w: string) => w[0]).slice(0, 2).join('').toUpperCase()}
+                      </Text>
+                    </View>
+                    <View style={styles.userInfo}>
+                      <Text style={styles.userName}>{user.name}</Text>
+                    </View>
+                    <View style={styles.actions}>
+                      <TouchableOpacity onPress={() => handleDeny(user.userId)} style={[styles.actionBtn, styles.denyBtn]}>
+                        <Text style={styles.denyText}>Deny</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity onPress={() => handleAdmit(user.userId)} style={[styles.actionBtn, styles.admitBtn]}>
+                        <Text style={styles.admitText}>Admit</Text>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
         )}
 
@@ -786,6 +847,37 @@ const getStyles = (t: any) => StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 10,
+  },
+  waitingToggleCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: 12,
+    borderRadius: 14,
+    backgroundColor: t.bg,
+    borderWidth: 1,
+    borderColor: t.border,
+    gap: 12,
+  },
+  waitingToggleLeft: {
+    flex: 1,
+  },
+  waitingToggleTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginBottom: 3,
+  },
+  waitingToggleTitle: {
+    color: t.textPrimary,
+    fontSize: 14,
+    fontWeight: '700',
+    fontFamily: 'Inter',
+  },
+  waitingToggleSub: {
+    color: t.textMuted,
+    fontSize: 11.5,
+    lineHeight: 15,
   },
   bulkWaitingActions: {
     flexDirection: 'row',

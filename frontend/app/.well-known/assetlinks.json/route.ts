@@ -11,6 +11,8 @@ import { NextResponse } from "next/server";
  */
 export async function GET() {
   const fingerprints = [
+    // Playstore Key
+    "41:B6:55:09:FA:C1:33:D5:D0:B2:12:55:95:47:1C:6E:92:30:AB:61:9B:03:8F:D4:93:C8:82:F1:EB:42:B0:69",
     // Release keystore (konn3ctkey.jks)
     "A9:7A:08:13:87:74:AC:2B:A8:39:14:23:45:B7:36:EA:8C:D8:A4:FA:D6:13:07:24:2E:24:03:1B:7D:D8:58:0A",
     // Debug keystore (debug.keystore) for local development testing

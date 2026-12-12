@@ -5,6 +5,7 @@ import { useMeetingStore, type ConnectionState, type CatchUpSummary } from '../s
 import { NetworkAdaptationController, type DirectionalStats } from './NetworkAdaptationController';
 import PipService from '../native/KonnPip';
 import MeetingService from '../native/MeetingService';
+import { APP_CONFIG } from '../config/appConfig';
 
 // Signal server domain — read from EXPO_PUBLIC_BACKEND_DOMAIN.
 // Falls back to extracting the hostname from EXPO_PUBLIC_EDGE_FRONTEND_URL.
@@ -32,6 +33,7 @@ export interface PendingConsumeItem {
 }
 
 export class MediasoupService {
+  private static activeInstance: MediasoupService | null = null;
   public participantId: string = Math.random().toString(36).substring(2, 15);
   private ws: WebSocket | null = null;
   private device: Device | null = null;
@@ -78,6 +80,17 @@ export class MediasoupService {
   private _micIntentVersion = 0;
   private _micNeedsFreshTrackAfterInterruption = false;
   private _outboundAudioWatchdogInterval: ReturnType<typeof setInterval> | null = null;
+  private _iceDisconnectedTimers: {
+    send?: ReturnType<typeof setTimeout>;
+    recv?: ReturnType<typeof setTimeout>;
+  } = {};
+  private _lastMicTrackRecoveryAt = 0;
+  private _lastCameraTrackRecoveryAt = 0;
+  private _isRestoringCamera = false;
+  private _audioAutoRecoveryAttempts = 0;
+  private readonly MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS = 3;
+  private _audioAutoRecoveryCooldownUntil = 0;
+  private _isResettingAudio = false;
 
   // Adaptive Network Controller, Survival Degradation Ladder & Telemetry
   public adaptationController = new NetworkAdaptationController();
@@ -472,10 +485,25 @@ export class MediasoupService {
    * Update room settings. Uses the backend's existing update_room_settings handler.
    * @param settings - Partial room settings to update (e.g. { chatLocked: true })
    */
-  public updateRoomSettings(settings: { chatLocked?: boolean; micLocked?: boolean; videoLocked?: boolean; bypassWaitingRoom?: boolean }) {
+  public updateRoomSettings(settings: {
+    chatLocked?: boolean;
+    micLocked?: boolean;
+    videoLocked?: boolean;
+    bypassWaitingRoom?: boolean;
+    waitingRoomEnabled?: boolean;
+  }) {
+    const normalized = { ...settings };
+    if (normalized.waitingRoomEnabled !== undefined && normalized.bypassWaitingRoom === undefined) {
+      normalized.bypassWaitingRoom = !normalized.waitingRoomEnabled;
+    } else if (normalized.bypassWaitingRoom !== undefined && normalized.waitingRoomEnabled === undefined) {
+      normalized.waitingRoomEnabled = !normalized.bypassWaitingRoom;
+    }
+    if (normalized.bypassWaitingRoom !== undefined) {
+      useMeetingStore.getState().setRoomSettings({ bypassWaitingRoom: normalized.bypassWaitingRoom });
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      console.log(`[MediasoupService] Sending updateRoomSettings:`, settings);
-      this.ws.send(JSON.stringify({ type: 'update_room_settings', settings }));
+      console.log(`[MediasoupService] Sending updateRoomSettings:`, normalized);
+      this.ws.send(JSON.stringify({ type: 'update_room_settings', settings: normalized }));
     }
   }
 
@@ -531,6 +559,7 @@ export class MediasoupService {
   }
 
   public setCaptionLanguage(language: string) {
+    if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
     useMeetingStore.getState().setCaptionLanguage(language);
     useMeetingStore.getState().setTranslationLanguage(language);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -543,6 +572,7 @@ export class MediasoupService {
   }
 
   public setSpokenLanguage(language: string) {
+    if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
     useMeetingStore.getState().setSpokenLanguage(language);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({
@@ -598,6 +628,7 @@ export class MediasoupService {
   }
 
   public sendDonationStatus(active: boolean) {
+    if (!APP_CONFIG.SHOW_DONATIONS) return;
     useMeetingStore.getState().setIsDonationActive(active);
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'donation_status', active }));
@@ -605,6 +636,7 @@ export class MediasoupService {
   }
 
   public sendDonationSuccess(amount: number, currency: string = 'NGN') {
+    if (!APP_CONFIG.SHOW_DONATIONS) return;
     if (typeof amount === 'number' && amount > 0) {
       useMeetingStore.getState().addDonationAmount(amount);
     }
@@ -961,6 +993,15 @@ export class MediasoupService {
     this._lastMeetingToken = meetingToken;
     this._lastSignalUrl = customSignalUrl;
 
+    // Ensure any previous zombie meeting instance is cleanly torn down before connecting
+    if (MediasoupService.activeInstance && MediasoupService.activeInstance !== this) {
+      try {
+        MediasoupService.activeInstance.sendLeaveMeeting();
+        MediasoupService.activeInstance.disconnect();
+      } catch (_) {}
+    }
+    MediasoupService.activeInstance = this;
+
     // Synchronize roomId with the authoritative roomId claim inside the signed meeting JWT
     // so case differences (e.g. user typed "Konn3ct" while canonical slug is "konn3ct")
     // never trigger a 403 Forbidden (X-Conn3ct-Error: Room Mismatch) on the signaling server.
@@ -996,6 +1037,13 @@ export class MediasoupService {
         if (tokenRoomName) {
           (this as any).roomName = tokenRoomName;
           useMeetingStore.getState().setRoomName(tokenRoomName);
+        }
+        const tokenBrandingImage =
+          (typeof payload?.brandingImage === 'string' && payload.brandingImage.trim()) ||
+          (typeof payload?.branding_image === 'string' && payload.branding_image.trim()) ||
+          null;
+        if (tokenBrandingImage) {
+          useMeetingStore.getState().setBrandingImage(tokenBrandingImage);
         }
       }
     } catch (_) {
@@ -1270,6 +1318,13 @@ export class MediasoupService {
               (this as any).roomName = msg.roomTitle.trim();
               useMeetingStore.getState().setRoomName(msg.roomTitle.trim());
             }
+            const msgBranding =
+              (typeof msg.brandingImage === 'string' && msg.brandingImage.trim()) ||
+              (typeof msg.branding_image === 'string' && msg.branding_image.trim()) ||
+              null;
+            if (msgBranding) {
+              useMeetingStore.getState().setBrandingImage(msgBranding);
+            }
 
             // Monotonic session state version guard
             if (typeof msg.sessionStateVersion === 'number') {
@@ -1298,6 +1353,16 @@ export class MediasoupService {
               this.currentUserId = msg.userId;
               this.currentUserRole = msg.role;
               useMeetingStore.getState().setCurrentUser(msg.userId, msg.role);
+            }
+
+            if (typeof msg.isWaitingRoomEnabled === 'boolean') {
+              useMeetingStore.getState().setRoomSettings({
+                bypassWaitingRoom: !msg.isWaitingRoomEnabled,
+              });
+            } else if (typeof msg.bypassWaitingRoom === 'boolean') {
+              useMeetingStore.getState().setRoomSettings({
+                bypassWaitingRoom: msg.bypassWaitingRoom,
+              });
             }
 
             // Clear handshake timer immediately \u2014 server responded
@@ -1484,6 +1549,9 @@ export class MediasoupService {
             useMeetingStore.getState().clearWaitingRoom();
             if (this.onWaitingRoomDeniedAll) this.onWaitingRoomDeniedAll();
             break;
+          case 'waiting_room_admitted_all':
+            useMeetingStore.getState().clearWaitingRoom();
+            break;
           case 'ask_to_unmute': {
             const hostName = msg.hostName || 'The host';
             useMeetingStore.getState().setMicExempted(true);
@@ -1492,7 +1560,7 @@ export class MediasoupService {
             break;
           }
           case 'caption':
-            if (this.onCaptionReceived) {
+            if (APP_CONFIG.SHOW_AI_INTELLIGENCE && this.onCaptionReceived) {
               this.onCaptionReceived(msg.userId, msg.text, msg.isFinal, msg.lang, msg.translations, msg.name);
             }
             break;
@@ -1506,17 +1574,24 @@ export class MediasoupService {
           case 'mute_all_result':
             if (this.onMuteAllResult) this.onMuteAllResult(msg.success, msg.message);
             break;
-          case 'room_settings_updated':
+          case 'room_settings_updated': {
+            const settings = msg.settings || {};
+            const resolvedBypass =
+              typeof settings.waitingRoomEnabled === 'boolean'
+                ? !settings.waitingRoomEnabled
+                : !!settings.bypassWaitingRoom;
+            const normalizedSettings = {
+              chatLocked: !!settings.chatLocked,
+              micLocked: !!settings.micLocked,
+              videoLocked: !!settings.videoLocked,
+              bypassWaitingRoom: resolvedBypass,
+            };
+            useMeetingStore.getState().setRoomSettings(normalizedSettings);
             if (this.onRoomSettingsUpdated) {
-              const settings = msg.settings || {};
-              this.onRoomSettingsUpdated({
-                chatLocked: !!settings.chatLocked,
-                micLocked: !!settings.micLocked,
-                videoLocked: !!settings.videoLocked,
-                bypassWaitingRoom: !!settings.bypassWaitingRoom,
-              });
+              this.onRoomSettingsUpdated(normalizedSettings);
             }
             break;
+          }
           case 'room_settings_result':
             if (this.onRoomSettingsResult) this.onRoomSettingsResult(msg.success, msg.message);
             break;
@@ -1593,7 +1668,12 @@ export class MediasoupService {
             break;
 
           case 'catchup_summary':
-            if (msg.utteranceCount > 0 && Array.isArray(msg.bullets) && msg.bullets.length > 0) {
+            if (
+              APP_CONFIG.SHOW_AI_INTELLIGENCE &&
+              msg.utteranceCount > 0 &&
+              Array.isArray(msg.bullets) &&
+              msg.bullets.length > 0
+            ) {
               useMeetingStore.getState().setCatchUpSummary(msg as CatchUpSummary);
               if (this.onCatchUpSummaryReceived) this.onCatchUpSummaryReceived(msg as CatchUpSummary);
             }
@@ -1717,6 +1797,7 @@ export class MediasoupService {
             break;
 
           case 'donation_status': {
+            if (!APP_CONFIG.SHOW_DONATIONS) break;
             const isActive = Boolean(msg.active ?? msg.isActive);
             useMeetingStore.getState().setIsDonationActive(isActive);
             if (this.onDonationStatusReceived) this.onDonationStatusReceived(isActive, msg.totalDonations);
@@ -1724,6 +1805,7 @@ export class MediasoupService {
           }
 
           case 'donation_success':
+            if (!APP_CONFIG.SHOW_DONATIONS) break;
             if (typeof msg.amount === 'number') {
               useMeetingStore.getState().addDonationAmount(msg.amount);
             }
@@ -2221,15 +2303,25 @@ export class MediasoupService {
         }
       }
 
-      // Camera: republish only if desired and track is usable
+      // Camera: republish if desired and not suppressed by network.
+      // Reacquire a fresh track whenever the old track ended, was OS-muted, or was disabled
+      // (prevents Android Camera2 / iOS black GL surfaces after transport rebuilds).
       if (this._desiredCameraEnabled && !this._cameraSuppressedByNetwork) {
         let videoTrack = this._lastVideoTrack;
-        if (!videoTrack || videoTrack.readyState !== 'live') {
-          // Track ended during background — reacquire
-          console.log('[RebuildMedia] Video track ended, reacquiring...');
+        const needsFreshVideo =
+          !videoTrack ||
+          videoTrack.readyState !== 'live' ||
+          videoTrack.muted ||
+          !videoTrack.enabled;
+        if (needsFreshVideo) {
+          console.log('[RebuildMedia] Video track stale/muted/ended — reacquiring fresh camera track...');
           try {
+            if (videoTrack) {
+              try { videoTrack.stop(); } catch (_) {}
+            }
+            const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? 'user' : 'environment';
             const stream = await (mediaDevices as any).getUserMedia({
-              video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }
+              video: { facingMode: desiredFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } }
             });
             videoTrack = stream.getVideoTracks()[0];
             this._lastVideoTrack = videoTrack;
@@ -2241,6 +2333,7 @@ export class MediasoupService {
           }
         }
         if (videoTrack && videoTrack.readyState === 'live') {
+          videoTrack.enabled = true;
           await this.enableCamera(videoTrack);
         }
       }
@@ -2294,15 +2387,101 @@ export class MediasoupService {
     }
   }
 
-  public async enableCamera(videoTrack: MediaStreamTrack) {
-    if (!this.sendTransport) {
-      console.error('[enableCamera] sendTransport is NULL — cannot produce.');
-      return;
-    }
+  /**
+   * Monitors the active local camera track for OS-level ended/mute events (e.g. Android Camera2
+   * eviction or iOS interruption) and auto-recovers a fresh camera track when the user wants camera on.
+   */
+  private _attachCameraTrackHealthListeners(videoTrack: MediaStreamTrack): void {
+    if (!videoTrack || (videoTrack as any)._konnCamHealthAttached) return;
+    (videoTrack as any)._konnCamHealthAttached = true;
 
-    // Update authoritative desired state
+    const triggerCameraRecovery = (eventType: 'ended' | 'mute') => {
+      if (this._intentionalDisconnect) return;
+      if (this._lastVideoTrack !== videoTrack && this.localVideoProducer?.track !== (videoTrack as any)) {
+        return;
+      }
+      if (!this._desiredCameraEnabled || this._cameraSuppressedByNetwork || this._isRebuildingMedia) {
+        return;
+      }
+      const now = Date.now();
+      if (now - this._lastCameraTrackRecoveryAt < 3500) return;
+      this._lastCameraTrackRecoveryAt = now;
+      console.warn(`[CameraHealth] Local video track fired '${eventType}' — auto-recovering fresh camera track`);
+      void this._restoreCameraAfterRecovery(`camera_track_${eventType}`);
+    };
+
+    try {
+      videoTrack.addEventListener?.('ended', () => triggerCameraRecovery('ended'));
+      videoTrack.addEventListener?.('mute', () => triggerCameraRecovery('mute'));
+    } catch (_) {
+      (videoTrack as any).onended = () => triggerCameraRecovery('ended');
+      (videoTrack as any).onmute = () => triggerCameraRecovery('mute');
+    }
+  }
+
+  /**
+   * Re-acquires a fresh camera track and republishes it (Google Meet / Zoom style self-healing)
+   * so the local user's camera is never left stuck on a black surface after poor network or reconnect.
+   */
+  public async _restoreCameraAfterRecovery(reason: string = 'recovery'): Promise<void> {
+    if (this._intentionalDisconnect || this._isRebuildingMedia || this._isRestoringCamera) return;
+    if (!this._desiredCameraEnabled || this._cameraSuppressedByNetwork) return;
+    if (!this.isSendTransportHealthy()) return;
+
+    this._isRestoringCamera = true;
+    try {
+      const previousTrack = this._lastVideoTrack;
+      if (previousTrack) {
+        try { previousTrack.stop(); } catch (_) {}
+      }
+      const desiredFacingMode = useMeetingStore.getState().isFrontCamera ? 'user' : 'environment';
+      const stream = await (mediaDevices as any).getUserMedia({
+        video: {
+          facingMode: desiredFacingMode,
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+      });
+      const freshTrack = stream?.getVideoTracks?.()?.[0] || null;
+      if (freshTrack && !this._intentionalDisconnect && this._desiredCameraEnabled && !this._cameraSuppressedByNetwork) {
+        freshTrack.enabled = true;
+        this._lastVideoTrack = freshTrack;
+        await this.enableCamera(freshTrack);
+        const replacementStream = new MediaStream();
+        replacementStream.addTrack(freshTrack as any);
+        console.log(`[CameraRecovery] Restored fresh camera track (${reason})`);
+        if (this.onMediaRestored) this.onMediaRestored(replacementStream);
+      }
+    } catch (e) {
+      console.warn(`[CameraRecovery] Failed to restore camera (${reason}):`, e);
+    } finally {
+      this._isRestoringCamera = false;
+    }
+  }
+
+  public async enableCamera(videoTrack: MediaStreamTrack) {
+    // Update authoritative desired state first
     this._desiredCameraEnabled = true;
+    this._cameraSuppressedByNetwork = false;
     this._lastVideoTrack = videoTrack;
+    videoTrack.enabled = true;
+    this._attachCameraTrackHealthListeners(videoTrack);
+
+    if (!this.isSendTransportHealthy()) {
+      if (this.device?.loaded && this.ws?.readyState === WebSocket.OPEN && !this._isRebuildingMedia) {
+        console.warn(`[enableCamera] sendTransport unhealthy (${this._getSendTransportState()}) — rebuilding media session`);
+        const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+        this._activeRecoveryId = recoveryId;
+        await this.rebuildMediaSession('enable_camera_transport_recovery', recoveryId);
+        if (this.localVideoProducer && !this.localVideoProducer.closed) {
+          return;
+        }
+      }
+      if (!this.sendTransport || (this.sendTransport as any).closed) {
+        console.error('[enableCamera] sendTransport is NULL — cannot produce.');
+        return;
+      }
+    }
 
     if (this.localVideoProducer && !this.localVideoProducer.closed) {
       console.log('[enableCamera] Replacing track on existing video producer...');
@@ -2383,6 +2562,10 @@ export class MediasoupService {
   }
 
   public setAudioConnectionStatus(status: 'connected' | 'connecting' | 'reconnecting' | 'failed' | 'muted'): void {
+    if (status === 'connected' || status === 'muted') {
+      this._audioAutoRecoveryAttempts = 0;
+      this._audioAutoRecoveryCooldownUntil = 0;
+    }
     if (this.audioConnectionStatus === status) return;
     this.audioConnectionStatus = status;
     if (this.currentUserId) {
@@ -2411,19 +2594,88 @@ export class MediasoupService {
     this._micNeedsFreshTrackAfterInterruption = false;
   }
 
+  /**
+   * Returns true when sendTransport exists, is not closed, and is not in a
+   * disconnected/failed/closed ICE state.
+   */
+  public isSendTransportHealthy(): boolean {
+    if (!this.sendTransport || (this.sendTransport as any).closed) return false;
+    const state = this._getSendTransportState();
+    return state === 'connected' || state === 'completed' || state === 'new' || state === 'connecting';
+  }
+
+  /**
+   * Explicitly reactivates iOS AVAudioSession via native KonnIosAudioSession module.
+   * Needed because react-native-incall-manager's start() is a no-op on iOS after first init.
+   */
+  private _reactivateIosAudioSession(mode?: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const rn = require('react-native');
+      if (rn?.Platform?.OS === 'ios') {
+        const iosAudio = rn?.NativeModules?.KonnIosAudioSession;
+        if (iosAudio && typeof iosAudio.reactivateAudioSession === 'function') {
+          void iosAudio.reactivateAudioSession(mode || this.audioOutputMode || 'speaker');
+        }
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Monitors the active mic track for OS-level mute/ended events (e.g. iOS AVAudioSession
+   * interruption, Siri, Bluetooth route drop) and auto-recovers when the user is unmuted.
+   */
+  private _attachMicTrackHealthListeners(audioTrack: MediaStreamTrack): void {
+    if (!audioTrack || (audioTrack as any)._konnMicHealthAttached) return;
+    (audioTrack as any)._konnMicHealthAttached = true;
+
+    const triggerRecovery = (eventType: 'ended' | 'mute') => {
+      if (this._intentionalDisconnect) return;
+      if (this._lastAudioTrack !== audioTrack && this.localAudioProducer?.track !== (audioTrack as any)) {
+        return;
+      }
+      console.warn(`[MicHealth] Local audio track fired '${eventType}' (muted=${this._desiredMicMuted}, enabled=${this._desiredMicEnabled})`);
+      this._micNeedsFreshTrackAfterInterruption = true;
+      if (!this._desiredMicEnabled || this._desiredMicMuted || this._isRebuildingMedia) {
+        return;
+      }
+      if (this._audioAutoRecoveryAttempts >= this.MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS) {
+        console.warn('[MicHealth] Max auto-recovery attempts reached — awaiting manual Fix Audio');
+        this.setAudioConnectionStatus('failed');
+        return;
+      }
+      const now = Date.now();
+      if (now - this._lastMicTrackRecoveryAt < 3000 || now < this._audioAutoRecoveryCooldownUntil) return;
+      this._lastMicTrackRecoveryAt = now;
+      this.restoreAudioRouteAfterInterruption(`mic_track_${eventType}`);
+      void this._refreshActiveMicAfterInterruption();
+    };
+
+    try {
+      audioTrack.addEventListener?.('ended', () => triggerRecovery('ended'));
+      audioTrack.addEventListener?.('mute', () => triggerRecovery('mute'));
+    } catch (_) {
+      (audioTrack as any).onended = () => triggerRecovery('ended');
+      (audioTrack as any).onmute = () => triggerRecovery('mute');
+    }
+  }
+
   public async enableMic(audioTrack: MediaStreamTrack, startMuted: boolean = false) {
     // Update authoritative desired state FIRST so existing-producer path uses current intent
     this._desiredMicEnabled = !startMuted || !!this.localAudioProducer;
     this._desiredMicMuted = startMuted;
     this._lastAudioTrack = audioTrack;
     this._micNeedsFreshTrackAfterInterruption = false;
+    this._attachMicTrackHealthListeners(audioTrack);
+    this._reactivateIosAudioSession(this.audioOutputMode);
 
     const sendState = this._getSendTransportState();
     const isSendTransportDead =
       !this.sendTransport ||
       (this.sendTransport as any).closed ||
       sendState === 'failed' ||
-      sendState === 'closed';
+      sendState === 'closed' ||
+      sendState === 'disconnected';
 
     if (isSendTransportDead) {
       if (this.device?.loaded && this.ws?.readyState === WebSocket.OPEN && !this._isRebuildingMedia) {
@@ -2490,7 +2742,105 @@ export class MediasoupService {
       }
     } catch (err) {
       console.error('[enableMic] FAILED to produce audio:', err);
+      this._audioAutoRecoveryAttempts++;
+      const backoffMs = Math.min(3000 * Math.pow(2, Math.max(0, this._audioAutoRecoveryAttempts - 1)), 15000);
+      this._audioAutoRecoveryCooldownUntil = Date.now() + backoffMs;
       this.setAudioConnectionStatus('failed');
+    }
+  }
+
+  /**
+   * Manual one-tap full audio reset ("Fix Audio"):
+   * Breaks out of any stuck "Audio Issue" / "Reconnecting Audio" state by resetting retry counters,
+   * re-asserting native audio session/route, rebuilding unhealthy transports, acquiring a fresh mic track,
+   * and resuming remote audio consumers.
+   */
+  public async forceResetAudio(): Promise<boolean> {
+    if (this._intentionalDisconnect || this._isResettingAudio) return false;
+    this._isResettingAudio = true;
+    this._audioAutoRecoveryAttempts = 0;
+    this._audioAutoRecoveryCooldownUntil = 0;
+    this._micNeedsFreshTrackAfterInterruption = true;
+    this.setAudioConnectionStatus('reconnecting');
+
+    try {
+      // 1. Re-assert native iOS/Android audio session & output route
+      this._reactivateIosAudioSession(this.audioOutputMode);
+      this.restoreAudioRouteAfterInterruption('manual_audio_reset');
+
+      // 2. If signaling WS is dead, trigger full reconnect
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        this.preserveMediaState();
+        this._forceReconnect();
+        return true;
+      }
+
+      // 3. Close stale local audio producer before rebuilding/reproducing
+      if (this.localAudioProducer) {
+        try { this.localAudioProducer.close(); } catch (_) {}
+        this.localAudioProducer = null;
+      }
+
+      // 4. Rebuild media transports if send or recv transport is unhealthy
+      const sendHealthy = this.isSendTransportHealthy();
+      const recvState = this._getRecvTransportState();
+      const recvHealthy =
+        !!this.recvTransport &&
+        !(this.recvTransport as any).closed &&
+        (recvState === 'connected' || recvState === 'completed' || recvState === 'new' || recvState === 'connecting');
+
+      if ((!sendHealthy || !recvHealthy) && this.device?.loaded && !this._isRebuildingMedia) {
+        const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+        this._activeRecoveryId = recoveryId;
+        await this.rebuildMediaSession('manual_audio_reset', recoveryId);
+      }
+
+      // 5. Resume any paused remote audio consumers so incoming audio recovers too
+      this.consumers.forEach((consumer, cid) => {
+        if (consumer.kind === 'audio' && !consumer.closed && consumer.paused) {
+          try { consumer.resume(); } catch (_) {}
+          if (this.ws?.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify({ type: 'resume', consumerId: cid }));
+          }
+        }
+      });
+
+      // 6. Acquire a fresh microphone track and publish (respecting muted state)
+      let stream: any;
+      try {
+        stream = await (mediaDevices as any).getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (_firstErr) {
+        stream = await (mediaDevices as any).getUserMedia({ audio: true });
+      }
+      const freshTrack = stream?.getAudioTracks?.()?.[0] || null;
+      if (freshTrack) {
+        const prevTrack = this._lastAudioTrack;
+        if (prevTrack && prevTrack !== freshTrack) {
+          try { prevTrack.stop(); } catch (_) {}
+        }
+        this._lastAudioTrack = freshTrack;
+        this._desiredMicEnabled = true;
+        await this.enableMic(freshTrack, this._desiredMicMuted);
+        const replacementStream = new MediaStream();
+        replacementStream.addTrack(freshTrack as any);
+        if (this.onMediaRestored) this.onMediaRestored(replacementStream);
+        return this.audioConnectionStatus === 'connected' || this.audioConnectionStatus === 'muted';
+      }
+
+      this.setAudioConnectionStatus('failed');
+      return false;
+    } catch (err) {
+      console.error('[forceResetAudio] Manual audio reset failed:', err);
+      this.setAudioConnectionStatus('failed');
+      return false;
+    } finally {
+      this._isResettingAudio = false;
     }
   }
 
@@ -2521,11 +2871,34 @@ export class MediasoupService {
    */
   public async resumeMic(fallbackTrack?: MediaStreamTrack): Promise<void> {
     const version = this.setDesiredMicMuted(false, 'resumeMic');
+    this._desiredMicEnabled = true;
     const track = fallbackTrack || this._lastAudioTrack;
+
+    // Ensure iOS AVAudioSession is active before resuming the mic
+    this._reactivateIosAudioSession(this.audioOutputMode);
+
+    // If sendTransport is disconnected/failed/closed, rebuild transport instead of silently toggling a dead producer
+    if (!this.isSendTransportHealthy()) {
+      console.warn(`[resumeMic] sendTransport unhealthy (${this._getSendTransportState()}) — recovering before unmute`);
+      if (this.device?.loaded && this.ws?.readyState === WebSocket.OPEN && !this._isRebuildingMedia) {
+        const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+        this._activeRecoveryId = recoveryId;
+        await this.rebuildMediaSession('resume_mic_transport_recovery', recoveryId);
+        if (this.localAudioProducer && !this.localAudioProducer.closed && !this._desiredMicMuted) {
+          this.sendMuteState(false);
+          this.setAudioConnectionStatus('connected');
+          return;
+        }
+      } else if (!this._isReconnecting && !this._intentionalDisconnect) {
+        this.preserveMediaState();
+        this._forceReconnect();
+        return;
+      }
+    }
 
     if (this.localAudioProducer && !this.localAudioProducer.closed) {
       const producerTrack = this.localAudioProducer.track as MediaStreamTrack | null;
-      if (producerTrack && producerTrack.readyState === 'live') {
+      if (producerTrack && producerTrack.readyState === 'live' && !producerTrack.muted && !this._micNeedsFreshTrackAfterInterruption) {
         producerTrack.enabled = true;
         try { this.localAudioProducer.resume(); } catch (_) {}
         if (this._micIntentVersion === version) {
@@ -2534,12 +2907,14 @@ export class MediasoupService {
         }
         return;
       }
-      if (track && track.readyState === 'live') {
+      if (track && track.readyState === 'live' && !track.muted) {
         track.enabled = true;
         this._lastAudioTrack = track;
+        this._attachMicTrackHealthListeners(track);
         try {
           await this.localAudioProducer.replaceTrack({ track: track as any });
           this.localAudioProducer.resume();
+          this._micNeedsFreshTrackAfterInterruption = false;
         } catch (err) {
           console.warn('[resumeMic] replaceTrack failed, re-enabling mic:', err);
         }
@@ -2552,9 +2927,13 @@ export class MediasoupService {
         }
         return;
       }
+
+      // Producer track is ended or OS-muted (common on iOS after interruption) — re-acquire fresh mic track
+      await this._refreshActiveMicAfterInterruption();
+      return;
     }
 
-    if (track && track.readyState === 'live') {
+    if (track && track.readyState === 'live' && !track.muted) {
       track.enabled = true;
       await this.enableMic(track, false);
       if (this._desiredMicMuted && this.localAudioProducer) {
@@ -2562,6 +2941,8 @@ export class MediasoupService {
         this.sendMuteState(true);
         this.setAudioConnectionStatus('muted');
       }
+    } else {
+      await this._refreshActiveMicAfterInterruption();
     }
   }
 
@@ -2680,27 +3061,59 @@ export class MediasoupService {
         audioConnectionStatus: this.audioConnectionStatus,
       }));
       const storeState = useMeetingStore.getState();
-      if (storeState.translationLanguage && storeState.translationLanguage !== 'original') {
-        this.ws.send(JSON.stringify({
-          type: 'set_caption_language',
-          targetLanguage: storeState.translationLanguage,
-          language: storeState.translationLanguage,
-        }));
-      }
-      if (storeState.spokenLanguage && storeState.spokenLanguage !== 'auto') {
-        this.ws.send(JSON.stringify({
-          type: 'set_spoken_language',
-          spokenLanguage: storeState.spokenLanguage,
-          language: storeState.spokenLanguage,
-        }));
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        if (storeState.translationLanguage && storeState.translationLanguage !== 'original') {
+          this.ws.send(JSON.stringify({
+            type: 'set_caption_language',
+            targetLanguage: storeState.translationLanguage,
+            language: storeState.translationLanguage,
+          }));
+        }
+        if (storeState.spokenLanguage && storeState.spokenLanguage !== 'auto') {
+          this.ws.send(JSON.stringify({
+            type: 'set_spoken_language',
+            spokenLanguage: storeState.spokenLanguage,
+            language: storeState.spokenLanguage,
+          }));
+        }
       }
     }
   }
 
-  public audioOutputMode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth' = 'speaker';
+  public audioOutputMode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth' = 'auto';
   public videoQualityMode: 'auto' | 'hd' | 'sd' = 'auto';
   private _audioRouteRestoreTimers: ReturnType<typeof setTimeout>[] = [];
   private _wasInterruptedByExternalCall: boolean = false;
+  private _btPermissionRequested: boolean = false;
+
+  /**
+   * Requests Android 12+ (API 31+) BLUETOOTH_CONNECT runtime permission once per session
+   * so AudioManager.availableCommunicationDevices can enumerate and route to Bluetooth headsets.
+   */
+  public async ensureAndroidBluetoothPermission(): Promise<boolean> {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const rn = require('react-native');
+      if (rn?.Platform?.OS !== 'android') return true;
+      if (Number(rn?.Platform?.Version) < 31) return true;
+      const PermissionsAndroid = rn?.PermissionsAndroid;
+      const perm = PermissionsAndroid?.PERMISSIONS?.BLUETOOTH_CONNECT || 'android.permission.BLUETOOTH_CONNECT';
+      if (!PermissionsAndroid) return false;
+      const alreadyGranted = await PermissionsAndroid.check?.(perm);
+      if (alreadyGranted) return true;
+      if (this._btPermissionRequested) return false;
+      this._btPermissionRequested = true;
+      const result = await PermissionsAndroid.request?.(perm, {
+        title: 'Bluetooth Audio Permission',
+        message: 'Allow Bluetooth access so meeting audio can automatically route to your Bluetooth headset or earbuds.',
+        buttonPositive: 'Allow',
+        buttonNegative: 'Not Now',
+      });
+      return result === PermissionsAndroid.RESULTS?.GRANTED;
+    } catch {
+      return false;
+    }
+  }
 
   public getVideoEncodingForQuality(mode: 'auto' | 'hd' | 'sd'): { maxBitrate: number; maxFramerate: number; scaleResolutionDownBy?: number } {
     if (mode === 'hd') {
@@ -2715,10 +3128,15 @@ export class MediasoupService {
   public setAudioOutput(mode: 'auto' | 'speaker' | 'earpiece' | 'bluetooth'): void {
     this.audioOutputMode = mode;
     this._lastAudioRoute = mode;
+    if (mode === 'bluetooth' || mode === 'auto') {
+      void this.ensureAndroidBluetoothPermission();
+    }
     // Always enforce on native Android AudioManager (handles MODE_IN_COMMUNICATION + Android 12+ setCommunicationDevice)
     try {
       MeetingService?.enforceAudioRoute?.(mode);
     } catch (_) {}
+    // Explicitly reactivate & route iOS AVAudioSession (InCallManager.start() is a no-op after first init on iOS)
+    this._reactivateIosAudioSession(mode);
     try {
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const InCallManager = require('react-native-incall-manager')?.default;
@@ -2744,9 +3162,9 @@ export class MediasoupService {
           InCallManager.setForceSpeakerphoneOn?.(null);
           InCallManager.chooseAudioRoute?.('BLUETOOTH');
         } else {
-          // 'auto' — default to speakerphone for video meetings unless headset is active
+          // 'auto' — let native MeetingService / KonnIosAudioSession prefer Bluetooth/wired headset
+          // when connected and fall back to loudspeaker when no external headset is attached.
           InCallManager.setForceSpeakerphoneOn?.(null);
-          InCallManager.setSpeakerphoneOn?.(true);
         }
       }
       console.log(`[AudioOutput] Switched audio output route to: ${mode}`);
@@ -2773,6 +3191,7 @@ export class MediasoupService {
 
     const applyRoute = () => {
       if (this._intentionalDisconnect) return;
+      this._reactivateIosAudioSession(this.audioOutputMode);
       try {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const InCallManager = require('react-native-incall-manager')?.default;
@@ -2863,9 +3282,11 @@ export class MediasoupService {
       // The producer track can become stale after RTC renegotiation, causing crashes.
       const track = localStream
         ? localStream.getVideoTracks()[0]
-        : this.localVideoProducer?.track;
+        : (this._lastVideoTrack || this.localVideoProducer?.track);
       if (track && typeof (track as any)._switchCamera === 'function') {
         (track as any)._switchCamera();
+        const nextIsFront = !useMeetingStore.getState().isFrontCamera;
+        useMeetingStore.getState().setIsFrontCamera(nextIsFront);
       }
     } catch (e) {
       console.warn('switchCamera failed:', e);
@@ -3161,13 +3582,7 @@ export class MediasoupService {
       // Resume the consumer natively (Mobile requires explicit resume)
       consumer.resume();
       
-      try {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({ type: 'resume', consumerId: consumer.id }));
-        }
-      } catch (err) {
-        console.error('Failed to notify server of consumer resume', err);
-      }
+      await this._resumeConsumerOnServer(consumer.id);
       
       this.notifyStreamUpdate();
       return true;
@@ -3177,9 +3592,43 @@ export class MediasoupService {
     }
   }
 
+  /**
+   * Sends a server-side consumer resume request and waits for 'resumed' ack
+   * with short backoff retries so transient WS/RPC drops don't leave audio permanently paused.
+   */
+  private async _resumeConsumerOnServer(consumerId: string, maxAttempts = 3): Promise<boolean> {
+    const delays = [400, 1000];
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+        return false;
+      }
+      try {
+        await this.request('resume', 'resumed', { consumerId });
+        return true;
+      } catch (err) {
+        console.warn(`[MediasoupService] Failed to resume consumer ${consumerId} (attempt ${attempt}/${maxAttempts}):`, err);
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, delays[attempt - 1] ?? 1000));
+        }
+      }
+    }
+    return false;
+  }
+
   public disconnect() {
+    if (MediasoupService.activeInstance === this) {
+      MediasoupService.activeInstance = null;
+    }
     this._intentionalDisconnect = true;
     this._clearAudioRouteRestoreTimers();
+    if (this._iceDisconnectedTimers.send) {
+      clearTimeout(this._iceDisconnectedTimers.send);
+      this._iceDisconnectedTimers.send = undefined;
+    }
+    if (this._iceDisconnectedTimers.recv) {
+      clearTimeout(this._iceDisconnectedTimers.recv);
+      this._iceDisconnectedTimers.recv = undefined;
+    }
     if (this.pingInterval) clearInterval(this.pingInterval);
     this._stopNetworkMonitor();
     this._stopClientStatsTelemetry();
@@ -3324,6 +3773,12 @@ export class MediasoupService {
             errback(e as Error);
           }
         });
+
+        // Re-attach Recv Transport ICE connection state listener so subsequent drops are detected
+        this.recvTransport.on('connectionstatechange', (state: string) => {
+          console.log(`[Transport] Restored recv transport ICE state: ${state}`);
+          this._handleTransportIceStateChange('recv', state);
+        });
       } else {
         // Transport is present and transitional/connected — show banner only for actual consumer repair
         const health = this._getMeetingHealth();
@@ -3354,19 +3809,17 @@ export class MediasoupService {
         await this.consumeRemote(p.producerId, p.userId, p.kind, p.appData);
       }
 
-      // 4. Resume all remote audio consumers
-      this.consumers.forEach((consumer) => {
+      // 4. Resume all remote audio consumers (with ack & retry)
+      for (const consumer of Array.from(this.consumers.values())) {
         if (consumer.kind === 'audio') {
           try {
             consumer.resume();
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.ws.send(JSON.stringify({ type: 'resume', consumerId: consumer.id }));
-            }
+            await this._resumeConsumerOnServer(consumer.id);
           } catch (err) {
             console.warn(`[MediaRecovery] Error resuming consumer ${consumer.id}:`, err);
           }
         }
-      });
+      }
 
       this.notifyStreamUpdate();
 
@@ -3601,6 +4054,8 @@ export class MediasoupService {
    */
   public async _refreshActiveMicAfterInterruption(): Promise<void> {
     if (!this._desiredMicEnabled || this._desiredMicMuted || this._isRebuildingMedia) return;
+    if (this._audioAutoRecoveryAttempts >= this.MAX_AUDIO_AUTO_RECOVERY_ATTEMPTS) return;
+    if (Date.now() < this._audioAutoRecoveryCooldownUntil) return;
     if (!this.sendTransport || this._classifyTransportState(this._getSendTransportState()) === 'unhealthy') return;
 
     try {
@@ -4007,15 +4462,93 @@ export class MediasoupService {
 
   /**
    * Handle ICE connection state changes for send/recv transports, including active recovery
-   * while in Picture-in-Picture (PiP) mode so audio/video self-heal without exiting PiP.
+   * on prolonged `disconnected` states (common on iOS network handoffs) and `failed` states
+   * for both muted listeners (`recv`) and active speakers (`send`).
    */
   private _handleTransportIceStateChange(direction: 'send' | 'recv', state: string): void {
-    if (state === 'disconnected' && this._connectionState === 'connected') {
-      this._setConnectionState('temporarily_disconnected');
+    const clearDisconnectTimer = () => {
+      if (this._iceDisconnectedTimers[direction]) {
+        clearTimeout(this._iceDisconnectedTimers[direction]);
+        this._iceDisconnectedTimers[direction] = undefined;
+      }
+    };
+
+    if (state === 'disconnected') {
+      if (this._connectionState === 'connected') {
+        this._setConnectionState('temporarily_disconnected');
+      }
+      const shouldRecoverDirection =
+        direction === 'recv' ||
+        this._desiredMicEnabled ||
+        this._desiredCameraEnabled ||
+        this.isScreenSharing ||
+        this._isInPiP;
+
+      if (shouldRecoverDirection && !this._intentionalDisconnect && !this._isReconnecting && !this._isRebuildingMedia) {
+        clearDisconnectTimer();
+        // Give ICE 4s to self-heal before triggering ICE restart / transport rebuild
+        this._iceDisconnectedTimers[direction] = setTimeout(() => {
+          this._iceDisconnectedTimers[direction] = undefined;
+          if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
+          const currentIceState =
+            direction === 'send' ? this._getSendTransportState() : this._getRecvTransportState();
+          if (currentIceState !== 'disconnected' && currentIceState !== 'failed') return;
+
+          console.warn(`[Transport] ${direction} transport still ${currentIceState} after 4s — auto-recovering`);
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            this.preserveMediaState();
+            void this.attemptReconnect();
+            return;
+          }
+
+          const targetTransport = direction === 'send' ? this.sendTransport : this.recvTransport;
+          const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
+          this._activeRecoveryId = recoveryId;
+
+          const fallbackRebuild = () => {
+            if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
+            void this.rebuildMediaSession(`ice_${direction}_disconnected`, recoveryId).then(() => {
+              if (this._activeRecoveryId === recoveryId) {
+                this._setConnectionState('connected');
+              }
+            });
+          };
+
+          if (targetTransport && typeof (targetTransport as any).restartIce === 'function') {
+            void this.request('restart_ice', 'ice_restarted', { transportId: targetTransport.id })
+              .then(async (iceRes) => {
+                if (this._intentionalDisconnect || this._activeRecoveryId !== recoveryId) return;
+                if (Array.isArray(iceRes?.iceServers) && iceRes.iceServers.length > 0) {
+                  this.extractAndScheduleTurnRefresh(iceRes);
+                  await this.updateTransportsIceServers(iceRes.iceServers);
+                }
+                await targetTransport.restartIce({ iceParameters: iceRes.iceParameters });
+                setTimeout(() => {
+                  if (this._intentionalDisconnect || this._activeRecoveryId !== recoveryId) return;
+                  const afterState =
+                    direction === 'send' ? this._getSendTransportState() : this._getRecvTransportState();
+                  if (afterState !== 'connected' && afterState !== 'completed') {
+                    fallbackRebuild();
+                  }
+                }, 2500);
+              })
+              .catch(() => fallbackRebuild());
+          } else {
+            fallbackRebuild();
+          }
+        }, 4000);
+      }
     } else if (state === 'failed' && !this._isReconnecting) {
+      clearDisconnectTimer();
       console.warn(`[Transport] ${direction} transport ICE failed (inPiP=${this._isInPiP})`);
       this._setConnectionState('temporarily_disconnected');
-      if ((this._isInPiP || this.isScreenSharing || this._desiredMicEnabled) && !this._isRebuildingMedia && !this._intentionalDisconnect) {
+      const shouldRecover =
+        direction === 'recv' ||
+        this._isInPiP ||
+        this.isScreenSharing ||
+        this._desiredMicEnabled ||
+        this._desiredCameraEnabled;
+      if (shouldRecover && !this._isRebuildingMedia && !this._intentionalDisconnect) {
         setTimeout(() => {
           if (this._intentionalDisconnect || this._isReconnecting || this._isRebuildingMedia) return;
           const currentIceState =
@@ -4027,7 +4560,7 @@ export class MediasoupService {
           } else {
             const recoveryId = `${Date.now()}-${++this._recoveryGeneration}`;
             this._activeRecoveryId = recoveryId;
-            void this.rebuildMediaSession(`pip_${direction}_ice_failed`, recoveryId).then(() => {
+            void this.rebuildMediaSession(`ice_${direction}_failed`, recoveryId).then(() => {
               if (this._activeRecoveryId === recoveryId) {
                 this._setConnectionState('connected');
               }
@@ -4035,10 +4568,13 @@ export class MediasoupService {
           }
         }, 1500);
       }
-    } else if (state === 'connected' && this._connectionState === 'temporarily_disconnected') {
-      const otherState = direction === 'send' ? this._getRecvTransportState() : this._getSendTransportState();
-      if (otherState === 'connected' || otherState === 'new') {
-        this._setConnectionState('connected');
+    } else if (state === 'connected' || state === 'completed') {
+      clearDisconnectTimer();
+      if (this._connectionState === 'temporarily_disconnected') {
+        const otherState = direction === 'send' ? this._getRecvTransportState() : this._getSendTransportState();
+        if (otherState === 'connected' || otherState === 'completed' || otherState === 'new') {
+          this._setConnectionState('connected');
+        }
       }
     }
   }
@@ -4582,11 +5118,30 @@ export class MediasoupService {
 
   // ── Adaptive Network Controller & Survival Degradation Ladder ──────────────
 
+  private _adaptationEpoch: number = 0;
+  private _manualDegradationCooldownUntil: number = 0;
+
+  private _sendConsumerAdaptationChanges(changes: Array<{
+    consumerId: string;
+    spatialLayer?: number;
+    temporalLayer?: number;
+    priority?: number;
+    pausedByNetwork?: boolean;
+  }>): void {
+    if (!changes.length || this.ws?.readyState !== WebSocket.OPEN) return;
+    this._adaptationEpoch += 1;
+    this.ws.send(JSON.stringify({
+      type: 'set_consumer_adaptation',
+      adaptationEpoch: this._adaptationEpoch,
+      changes,
+    }));
+  }
+
   private _setDegradationStage(stage: 'normal' | 'audio_only' | 'transcript_only', reason?: string) {
     if (this.degradationStage === stage) return;
     this.degradationStage = stage;
     useMeetingStore.getState().setDegradationStage(stage, reason || null);
-    if (stage === 'transcript_only' || stage === 'audio_only') {
+    if (stage === 'transcript_only' && APP_CONFIG.SHOW_AI_INTELLIGENCE) {
       useMeetingStore.getState().setIsCaptionsEnabled(true);
     }
     this.onDegradationStageChange?.(stage, reason);
@@ -4595,9 +5150,9 @@ export class MediasoupService {
   /**
    * Enter Audio-Only Mode (low bandwidth): suspends outgoing camera and pauses remote camera consumers.
    */
-  public enterAudioOnlyMode(reason: string = 'Low bandwidth mode enabled'): void {
+  public enterAudioOnlyMode(reason: string = 'Weak internet — video paused to keep your audio clear'): void {
     if (this.degradationStage === 'transcript_only') {
-      this.exitTranscriptOnlyMode();
+      this.exitTranscriptOnlyMode(false);
     }
     this._setDegradationStage('audio_only', reason);
     this._degradedSinceTimestamp = Date.now();
@@ -4610,51 +5165,69 @@ export class MediasoupService {
     }
 
     // Pause remote camera consumers (keep audio & screen share)
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       if (consumer.kind === 'video' && !this.screenConsumerIds.has(cid)) {
         try { consumer.pause(); } catch (_) {}
-        if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
-            consumerId: cid,
-            pause: true
-          }));
-        }
+        changes.push({ consumerId: cid, pausedByNetwork: true });
       }
     });
+    this._sendConsumerAdaptationChanges(changes);
   }
 
   /**
    * Exit Audio-Only Mode and restore normal video.
    */
-  public exitAudioOnlyMode(): void {
+  public exitAudioOnlyMode(manual: boolean = true): void {
     if (this.degradationStage !== 'audio_only') return;
+    if (manual) {
+      this._manualDegradationCooldownUntil = Date.now() + 60_000;
+    }
+    this._severeAudioLossWindows = 0;
+    this._goodAudioRecoveryWindows = 0;
     this._setDegradationStage('normal');
     this._cameraSuppressedByNetwork = false;
 
-    if (this.localVideoProducer && !this.localVideoProducer.closed && this._desiredCameraEnabled) {
-      try { this.localVideoProducer.resume(); } catch (_) {}
-      this.sendCameraState(true, false, null);
+    if (this._desiredCameraEnabled) {
+      const producerTrack = this.localVideoProducer?.track as MediaStreamTrack | null | undefined;
+      if (
+        this.localVideoProducer &&
+        !this.localVideoProducer.closed &&
+        producerTrack &&
+        producerTrack.readyState === 'live' &&
+        !producerTrack.muted
+      ) {
+        producerTrack.enabled = true;
+        try { this.localVideoProducer.resume(); } catch (_) {}
+        this.sendCameraState(true, false, null);
+        // Notify UI to remount local RTCView surface cleanly
+        if (this.onMediaRestored) this.onMediaRestored(undefined);
+      } else {
+        // Producer was closed during a mid-degradation reconnect or hardware track stalled:
+        // re-acquire a fresh camera track and republish automatically.
+        void this._restoreCameraAfterRecovery('exit_audio_only_mode');
+      }
     }
 
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       if (consumer.kind === 'video' && !this.screenConsumerIds.has(cid) && consumer.paused) {
         try { consumer.resume(); } catch (_) {}
+        changes.push({ consumerId: cid, pausedByNetwork: false });
         if (this.ws?.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
-            consumerId: cid,
-            pause: false
-          }));
+          this.ws.send(JSON.stringify({ type: 'resume', consumerId: cid }));
         }
       }
     });
+    this._sendConsumerAdaptationChanges(changes);
 
     if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: 'request_catchup_summary',
-        sinceTimestamp: this._degradedSinceTimestamp
-      }));
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        this.ws.send(JSON.stringify({
+          type: 'request_catchup_summary',
+          sinceTimestamp: this._degradedSinceTimestamp
+        }));
+      }
       this._degradedSinceTimestamp = null;
     }
   }
@@ -4663,13 +5236,14 @@ export class MediasoupService {
    * Enter Transcript-Only Survival Mode: pauses all video + audio consumers and relies on live captions.
    */
   public enterTranscriptOnlyMode(manual: boolean = true, reason?: string): void {
+    if (!APP_CONFIG.SHOW_AI_INTELLIGENCE) return;
     this._manualTranscriptOnly = manual;
     if (!this._degradedSinceTimestamp) {
       this._degradedSinceTimestamp = Date.now();
     }
     this._setDegradationStage(
       'transcript_only',
-      reason || (manual ? 'Transcript-Only Mode enabled manually' : 'Severe packet loss — switched to Transcript-Only Survival Mode')
+      reason || (manual ? 'Live captions mode is on' : 'Very weak internet — showing live captions so you don\'t miss anything')
     );
 
     if (this.localVideoProducer && !this.localVideoProducer.closed) {
@@ -4678,50 +5252,65 @@ export class MediasoupService {
       this.sendCameraState(false, true, 'network_auto');
     }
 
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       try { consumer.pause(); } catch (_) {}
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({
-          type: 'set_consumer_adaptation',
-          consumerId: cid,
-          pause: true
-        }));
-      }
+      changes.push({ consumerId: cid, pausedByNetwork: true });
     });
+    this._sendConsumerAdaptationChanges(changes);
   }
 
   /**
    * Exit Transcript-Only Survival Mode and request an AI Catch-Up Summary of missed speech.
    */
-  public exitTranscriptOnlyMode(): void {
+  public exitTranscriptOnlyMode(manual: boolean = true): void {
     this._manualTranscriptOnly = false;
+    if (manual) {
+      this._manualDegradationCooldownUntil = Date.now() + 60_000;
+    }
     this._severeAudioLossWindows = 0;
     this._goodAudioRecoveryWindows = 0;
     this._cameraSuppressedByNetwork = false;
     this._setDegradationStage('normal');
 
-    if (this.localVideoProducer && !this.localVideoProducer.closed && this._desiredCameraEnabled) {
-      try { this.localVideoProducer.resume(); } catch (_) {}
-      this.sendCameraState(true, false, null);
+    if (this._desiredCameraEnabled) {
+      const producerTrack = this.localVideoProducer?.track as MediaStreamTrack | null | undefined;
+      if (
+        this.localVideoProducer &&
+        !this.localVideoProducer.closed &&
+        producerTrack &&
+        producerTrack.readyState === 'live' &&
+        !producerTrack.muted
+      ) {
+        producerTrack.enabled = true;
+        try { this.localVideoProducer.resume(); } catch (_) {}
+        this.sendCameraState(true, false, null);
+        // Notify UI to remount local RTCView surface cleanly
+        if (this.onMediaRestored) this.onMediaRestored(undefined);
+      } else {
+        // Producer was closed during a mid-degradation reconnect or hardware track stalled:
+        // re-acquire a fresh camera track and republish automatically.
+        void this._restoreCameraAfterRecovery('exit_audio_only_mode');
+      }
     }
 
+    const changes: Array<{ consumerId: string; pausedByNetwork: boolean }> = [];
     this.consumers.forEach((consumer, cid) => {
       try { consumer.resume(); } catch (_) {}
+      changes.push({ consumerId: cid, pausedByNetwork: false });
       if (this.ws?.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify({
-          type: 'set_consumer_adaptation',
-          consumerId: cid,
-          pause: false
-        }));
         this.ws.send(JSON.stringify({ type: 'resume', consumerId: cid }));
       }
     });
+    this._sendConsumerAdaptationChanges(changes);
 
     if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
-        type: 'request_catchup_summary',
-        sinceTimestamp: this._degradedSinceTimestamp
-      }));
+      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
+        this.ws.send(JSON.stringify({
+          type: 'request_catchup_summary',
+          sinceTimestamp: this._degradedSinceTimestamp
+        }));
+      }
       this._degradedSinceTimestamp = null;
     }
   }
@@ -4787,6 +5376,9 @@ export class MediasoupService {
       let totalPacketsLostSent = 0;
       let totalPacketsReceived = 0;
       let totalPacketsLostRecv = 0;
+      let perStreamDeltaRecv = 0;
+      let perStreamDeltaLostRecv = 0;
+      let perStreamDeltaLostSent = 0;
 
       // Identify active selectedCandidatePairId from transport stats if present
       const selectedPairIds = new Set<string>();
@@ -4838,6 +5430,9 @@ export class MediasoupService {
               fallbackJitterMs = Math.max(fallbackJitterMs, Math.min(streamJitterMs, 15));
             }
           }
+          if (prevStream && currLost >= prevStream.packetsLost) {
+            perStreamDeltaLostSent += currLost - prevStream.packetsLost;
+          }
           this._prevConsumerStats.set(streamKey, {
             packetsReceived: 0,
             packetsLost: currLost,
@@ -4856,6 +5451,13 @@ export class MediasoupService {
           const streamDeltaRecv = prevStream && currRecv >= prevStream.packetsReceived
             ? currRecv - prevStream.packetsReceived
             : 0;
+          const streamDeltaLost = prevStream && currLost >= prevStream.packetsLost
+            ? currLost - prevStream.packetsLost
+            : 0;
+          if (prevStream && streamDeltaRecv > 0) {
+            perStreamDeltaRecv += streamDeltaRecv;
+            perStreamDeltaLostRecv += streamDeltaLost;
+          }
 
           if (typeof report.jitter === 'number') {
             const streamJitterMs = report.jitter * 1000;
@@ -4895,24 +5497,15 @@ export class MediasoupService {
         this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent
           ? totalPacketsSent - this._prevPacketsSent
           : 0;
-      const dLostSent =
-        this._prevPacketsSent > 0 && totalPacketsSent >= this._prevPacketsSent
-          ? Math.max(0, totalPacketsLostSent - this._prevPacketsLostSent)
-          : 0;
+      const dLostSent = perStreamDeltaLostSent;
 
       let uplinkLossPercent = 0;
       if (dSent + dLostSent >= MIN_PACKETS_SAMPLE_THRESHOLD) {
         uplinkLossPercent = Math.min(100, (dLostSent / (dSent + dLostSent)) * 100);
       }
 
-      const dRecv =
-        this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived
-          ? totalPacketsReceived - this._prevPacketsReceived
-          : 0;
-      const dLostRecv =
-        this._prevPacketsReceived > 0 && totalPacketsReceived >= this._prevPacketsReceived
-          ? Math.max(0, totalPacketsLostRecv - this._prevPacketsLostRecv)
-          : 0;
+      const dRecv = perStreamDeltaRecv;
+      const dLostRecv = perStreamDeltaLostRecv;
 
       let downlinkLossPercent = 0;
       if (dRecv + dLostRecv >= MIN_PACKETS_SAMPLE_THRESHOLD) {
@@ -4943,10 +5536,6 @@ export class MediasoupService {
       const downlink = this.adaptationController.getDownlinkStats();
       const overallQuality = this.adaptationController.getOverallQualityIndicator();
 
-      if (overallQuality === 'poor_network') {
-        useMeetingStore.getState().setIsCaptionsEnabled(true);
-      }
-
       // Report network quality to server so remote badges update
       this.ws.send(JSON.stringify({
         type: 'network_quality',
@@ -4959,39 +5548,51 @@ export class MediasoupService {
         degradationMode: this.degradationStage === 'normal' ? null : this.degradationStage
       }));
 
-      // Downlink consumer adaptation
+      // Downlink consumer adaptation (batched in exact SFU `changes` schema)
       if (this.degradationStage === 'normal') {
         const actions = this.adaptationController.computeDownlinkActions();
-        for (const action of actions) {
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
+        this._sendConsumerAdaptationChanges(
+          actions.map((action) => ({
             consumerId: action.consumerId,
             spatialLayer: action.maxSpatialLayer,
             temporalLayer: action.maxTemporalLayer,
-            pause: action.paused
-          }));
-        }
+            priority: action.priority,
+            pausedByNetwork: action.paused,
+          }))
+        );
       }
 
-      // Automatic survival ladder for extreme packet loss (>35% sustained over 3 windows)
-      if (!this._manualTranscriptOnly) {
+      // Automatic survival ladder for extreme packet loss (>35% sustained over 3 windows),
+      // respecting a 60s cooldown after manual Exit and stepping smoothly back up through audio_only.
+      const inManualCooldown = Date.now() < this._manualDegradationCooldownUntil;
+      if (!this._manualTranscriptOnly && !inManualCooldown) {
         if (downlink.packetLossPercent > 35 || uplink.packetLossPercent > 35) {
           this._severeAudioLossWindows++;
           this._goodAudioRecoveryWindows = 0;
           if (this._severeAudioLossWindows >= 3 && this.degradationStage === 'normal') {
-            this.enterAudioOnlyMode('High packet loss detected — video paused to protect audio');
-          } else if (this._severeAudioLossWindows >= 6 && this.degradationStage === 'audio_only') {
-            this.enterTranscriptOnlyMode(false, 'Extreme packet loss — switched to Live Transcript Survival Mode');
+            this.enterAudioOnlyMode('Weak internet — video paused to keep your audio clear');
+          } else if (APP_CONFIG.SHOW_AI_INTELLIGENCE && this._severeAudioLossWindows >= 6 && this.degradationStage === 'audio_only') {
+            this.enterTranscriptOnlyMode(false, 'Very weak internet — showing live captions so you don\'t miss anything');
           }
-        } else if (downlink.packetLossPercent < 8 && uplink.packetLossPercent < 8 && rttMs < 300) {
+        } else if (this.degradationStage === 'transcript_only' && downlink.packetLossPercent < 20 && uplink.packetLossPercent < 20) {
+          // Step up from transcript_only -> audio_only as soon as loss drops below 20% (regardless of RTT)
+          // so users are never trapped in silence on 300ms+ mobile networks.
+          this._severeAudioLossWindows = 0;
+          this._goodAudioRecoveryWindows++;
+          if (this._goodAudioRecoveryWindows >= 2) {
+            this._goodAudioRecoveryWindows = 0;
+            this.enterAudioOnlyMode('Connection improving — audio is back');
+          }
+        } else if (downlink.packetLossPercent < 10 && uplink.packetLossPercent < 10 && rttMs < 450) {
           this._severeAudioLossWindows = 0;
           if (this.degradationStage !== 'normal') {
             this._goodAudioRecoveryWindows++;
             if (this._goodAudioRecoveryWindows >= 4) {
+              this._goodAudioRecoveryWindows = 0;
               if (this.degradationStage === 'transcript_only') {
-                this.exitTranscriptOnlyMode();
+                this.exitTranscriptOnlyMode(false);
               } else if (this.degradationStage === 'audio_only') {
-                this.exitAudioOnlyMode();
+                this.exitAudioOnlyMode(false);
               }
             }
           }

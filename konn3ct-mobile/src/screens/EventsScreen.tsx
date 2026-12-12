@@ -396,7 +396,7 @@ function CreateEventModal({
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={styles.modalContainer}
       >
-        <View style={[styles.modalHeaderTop, { paddingTop: Platform.OS === 'android' ? Math.max(insets.top, 24) : 24 }]}>
+        <View style={[styles.modalHeaderTop, { paddingTop: Math.max(insets.top + 8, 24) }]}>
           <View>
             <Text style={styles.modalTitle}>Create New Event</Text>
             <Text style={styles.modalSubtitle}>Set up your pre-registered event details.</Text>

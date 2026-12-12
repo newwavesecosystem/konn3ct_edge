@@ -65,9 +65,11 @@ const verifyDonationSchema = z.object({
 });
 
 paymentsRouter.get('/config', (_req: Request, res: Response) => {
-  res.status(200).json({
-    publicKey: process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() || null,
-  });
+  const publicKey =
+    process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() ||
+    process.env.PAYSTACK_PUBLIC_KEY?.trim() ||
+    null;
+  res.status(200).json({ publicKey });
 });
 
 paymentsRouter.post('/donate/verify', async (req: Request, res: Response) => {

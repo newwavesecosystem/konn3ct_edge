@@ -122,6 +122,7 @@ model Room {
   liveStreams LiveStream[]
   qaMessages MeetingQA[]
   feedbacks MeetingFeedback[]
+  metrics MeetingMetrics[]
 
   @@index([ownerId])
   @@index([teamId])
@@ -331,6 +332,47 @@ model MeetingSummary {
 
   @@index([roomId])
   @@index([externalMeetingId])
+  @@index([createdAt])
+}
+
+model MeetingMetrics {
+  id                       String    @id @default(cuid())
+  roomId                   String
+  meetingInstanceId        String?   @unique
+  externalMeetingId        String?
+  startedAt                DateTime?
+  endedAt                  DateTime?
+  durationSec              Int?
+  peakParticipants         Int       @default(0)
+  totalJoins               Int       @default(0)
+  activeVideoPublishersMax Int       @default(0)
+  activeAudioPublishersMax Int       @default(0)
+  avgJoinToVideoMs         Float?
+  p95JoinToVideoMs         Float?
+  maxJoinToVideoMs         Float?
+  joinSampleCount          Int       @default(0)
+  avgAudioRttMs            Float?
+  p95AudioRttMs            Float?
+  maxAudioRttMs            Float?
+  avgPacketLossPct         Float?
+  avgJitterMs              Float?
+  abrDowngradeEvents       Int       @default(0)
+  audioFirstFallbackCount  Int       @default(0)
+  reconnectCount           Int       @default(0)
+  simulcastHighPct         Float?
+  simulcastMediumPct       Float?
+  simulcastLowPct          Float?
+  relayRouterCount         Int       @default(0)
+  maxRouterConsumers       Int       @default(0)
+  pipeTransportUsed        Boolean   @default(false)
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @default(now()) @updatedAt
+
+  room Room @relation(fields: [roomId], references: [id])
+
+  @@index([roomId])
+  @@index([externalMeetingId])
+  @@index([startedAt])
   @@index([createdAt])
 }
 

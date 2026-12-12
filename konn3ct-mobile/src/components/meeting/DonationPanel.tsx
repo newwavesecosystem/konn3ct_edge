@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -11,23 +11,26 @@ import {
   ScrollView,
   KeyboardAvoidingView,
   Platform,
+  StatusBar,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { WebView } from 'react-native-webview';
 import { X, Gift, Power, CheckCircle2 } from 'lucide-react-native';
 import { useMeetingStore } from '../../store/useMeetingStore';
 import { useAuthStore } from '../../store/useAuthStore';
 import { MediasoupService, SIGNAL_SERVER_DOMAIN } from '../../webrtc/MediasoupService';
 import { meetingThemeTokens } from '../../theme/meetingTheme';
+import { APP_CONFIG } from '../../config/appConfig';
 
 interface DonationPanelProps {
   service?: MediasoupService | null;
   roomId?: string;
 }
 
-const DEFAULT_PAYSTACK_PUBLIC_KEY =
-  process.env.EXPO_PUBLIC_PAYSTACK_PUBLIC_KEY ||
-  process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY ||
-  'pk_test_bd05eba1cce13b699d3caeced63436ec3d8b1862';
+const ENV_PAYSTACK_PUBLIC_KEY =
+  process.env.EXPO_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() ||
+  process.env.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY?.trim() ||
+  '';
 
 const PRESET_AMOUNTS: Record<'NGN' | 'USD', number[]> = {
   NGN: [1000, 5000, 10000, 50000],
@@ -52,11 +55,39 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
     service?.userRole === 'host' ||
     service?.userRole === 'co-host';
 
+  const insets = useSafeAreaInsets();
   const [currency, setCurrency] = useState<'NGN' | 'USD'>('NGN');
   const [amount, setAmount] = useState<string>('');
   const [isCheckoutOpen, setIsCheckoutOpen] = useState<boolean>(false);
   const [checkoutReference, setCheckoutReference] = useState<string>('');
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
+  const [isLoadingConfig, setIsLoadingConfig] = useState<boolean>(false);
+  const [paystackPublicKey, setPaystackPublicKey] = useState<string>(ENV_PAYSTACK_PUBLIC_KEY);
+
+  const fetchPaystackPublicKey = useCallback(async (): Promise<string> => {
+    const backendDomain = SIGNAL_SERVER_DOMAIN || 'localhost:3000';
+    const protocol = backendDomain.includes('localhost') ? 'http' : 'https';
+    try {
+      const res = await fetch(`${protocol}://${backendDomain}/api/payments/config`);
+      if (res.ok) {
+        const data = await res.json();
+        const serverKey = typeof data?.publicKey === 'string' ? data.publicKey.trim() : '';
+        if (serverKey) {
+          setPaystackPublicKey(serverKey);
+          return serverKey;
+        }
+      }
+    } catch (err) {
+      console.warn('[DonationPanel] Failed to fetch /api/payments/config:', err);
+    }
+    return paystackPublicKey || ENV_PAYSTACK_PUBLIC_KEY;
+  }, [paystackPublicKey]);
+
+  useEffect(() => {
+    if (APP_CONFIG.SHOW_DONATIONS) {
+      void fetchPaystackPublicKey();
+    }
+  }, [fetchPaystackPublicKey]);
 
   const parsedAmount = useMemo(() => {
     const clean = amount.replace(/[^0-9]/g, '');
@@ -118,20 +149,33 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
     }
   };
 
-  const handleStartCheckout = () => {
-    if (parsedAmount <= 0) return;
-    const ref = `donate_${Date.now()}_${donorId}`;
-    setCheckoutReference(ref);
-    setIsCheckoutOpen(true);
+  const handleStartCheckout = async () => {
+    if (parsedAmount <= 0 || isLoadingConfig) return;
+    setIsLoadingConfig(true);
+    try {
+      const resolvedKey = await fetchPaystackPublicKey();
+      if (!resolvedKey) {
+        Alert.alert(
+          'Payment Unavailable',
+          'Paystack payment configuration is currently unavailable. Please try again shortly.'
+        );
+        return;
+      }
+      const ref = `donate_${Date.now()}_${donorId}`;
+      setCheckoutReference(ref);
+      setIsCheckoutOpen(true);
+    } finally {
+      setIsLoadingConfig(false);
+    }
   };
 
   const paystackHtml = useMemo(() => {
-    if (!isCheckoutOpen || parsedAmount <= 0 || !checkoutReference) return '';
+    if (!isCheckoutOpen || parsedAmount <= 0 || !checkoutReference || !paystackPublicKey) return '';
     const amountKobo = parsedAmount * 100;
     const safeEmail = JSON.stringify(donorEmail);
     const safeCurrency = JSON.stringify(currency);
     const safeRef = JSON.stringify(checkoutReference);
-    const safeKey = JSON.stringify(DEFAULT_PAYSTACK_PUBLIC_KEY);
+    const safeKey = JSON.stringify(paystackPublicKey);
 
     return `<!DOCTYPE html>
 <html>
@@ -196,7 +240,9 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
     </script>
   </body>
 </html>`;
-  }, [isCheckoutOpen, parsedAmount, checkoutReference, donorEmail, currency]);
+  }, [isCheckoutOpen, parsedAmount, checkoutReference, donorEmail, currency, paystackPublicKey]);
+
+  if (!APP_CONFIG.SHOW_DONATIONS) return null;
 
   return (
     <KeyboardAvoidingView
@@ -448,14 +494,14 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
                 {
                   backgroundColor:
                     parsedAmount > 0 ? tokens.primary : tokens.bgElevated,
-                  opacity: parsedAmount > 0 && !isVerifying ? 1 : 0.6,
+                  opacity: parsedAmount > 0 && !isVerifying && !isLoadingConfig ? 1 : 0.6,
                 },
               ]}
-              disabled={parsedAmount <= 0 || isVerifying}
+              disabled={parsedAmount <= 0 || isVerifying || isLoadingConfig}
               onPress={handleStartCheckout}
               testID="donate-submit-btn"
             >
-              {isVerifying ? (
+              {isVerifying || isLoadingConfig ? (
                 <ActivityIndicator size="small" color="#ffffff" />
               ) : (
                 <Text
@@ -484,7 +530,18 @@ export function DonationPanel({ service = null, roomId }: DonationPanelProps) {
         onRequestClose={() => setIsCheckoutOpen(false)}
       >
         <View style={styles.checkoutModalContainer}>
-          <View style={styles.checkoutHeader}>
+          <View
+            style={[
+              styles.checkoutHeader,
+              {
+                paddingTop:
+                  Math.max(
+                    insets.top,
+                    Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 44
+                  ) + 10,
+              },
+            ]}
+          >
             <Text style={styles.checkoutHeaderTitle}>
               Paystack Checkout ({currency} {parsedAmount.toLocaleString()})
             </Text>

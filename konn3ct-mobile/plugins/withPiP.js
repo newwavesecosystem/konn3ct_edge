@@ -265,11 +265,13 @@ const withPiPKotlinFiles = (config) => {
   return withDangerousMod(config, [
     'android',
     async (config) => {
-      const dir = path.join(config.modRequest.platformProjectRoot, 'app/src/main/java/com/onegov/govmeeting/pip');
+      const pkg = config.android?.package || 'com.konn3ct';
+      const pkgPath = pkg.replace(/\./g, '/');
+      const dir = path.join(config.modRequest.platformProjectRoot, `app/src/main/java/${pkgPath}/pip`);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'PipModule.kt'), PIP_MODULE_CODE);
-      fs.writeFileSync(path.join(dir, 'PipActionsReceiver.kt'), PIP_RECEIVER_CODE);
-      fs.writeFileSync(path.join(dir, 'PipPackage.kt'), PIP_PACKAGE_CODE);
+      fs.writeFileSync(path.join(dir, 'PipModule.kt'), PIP_MODULE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'PipActionsReceiver.kt'), PIP_RECEIVER_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
+      fs.writeFileSync(path.join(dir, 'PipPackage.kt'), PIP_PACKAGE_CODE.replace(/com\.onegov\.govmeeting/g, pkg));
 
       // Drawables
       const drawableDir = path.join(config.modRequest.platformProjectRoot, 'app/src/main/res/drawable');
@@ -286,10 +288,10 @@ const withPiPKotlinFiles = (config) => {
 const withPiPMainActivity = (config) => {
   return withMainActivity(config, (config) => {
     let content = config.modResults.contents;
+    const pkg = config.android?.package || 'com.konn3ct';
 
     const imports = `
-import android.os.Build
-import android.os.Handler
+${content.includes('import android.os.Build') ? '' : 'import android.os.Build\n'}import android.os.Handler
 import android.os.Looper
 import android.app.PictureInPictureParams
 import android.app.PendingIntent
@@ -297,11 +299,11 @@ import android.app.RemoteAction
 import android.content.Intent
 import android.graphics.drawable.Icon
 import android.util.Rational
-import com.onegov.govmeeting.pip.PipModule
-import com.onegov.govmeeting.pip.PipActionsReceiver
+import ${pkg}.pip.PipModule
+import ${pkg}.pip.PipActionsReceiver
 import com.facebook.react.modules.core.DeviceEventManagerModule
 `;
-    if (!content.includes('import com.onegov.govmeeting.pip.PipModule')) {
+    if (!content.includes(`import ${pkg}.pip.PipModule`)) {
       content = content.replace('import android.os.Bundle', 'import android.os.Bundle\n' + imports);
     }
 
@@ -350,10 +352,19 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
           builder.setAutoEnterEnabled(PipModule.isMeetingActive && !PipModule.isSuppressingPip)
-          builder.setSeamlessResizeEnabled(true)
+          builder.setSeamlessResizeEnabled(false)
       }
 
       return builder.build()
+  }
+
+  private fun emitPipModeToJs(inPip: Boolean) {
+      PipModule.staticReactContext?.let { reactContext ->
+          try {
+              reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                  .emit("KonnPipModeChanged", inPip)
+          } catch (_: Exception) {}
+      }
   }
 
   fun updatePipActions(isMuted: Boolean) {
@@ -369,7 +380,11 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       if (!PipModule.isMeetingActive || PipModule.isSuppressingPip) return false
       if (isInPictureInPictureMode || isFinishing || isChangingConfigurations) return false
       return try {
-          enterPictureInPictureMode(buildPipParams(PipModule.isMuted))
+          val entered = enterPictureInPictureMode(buildPipParams(PipModule.isMuted))
+          if (entered) {
+              emitPipModeToJs(true)
+          }
+          entered
       } catch (_: Exception) {
           false
       }
@@ -388,10 +403,13 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       if (isInPictureInPictureMode) {
           updatePipActions(PipModule.isMuted)
       }
+      emitPipModeToJs(isInPictureInPictureMode)
+  }
 
-      PipModule.staticReactContext?.let { reactContext ->
-          reactContext.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-              .emit("KonnPipModeChanged", isInPictureInPictureMode)
+  override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+      super.onConfigurationChanged(newConfig)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          emitPipModeToJs(isInPictureInPictureMode)
       }
   }
 
@@ -400,6 +418,9 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
       isActivityResumed = true
       pipHandler.removeCallbacksAndMessages(null)
       updatePipActions(PipModule.isMuted)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          emitPipModeToJs(isInPictureInPictureMode)
+      }
   }
 
   override fun onUserLeaveHint() {
@@ -438,10 +459,11 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 const withPiPMainApplication = (config) => {
   return withMainApplication(config, (config) => {
     let content = config.modResults.contents;
+    const pkg = config.android?.package || 'com.konn3ct';
     if (!content.includes('PipPackage()')) {
       content = content.replace(
         'PackageList(this).packages.apply {',
-        'PackageList(this).packages.apply {\n          add(com.onegov.govmeeting.pip.PipPackage())'
+        `PackageList(this).packages.apply {\n          add(${pkg}.pip.PipPackage())`
       );
     }
     config.modResults.contents = content;
