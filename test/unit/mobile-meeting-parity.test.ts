@@ -4254,4 +4254,37 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(svc.request).toHaveBeenCalledTimes(2);
     expect(svc.request).toHaveBeenCalledWith('resume', 'resumed', { consumerId: 'consumer-audio-99' });
   });
+
+  it('provides in-meeting Konn3ct AI Chat panel gated behind APP_CONFIG.SHOW_AI_INTELLIGENCE', () => {
+    const fs = require('fs');
+    const path = require('path');
+
+    const storeSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/store/useMeetingStore.ts'),
+      'utf8'
+    );
+    expect(storeSrc).toContain("'qa' | 'ai'");
+    expect(storeSrc).toContain('aiMessages: AIChatMessage[]');
+    expect(storeSrc).toContain('addAiMessage:');
+
+    const aiPanelSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/components/meeting/AIChatPanel.tsx'),
+      'utf8'
+    );
+    expect(aiPanelSrc).toContain('/api/ai/chat/');
+    expect(aiPanelSrc).toContain('Summarize the meeting so far');
+    expect(aiPanelSrc).toContain('Has my name been mentioned?');
+    expect(aiPanelSrc).toContain('testID="ai-chat-panel"');
+    expect(aiPanelSrc).toContain('testID="ai-chat-input"');
+    expect(aiPanelSrc).toContain('testID="ai-chat-send-btn"');
+
+    const meetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/MeetingScreen.tsx'),
+      'utf8'
+    );
+    expect(meetingSrc).toContain('import { AIChatPanel } from "../components/meeting/AIChatPanel"');
+    expect(meetingSrc).toContain('APP_CONFIG.SHOW_AI_INTELLIGENCE && activePane === "ai"');
+    expect(meetingSrc).toContain('testID="ai-chat-menu-button"');
+    expect(meetingSrc).toContain('testID="tablet-ai-chat-btn"');
+  });
 });

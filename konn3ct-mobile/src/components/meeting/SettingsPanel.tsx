@@ -7,6 +7,7 @@ import { meetingThemeTokens } from '../../theme/meetingTheme';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSettingsStore, AudioOutputMode, VideoQualityMode } from '../../store/useSettingsStore';
 import { APP_CONFIG } from '../../config/appConfig';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const AUDIO_OUTPUT_OPTIONS: { value: AudioOutputMode; label: string; desc: string }[] = [
   { value: 'speaker', label: 'Speaker', desc: 'Speakerphone (Loudspeaker)' },
@@ -199,11 +200,13 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({ service }) => {
     setTranslationLanguage(code);
     setCaptionLanguage(code);
     service?.setCaptionLanguage(code);
+    AsyncStorage.setItem('@konn3ct_translation_language', code).catch(() => {});
   };
 
   const handleSelectSpokenLang = (code: string) => {
     setSpokenLanguage(code);
     service?.setSpokenLanguage(code);
+    AsyncStorage.setItem('@konn3ct_spoken_language', code).catch(() => {});
   };
 
   const handleToggleVoiceTranslation = (enabled: boolean) => {

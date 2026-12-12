@@ -140,6 +140,7 @@ import { LinearGradient } from "expo-linear-gradient";
 import { meetingThemeTokens } from "../theme/meetingTheme";
 // Components
 import { ChatPanel } from "../components/meeting/ChatPanel";
+import { AIChatPanel } from "../components/meeting/AIChatPanel";
 import { ParticipantsPanel } from "../components/meeting/ParticipantsPanel";
 import { PollsPanel } from "../components/meeting/PollsPanel";
 import { SettingsPanel } from "../components/meeting/SettingsPanel";
@@ -161,6 +162,8 @@ import { ChatToast, ChatToastMessage } from "../components/meeting/ChatToast";
 import { ImagePreviewModal } from "../components/meeting/ImagePreviewModal";
 import NotificationSoundService from "../services/NotificationSoundService";
 import { useSettingsStore } from "../store/useSettingsStore";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { detectDeviceCaptionLanguages } from "../utils/localeLanguage";
 import { Shield } from "lucide-react-native";
 import { SecurityControlsPanel } from "../components/meeting/SecurityControlsPanel";
 
@@ -993,6 +996,39 @@ export default function MeetingScreen({ route, navigation }: Props) {
         const savedSettings = useSettingsStore.getState();
         service.videoQualityMode = savedSettings.videoQualityMode;
         service.setAudioOutput(savedSettings.audioOutputMode);
+
+        // Auto-detect default spoken & translation language (saved AsyncStorage -> Device Locale -> Cloudflare /api/locale)
+        (async () => {
+          try {
+            const [savedSpoken, savedTranslation] = await Promise.all([
+              AsyncStorage.getItem("@konn3ct_spoken_language").catch(() => null),
+              AsyncStorage.getItem("@konn3ct_translation_language").catch(() => null),
+            ]);
+            const detected = detectDeviceCaptionLanguages(undefined, savedSpoken, savedTranslation);
+            useMeetingStore.getState().setSpokenLanguage(detected.spokenLanguage);
+            useMeetingStore.getState().setTranslationLanguage(detected.translationLanguage);
+            service.setSpokenLanguage(detected.spokenLanguage);
+            service.setCaptionLanguage(detected.translationLanguage);
+
+            if ((!detected.hasSavedSpoken || !detected.hasSavedTranslation) && !detected.matchedFromDevice) {
+              const rawBase = (signalUrl || APP_CONFIG.SIGNALING_URL || "").replace(/^ws(s?):\/\//, "http$1://").replace(/\/+$/, "");
+              if (rawBase) {
+                const res = await fetch(`${rawBase}/api/locale`).catch(() => null);
+                const data = res && res.ok ? await res.json().catch(() => null) : null;
+                if (data) {
+                  if (!detected.hasSavedSpoken && data.spokenLanguage) {
+                    useMeetingStore.getState().setSpokenLanguage(data.spokenLanguage);
+                    service.setSpokenLanguage(data.spokenLanguage);
+                  }
+                  if (!detected.hasSavedTranslation && data.translationLanguage) {
+                    useMeetingStore.getState().setTranslationLanguage(data.translationLanguage);
+                    service.setCaptionLanguage(data.translationLanguage);
+                  }
+                }
+              }
+            }
+          } catch {}
+        })();
 
         // Setup Media Callbacks
         service.onStreamUpdate((participants) => {
@@ -4476,6 +4512,25 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   )}
                 </TouchableOpacity>
 
+                {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                  <TouchableOpacity
+                    style={[
+                      styles.tabletUtilityBtn,
+                      activePane === "ai" && styles.tabletUtilityBtnActive,
+                    ]}
+                    onPress={() =>
+                      setActivePane(activePane === "ai" ? "none" : "ai")
+                    }
+                    testID="tablet-ai-chat-btn"
+                  >
+                    <Sparkles
+                      size={20}
+                      color={activePane === "ai" ? tokens.textInverse : tokens.textPrimary}
+                      strokeWidth={2}
+                    />
+                  </TouchableOpacity>
+                )}
+
                 <TouchableOpacity
                   style={[
                     styles.tabletUtilityBtn,
@@ -4689,6 +4744,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {/* Side Panels Overlay */}
       {!isPipMode && activePane === "chat" && (
         <ChatPanel service={serviceRef.current} />
+      )}
+      {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && activePane === "ai" && (
+        <AIChatPanel
+          service={serviceRef.current}
+          roomSlug={roomId}
+          userName={localUserName}
+        />
       )}
       {!isPipMode && activePane === "participants" && (
         <ParticipantsPanel service={serviceRef.current} />
@@ -5136,6 +5198,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
                       <Text style={styles.optionLabel}>
                         {isScreenSharing ? "Stop Share" : "Share Screen"}
                       </Text>
+                    </TouchableOpacity>
+                  )}
+
+                  {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                    <TouchableOpacity
+                      style={[
+                        styles.gridOption,
+                        activePane === "ai" && styles.gridOptionActive,
+                      ]}
+                      onPress={() => {
+                        setIsMoreMenuVisible(false);
+                        setActivePane(activePane === "ai" ? "none" : "ai");
+                      }}
+                      testID="ai-chat-menu-button"
+                    >
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          activePane === "ai" && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        <Sparkles
+                          size={22}
+                          color={activePane === "ai" ? tokens.textInverse : tokens.textSecondary}
+                        />
+                      </View>
+                      <Text style={styles.optionLabel}>AI Chat</Text>
                     </TouchableOpacity>
                   )}
 

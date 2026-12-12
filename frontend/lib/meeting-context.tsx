@@ -2,6 +2,11 @@
 
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { toast } from "sonner";
+import {
+  detectInitialCaptionLanguages,
+  SPOKEN_LANGUAGE_STORAGE_KEY,
+  TRANSLATION_LANGUAGE_STORAGE_KEY,
+} from "@/lib/caption-languages";
 import type {
   Participant,
   ChatMessage,
@@ -872,6 +877,55 @@ export function MeetingProvider({
   const [captionSize, setCaptionSize] = useState(1.0);
   const translationLanguageRef = useRef("original");
   const spokenLanguageRef = useRef("auto");
+  const userManuallySetSpokenRef = useRef(false);
+  const userManuallySetTranslationRef = useRef(false);
+
+  // Auto-detect default spoken & translation language from Browser Locale + Cloudflare IP Country
+  // (respecting any previously saved user choice in localStorage).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let savedSpoken: string | null = null;
+    let savedTranslation: string | null = null;
+    try {
+      savedSpoken = window.localStorage.getItem(SPOKEN_LANGUAGE_STORAGE_KEY);
+      savedTranslation = window.localStorage.getItem(TRANSLATION_LANGUAGE_STORAGE_KEY);
+    } catch {}
+
+    const detected = detectInitialCaptionLanguages(undefined, savedSpoken, savedTranslation);
+    if (detected.hasSavedSpoken) userManuallySetSpokenRef.current = true;
+    if (detected.hasSavedTranslation) userManuallySetTranslationRef.current = true;
+
+    spokenLanguageRef.current = detected.spokenLanguage;
+    setSpokenLanguageState(detected.spokenLanguage);
+    webrtcClient.current?.setSpokenLanguage(detected.spokenLanguage);
+
+    translationLanguageRef.current = detected.translationLanguage;
+    setTranslationLanguage(detected.translationLanguage);
+    webrtcClient.current?.setCaptionLanguage(detected.translationLanguage);
+
+    // If user hasn't explicitly saved a preference and browser locale didn't match,
+    // fall back to Cloudflare IP Country official language via /api/locale.
+    if ((!detected.hasSavedSpoken || !detected.hasSavedTranslation) && !detected.matchedFromBrowser) {
+      const apiBase = (process.env.NEXT_PUBLIC_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+      const localeUrl = apiBase ? `${apiBase}/api/locale` : "/api/locale";
+      fetch(localeUrl)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { spokenLanguage?: string; translationLanguage?: string } | null) => {
+          if (!data) return;
+          if (!userManuallySetSpokenRef.current && data.spokenLanguage) {
+            spokenLanguageRef.current = data.spokenLanguage;
+            setSpokenLanguageState(data.spokenLanguage);
+            webrtcClient.current?.setSpokenLanguage(data.spokenLanguage);
+          }
+          if (!userManuallySetTranslationRef.current && data.translationLanguage) {
+            translationLanguageRef.current = data.translationLanguage;
+            setTranslationLanguage(data.translationLanguage);
+            webrtcClient.current?.setCaptionLanguage(data.translationLanguage);
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
   const isVoiceTranslationEnabledRef = useRef(false);
   const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
   const lastClientInterimTransAtRef = useRef<Map<string, number>>(new Map());
@@ -4009,6 +4063,12 @@ export function MeetingProvider({
   }, []);
 
   const handleSetTranslationLanguage = useCallback((lang: string) => {
+    userManuallySetTranslationRef.current = true;
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(TRANSLATION_LANGUAGE_STORAGE_KEY, lang);
+      }
+    } catch {}
     translationLanguageRef.current = lang;
     setTranslationLanguage(lang);
     webrtcClient.current?.setCaptionLanguage(lang);
@@ -4041,6 +4101,12 @@ export function MeetingProvider({
   }, [translateCaptionClientSide]);
 
   const handleSetSpokenLanguage = useCallback((lang: string) => {
+    userManuallySetSpokenRef.current = true;
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(SPOKEN_LANGUAGE_STORAGE_KEY, lang);
+      }
+    } catch {}
     spokenLanguageRef.current = lang;
     setSpokenLanguageState(lang);
     webrtcClient.current?.setSpokenLanguage(lang);

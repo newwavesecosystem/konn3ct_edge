@@ -1,5 +1,8 @@
 import { create } from 'zustand';
 import { APP_CONFIG } from '../config/appConfig';
+import { detectDeviceCaptionLanguages } from '../utils/localeLanguage';
+
+const INITIAL_CAPTION_LANGS = detectDeviceCaptionLanguages();
 
 export interface ChatMessage {
   id: string;
@@ -158,10 +161,25 @@ export type ConnectionState =
   | 'reconnected'
   | 'failed';
 
+export interface AIChatMessage {
+  id: string;
+  role: 'user' | 'ai';
+  content: string;
+  timestamp: number;
+}
+
+const DEFAULT_AI_WELCOME_MESSAGE: AIChatMessage = {
+  id: 'ai-welcome',
+  role: 'ai',
+  content:
+    "Hi! I'm Konn3ct AI. Ask me anything about this meeting — summaries, action items, or whether your name was mentioned.",
+  timestamp: 0,
+};
+
 /** All possible side-panel panes (includes 'manage' for host controls) */
 export type ActivePane =
   | 'none' | 'chat' | 'participants' | 'polls' | 'settings'
-  | 'streaming' | 'whiteboard' | 'docs' | 'donation' | 'manage' | 'security' | 'qa';
+  | 'streaming' | 'whiteboard' | 'docs' | 'donation' | 'manage' | 'security' | 'qa' | 'ai';
 
 let consecutiveShrinkSnapshots = 0;
 
@@ -237,6 +255,7 @@ interface MeetingState {
   activeInterpretingSpeaker: string | null;
   sharedNoteContent: string;
   qaMessages: QAMessage[];
+  aiMessages: AIChatMessage[];
   eCinemaLink: string | null;
   ecinemaAction: { action: 'play' | 'pause'; time?: number } | null;
   isDonationActive: boolean;
@@ -353,6 +372,8 @@ interface MeetingState {
   setActiveInterpretingSpeaker: (speaker: string | null) => void;
   setSharedNoteContent: (content: string) => void;
   setQaMessages: (msgs: QAMessage[]) => void;
+  addAiMessage: (msg: AIChatMessage) => void;
+  clearAiMessages: () => void;
   handleQaUpdated: (msg: { action: string; message?: QAMessage; questionId?: string }) => void;
   setECinemaLink: (link: string | null) => void;
   setEcinemaAction: (action: { action: 'play' | 'pause'; time?: number } | null) => void;
@@ -420,12 +441,13 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   isFrontCamera: true,
   isCaptionsEnabled: false,
   captionLanguage: 'en-US',
-  translationLanguage: 'original',
-  spokenLanguage: 'auto',
+  translationLanguage: INITIAL_CAPTION_LANGS.translationLanguage,
+  spokenLanguage: INITIAL_CAPTION_LANGS.spokenLanguage,
   isVoiceTranslationEnabled: false,
   activeInterpretingSpeaker: null,
   sharedNoteContent: '',
   qaMessages: [],
+  aiMessages: [DEFAULT_AI_WELCOME_MESSAGE],
   eCinemaLink: null,
   ecinemaAction: null,
   isDonationActive: false,
@@ -821,6 +843,11 @@ export const useMeetingStore = create<MeetingState>((set) => ({
   }),
   setECinemaLink: (eCinemaLink) => set({ eCinemaLink }),
   setEcinemaAction: (ecinemaAction) => set({ ecinemaAction }),
+  addAiMessage: (msg) =>
+    set((state) => ({
+      aiMessages: [...state.aiMessages, msg],
+    })),
+  clearAiMessages: () => set({ aiMessages: [DEFAULT_AI_WELCOME_MESSAGE] }),
   setIsDonationActive: (isDonationActive) =>
     set({ isDonationActive: APP_CONFIG.SHOW_DONATIONS ? isDonationActive : false }),
   addDonationAmount: (amount) => set((state) => ({ totalDonations: state.totalDonations + amount })),
@@ -869,12 +896,13 @@ export const useMeetingStore = create<MeetingState>((set) => ({
       isFrontCamera: true,
       isCaptionsEnabled: false,
       captionLanguage: 'en-US',
-      translationLanguage: 'original',
-      spokenLanguage: 'auto',
+      translationLanguage: detectDeviceCaptionLanguages().translationLanguage,
+      spokenLanguage: detectDeviceCaptionLanguages().spokenLanguage,
       isVoiceTranslationEnabled: false,
       activeInterpretingSpeaker: null,
       sharedNoteContent: '',
       qaMessages: [],
+      aiMessages: [DEFAULT_AI_WELCOME_MESSAGE],
       eCinemaLink: null,
       ecinemaAction: null,
       isDonationActive: false,
