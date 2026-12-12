@@ -38,6 +38,7 @@ import { internalRecordingsRouter } from './routes/internalRecordings';
 import { odooRouter } from './routes/odoo';
 import { marketingRouter } from './routes/marketing';
 import { kv4Router } from './routes/kv4';
+import { localeRouter } from './routes/locale';
 
 // Fail-closed startup security validation for critical cryptographic secrets (>= 32 chars)
 validateSecurityConfig();
@@ -141,6 +142,7 @@ app.use('/api/odoo', odooRouter);
 app.use('/api/odoo/marketing', marketingRouter);
 app.use('/api/app/kv4', publicMeetingLimiter, kv4Router);
 app.use('/api/kv4', publicMeetingLimiter, kv4Router);
+app.use('/api/locale', localeRouter);
 
 // Prometheus metrics endpoint for Phase 0 Baseline
 app.get('/metrics', async (req, res) => {

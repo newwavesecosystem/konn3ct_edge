@@ -133,10 +133,11 @@ describe('Konn3ct V1 — TURN Credential Refresh and Shared-Secret Rotation (12 
       .digest('base64');
     expect(turnEntry.credential).toBe(expectedHmac);
 
-    // Must preserve turn:turnedge.konn3ct.net:443 and :3478 iceServers
+    // Must include TURNS TLS 443 TCP fallback alongside UDP turn:turnedge.konn3ct.net:443 and :3478
     expect(bundle.iceServers).toEqual([
       {
         urls: [
+          'turns:turnedge.konn3ct.net:443?transport=tcp',
           'turn:turnedge.konn3ct.net:443',
           'turn:turnedge.konn3ct.net:3478',
         ],
@@ -589,6 +590,7 @@ describe('Konn3ct V1 — TURN Credential Refresh and Shared-Secret Rotation (12 
     expect(recvTransport.currentPcConfiguration.iceTransportPolicy).toBe('relay');
 
     const relayTurnEntry = sendTransport.currentPcConfiguration.iceServers[0];
+    expect(relayTurnEntry.urls).toContain('turns:turnedge.konn3ct.net:443?transport=tcp');
     expect(relayTurnEntry.urls).toContain('turn:turnedge.konn3ct.net:443');
     const coturnValidation = verifyTurnCredentialWithCoturnHmac(
       relayTurnEntry.username,

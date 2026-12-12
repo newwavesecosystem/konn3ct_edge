@@ -624,11 +624,24 @@ export async function createConsumer(
     throw new Error('Client cannot consume this producer');
   }
 
+  // Audio (Opus) has no keyframes and every 20ms packet is independently decodable.
+  // Start audio consumers unpaused so audio flows immediately on consume without
+  // depending on a fragile second WebSocket `resume` round-trip, while keeping
+  // video consumers paused until the client attaches for a clean first keyframe.
+  const producer = producers.get(producerId);
+  const startPaused = producer ? producer.kind !== 'audio' : true;
+
   const consumer = await transport.consume({
     producerId,
     rtpCapabilities,
-    paused: true // Start paused according to mediasoup best practices
+    paused: startPaused
   });
+
+  // Fallback for piped/relay producers not tracked in the local `producers` map:
+  // once created, `consumer.kind` is authoritative — unpause audio immediately.
+  if (startPaused && consumer.kind === 'audio' && !consumer.closed) {
+    await consumer.resume();
+  }
 
   consumers.set(consumer.id, consumer);
 
@@ -671,6 +684,10 @@ export async function resumeConsumer(consumerId: string, clientCleanupStarted?: 
     if (clientCleanupStarted) {
       logger.info(`[SFU] sfu_consumer_resume_skipped: client cleanup started for ${consumerId}`);
       return { success: false, reason: 'CLIENT_CLEANUP_STARTED' };
+    }
+
+    if (!consumer.paused) {
+      return { success: true };
     }
 
     await consumer.resume();
@@ -750,11 +767,17 @@ export async function createConsumerWithCallback(
   const endCanConsume = performance.now();
 
   const startConsume = performance.now();
+  // Start audio consumers unpaused (Opus has no keyframes); keep video paused for clean first keyframe.
+  const producer = producers.get(producerId);
+  const startPaused = producer ? producer.kind !== 'audio' : true;
   const consumer = await transport.consume({
     producerId,
     rtpCapabilities,
-    paused: true
+    paused: startPaused
   });
+  if (startPaused && consumer.kind === 'audio' && !consumer.closed) {
+    await consumer.resume();
+  }
   const endConsume = performance.now();
   
   const endTotal = performance.now();

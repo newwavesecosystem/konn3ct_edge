@@ -149,12 +149,13 @@ export class LocalMediaController extends EventEmitter {
     const [, relayRouterId] = data.relayRouterKey.split(':');
     const router = sfu.getRouter(relayRouterId || data.roomId) || await sfu.getOrCreateRouter(data.roomId);
 
+    const isWinDev = process.platform === 'win32';
     const transportOptions: any = {
-      listenIp: data.listenIp === '0.0.0.0' ? '127.0.0.1' : data.listenIp,
+      listenIp: (isWinDev && data.listenIp === '0.0.0.0') ? '127.0.0.1' : data.listenIp,
       enableSrtp: data.enableSrtp ?? false,
     };
 
-    if (data.announcedIp && process.platform !== 'win32') {
+    if (data.announcedIp && !isWinDev) {
       transportOptions.announcedIp = data.announcedIp;
     }
 
@@ -168,9 +169,9 @@ export class LocalMediaController extends EventEmitter {
       tuple: transport.tuple,
     }));
 
-    const returnedIp = (process.platform === 'win32' || transport.tuple.localIp.startsWith('10.'))
+    const returnedIp = (isWinDev && (!transport.tuple.localIp || transport.tuple.localIp.startsWith('10.')))
       ? '127.0.0.1'
-      : transport.tuple.localIp;
+      : (data.announcedIp && !isWinDev ? data.announcedIp : transport.tuple.localIp);
 
     return {
       relayPipeTransportId: transport.id,

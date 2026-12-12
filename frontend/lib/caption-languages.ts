@@ -73,3 +73,91 @@ export const TRANSLATION_LANGUAGE_OPTIONS: CaptionLanguageOption[] = [
   { value: "original", label: "Original Language (Off)" },
   ...CORE_LANGUAGES.filter((l) => l.value !== "en-IN"),
 ];
+
+export const SPOKEN_LANGUAGE_STORAGE_KEY = "konn3ct_spoken_language";
+export const TRANSLATION_LANGUAGE_STORAGE_KEY = "konn3ct_translation_language";
+
+const SUPPORTED_SPOKEN_VALUES = new Set(SPOKEN_LANGUAGE_OPTIONS.map((l) => l.value));
+const SUPPORTED_TRANSLATION_VALUES = new Set(TRANSLATION_LANGUAGE_OPTIONS.map((l) => l.value));
+
+/**
+ * Resolves a BCP-47 locale tag (e.g. "fr-FR", "hi-IN", "en-IN", "en-NG", "zh-CN")
+ * into our supported spoken and translation language codes.
+ */
+export function mapLocaleTagToCaptionLanguages(
+  tag?: string | null
+): { spokenLanguage: string; translationLanguage: string } | null {
+  if (!tag || typeof tag !== "string") return null;
+  const trimmed = tag.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.toLowerCase() === "en-in") {
+    return { spokenLanguage: "en-IN", translationLanguage: "en" };
+  }
+
+  const base = trimmed.split(/[-_]/)[0].toLowerCase();
+  // Map legacy Filipino/Hebrew/Norwegian tags cleanly
+  const normalized =
+    base === "fil" ? "tl" :
+    base === "nb" || base === "nn" ? "no" :
+    base;
+
+  if (SUPPORTED_SPOKEN_VALUES.has(normalized)) {
+    return {
+      spokenLanguage: normalized,
+      translationLanguage: SUPPORTED_TRANSLATION_VALUES.has(normalized) ? normalized : "en",
+    };
+  }
+  return null;
+}
+
+/**
+ * Detects default spoken & translation languages synchronously from browser locales
+ * (respecting any previously saved user preference in localStorage).
+ */
+export function detectInitialCaptionLanguages(
+  browserLocales?: readonly string[] | null,
+  savedSpoken?: string | null,
+  savedTranslation?: string | null
+): {
+  spokenLanguage: string;
+  translationLanguage: string;
+  hasSavedSpoken: boolean;
+  hasSavedTranslation: boolean;
+  matchedFromBrowser: boolean;
+} {
+  const validSavedSpoken =
+    savedSpoken && SUPPORTED_SPOKEN_VALUES.has(savedSpoken) ? savedSpoken : null;
+  const validSavedTranslation =
+    savedTranslation && SUPPORTED_TRANSLATION_VALUES.has(savedTranslation)
+      ? savedTranslation
+      : null;
+
+  const locales =
+    browserLocales ??
+    (typeof navigator !== "undefined"
+      ? (Array.isArray(navigator.languages) && navigator.languages.length > 0
+          ? navigator.languages
+          : navigator.language
+          ? [navigator.language]
+          : [])
+      : []);
+
+  let browserMatch: { spokenLanguage: string; translationLanguage: string } | null = null;
+  for (const tag of locales) {
+    const match = mapLocaleTagToCaptionLanguages(tag);
+    if (match) {
+      browserMatch = match;
+      break;
+    }
+  }
+
+  return {
+    spokenLanguage: validSavedSpoken ?? browserMatch?.spokenLanguage ?? "auto",
+    translationLanguage: validSavedTranslation ?? browserMatch?.translationLanguage ?? "en",
+    hasSavedSpoken: Boolean(validSavedSpoken),
+    hasSavedTranslation: Boolean(validSavedTranslation),
+    matchedFromBrowser: Boolean(browserMatch),
+  };
+}
+

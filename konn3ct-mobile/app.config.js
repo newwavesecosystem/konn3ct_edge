@@ -82,6 +82,7 @@ module.exports = {
         'CAMERA',
         'RECORD_AUDIO',
         'MODIFY_AUDIO_SETTINGS',
+        'BLUETOOTH_CONNECT',
         'VIBRATE',
         'RECEIVE_BOOT_COMPLETED',
         'POST_NOTIFICATIONS',

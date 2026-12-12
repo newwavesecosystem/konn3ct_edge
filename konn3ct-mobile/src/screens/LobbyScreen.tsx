@@ -144,6 +144,44 @@ export default function LobbyScreen({ route, navigation }: Props) {
   useEffect(() => {
     isMountedRef.current = true;
     handedOffRef.current = false;
+    let handoffTimer: ReturnType<typeof setTimeout> | null = null;
+    let hasNavigatedToMeeting = false;
+
+    const handoffToMeeting = (
+      targetRoomId: string,
+      tokenOverride?: string,
+      delayMs: number = 0
+    ) => {
+      if (hasNavigatedToMeeting || !isMountedRef.current) return;
+      hasNavigatedToMeeting = true;
+      handedOffRef.current = true;
+      setActiveMeetingService(service);
+      setStatus('active');
+
+      const navigateNow = () => {
+        if (!isMountedRef.current) return;
+        const finalRoomName = resolvedRoomNameRef.current || (service as any).roomName || initialRoomName;
+        if (finalRoomName) {
+          useMeetingStore.getState().setRoomName(finalRoomName);
+        }
+        navigation.replace(meetingRoute as any, {
+          roomId: targetRoomId || service.roomId || roomId,
+          ...(finalRoomName ? { roomName: finalRoomName } : {}),
+          meetingToken: service.getSessionToken() || tokenOverride || meetingToken,
+          micOn,
+          cameraOn,
+        });
+      };
+
+      if (delayMs > 0) {
+        handoffTimer = setTimeout(() => {
+          handoffTimer = null;
+          navigateNow();
+        }, delayMs);
+      } else {
+        navigateNow();
+      }
+    };
 
     const service = new MediasoupService(roomId);
     serviceRef.current = service;
@@ -155,25 +193,8 @@ export default function LobbyScreen({ route, navigation }: Props) {
         // Stay in the lobby — user has NOT been admitted yet
         setStatus('waiting');
       } else if (newStatus === 'active') {
-        // Host admitted the user — hand off service and go to meeting
-        handedOffRef.current = true;
-        setActiveMeetingService(service);
-        setStatus('active');
-        setTimeout(() => {
-          if (isMountedRef.current) {
-            const finalRoomName = resolvedRoomNameRef.current || (service as any).roomName || initialRoomName;
-            if (finalRoomName) {
-              useMeetingStore.getState().setRoomName(finalRoomName);
-            }
-            navigation.replace(meetingRoute as any, {
-              roomId: service.roomId || roomId,
-              ...(finalRoomName ? { roomName: finalRoomName } : {}),
-              meetingToken: service.getSessionToken() || meetingToken,
-              micOn,
-              cameraOn,
-            });
-          }
-        }, 400);
+        // Host admitted the user — hand off service and go to meeting (strictly once)
+        handoffToMeeting(service.roomId || roomId, service.getSessionToken() || meetingToken, 400);
       } else if (newStatus === 'denied') {
         setStatus('denied');
         setErrorMsg('The host has declined your request to join this meeting.');
@@ -260,16 +281,9 @@ export default function LobbyScreen({ route, navigation }: Props) {
         }
 
         if (initialStatus === 'active') {
-          // Bypass lobby — user is host or waiting room is disabled
-          handedOffRef.current = true;
-          setActiveMeetingService(service);
-          navigation.replace(meetingRoute as any, {
-            roomId: authoritativeRoomId,
-            ...(finalRoomName ? { roomName: finalRoomName } : {}),
-            meetingToken: tokenToUse || service.getSessionToken() || meetingToken,
-            micOn,
-            cameraOn,
-          });
+          // Bypass lobby — user is host or waiting room is disabled (strictly once;
+          // no-op if onSessionStatusChange('active') already scheduled/completed handoff)
+          handoffToMeeting(authoritativeRoomId, tokenToUse || service.getSessionToken() || meetingToken, 0);
         } else if (initialStatus === 'waiting') {
           // Show lobby — wait for host to admit
           setStatus('waiting');
@@ -290,6 +304,10 @@ export default function LobbyScreen({ route, navigation }: Props) {
 
     return () => {
       isMountedRef.current = false;
+      if (handoffTimer) {
+        clearTimeout(handoffTimer);
+        handoffTimer = null;
+      }
       // Only disconnect if we never handed the service off
       if (!handedOffRef.current && serviceRef.current) {
         serviceRef.current.disconnect();

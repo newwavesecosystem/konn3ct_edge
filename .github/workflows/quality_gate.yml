@@ -145,6 +145,11 @@ jobs:
             writeStub("expo-secure-store/index.js", "expo-secure-store");
             writeStub("expo-notifications/index.js", "expo-notifications");
             writeStub("expo-notifications/build/DevicePushTokenAutoRegistration.fx.js");
+            writeStub("@expo/config-plugins/index.js", "@expo/config-plugins");
+            fs.writeFileSync(
+              path.join(base, "@expo/config-plugins/index.js"),
+              "module.exports = new Proxy({}, { get: (_, prop) => (typeof prop === \"string\" && prop.startsWith(\"with\") ? (cfg) => cfg : undefined) });\n"
+            );
             fs.writeFileSync(
               path.join(base, "expo/tsconfig.base.json"),
               JSON.stringify({
@@ -170,7 +175,7 @@ jobs:
             // tests the real plugin transformations rather than static strings.
             const mobileRoot = path.resolve("konn3ct-mobile");
             const androidRoot = path.join(mobileRoot, "android");
-            fs.mkdirSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting"), { recursive: true });
+            fs.mkdirSync(path.join(androidRoot, "app/src/main/java"), { recursive: true });
 
             const modQueue = {
               android: {
@@ -182,14 +187,27 @@ jobs:
                 dangerous: []
               }
             };
-            const configPluginsShim = {
+            const configPluginsBase = {
               withAndroidManifest: (cfg, action) => { modQueue.android.manifest.push(action); return cfg; },
               withProjectBuildGradle: (cfg, action) => { modQueue.android.projectBuildGradle.push(action); return cfg; },
               withAppBuildGradle: (cfg, action) => { modQueue.android.appBuildGradle.push(action); return cfg; },
               withMainActivity: (cfg, action) => { modQueue.android.mainActivity.push(action); return cfg; },
               withMainApplication: (cfg, action) => { modQueue.android.mainApplication.push(action); return cfg; },
-              withDangerousMod: (cfg, [platform, action]) => { if (platform === "android") modQueue.android.dangerous.push(action); return cfg; }
+              withDangerousMod: (cfg, [platform, action]) => { if (platform === "android") modQueue.android.dangerous.push(action); return cfg; },
+              withInfoPlist: (cfg) => cfg,
+              withXcodeProject: (cfg) => cfg,
+              withEntitlementsPlist: (cfg) => cfg,
+              withAppDelegate: (cfg) => cfg,
+              withPodfile: (cfg) => cfg,
+              withPodfileProperties: (cfg) => cfg
             };
+            const configPluginsShim = new Proxy(configPluginsBase, {
+              get(target, prop) {
+                if (prop in target) return target[prop];
+                if (typeof prop === "string" && prop.startsWith("with")) return (cfg) => cfg;
+                return undefined;
+              }
+            });
             const Module = require("module");
             const origLoad = Module._load;
             Module._load = function(request, parent, isMain) {
@@ -199,6 +217,9 @@ jobs:
 
             const appConfig = require(path.join(mobileRoot, "app.config.js"));
             let cfg = appConfig.expo;
+            const androidPkg = (cfg.android && cfg.android.package) || "com.konn3ct";
+            const androidPkgDir = path.join(androidRoot, "app/src/main/java", ...androidPkg.split("."));
+            fs.mkdirSync(androidPkgDir, { recursive: true });
             for (const pluginEntry of (cfg.plugins || [])) {
               const pluginPath = Array.isArray(pluginEntry) ? pluginEntry[0] : pluginEntry;
               if (typeof pluginPath === "string" && pluginPath.startsWith("./plugins/")) {
@@ -219,10 +240,15 @@ jobs:
                 const res = await fn({ ...cfg, modRequest, modResults: manifestObj });
                 manifestObj = res.modResults;
               }
+              const perms = Array.from(new Set([
+                ...((cfg.android && cfg.android.permissions) || []).map(p => p.startsWith("android.permission.") ? p : `android.permission.${p}`),
+                ...(manifestObj.manifest["uses-permission"] || []).map(p => p && p.$ && p.$["android:name"]).filter(Boolean)
+              ]));
+              const permsXml = perms.map(p => `<uses-permission android:name="${p}" />`).join("\n  ");
               const servicesXml = (manifestObj.manifest.application[0].service || [])
                 .map(s => `<service ${Object.entries(s.$ || {}).map(([k, v]) => `${k}="${v}"`).join(" ")} />`)
                 .join("\n    ");
-              fs.writeFileSync(path.join(androidRoot, "app/src/main/AndroidManifest.xml"), `<manifest>\n  <application>\n    ${servicesXml}\n  </application>\n</manifest>\n`);
+              fs.writeFileSync(path.join(androidRoot, "app/src/main/AndroidManifest.xml"), `<manifest>\n  ${permsXml}\n  <application>\n    ${servicesXml}\n  </application>\n</manifest>\n`);
 
               let projGradle = "buildscript {\n  dependencies {\n    classpath(\x27org.jetbrains.kotlin:kotlin-gradle-plugin\x27)\n  }\n}\n";
               for (const fn of modQueue.android.projectBuildGradle) {
@@ -238,19 +264,19 @@ jobs:
               }
               fs.writeFileSync(path.join(androidRoot, "app/build.gradle"), appGradle);
 
-              let mainAct = "package com.onegov.govmeeting\nimport android.os.Bundle\nimport com.facebook.react.ReactActivity\nclass MainActivity : ReactActivity() {\n}\n";
+              let mainAct = `package ${androidPkg}\nimport android.os.Bundle\nimport com.facebook.react.ReactActivity\nclass MainActivity : ReactActivity() {\n}\n`;
               for (const fn of modQueue.android.mainActivity) {
                 const res = await fn({ ...cfg, modRequest, modResults: { contents: mainAct } });
                 mainAct = res.modResults.contents;
               }
-              fs.writeFileSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting/MainActivity.kt"), mainAct);
+              fs.writeFileSync(path.join(androidPkgDir, "MainActivity.kt"), mainAct);
 
-              let mainApp = "package com.onegov.govmeeting\nimport android.app.Application\nclass MainApplication : Application() {\n  fun getPackages() = PackageList(this).packages.apply {\n  }\n  override fun onCreate() {\n    super.onCreate()\n  }\n}\n";
+              let mainApp = `package ${androidPkg}\nimport android.app.Application\nclass MainApplication : Application() {\n  fun getPackages() = PackageList(this).packages.apply {\n  }\n  override fun onCreate() {\n    super.onCreate()\n  }\n}\n`;
               for (const fn of modQueue.android.mainApplication) {
                 const res = await fn({ ...cfg, modRequest, modResults: { contents: mainApp } });
                 mainApp = res.modResults.contents;
               }
-              fs.writeFileSync(path.join(androidRoot, "app/src/main/java/com/onegov/govmeeting/MainApplication.kt"), mainApp);
+              fs.writeFileSync(path.join(androidPkgDir, "MainApplication.kt"), mainApp);
 
               for (const fn of modQueue.android.dangerous) {
                 await fn({ ...cfg, modRequest });

@@ -102,6 +102,8 @@ import {
   Phone,
   Radio,
   Volume2,
+  Bluetooth,
+  Headphones,
   BarChart2,
   Disc,
   Square,
@@ -138,6 +140,7 @@ import { LinearGradient } from "expo-linear-gradient";
 import { meetingThemeTokens } from "../theme/meetingTheme";
 // Components
 import { ChatPanel } from "../components/meeting/ChatPanel";
+import { AIChatPanel } from "../components/meeting/AIChatPanel";
 import { ParticipantsPanel } from "../components/meeting/ParticipantsPanel";
 import { PollsPanel } from "../components/meeting/PollsPanel";
 import { SettingsPanel } from "../components/meeting/SettingsPanel";
@@ -159,6 +162,8 @@ import { ChatToast, ChatToastMessage } from "../components/meeting/ChatToast";
 import { ImagePreviewModal } from "../components/meeting/ImagePreviewModal";
 import NotificationSoundService from "../services/NotificationSoundService";
 import { useSettingsStore } from "../store/useSettingsStore";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import { detectDeviceCaptionLanguages } from "../utils/localeLanguage";
 import { Shield } from "lucide-react-native";
 import { SecurityControlsPanel } from "../components/meeting/SecurityControlsPanel";
 
@@ -171,6 +176,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const initialCameraOn = cameraOn ?? true;
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const audioOutputMode = useSettingsStore((s) => s.audioOutputMode);
+  const setAudioOutputMode = useSettingsStore((s) => s.setAudioOutputMode);
   const [remoteStreams, setRemoteStreams] = useState<RemoteParticipant[]>([]);
   const [isConnected, setIsConnected] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(!initialMicOn);
@@ -185,6 +192,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const [isMoreMenuVisible, setIsMoreMenuVisible] = useState(false);
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [isFixingAudio, setIsFixingAudio] = useState(false);
+  const [isAudioStuckReconnecting, setIsAudioStuckReconnecting] = useState(false);
   const [isScreenSharing, setIsScreenSharing] = useState(false);
   const screenCapturePickerRef = useRef<any>(null);
   const [selectedScreenShareUserId, setSelectedScreenShareUserId] = useState<string | null>(null);
@@ -830,14 +839,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const expoAudio = require("expo-audio");
         if (expoAudio && typeof expoAudio.createAudioPlayer === "function") {
-          const isEarpiece = useSettingsStore.getState().audioOutputMode === "earpiece";
+          const currentOutputMode = useSettingsStore.getState().audioOutputMode;
+          const isEarpiece = currentOutputMode === "earpiece";
           try {
             await expoAudio.setAudioModeAsync?.({
               playsInSilentMode: true,
               interruptionMode: "mixWithOthers",
               shouldRouteThroughEarpiece: isEarpiece,
             });
-            InCallManager.setForceSpeakerphoneOn(isEarpiece ? false : true);
+            if (currentOutputMode === "speaker") {
+              InCallManager.setForceSpeakerphoneOn(true);
+            } else if (currentOutputMode === "earpiece") {
+              InCallManager.setForceSpeakerphoneOn(false);
+            } else {
+              InCallManager.setForceSpeakerphoneOn(null);
+            }
           } catch (_) {}
 
           let playUri = `data:${mimeType};base64,${base64Audio}`;
@@ -983,6 +999,39 @@ export default function MeetingScreen({ route, navigation }: Props) {
         service.videoQualityMode = savedSettings.videoQualityMode;
         service.setAudioOutput(savedSettings.audioOutputMode);
 
+        // Auto-detect default spoken & translation language (saved AsyncStorage -> Device Locale -> Cloudflare /api/locale)
+        (async () => {
+          try {
+            const [savedSpoken, savedTranslation] = await Promise.all([
+              AsyncStorage.getItem("@konn3ct_spoken_language").catch(() => null),
+              AsyncStorage.getItem("@konn3ct_translation_language").catch(() => null),
+            ]);
+            const detected = detectDeviceCaptionLanguages(undefined, savedSpoken, savedTranslation);
+            useMeetingStore.getState().setSpokenLanguage(detected.spokenLanguage);
+            useMeetingStore.getState().setTranslationLanguage(detected.translationLanguage);
+            service.setSpokenLanguage(detected.spokenLanguage);
+            service.setCaptionLanguage(detected.translationLanguage);
+
+            if ((!detected.hasSavedSpoken || !detected.hasSavedTranslation) && !detected.matchedFromDevice) {
+              const rawBase = (signalUrl || APP_CONFIG.SIGNALING_URL || "").replace(/^ws(s?):\/\//, "http$1://").replace(/\/+$/, "");
+              if (rawBase) {
+                const res = await fetch(`${rawBase}/api/locale`).catch(() => null);
+                const data = res && res.ok ? await res.json().catch(() => null) : null;
+                if (data) {
+                  if (!detected.hasSavedSpoken && data.spokenLanguage) {
+                    useMeetingStore.getState().setSpokenLanguage(data.spokenLanguage);
+                    service.setSpokenLanguage(data.spokenLanguage);
+                  }
+                  if (!detected.hasSavedTranslation && data.translationLanguage) {
+                    useMeetingStore.getState().setTranslationLanguage(data.translationLanguage);
+                    service.setCaptionLanguage(data.translationLanguage);
+                  }
+                }
+              }
+            }
+          } catch {}
+        })();
+
         // Setup Media Callbacks
         service.onStreamUpdate((participants) => {
           if (isMounted) setRemoteStreams(participants);
@@ -1037,15 +1086,32 @@ export default function MeetingScreen({ route, navigation }: Props) {
               localStreamRef.current.addTrack(newAudioTrack);
             }
             if (newVideoTrack) {
-              // Replace video track and bump cameraKey to remount RTCView
+              // Stop stale video tracks, replace with fresh track, and create a new MediaStream
+              // so streamURL changes and Android/iOS RTCView binds a fresh hardware surface.
               if (localStreamRef.current) {
                 const oldVideoTracks = localStreamRef.current.getVideoTracks();
-                oldVideoTracks.forEach(t => localStreamRef.current?.removeTrack(t));
+                oldVideoTracks.forEach(t => {
+                  if (t !== newVideoTrack) {
+                    try { t.stop(); } catch (_) {}
+                  }
+                  localStreamRef.current?.removeTrack(t);
+                });
                 localStreamRef.current.addTrack(newVideoTrack);
               }
-              setCameraKey(prev => prev + 1);
             }
-            setLocalStream(localStreamRef.current);
+            if (localStreamRef.current) {
+              const refreshedStream = new MediaStream();
+              localStreamRef.current.getTracks().forEach((t) => refreshedStream.addTrack(t));
+              localStreamRef.current = refreshedStream;
+              setLocalStream(refreshedStream);
+            }
+          } else if (localStreamRef.current && isMounted) {
+            // Even when reusing an existing track (e.g. exitAudioOnlyMode resume),
+            // mint a fresh MediaStream reference so React + RTCView always rebind cleanly.
+            const refreshedStream = new MediaStream();
+            localStreamRef.current.getTracks().forEach((t) => refreshedStream.addTrack(t));
+            localStreamRef.current = refreshedStream;
+            setLocalStream(refreshedStream);
           }
           if (isMounted) {
             setMediaRecoveryKey((prev) => prev + 1);
@@ -1732,6 +1798,24 @@ export default function MeetingScreen({ route, navigation }: Props) {
       },
     );
 
+    // Android Bluetooth / wired headset hot-plug route change recovery
+    const androidAudioRouteSub = DeviceEventEmitter.addListener(
+      'KonnAudioRouteChanged',
+      (data?: { action?: string; desiredRoute?: string }) => {
+        if (leavingRef.current || !serviceRef.current) return;
+        if (data?.action === 'added') {
+          const currentMode = useSettingsStore.getState().audioOutputMode;
+          if (currentMode === 'speaker') {
+            useSettingsStore.getState().setAudioOutputMode('auto');
+            serviceRef.current.setAudioOutput('auto');
+            return;
+          }
+        }
+        serviceRef.current.restoreAudioRouteAfterInterruption(`android_route_${data?.action || 'change'}`);
+        void serviceRef.current._refreshActiveMicAfterInterruption?.();
+      },
+    );
+
     // Native foreground-service heartbeat (fires every 8s on Android main Looper even when
     // JS timers are throttled while viewing a PDF or another app during screen share)
     const heartbeatSub = DeviceEventEmitter.addListener(
@@ -1765,9 +1849,21 @@ export default function MeetingScreen({ route, navigation }: Props) {
         );
         iosAudioRouteSub = iosAudioEmitter.addListener(
           'KonnIosAudioRouteChanged',
-          () => {
+          (data?: { reason?: number; reasonName?: string }) => {
             if (leavingRef.current || !serviceRef.current) return;
-            serviceRef.current.restoreAudioRouteAfterInterruption('ios_route_change');
+            // When AirPods/Bluetooth/wired headset is newly connected on iOS, avoid overriding it
+            // back to loudspeaker if the user was on default 'speaker' mode.
+            if (data?.reasonName === 'new_device') {
+              const currentMode = useSettingsStore.getState().audioOutputMode;
+              if (currentMode === 'speaker') {
+                useSettingsStore.getState().setAudioOutputMode('auto');
+                serviceRef.current.setAudioOutput('auto');
+                return;
+              }
+            }
+            serviceRef.current.restoreAudioRouteAfterInterruption(
+              `ios_route_${data?.reasonName || 'change'}`,
+            );
           },
         );
       } catch (err) {
@@ -1779,6 +1875,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
       subscription.remove();
       audioFocusSub?.remove?.();
       audioModeSub?.remove?.();
+      androidAudioRouteSub?.remove?.();
       heartbeatSub?.remove?.();
       iosAudioInterruptionSub?.remove?.();
       iosAudioRouteSub?.remove?.();
@@ -1981,6 +2078,30 @@ export default function MeetingScreen({ route, navigation }: Props) {
       ],
     );
   };
+
+  const handleManualAudioFix = useCallback(async () => {
+    if (!serviceRef.current || isFixingAudio) return;
+    setIsFixingAudio(true);
+    setIsAudioStuckReconnecting(false);
+    try {
+      await serviceRef.current.forceResetAudio();
+    } finally {
+      setIsFixingAudio(false);
+    }
+  }, [isFixingAudio]);
+
+  const localAudioStatusForWatchdog = useMeetingStore(
+    (s) => s.participants.find((p) => p.userId === s.currentUserId)?.audioConnectionStatus,
+  );
+  useEffect(() => {
+    if (localAudioStatusForWatchdog === "connecting" || localAudioStatusForWatchdog === "reconnecting") {
+      const timer = setTimeout(() => {
+        setIsAudioStuckReconnecting(true);
+      }, 8000);
+      return () => clearTimeout(timer);
+    }
+    setIsAudioStuckReconnecting(false);
+  }, [localAudioStatusForWatchdog]);
 
   const toggleMic = async () => {
     const activeStream = localStream || localStreamRef.current || new MediaStream();
@@ -2576,6 +2697,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
       <>
         {tiles.map((tile, tileIndex) => {
           if (tile.kind === "local") {
+            const localVideoTrack = localStream?.getVideoTracks?.()?.[0];
+            const isLocalVideoPausedByNetwork =
+              !isCameraOff &&
+              (degradationStage === "audio_only" || degradationStage === "transcript_only");
+            const hasLiveLocalVideo =
+              !!localStream &&
+              !isCameraOff &&
+              !isReconnecting &&
+              !isLocalVideoPausedByNetwork &&
+              !!localVideoTrack &&
+              localVideoTrack.enabled === true &&
+              !localVideoTrack.muted &&
+              localVideoTrack.readyState === "live";
+
             return (
               <View
                 key="__local__"
@@ -2585,12 +2720,11 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   isLocalUserSpeaking && styles.activeSpeakerBorder,
                 ]}
               >
-                {localStream && !isCameraOff ? (
-                  // key forces a full unmount+remount on Android every toggle.
-                  // Without this, the GL surface freezes green and won't recover.
+                {hasLiveLocalVideo ? (
+                  // key includes stream.id + cameraKey to guarantee a fresh GL/Metal surface on every recovery.
                   <RTCView
-                    key={`local-cam-${cameraKey}`}
-                    streamURL={localStream.toURL ? localStream.toURL() : ""}
+                    key={`local-cam-${cameraKey}-${localStream!.id}`}
+                    streamURL={localStream!.toURL ? localStream!.toURL() : ""}
                     style={styles.rtcView}
                     objectFit="cover"
                     mirror={isFrontCamera}
@@ -2605,6 +2739,23 @@ export default function MeetingScreen({ route, navigation }: Props) {
                         </Text>
                       </View>
                     </View>
+                    {!isCameraOff && !isReconnecting && (
+                      <View
+                        style={styles.audioOnlyPill}
+                        testID={
+                          isLocalVideoPausedByNetwork
+                            ? "local-video-paused-network-pill"
+                            : "local-video-restoring-pill"
+                        }
+                      >
+                        <WifiOff size={10} color="#fbbf24" />
+                        <Text style={styles.audioOnlyPillText}>
+                          {isLocalVideoPausedByNetwork
+                            ? "Video paused (poor network)"
+                            : "Restoring camera..."}
+                        </Text>
+                      </View>
+                    )}
                     {displayedHumanCount <= 1 && !activeScreenShare && !eCinemaLink && !isPipMode && (
                       <TouchableOpacity
                         style={styles.soloInvitePill}
@@ -2620,7 +2771,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     )}
                   </View>
                 )}
-                {localStream && !isCameraOff && (
+                {hasLiveLocalVideo && (
                   <LinearGradient
                     colors={["transparent", "rgba(0,0,0,0.6)"]}
                     style={styles.videoGradient}
@@ -2728,26 +2879,38 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   </View>
                 )}
                 {localParticipantEntry?.audioConnectionStatus === "failed" ? (
-                  <View
+                  <TouchableOpacity
                     style={styles.audioIssueBadge}
                     testID="tile-audio-issue-local"
+                    onPress={handleManualAudioFix}
+                    disabled={isFixingAudio}
+                    activeOpacity={0.8}
                   >
                     <AlertTriangle size={12} color="#f87171" />
-                    <Text style={styles.audioIssueBadgeText}>Audio Issue</Text>
-                  </View>
+                    <Text style={styles.audioIssueBadgeText}>
+                      {isFixingAudio ? "Fixing Audio..." : "Audio Issue • Fix"}
+                    </Text>
+                  </TouchableOpacity>
                 ) : localParticipantEntry?.audioConnectionStatus === "connecting" ||
                   localParticipantEntry?.audioConnectionStatus === "reconnecting" ? (
-                  <View
+                  <TouchableOpacity
                     style={styles.audioReconnectingBadge}
                     testID="tile-audio-reconnecting-local"
+                    onPress={handleManualAudioFix}
+                    disabled={isFixingAudio}
+                    activeOpacity={0.8}
                   >
                     <Mic size={12} color="#fbbf24" />
                     <Text style={styles.audioReconnectingBadgeText}>
-                      {localParticipantEntry.audioConnectionStatus === "connecting"
-                        ? "Connecting Audio..."
-                        : "Reconnecting Audio..."}
+                      {isFixingAudio
+                        ? "Fixing Audio..."
+                        : isAudioStuckReconnecting
+                          ? "Audio Stuck • Tap to Fix"
+                          : localParticipantEntry.audioConnectionStatus === "connecting"
+                            ? "Connecting Audio..."
+                            : "Reconnecting Audio..."}
                     </Text>
-                  </View>
+                  </TouchableOpacity>
                 ) : (
                   isMicMuted && (
                     <View style={styles.mutedBadge}>
@@ -3565,6 +3728,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
               <TouchableOpacity
                 style={styles.headerIconBtn}
                 activeOpacity={0.7}
+                testID="header-audio-output-btn"
+                accessibilityLabel={`Audio output: ${audioOutputMode}`}
+                onPress={() => {
+                  const order: Array<"auto" | "speaker" | "bluetooth" | "earpiece"> = [
+                    "auto",
+                    "speaker",
+                    "bluetooth",
+                    "earpiece",
+                  ];
+                  const next = order[(order.indexOf(audioOutputMode) + 1) % order.length];
+                  setAudioOutputMode(next);
+                  serviceRef.current?.setAudioOutput(next);
+                }}
+              >
+                {audioOutputMode === "bluetooth" ? (
+                  <Bluetooth size={14} color={tokens.primary} strokeWidth={2.2} />
+                ) : audioOutputMode === "earpiece" ? (
+                  <Phone size={14} color={tokens.textPrimary} strokeWidth={2} />
+                ) : audioOutputMode === "auto" ? (
+                  <Headphones size={14} color={tokens.primary} strokeWidth={2.2} />
+                ) : (
+                  <Volume2 size={14} color={tokens.textPrimary} strokeWidth={2} />
+                )}
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.headerIconBtn}
+                activeOpacity={0.7}
                 onPress={() => {
                   if (!isCameraOff && serviceRef.current) {
                     serviceRef.current.switchCamera(localStream);
@@ -3590,8 +3780,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
             <Text style={styles.survivalBannerText} numberOfLines={2}>
               {degradationReason ||
                 (degradationStage === "transcript_only"
-                  ? "Transcript-Only Survival Mode active"
-                  : "Audio-Only Low Bandwidth Mode active")}
+                  ? "Very weak internet — showing live captions so you don't miss anything"
+                  : "Weak internet — video paused to keep your audio clear")}
             </Text>
           </View>
           <TouchableOpacity
@@ -3605,7 +3795,9 @@ export default function MeetingScreen({ route, navigation }: Props) {
             }}
             testID="exit-survival-mode-btn"
           >
-            <Text style={styles.survivalExitBtnText}>Exit</Text>
+            <Text style={styles.survivalExitBtnText}>
+              {degradationStage === "transcript_only" ? "Restore Audio" : "Restore Video"}
+            </Text>
           </TouchableOpacity>
         </View>
       )}
@@ -3639,6 +3831,42 @@ export default function MeetingScreen({ route, navigation }: Props) {
           ))}
         </View>
       )}
+
+      {/* Manual One-Tap Fix Audio Banner when audio fails or stalls in Reconnecting */}
+      {!isPipMode &&
+        (localAudioStatusForWatchdog === "failed" || isAudioStuckReconnecting) && (
+          <View
+            style={[
+              styles.survivalBanner,
+              {
+                top: safeTop + (degradationStage !== "normal" ? 112 : 64),
+                backgroundColor: "rgba(127, 29, 29, 0.94)",
+                borderColor: "rgba(248, 113, 113, 0.55)",
+              },
+            ]}
+            testID="fix-audio-banner"
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+              <AlertTriangle size={15} color="#fca5a5" />
+              <Text style={styles.survivalBannerText} numberOfLines={2}>
+                Audio connection issue detected
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={[
+                styles.survivalExitBtn,
+                { backgroundColor: "#ef4444", opacity: isFixingAudio ? 0.65 : 1 },
+              ]}
+              onPress={handleManualAudioFix}
+              disabled={isFixingAudio}
+              testID="fix-audio-banner-btn"
+            >
+              <Text style={[styles.survivalExitBtnText, { color: "#ffffff" }]}>
+                {isFixingAudio ? "Fixing..." : "Fix Audio"}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
 
       {/* Waiting Room Prompt overlay */}
       {!isPipMode &&
@@ -4405,6 +4633,25 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   )}
                 </TouchableOpacity>
 
+                {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                  <TouchableOpacity
+                    style={[
+                      styles.tabletUtilityBtn,
+                      activePane === "ai" && styles.tabletUtilityBtnActive,
+                    ]}
+                    onPress={() =>
+                      setActivePane(activePane === "ai" ? "none" : "ai")
+                    }
+                    testID="tablet-ai-chat-btn"
+                  >
+                    <Sparkles
+                      size={20}
+                      color={activePane === "ai" ? tokens.textInverse : tokens.textPrimary}
+                      strokeWidth={2}
+                    />
+                  </TouchableOpacity>
+                )}
+
                 <TouchableOpacity
                   style={[
                     styles.tabletUtilityBtn,
@@ -4618,6 +4865,13 @@ export default function MeetingScreen({ route, navigation }: Props) {
       {/* Side Panels Overlay */}
       {!isPipMode && activePane === "chat" && (
         <ChatPanel service={serviceRef.current} />
+      )}
+      {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && activePane === "ai" && (
+        <AIChatPanel
+          service={serviceRef.current}
+          roomSlug={roomId}
+          userName={localUserName}
+        />
       )}
       {!isPipMode && activePane === "participants" && (
         <ParticipantsPanel service={serviceRef.current} />
@@ -5068,6 +5322,33 @@ export default function MeetingScreen({ route, navigation }: Props) {
                     </TouchableOpacity>
                   )}
 
+                  {APP_CONFIG.SHOW_AI_INTELLIGENCE && (
+                    <TouchableOpacity
+                      style={[
+                        styles.gridOption,
+                        activePane === "ai" && styles.gridOptionActive,
+                      ]}
+                      onPress={() => {
+                        setIsMoreMenuVisible(false);
+                        setActivePane(activePane === "ai" ? "none" : "ai");
+                      }}
+                      testID="ai-chat-menu-button"
+                    >
+                      <View
+                        style={[
+                          styles.optionIconContainer,
+                          activePane === "ai" && styles.optionIconContainerActive,
+                        ]}
+                      >
+                        <Sparkles
+                          size={22}
+                          color={activePane === "ai" ? tokens.textInverse : tokens.textSecondary}
+                        />
+                      </View>
+                      <Text style={styles.optionLabel}>AI Chat</Text>
+                    </TouchableOpacity>
+                  )}
+
                   {canManageECinema && (
                     <TouchableOpacity
                       style={[
@@ -5097,6 +5378,23 @@ export default function MeetingScreen({ route, navigation }: Props) {
                       </Text>
                     </TouchableOpacity>
                   )}
+
+                  <TouchableOpacity
+                    style={styles.gridOption}
+                    onPress={() => {
+                      setIsMoreMenuVisible(false);
+                      void handleManualAudioFix();
+                    }}
+                    disabled={isFixingAudio}
+                    testID="reset-audio-menu-btn"
+                  >
+                    <View style={styles.optionIconContainer}>
+                      <Volume2 size={22} color={tokens.textSecondary} />
+                    </View>
+                    <Text style={styles.optionLabel}>
+                      {isFixingAudio ? "Fixing..." : "Fix Audio"}
+                    </Text>
+                  </TouchableOpacity>
 
                   <TouchableOpacity
                     style={styles.gridOption}

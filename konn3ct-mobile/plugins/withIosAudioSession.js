@@ -51,7 +51,7 @@ RCT_EXPORT_MODULE(KonnIosAudioSession);
   if (self) {
     _hasListeners = NO;
     _isObserving = NO;
-    _lastRequestedMode = @"speaker";
+    _lastRequestedMode = @"auto";
     [self registerAudioSessionObservers];
   }
   return self;
@@ -95,9 +95,33 @@ RCT_EXPORT_MODULE(KonnIosAudioSession);
                object:[AVAudioSession sharedInstance]];
 }
 
+- (BOOL)hasExternalAudioDevice:(AVAudioSession *)session {
+  for (AVAudioSessionPortDescription *port in session.currentRoute.outputs) {
+    NSString *t = port.portType;
+    if ([t isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+        [t isEqualToString:AVAudioSessionPortBluetoothA2DP] ||
+        [t isEqualToString:AVAudioSessionPortBluetoothLE] ||
+        [t isEqualToString:AVAudioSessionPortHeadphones] ||
+        [t isEqualToString:AVAudioSessionPortCarAudio] ||
+        [t isEqualToString:AVAudioSessionPortUSBAudio]) {
+      return YES;
+    }
+  }
+  for (AVAudioSessionPortDescription *input in session.availableInputs) {
+    NSString *t = input.portType;
+    if ([t isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+        [t isEqualToString:AVAudioSessionPortHeadsetMic] ||
+        [t isEqualToString:AVAudioSessionPortCarAudio] ||
+        [t isEqualToString:AVAudioSessionPortUSBAudio]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
 - (BOOL)applyAudioSessionConfig:(NSString *)mode {
   AVAudioSession *session = [AVAudioSession sharedInstance];
-  NSString *effectiveMode = (mode && mode.length > 0) ? mode : (_lastRequestedMode ?: @"speaker");
+  NSString *effectiveMode = (mode && mode.length > 0) ? mode : (_lastRequestedMode ?: @"auto");
   _lastRequestedMode = effectiveMode;
 
   AVAudioSessionCategoryOptions options =
@@ -125,8 +149,31 @@ RCT_EXPORT_MODULE(KonnIosAudioSession);
   NSError *overrideError = nil;
   if ([effectiveMode isEqualToString:@"speaker"]) {
     [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&overrideError];
-  } else if ([effectiveMode isEqualToString:@"earpiece"] || [effectiveMode isEqualToString:@"bluetooth"]) {
+  } else if ([effectiveMode isEqualToString:@"bluetooth"]) {
+    AVAudioSessionPortDescription *btInput = nil;
+    for (AVAudioSessionPortDescription *input in session.availableInputs) {
+      if ([input.portType isEqualToString:AVAudioSessionPortBluetoothHFP]) {
+        btInput = input;
+        break;
+      }
+    }
+    if (btInput) {
+      [session setPreferredInput:btInput error:nil];
+      [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&overrideError];
+    } else {
+      // No Bluetooth headset available — fall back to speaker instead of earpiece
+      [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&overrideError];
+    }
+  } else if ([effectiveMode isEqualToString:@"earpiece"]) {
+    [session setPreferredInput:nil error:nil];
     [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&overrideError];
+  } else {
+    // 'auto': keep Bluetooth/wired headset when present; otherwise route to loudspeaker
+    if ([self hasExternalAudioDevice:session]) {
+      [session overrideOutputAudioPort:AVAudioSessionPortOverrideNone error:&overrideError];
+    } else {
+      [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:&overrideError];
+    }
   }
 
   return activeOk && (catError == nil);
@@ -184,9 +231,16 @@ RCT_EXPORT_METHOD(reactivateAudioSession:(NSString *)mode
   if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable ||
       reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable ||
       reason == AVAudioSessionRouteChangeReasonCategoryChange) {
+    NSString *reasonName = @"category_change";
+    if (reason == AVAudioSessionRouteChangeReasonNewDeviceAvailable) {
+      reasonName = @"new_device";
+    } else if (reason == AVAudioSessionRouteChangeReasonOldDeviceUnavailable) {
+      reasonName = @"old_device_unavailable";
+    }
     if (_hasListeners) {
       [self sendEventWithName:@"KonnIosAudioRouteChanged" body:@{
-        @"reason": @(reason)
+        @"reason": @(reason),
+        @"reasonName": reasonName
       }];
     }
   }

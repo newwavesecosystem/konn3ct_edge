@@ -2,6 +2,11 @@
 
 import React, { createContext, useContext, useState, useCallback, useRef, useEffect, useMemo } from "react";
 import { toast } from "sonner";
+import {
+  detectInitialCaptionLanguages,
+  SPOKEN_LANGUAGE_STORAGE_KEY,
+  TRANSLATION_LANGUAGE_STORAGE_KEY,
+} from "@/lib/caption-languages";
 import type {
   Participant,
   ChatMessage,
@@ -231,6 +236,7 @@ interface MeetingContextValue {
   degradationReason: string | null;
   enterTranscriptOnlyMode: () => void;
   exitTranscriptOnlyMode: () => void;
+  exitAudioOnlyMode: () => void;
   catchUpSummary: {
     bullets: string[];
     mentionedYou: boolean;
@@ -659,6 +665,7 @@ export function MeetingProvider({
   const lastUserInteractionRef = useRef<number>(Date.now());
   const aloneSinceRef = useRef<number | null>(null);
   const peerPoorLinkToastRef = useRef<Map<string, number>>(new Map());
+  const lastDegradationToastAtRef = useRef<number>(0);
 
   const confirmStillHere = useCallback(() => {
     lastUserInteractionRef.current = Date.now();
@@ -681,6 +688,10 @@ export function MeetingProvider({
         el.play().catch(e => console.warn("Resume play failed:", e));
       }
     });
+  }, []);
+
+  const exitAudioOnlyMode = useCallback(() => {
+    webrtcClient.current?.exitAudioOnlyMode();
   }, []);
 
   const dismissCatchUpSummary = useCallback(() => {
@@ -866,6 +877,55 @@ export function MeetingProvider({
   const [captionSize, setCaptionSize] = useState(1.0);
   const translationLanguageRef = useRef("original");
   const spokenLanguageRef = useRef("auto");
+  const userManuallySetSpokenRef = useRef(false);
+  const userManuallySetTranslationRef = useRef(false);
+
+  // Auto-detect default spoken & translation language from Browser Locale + Cloudflare IP Country
+  // (respecting any previously saved user choice in localStorage).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let savedSpoken: string | null = null;
+    let savedTranslation: string | null = null;
+    try {
+      savedSpoken = window.localStorage.getItem(SPOKEN_LANGUAGE_STORAGE_KEY);
+      savedTranslation = window.localStorage.getItem(TRANSLATION_LANGUAGE_STORAGE_KEY);
+    } catch {}
+
+    const detected = detectInitialCaptionLanguages(undefined, savedSpoken, savedTranslation);
+    if (detected.hasSavedSpoken) userManuallySetSpokenRef.current = true;
+    if (detected.hasSavedTranslation) userManuallySetTranslationRef.current = true;
+
+    spokenLanguageRef.current = detected.spokenLanguage;
+    setSpokenLanguageState(detected.spokenLanguage);
+    webrtcClient.current?.setSpokenLanguage(detected.spokenLanguage);
+
+    translationLanguageRef.current = detected.translationLanguage;
+    setTranslationLanguage(detected.translationLanguage);
+    webrtcClient.current?.setCaptionLanguage(detected.translationLanguage);
+
+    // If user hasn't explicitly saved a preference and browser locale didn't match,
+    // fall back to Cloudflare IP Country official language via /api/locale.
+    if ((!detected.hasSavedSpoken || !detected.hasSavedTranslation) && !detected.matchedFromBrowser) {
+      const apiBase = (process.env.NEXT_PUBLIC_BACKEND_URL || process.env.NEXT_PUBLIC_API_URL || "").replace(/\/+$/, "");
+      const localeUrl = apiBase ? `${apiBase}/api/locale` : "/api/locale";
+      fetch(localeUrl)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { spokenLanguage?: string; translationLanguage?: string } | null) => {
+          if (!data) return;
+          if (!userManuallySetSpokenRef.current && data.spokenLanguage) {
+            spokenLanguageRef.current = data.spokenLanguage;
+            setSpokenLanguageState(data.spokenLanguage);
+            webrtcClient.current?.setSpokenLanguage(data.spokenLanguage);
+          }
+          if (!userManuallySetTranslationRef.current && data.translationLanguage) {
+            translationLanguageRef.current = data.translationLanguage;
+            setTranslationLanguage(data.translationLanguage);
+            webrtcClient.current?.setCaptionLanguage(data.translationLanguage);
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
   const isVoiceTranslationEnabledRef = useRef(false);
   const clientTranslationCacheRef = useRef<Map<string, string>>(new Map());
   const lastClientInterimTransAtRef = useRef<Map<string, number>>(new Map());
@@ -1685,19 +1745,24 @@ export function MeetingProvider({
           setDegradationStage(stage);
           setDegradationReason(reason || null);
           if (webrtcStatusRef.current !== 'connected') return;
+          const now = Date.now();
+          const canShowToast = (now - lastDegradationToastAtRef.current) >= 15_000;
           if (stage === 'transcript_only') {
             setIsCaptionsEnabled(true);
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              lastDegradationToastAtRef.current = now;
               toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
             }
           } else if (stage === 'audio_only') {
             resumeAudioPlayback();
-            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+            if (canShowToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              lastDegradationToastAtRef.current = now;
               toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
             }
           } else if (stage === 'normal') {
             resumeAudioPlayback();
-            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+            if (canShowToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              lastDegradationToastAtRef.current = now;
               toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
             }
           }
@@ -3998,6 +4063,12 @@ export function MeetingProvider({
   }, []);
 
   const handleSetTranslationLanguage = useCallback((lang: string) => {
+    userManuallySetTranslationRef.current = true;
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(TRANSLATION_LANGUAGE_STORAGE_KEY, lang);
+      }
+    } catch {}
     translationLanguageRef.current = lang;
     setTranslationLanguage(lang);
     webrtcClient.current?.setCaptionLanguage(lang);
@@ -4030,6 +4101,12 @@ export function MeetingProvider({
   }, [translateCaptionClientSide]);
 
   const handleSetSpokenLanguage = useCallback((lang: string) => {
+    userManuallySetSpokenRef.current = true;
+    try {
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(SPOKEN_LANGUAGE_STORAGE_KEY, lang);
+      }
+    } catch {}
     spokenLanguageRef.current = lang;
     setSpokenLanguageState(lang);
     webrtcClient.current?.setSpokenLanguage(lang);
@@ -4675,6 +4752,7 @@ export function MeetingProvider({
         degradationReason,
         enterTranscriptOnlyMode,
         exitTranscriptOnlyMode,
+        exitAudioOnlyMode,
         catchUpSummary,
         dismissCatchUpSummary,
         totalParticipantCount,
@@ -5052,31 +5130,55 @@ export function AudioRenderer({
         audioRef.current.srcObject = new MediaStream([track]);
       }
       
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
+      let abortRetryCount = 0;
+      const MAX_ABORT_RETRIES = 3;
+
       const attemptPlay = () => {
         if (!audioRef.current || !track || isLocalTrack || assignmentGenRef.current !== currentGen) return;
         audioRef.current.play().then(() => {
+          abortRetryCount = 0;
           if (assignmentGenRef.current === currentGen) {
             setAudioPlaybackError(false);
             onPlaybackErrorChange?.(errorKey, false);
           }
         }).catch((e) => {
           if (assignmentGenRef.current !== currentGen) return;
-          if (e.name === 'NotAllowedError') {
+          if (e.name === 'AbortError') {
+            if (abortRetryCount < MAX_ABORT_RETRIES) {
+              abortRetryCount += 1;
+              if (retryTimer) clearTimeout(retryTimer);
+              retryTimer = setTimeout(() => {
+                retryTimer = null;
+                attemptPlay();
+              }, 150);
+            }
+          } else if (e.name === 'NotAllowedError') {
             console.warn("Autoplay blocked for global audio:", e);
-            setTimeout(() => {
-              if (assignmentGenRef.current !== currentGen) return;
-              const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
-                .some(a => !(a as HTMLAudioElement).paused);
-              
-              if (!anyPlaying) {
-                setAudioPlaybackError(true);
-                onPlaybackErrorChange?.(errorKey, true);
-              } else {
-                setAudioPlaybackError(false);
-                onPlaybackErrorChange?.(errorKey, false);
-              }
+            if (retryTimer) clearTimeout(retryTimer);
+            retryTimer = setTimeout(() => {
+              retryTimer = null;
+              if (!audioRef.current || assignmentGenRef.current !== currentGen) return;
+              // Retry play() on THIS blocked element rather than assuming another playing element means this one succeeded
+              audioRef.current.play().then(() => {
+                if (assignmentGenRef.current === currentGen) {
+                  setAudioPlaybackError(false);
+                  onPlaybackErrorChange?.(errorKey, false);
+                }
+              }).catch(() => {
+                if (assignmentGenRef.current !== currentGen) return;
+                const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
+                  .some(a => !(a as HTMLAudioElement).paused);
+                if (!anyPlaying) {
+                  setAudioPlaybackError(true);
+                  onPlaybackErrorChange?.(errorKey, true);
+                } else {
+                  setAudioPlaybackError(false);
+                  onPlaybackErrorChange?.(errorKey, false);
+                }
+              });
             }, 300);
-          } else if (e.name !== 'AbortError') {
+          } else {
             console.warn("Global audio play failed:", e);
           }
         });
@@ -5104,6 +5206,7 @@ export function AudioRenderer({
       window.addEventListener('pageshow', handleVisibility);
 
       return () => {
+        if (retryTimer) clearTimeout(retryTimer);
         if (audioEl) audioEl.removeEventListener('pause', onPause);
         document.removeEventListener('visibilitychange', handleVisibility);
         window.removeEventListener('pageshow', handleVisibility);
