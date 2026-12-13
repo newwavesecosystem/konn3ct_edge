@@ -481,38 +481,38 @@ export class NetworkAdaptationController {
 
     const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
 
-    // Critical fast-path: severe packet loss, extreme queueing delay (RTT inflation >= 450ms),
-    // or extreme RTT (>= 700ms) accompanied by packet loss
+    // Critical fast-path: severe packet loss (>= 15%), extreme queueing delay (RTT inflation >= 500ms),
+    // or extreme RTT (>= 800ms) accompanied by sustained packet loss
     if (
-      smoothedLossPercent >= 6.0 ||
-      instantLossPercent >= 8.0 ||
-      rttInflationMs >= 450 ||
-      ((smoothedRttMs >= 700 || instantRttMs >= 750) && hasLoss) ||
-      (smoothedJitterMs >= 60 && hasLoss)
+      smoothedLossPercent >= 15.0 ||
+      instantLossPercent >= 18.0 ||
+      rttInflationMs >= 500 ||
+      ((smoothedRttMs >= 800 || instantRttMs >= 850) && hasLoss) ||
+      (smoothedJitterMs >= 90 && smoothedLossPercent >= 5.0)
     ) {
       return 'CRITICAL';
     }
 
-    // Poor thresholds: packet loss >= 3%, severe RTT inflation (>= 250ms),
-    // or low downlink bitrate ONLY when accompanied by actual packet loss
+    // Poor thresholds: mobile-4G-friendly (>= 8% loss, severe RTT inflation >= 300ms,
+    // or >= 60ms jitter with >= 2% loss) so routine 3-5% 4G blips don't spam warnings
     if (
-      smoothedLossPercent >= 3.0 ||
-      instantLossPercent >= 3.5 ||
-      rttInflationMs >= 250 ||
-      (availableDownlinkBps < 400000 && hasLoss) ||
-      (smoothedJitterMs >= 35 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0))
+      smoothedLossPercent >= 8.0 ||
+      instantLossPercent >= 10.0 ||
+      rttInflationMs >= 300 ||
+      (availableDownlinkBps < 400000 && smoothedLossPercent >= 5.0) ||
+      (smoothedJitterMs >= 60 && smoothedLossPercent >= 2.0)
     ) {
       return 'POOR';
     }
 
-    // Fair thresholds: packet loss >= 1%, moderate RTT inflation (>= 130ms),
-    // or constrained bitrate with loss
+    // Fair thresholds: mild congestion (>= 3% loss, moderate RTT inflation >= 150ms,
+    // or constrained bitrate with loss) — silently scales simulcast layers without banners
     if (
-      smoothedLossPercent >= 1.0 ||
-      instantLossPercent >= 1.5 ||
-      rttInflationMs >= 130 ||
-      (availableDownlinkBps < 800000 && (smoothedLossPercent >= 0.5 || instantLossPercent >= 1.0)) ||
-      (smoothedJitterMs >= 15 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0))
+      smoothedLossPercent >= 3.0 ||
+      instantLossPercent >= 4.0 ||
+      rttInflationMs >= 150 ||
+      (availableDownlinkBps < 800000 && smoothedLossPercent >= 2.0) ||
+      (smoothedJitterMs >= 35 && smoothedLossPercent >= 1.0)
     ) {
       return 'FAIR';
     }
@@ -533,35 +533,35 @@ export class NetworkAdaptationController {
       return 'CRITICAL';
     }
 
-    const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
+    const hasLoss = smoothedLossPercent >= 2.0 || instantLossPercent >= 3.0;
 
     if (
-      smoothedLossPercent >= 6.0 ||
-      instantLossPercent >= 8.0 ||
+      smoothedLossPercent >= 15.0 ||
+      instantLossPercent >= 18.0 ||
       (availableUplinkBps < 100000 && hasLoss) ||
-      rttInflationMs >= 450 ||
-      (smoothedRttMs >= 800 && hasLoss)
+      rttInflationMs >= 500 ||
+      (smoothedRttMs >= 850 && hasLoss)
     ) {
       return 'CRITICAL';
     }
 
     // Use RTT inflation (queueing delay) rather than raw geography RTT so steady 140-260ms
-    // cross-continent fiber links with 0% loss are never misclassified as POOR/FAIR.
+    // cross-continent fiber links and routine 3-5% 4G blips stay calm.
     if (
-      smoothedLossPercent >= 3.0 ||
-      instantLossPercent >= 3.5 ||
-      (availableUplinkBps < 400000 && hasLoss) ||
-      rttInflationMs >= 250 ||
-      (smoothedRttMs >= 450 && smoothedLossPercent >= 0.5)
+      smoothedLossPercent >= 8.0 ||
+      instantLossPercent >= 10.0 ||
+      (availableUplinkBps < 400000 && smoothedLossPercent >= 5.0) ||
+      rttInflationMs >= 300 ||
+      (smoothedRttMs >= 500 && smoothedLossPercent >= 2.0)
     ) {
       return 'POOR';
     }
 
     if (
-      smoothedLossPercent >= 1.0 ||
-      instantLossPercent >= 1.5 ||
-      (availableUplinkBps < 800000 && (smoothedLossPercent >= 0.5 || instantLossPercent >= 1.0)) ||
-      rttInflationMs >= 130
+      smoothedLossPercent >= 3.0 ||
+      instantLossPercent >= 4.0 ||
+      (availableUplinkBps < 800000 && smoothedLossPercent >= 2.0) ||
+      rttInflationMs >= 150
     ) {
       return 'FAIR';
     }

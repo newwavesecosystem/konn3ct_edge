@@ -82,6 +82,11 @@ export function MeetingShell() {
   const hasForcedMaxDurationEndRef = React.useRef(false);
   const [durationWarningBanner, setDurationWarningBanner] = React.useState<string | null>(null);
   const [showBrandingModal, setShowBrandingModal] = React.useState(false);
+  const [brandingImageFailed, setBrandingImageFailed] = React.useState(false);
+
+  React.useEffect(() => {
+    setBrandingImageFailed(false);
+  }, [meetingInfo.brandingImage]);
 
   React.useEffect(() => {
     if (!showBrandingModal) return;
@@ -436,7 +441,7 @@ export function MeetingShell() {
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {meetingInfo.brandingImage && (
+          {meetingInfo.brandingImage && !brandingImageFailed && (
             <button
               type="button"
               onClick={() => setShowBrandingModal(true)}
@@ -449,6 +454,7 @@ export function MeetingShell() {
               <img
                 src={meetingInfo.brandingImage}
                 alt="Meeting Branding"
+                onError={() => setBrandingImageFailed(true)}
                 className="max-h-8 max-w-[120px] w-auto h-full object-contain rounded"
               />
             </button>

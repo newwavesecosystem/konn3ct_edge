@@ -5221,15 +5221,8 @@ export class MediasoupService {
     });
     this._sendConsumerAdaptationChanges(changes);
 
-    if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
-      if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
-        this.ws.send(JSON.stringify({
-          type: 'request_catchup_summary',
-          sinceTimestamp: this._degradedSinceTimestamp
-        }));
-      }
-      this._degradedSinceTimestamp = null;
-    }
+    // Do NOT request AI Catch-Up after audio_only — the user heard the entire meeting.
+    this._degradedSinceTimestamp = null;
   }
 
   /**
@@ -5304,15 +5297,19 @@ export class MediasoupService {
     });
     this._sendConsumerAdaptationChanges(changes);
 
-    if (this._degradedSinceTimestamp && this.ws?.readyState === WebSocket.OPEN) {
+    if (
+      this._degradedSinceTimestamp &&
+      Date.now() - this._degradedSinceTimestamp >= 30_000 &&
+      this.ws?.readyState === WebSocket.OPEN
+    ) {
       if (APP_CONFIG.SHOW_AI_INTELLIGENCE) {
         this.ws.send(JSON.stringify({
           type: 'request_catchup_summary',
           sinceTimestamp: this._degradedSinceTimestamp
         }));
       }
-      this._degradedSinceTimestamp = null;
     }
+    this._degradedSinceTimestamp = null;
   }
 
   private _startNetworkMonitor(): void {
