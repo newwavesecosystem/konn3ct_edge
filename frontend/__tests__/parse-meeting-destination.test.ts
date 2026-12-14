@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest';
+import fs from 'fs';
+import path from 'path';
 import { parseMeetingDestination } from '../lib/parse-meeting-destination';
 
 describe('parseMeetingDestination', () => {
@@ -42,5 +44,14 @@ describe('parseMeetingDestination', () => {
     expect(parseMeetingDestination('   ', allowedHosts).ok).toBe(false);
     expect(parseMeetingDestination('https://evil.example.com/join/standup', allowedHosts).ok).toBe(false);
     expect(parseMeetingDestination('https://meet.konn3ct.com/dashboard', allowedHosts).ok).toBe(false);
+  });
+
+  it('gates Measured Media Data Used on post-meeting page behind NEXT_PUBLIC_QA_DIAGNOSTICS === "true"', () => {
+    const postMeetingSrc = fs.readFileSync(
+      path.resolve(__dirname, '../app/post-meeting/[roomId]/page.tsx'),
+      'utf8'
+    );
+    expect(postMeetingSrc).toContain('process.env.NEXT_PUBLIC_QA_DIAGNOSTICS === "true"');
+    expect(postMeetingSrc).toContain('{showQaDiagnostics && mediaUsage && mediaUsage.totalBytes > 0 && (');
   });
 });

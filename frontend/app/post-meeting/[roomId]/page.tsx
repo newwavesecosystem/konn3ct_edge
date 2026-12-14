@@ -21,6 +21,7 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
   const [joinInput, setJoinInput] = useState("");
   const [joinError, setJoinError] = useState<string | null>(null);
   const [mediaUsage, setMediaUsage] = useState<MediaDataUsageSnapshot | null>(null);
+  const showQaDiagnostics = process.env.NEXT_PUBLIC_QA_DIAGNOSTICS === "true";
 
   useEffect(() => {
     // Read parameters passed from the exit logic
@@ -29,10 +30,10 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (roleParam) setRole(roleParam);
     if (logoutParam) setLogoutUrl(logoutParam);
-    if (resolvedParams?.roomId) {
+    if (showQaDiagnostics && resolvedParams?.roomId) {
       setMediaUsage(loadSessionDataSnapshot(resolvedParams.roomId));
     }
-  }, [searchParams, resolvedParams?.roomId]);
+  }, [searchParams, resolvedParams?.roomId, showQaDiagnostics]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -103,7 +104,7 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
             Thank you for participating! How was your experience?
           </p>
 
-          {mediaUsage && mediaUsage.totalBytes > 0 && (
+          {showQaDiagnostics && mediaUsage && mediaUsage.totalBytes > 0 && (
             <div
               data-testid="post-meeting-data-usage"
               className="mb-6 rounded-2xl border border-white/10 bg-white/[0.04] p-4"
