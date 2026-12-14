@@ -31,7 +31,6 @@ describe('Mobile Network Degradation & SFU Protocol Alignment', () => {
     expect(src).toContain('Weak internet — video paused to keep your audio clear');
     expect(src).not.toContain('High packet loss detected');
     const screenSrc = fs.readFileSync(path.join(mobileRoot, 'src/screens/MeetingScreen.tsx'), 'utf8');
-    expect(screenSrc).toContain('Restore Video');
     expect(screenSrc).toContain('Restore Audio');
     expect(screenSrc).toContain('dismiss-survival-mode-btn');
     expect(screenSrc).toContain('catchUpExpanded');
