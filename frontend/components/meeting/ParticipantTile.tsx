@@ -26,6 +26,7 @@ import {
 import type { Participant } from "@/lib/types/meeting";
 import { useMeeting } from "@/lib/meeting-context";
 import { useVideoHealth } from "../../hooks/useVideoHealth";
+import { computeVideoFitMode, type VideoFitMode } from "@/lib/video-aspect";
 
 interface ParticipantTileProps {
   participant: Participant;
@@ -123,6 +124,44 @@ export function ParticipantTile({
     if (containerRef.current) observer.observe(containerRef.current);
     return () => observer.disconnect();
   }, [isRecorderMode]);
+
+  // Orientation-aware Google Meet framing: track incoming video & tile dimensions
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [tileDims, setTileDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [tileFitOverride, setTileFitOverride] = useState<VideoFitMode | null>(null);
+
+  React.useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncTileSize = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setTileDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncTileSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncTileSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const syncVideoDimensions = React.useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    const w = el.videoWidth || 0;
+    const h = el.videoHeight || 0;
+    if (w > 0 && h > 0) {
+      setVideoDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    }
+  }, []);
+
+  const effectiveFitMode = computeVideoFitMode({
+    videoWidth: videoDims.w,
+    videoHeight: videoDims.h,
+    tileWidth: tileDims.w,
+    tileHeight: tileDims.h,
+    forceOriginalRatio: isOriginalRatioEnabled,
+    userOverride: tileFitOverride,
+  });
 
   const isSelf =
     participant.id === currentUser.id ||
@@ -418,8 +457,8 @@ export function ParticipantTile({
         <div
           className="absolute inset-0 flex items-center justify-center"
           style={
-            isLarge
-              ? { backgroundColor: "#111111" }
+            isLarge || effectiveFitMode === "contain"
+              ? { backgroundColor: "#14171a" }
               : {
                   background:
                     "linear-gradient(135deg, var(--mt-bg-tile-camera), var(--mt-bg-tile), var(--mt-bg-tile-alt2))",
@@ -433,9 +472,11 @@ export function ParticipantTile({
             autoPlay
             playsInline
             muted
+            onLoadedMetadata={(e) => syncVideoDimensions(e.currentTarget)}
+            onResize={(e) => syncVideoDimensions(e.currentTarget)}
             className={cn(
               "w-full h-full",
-              isOriginalRatioEnabled ? "object-contain" : "object-cover",
+              effectiveFitMode === "contain" ? "object-contain" : "object-cover",
               health === 'recovering' && "opacity-50"
             )}
             style={{
@@ -575,6 +616,20 @@ export function ParticipantTile({
                     >
                       <MonitorUp className="w-4 h-4 text-red-600" />
                       Stop Share
+                    </button>
+                  )}
+                  {isCameraEffectivelyOn && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTileFitOverride(effectiveFitMode === "contain" ? "cover" : "contain");
+                        setShowMenu(false);
+                      }}
+                    >
+                      <Maximize className="w-4 h-4 text-[var(--mt-text-muted)]" />
+                      {effectiveFitMode === "contain" ? "Crop to fill tile" : "Show full video"}
                     </button>
                   )}
                   {participant.id !== currentUser.id && (

@@ -2727,8 +2727,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   <RTCView
                     key={`local-cam-${cameraKey}-${localStream!.id}`}
                     streamURL={localStream!.toURL ? localStream!.toURL() : ""}
-                    style={styles.rtcView}
-                    objectFit="cover"
+                    style={[styles.rtcView, { backgroundColor: "#111417" }]}
+                    objectFit="contain"
                     mirror={isFrontCamera}
                     zOrder={0}
                   />
@@ -2982,8 +2982,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 <RTCView
                   key={`remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}`}
                   streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
-                  style={styles.rtcView}
-                  objectFit="cover"
+                  style={[styles.rtcView, { backgroundColor: "#111417" }]}
+                  objectFit="contain"
                   zOrder={0}
                 />
               )}
