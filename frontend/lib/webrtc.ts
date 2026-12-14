@@ -3802,7 +3802,7 @@ export class WebRTCClient {
     }
   }
 
-  public async enableScreenShare(): Promise<MediaStreamTrack> {
+  public async enableScreenShare(mode: 'detail' | 'motion' = 'detail'): Promise<MediaStreamTrack> {
     if (!this.device || !this.sendTransport) throw new Error("Device not initialized");
     if (this.screenShareProducer && !this.screenShareProducer.closed) {
       throw new Error("Screen share already active");
@@ -3814,11 +3814,19 @@ export class WebRTCClient {
       throw new Error("SCREEN_SHARE_UNSUPPORTED");
     }
 
+    const isMotion = mode === 'motion';
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 15, max: 30 } }, // Lower framerate = less CPU, still crisp
+      video: { frameRate: isMotion ? { ideal: 30, max: 30 } : { ideal: 15, max: 20 } },
       audio: true
     });
     const screenTrack = stream.getVideoTracks()[0];
+    try {
+      if ('contentHint' in screenTrack) {
+        (screenTrack as any).contentHint = mode;
+      }
+    } catch {
+      // Browser does not support contentHint
+    }
     this.localScreenTrack = screenTrack;
     
     // Prioritize VP8, fallback to H264 Baseline for Safari/iOS compatibility
@@ -3833,9 +3841,11 @@ export class WebRTCClient {
       track: screenTrack,
       stopTracks: false,
       codec: screenCodec, // Force H264 if available
-      appData: { source: 'screen' }, // Tag so remote peers render in screen overlay, not tile
+      appData: { source: 'screen', contentMode: mode }, // Tag so remote peers render in screen overlay, not tile
       encodings: [
-        { maxBitrate: 1500000, maxFramerate: 15 } // Single high-quality encoding, conservative framerate for MVP
+        isMotion
+          ? { maxBitrate: 2500000, maxFramerate: 30 }
+          : { maxBitrate: 1500000, maxFramerate: 15 }
       ],
       codecOptions: { videoGoogleStartBitrate: 1000 }
     });
@@ -4148,20 +4158,49 @@ export class WebRTCClient {
     }
   }
 
+  public async setScreenShareContentMode(mode: 'detail' | 'motion'): Promise<void> {
+    if (this.localScreenTrack && 'contentHint' in this.localScreenTrack) {
+      try {
+        (this.localScreenTrack as any).contentHint = mode;
+      } catch {
+        // ignore unsupported browser
+      }
+    }
+    const sender = this.screenShareProducer?.rtpSender;
+    if (sender && typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
+      try {
+        const params = sender.getParameters();
+        if (params.encodings && params.encodings.length > 0) {
+          params.encodings[0].maxBitrate = mode === 'motion' ? 2500000 : 1500000;
+          params.encodings[0].maxFramerate = mode === 'motion' ? 30 : 15;
+          await sender.setParameters(params);
+        }
+      } catch {
+        // ignore dynamic setParameters failure
+      }
+    }
+  }
+
   public async pauseRemoteVideoByTrack(trackId: string) {
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
-    if (consumer && !consumer.paused && consumer.appData?.source !== 'screen') {
-      consumer.pause();
-      this.request('pause_consumer', 'consumer_paused', { consumerId: consumer.id }).catch(console.error);
+    if (consumer && consumer.appData?.source !== 'screen') {
+      this.updateConsumerVisibility(consumer.id, false);
+      if (!consumer.paused) {
+        consumer.pause();
+        this.request('pause_consumer', 'consumer_paused', { consumerId: consumer.id }).catch(console.error);
+      }
     }
   }
 
   public async resumeRemoteVideoByTrack(trackId: string) {
-    if (this.isAudioOnlyMode) return;
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
-    if (consumer && consumer.paused) {
-      await this.request('resume', 'resumed', { consumerId: consumer.id }).catch(console.error);
-      consumer.resume();
+    if (consumer) {
+      this.updateConsumerVisibility(consumer.id, true);
+      if (this.isAudioOnlyMode) return;
+      if (consumer.paused) {
+        await this.request('resume', 'resumed', { consumerId: consumer.id }).catch(console.error);
+        consumer.resume();
+      }
     }
   }
 

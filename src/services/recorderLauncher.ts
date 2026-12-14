@@ -7,6 +7,7 @@ export interface RecorderJobPayload {
   recordingId: string;
   botToken: string;
   url: string;
+  sessionCorrelationId?: string | null;
 }
 
 export interface RecorderLaunchResult {

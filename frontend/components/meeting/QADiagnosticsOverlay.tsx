@@ -5,6 +5,7 @@ import { useMeeting } from "@/lib/meeting-context";
 import { Copy, Download, X, Bug, RefreshCw, Trash2, ShieldAlert, Flag } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { getEffectiveVideoState } from "./ParticipantTile";
+import { useAudioHealthDiagnostics } from "@/hooks/useAudioHealthDiagnostics";
 
 export function QADiagnosticsOverlay() {
   const [isOpen, setIsOpen] = useState(false);
@@ -14,6 +15,7 @@ export function QADiagnosticsOverlay() {
   const [snapshots, setSnapshots] = useState<any[]>([]);
   
   const meeting = useMeeting();
+  const audioHealth = useAudioHealthDiagnostics(isQAEnabled && isOpen);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -42,11 +44,23 @@ export function QADiagnosticsOverlay() {
       issueNote: issueNote || undefined,
       session: {
         roomId: meeting.meetingInfo?.roomSlug || "unknown",
+        sessionCorrelationId: audioHealth.sessionCorrelationId,
         userId: truncateId(meeting.currentUser?.id),
         role: meeting.currentUser?.role || "unknown",
         isBot: meeting.currentUser?.role === 'bot',
         status: meeting.webrtcStatus
       },
+      audioHealth: {
+        faultDomain: audioHealth.diagnosis.domain,
+        isUnmutedButSilent: audioHealth.diagnosis.isUnmutedButSilent,
+        isAudioRtpDead: audioHealth.diagnosis.isAudioRtpDead,
+        needsResumeAudio: audioHealth.diagnosis.needsResumeAudio,
+        audioContextState: audioHealth.audioContextState,
+        outboundAudioPacketsDelta: audioHealth.outboundAudioPacketsDelta,
+        inboundAudioPacketsDelta: audioHealth.inboundAudioPacketsDelta,
+        audioElements: audioHealth.audioElements,
+      },
+      icePath: audioHealth.icePath,
       browserDevice: deviceInfo,
       media: {
         micEnabled: !meeting.isMuted,

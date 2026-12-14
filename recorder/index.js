@@ -22,6 +22,11 @@ let activeTranscodes = 0;
 const transcodeQueue = [];
 
 function queueTranscode(job) {
+  if (job.recordingId && job.segmentIndex !== undefined) {
+    const pendingKey = `recording:${job.recordingId}:pending-uploads`;
+    redis.sadd(pendingKey, String(job.segmentIndex)).catch(() => {});
+    redis.expire(pendingKey, 1800).catch(() => {});
+  }
   transcodeQueue.push(job);
   processTranscodeQueue();
 }
@@ -31,14 +36,37 @@ function processTranscodeQueue() {
     const job = transcodeQueue.shift();
     activeTranscodes++;
     const child = spawn('node', job.args, { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+    let exited = false;
     const onExit = () => {
+      if (exited) return;
+      exited = true;
       activeTranscodes = Math.max(0, activeTranscodes - 1);
+      if (job.recordingId && job.segmentIndex !== undefined) {
+        redis.srem(`recording:${job.recordingId}:pending-uploads`, String(job.segmentIndex)).catch(() => {});
+      }
       processTranscodeQueue();
     };
     child.on('close', onExit);
     child.on('error', onExit);
     child.unref();
   }
+}
+
+function isMemoryPressureHigh() {
+  try {
+    const maxPct = parseInt(process.env.RECORDER_MAX_MEMORY_PCT || '80', 10);
+    if (fs.existsSync('/sys/fs/cgroup/memory.current') && fs.existsSync('/sys/fs/cgroup/memory.max')) {
+      const current = parseInt(fs.readFileSync('/sys/fs/cgroup/memory.current', 'utf8').trim(), 10);
+      const maxStr = fs.readFileSync('/sys/fs/cgroup/memory.max', 'utf8').trim();
+      if (maxStr !== 'max') {
+        const max = parseInt(maxStr, 10);
+        if (max > 0 && (current / max) * 100 >= maxPct) {
+          return { high: true, pct: Math.round((current / max) * 100) };
+        }
+      }
+    }
+  } catch (e) {}
+  return { high: false, pct: 0 };
 }
 
 const recordingManifests = new Map();
@@ -168,9 +196,26 @@ async function startWorker() {
   await recoverOrphanTranscoders();
   console.log('Recorder Worker started, waiting for jobs...');
   
+  const workerHostId = require('os').hostname() + '-' + process.pid;
+  const capacityHeartbeat = setInterval(() => {
+    const mem = isMemoryPressureHigh();
+    redis.hset('recorder:workers:heartbeat', workerHostId, JSON.stringify({
+      activeBrowsers,
+      maxBrowsers: MAX_CONCURRENT_BROWSERS,
+      activeTranscodes,
+      memoryPct: mem.pct,
+      updatedAt: Date.now()
+    })).catch(() => {});
+  }, 5000);
+  if (capacityHeartbeat.unref) capacityHeartbeat.unref();
+
   while (true) {
     try {
-      if (activeBrowsers >= MAX_CONCURRENT_BROWSERS) {
+      const mem = isMemoryPressureHigh();
+      if (activeBrowsers >= MAX_CONCURRENT_BROWSERS || mem.high) {
+        if (mem.high) {
+          console.warn(JSON.stringify({ timestamp: new Date().toISOString(), event: 'recorder_memory_pressure_backpressure', memoryPct: mem.pct, activeBrowsers }));
+        }
         await new Promise(r => setTimeout(r, 2000));
         continue;
       }
@@ -191,13 +236,14 @@ async function startWorker() {
         continue;
       }
 
-      const workerId = require('os').hostname() + '-' + process.pid;
+      const workerId = workerHostId;
 
       console.log(JSON.stringify({
         timestamp: new Date().toISOString(),
         event: "recording_job_received",
         roomId: job.roomId,
         recordingId: job.recordingId,
+        sessionCorrelationId: job.sessionCorrelationId || null,
         stage: "received_job"
       }));
 
@@ -221,12 +267,15 @@ async function processRecordingJob(job, workerId) {
   activeBrowsers++;
   const displayId = `:${displayCounter++}`;
   
-  const { roomId, roomSlug, url, recordingId, botToken, workerGeneration = 1, nextSegmentIndex = 0 } = job;
+  const { roomId, roomSlug, url, recordingId, botToken, workerGeneration = 1, nextSegmentIndex = 0, sessionCorrelationId = null } = job;
+  let activeBotToken = botToken;
   const workerOwnerStr = `${workerId}:${workerGeneration}`;
   
   let browser = null;
   let xvfbProc = null;
   let ffmpegProc = null;
+  let pulseModuleId = null;
+  const segmentStartTimes = new Map();
   
   const backendUrl = process.env.BACKEND_URL || 'http://localhost:3000';
   const recordingsDir = process.env.RECORDINGS_DIR || require('path').join(__dirname, 'recordings');
@@ -267,6 +316,27 @@ async function processRecordingJob(job, workerId) {
     } catch(e) {}
   }, 10000);
 
+  // Proactive bot token refresh every 3h to support 6-8h+ long meetings (STD-RTC v1.2 LONG)
+  const tokenRefreshInterval = setInterval(async () => {
+    if (isFenced) return;
+    try {
+      const resp = await fetch(`${backendUrl}/api/recordings/${recordingId}/callback/refresh-token`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${activeBotToken}` },
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.botToken) {
+          activeBotToken = data.botToken;
+          console.log(JSON.stringify({ event: 'recorder_bot_token_refreshed', recordingId, sessionCorrelationId }));
+        }
+      }
+    } catch (e) {
+      console.warn(`[${recordingId}] Failed to refresh recorder bot token:`, e && e.message ? e.message : e);
+    }
+  }, 3 * 60 * 60 * 1000);
+  if (tokenRefreshInterval.unref) tokenRefreshInterval.unref();
+
   let cleanupStarted = false;
   let emptyRoomWatchdog = null;
 
@@ -276,6 +346,7 @@ async function processRecordingJob(job, workerId) {
     
     if (emptyRoomWatchdog) clearInterval(emptyRoomWatchdog);
     clearInterval(heartbeatInterval);
+    clearInterval(tokenRefreshInterval);
     activeBrowsers--;
     
     if (ffmpegProc && !ffmpegProc.killed) {
@@ -291,12 +362,15 @@ async function processRecordingJob(job, workerId) {
       } catch(e){}
     }
     if (browser) { try { await browser.close(); } catch(e){} }
-    try { execSync(`pactl unload-module module-null-sink`); } catch(e){}
+    if (pulseModuleId) {
+      try { execSync(`pactl unload-module ${pulseModuleId}`); } catch(e){}
+    }
     if (xvfbProc) { try { xvfbProc.kill('SIGKILL'); } catch(e){} }
     
     // Check local disk for any segments that haven't been successfully unlinked by the transcoder yet
     try {
       const files = fs.readdirSync(isolatedDir).filter(f => f.endsWith('.mp4'));
+      const cleanupEndedAt = new Date().toISOString();
       for (const file of files) {
          const filePath = require('path').join(isolatedDir, file);
          const stat = fs.statSync(filePath);
@@ -307,15 +381,18 @@ async function processRecordingJob(job, workerId) {
              
              const match = file.match(/_(\d+)\.mp4$/);
              const sIndex = match ? parseInt(match[1], 10) : 0;
+             const segStartedAt = segmentStartTimes.get(sIndex) || stat.birthtime.toISOString();
              
              // All files processed during cleanup are treated as crash candidates if stop was not cleanly requested
              const isCrashStr = (await isStopRequested()) ? 'false' : 'true';
              const lockKey = `recording:${recordingId}:segment:${sIndex}:upload-lock`;
              const lockAcquired = await redis.set(lockKey, 'locked', 'EX', 600, 'NX');
              if (lockAcquired) {
-                 console.log(JSON.stringify({ event: "recorder_cleanup_upload_queued", recordingId, segmentIndex: sIndex, file }));
+                 console.log(JSON.stringify({ event: "recorder_cleanup_upload_queued", recordingId, sessionCorrelationId, segmentIndex: sIndex, file }));
                  queueTranscode({
-                   args: [transcoderPath, roomId, recordingId, botToken, filePath, stdoutPath, stderrPath, sIndex, workerGeneration, isCrashStr]
+                   recordingId,
+                   segmentIndex: sIndex,
+                   args: [transcoderPath, roomId, recordingId, activeBotToken, filePath, stdoutPath, stderrPath, sIndex, workerGeneration, isCrashStr, segStartedAt, cleanupEndedAt]
                  });
              } else {
                  console.log(`[Cleanup] Segment ${sIndex} upload already in progress.`);
@@ -357,15 +434,18 @@ async function processRecordingJob(job, workerId) {
     xvfbProc.on('error', err => console.error(`[XVFB_ERROR] [${displayId}]:`, err));
     await new Promise(r => setTimeout(r, 1000));
     
-    // Load null sink for this job using the system PulseAudio daemon
+    // Load null sink for this job using the system PulseAudio daemon and capture its module ID
     const sinkName = `RecorderSink_${generationId}`;
     try {
-      execSync(`pactl load-module module-null-sink sink_name=${sinkName} sink_properties=device.description=RecorderSink_${recordingId}`);
+      const rawModuleId = execSync(`pactl load-module module-null-sink sink_name=${sinkName} sink_properties=device.description=RecorderSink_${recordingId}`).toString().trim();
+      if (/^\d+$/.test(rawModuleId)) {
+        pulseModuleId = rawModuleId;
+      }
       execSync(`pactl set-default-sink ${sinkName}`);
     } catch(e) {
       console.warn("Failed to set pulseaudio sink", e.toString());
     }
-    console.log(JSON.stringify({ event: "recorder_audio_sink_created", recordingId, sinkName }));
+    console.log(JSON.stringify({ event: "recorder_audio_sink_created", recordingId, sessionCorrelationId, sinkName, pulseModuleId }));
 
 
     const browserArgs = [
@@ -420,8 +500,10 @@ async function processRecordingJob(job, workerId) {
            const fileName = require('path').basename(filePath);
            
            const match = fileName.match(/_(\d+)\.mp4$/);
+           const nowIso = new Date().toISOString();
            if (match) {
                const sIndex = parseInt(match[1], 10);
+               segmentStartTimes.set(sIndex, nowIso);
                if (isFenced) return;
                const reserveLua = `
                  if redis.call('GET', KEYS[1]) == ARGV[1] then
@@ -445,12 +527,15 @@ async function processRecordingJob(job, workerId) {
                
                const lsMatch = segmentToUpload.match(/_(\d+)\.mp4$/);
                const lsIndex = lsMatch ? parseInt(lsMatch[1], 10) : 0;
+               const lsStartedAt = segmentStartTimes.get(lsIndex) || new Date(Date.now() - 60000).toISOString();
                
                const lockKey = `recording:${recordingId}:segment:${lsIndex}:upload-lock`;
                redis.set(lockKey, 'locked', 'EX', 600, 'NX').then(lockAcquired => {
                    if (lockAcquired) {
                        queueTranscode({
-                         args: [transcoderPath, roomId, recordingId, botToken, require('path').join(isolatedDir, segmentToUpload), stdoutPath, stderrPath, lsIndex, workerGeneration, 'false']
+                         recordingId,
+                         segmentIndex: lsIndex,
+                         args: [transcoderPath, roomId, recordingId, activeBotToken, require('path').join(isolatedDir, segmentToUpload), stdoutPath, stderrPath, lsIndex, workerGeneration, 'false', lsStartedAt, nowIso]
                        });
                    }
                }).catch(()=>{});

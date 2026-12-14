@@ -6,11 +6,51 @@ const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY || 'dummy_key',
 });
 
+export interface SummaryMissingInterval {
+  startMs?: number;
+  endMs?: number;
+  durationMs?: number;
+  reason?: string;
+}
+
+export interface MeetingSummaryOptions {
+  missingIntervals?: SummaryMissingInterval[];
+}
+
 export interface MeetingSummaryData {
   summary: string;
   actionItems: string;
   minutes: string;
   highlights: string[];
+  coverageStatus?: 'complete' | 'partial' | 'truncated';
+  truncated?: boolean;
+  missingIntervalCount?: number;
+  disclaimer?: string | null;
+}
+
+export function buildAiTruthfulnessDisclaimer(
+  truncated: boolean,
+  missingIntervalCount: number
+): { coverageStatus: 'complete' | 'partial' | 'truncated'; disclaimer: string | null } {
+  if (missingIntervalCount > 0 && truncated) {
+    return {
+      coverageStatus: 'partial',
+      disclaimer: `Notice: This AI summary is based on incomplete source data (${missingIntervalCount} missing audio/transcript interval(s) and transcript length truncation). Decisions or action items from omitted portions may not be reflected.`,
+    };
+  }
+  if (missingIntervalCount > 0) {
+    return {
+      coverageStatus: 'partial',
+      disclaimer: `Notice: ${missingIntervalCount} audio or transcript interval(s) were missing during this meeting. This AI summary only reflects the captured portions.`,
+    };
+  }
+  if (truncated) {
+    return {
+      coverageStatus: 'truncated',
+      disclaimer: 'Notice: The meeting transcript exceeded the single-pass summarization limit and was truncated. Later portions of the meeting may not be reflected in this summary.',
+    };
+  }
+  return { coverageStatus: 'complete', disclaimer: null };
 }
 
 function parseInsightsPayload(rawText: string): {
@@ -32,9 +72,16 @@ function parseInsightsPayload(rawText: string): {
   return { summary, actionItems, minutes, highlights };
 }
 
-export async function generateMeetingSummaryData(fullText: string): Promise<MeetingSummaryData> {
+export async function generateMeetingSummaryData(
+  fullText: string,
+  options: MeetingSummaryOptions = {}
+): Promise<MeetingSummaryData> {
   const MAX_TRANSCRIPT_CHARS = 30000;
-  const truncatedText = fullText.length > MAX_TRANSCRIPT_CHARS
+  const truncated = fullText.length > MAX_TRANSCRIPT_CHARS;
+  const missingIntervalCount = Array.isArray(options.missingIntervals) ? options.missingIntervals.length : 0;
+  const { coverageStatus, disclaimer } = buildAiTruthfulnessDisclaimer(truncated, missingIntervalCount);
+
+  const truncatedText = truncated
     ? fullText.substring(0, MAX_TRANSCRIPT_CHARS) + '\n[Transcript truncated for summarisation]'
     : fullText;
 
@@ -42,6 +89,10 @@ export async function generateMeetingSummaryData(fullText: string): Promise<Meet
   let actionItems = "[]";
   let minutes = "";
   let highlights: string[] = [];
+
+  const truthfulnessRule = disclaimer
+    ? `\nIMPORTANT TRUTHFULNESS RULE: Some source audio/transcript intervals were missing or truncated. NEVER fabricate, guess, or assume discussions, decisions, or action items from omitted intervals.`
+    : '';
 
   const systemInstruction = `You are an AI Meeting Assistant. Read the following meeting transcript and produce:
 1. "minutes": Formal Minutes of Meeting formatted in markdown with headings:
@@ -64,7 +115,10 @@ Please format your response STRICTLY as a valid JSON object with exactly four fi
   "actionItems": ["string"]
 }
 
-Ensure all sections are detailed, accurate to the transcript, and capture specific names, owners, and decisions.`;
+Ensure all sections are detailed, accurate to the transcript, and capture specific names, owners, and decisions.${truthfulnessRule}`;
+
+  const withDisclaimer = (text: string) =>
+    disclaimer && text && !text.includes(disclaimer) ? `> **AI Coverage Notice:** ${disclaimer}\n\n${text}` : text;
 
   // Try OpenAI first
   if (process.env.OPENAI_API_KEY) {
@@ -87,12 +141,12 @@ Ensure all sections are detailed, accurate to the transcript, and capture specif
       const aiResponse = response.choices[0]?.message?.content?.trim();
       if (aiResponse) {
         const parsed = parseInsightsPayload(aiResponse);
-        summary = parsed.summary || summary;
+        summary = withDisclaimer(parsed.summary || summary);
         actionItems = JSON.stringify(parsed.actionItems);
-        minutes = parsed.minutes;
+        minutes = withDisclaimer(parsed.minutes);
         highlights = parsed.highlights;
         logger.info("Summary, minutes, and highlights generated successfully via OpenAI.");
-        return { summary, actionItems, minutes, highlights };
+        return { summary, actionItems, minutes, highlights, coverageStatus, truncated, missingIntervalCount, disclaimer };
       }
     } catch (e) {
       logger.error('OpenAI summarization failed, falling back to Gemini', e);
@@ -115,12 +169,12 @@ Ensure all sections are detailed, accurate to the transcript, and capture specif
 
       if (response.text) {
         const parsed = parseInsightsPayload(response.text);
-        summary = parsed.summary || summary;
+        summary = withDisclaimer(parsed.summary || summary);
         actionItems = JSON.stringify(parsed.actionItems);
-        minutes = parsed.minutes;
+        minutes = withDisclaimer(parsed.minutes);
         highlights = parsed.highlights;
         logger.info("Summary, minutes, and highlights generated successfully via Gemini.");
-        return { summary, actionItems, minutes, highlights };
+        return { summary, actionItems, minutes, highlights, coverageStatus, truncated, missingIntervalCount, disclaimer };
       }
     } catch (e) {
       logger.error('Gemini summarization failed', e);
@@ -128,7 +182,7 @@ Ensure all sections are detailed, accurate to the transcript, and capture specif
   }
 
   // If both fail or are unconfigured, return the default failure state.
-  return { summary, actionItems, minutes, highlights };
+  return { summary, actionItems, minutes, highlights, coverageStatus, truncated, missingIntervalCount, disclaimer };
 }
 
 export interface CatchUpTranscriptEntry {

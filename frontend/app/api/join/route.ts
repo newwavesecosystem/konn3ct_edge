@@ -1,7 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import jwt from "jsonwebtoken";
-import { timingSafeEqual } from "crypto";
+import { timingSafeEqual, randomBytes } from "crypto";
 import Redis from "ioredis";
+
+const SCID_REGEX = /^scid_[a-f0-9]{12,32}$/i;
+function resolveScid(...candidates: unknown[]): string {
+  for (const c of candidates) {
+    if (typeof c === "string" && SCID_REGEX.test(c.trim())) {
+      return c.trim();
+    }
+  }
+  return `scid_${randomBytes(8).toString("hex")}`;
+}
 
 const redisUrl = process.env.REDIS_URL || "redis://localhost:6379";
 const redis = new Redis(redisUrl, {
@@ -287,6 +297,11 @@ export async function POST(request: NextRequest) {
       console.warn("Redis is unreachable. Skipping capacity check. (Normal in local dev)");
     }
 
+    const sessionCorrelationId = resolveScid(
+      request.headers.get("x-session-correlation-id"),
+      body?.sessionCorrelationId
+    );
+
     const payload: any = {
       userId: finalUserId,
       email: finalEmail,
@@ -295,6 +310,7 @@ export async function POST(request: NextRequest) {
       roomId: canonicalRoomId,
       isBot: !!isBot,
       isMobile: finalIsMobile,
+      sessionCorrelationId,
       ...fetchedRoomLimits
     };
 
@@ -330,7 +346,9 @@ export async function POST(request: NextRequest) {
       process.env.JWT_SECRET!,
       { expiresIn: "12h" }
     );
-    return NextResponse.json({ token, refreshedSessionToken });
+    const response = NextResponse.json({ token, refreshedSessionToken, sessionCorrelationId });
+    response.headers.set("X-Session-Correlation-Id", sessionCorrelationId);
+    return response;
   } catch (error) {
     console.error("Token generation error:", error);
     return NextResponse.json(

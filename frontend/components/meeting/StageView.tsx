@@ -231,7 +231,6 @@ function ResilienceStageOverlay() {
   } = useMeeting();
   const [quickReply, setQuickReply] = useState("");
   const [catchUpExpanded, setCatchUpExpanded] = useState(false);
-  const [weakBannerDismissed, setWeakBannerDismissed] = useState(false);
 
   const activeSpeakers = participants.filter((p) => p.isSpeaking && !p.isMuted);
 
@@ -305,48 +304,7 @@ function ResilienceStageOverlay() {
         </div>
       )}
 
-      {/* Stage 1: Compact 1-Line Floating Weak Connection Pill (dismissible, never pushes video off-screen) */}
-      {degradationStage === "audio_only" && !weakBannerDismissed && (
-        <div
-          data-testid="weak-connection-banner"
-          className={cn(
-            "fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-md flex items-center justify-between gap-2 flex-wrap rounded-full border border-amber-500/35 bg-amber-950/92 backdrop-blur-md px-3.5 py-1.5 text-xs text-amber-100 shadow-lg",
-            catchUpSummary ? "top-28" : "top-14"
-          )}
-        >
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="truncate font-medium">
-              Weak internet • Video paused
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={exitAudioOnlyMode}
-              className="px-2.5 py-0.5 rounded-full bg-brand-green hover:bg-brand-green/90 text-white text-[11px] font-semibold transition-colors"
-            >
-              Restore
-            </button>
-            <button
-              type="button"
-              onClick={enterTranscriptOnlyMode}
-              className="px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 text-[11px] font-medium transition-colors"
-            >
-              Captions
-            </button>
-            <button
-              type="button"
-              onClick={() => setWeakBannerDismissed(true)}
-              aria-label="Dismiss weak connection notice"
-              title="Dismiss for this meeting"
-              className="px-1.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-amber-100 text-[11px] transition-colors"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Stage 1 weak-internet / video-paused notification banner removed per product UX decision — adaptation runs silently */}
 
       {/* Stage 2: Dignified Transcript-Only Survival Mode ("Text Radio") */}
       {degradationStage === "transcript_only" && (
@@ -355,7 +313,7 @@ function ResilienceStageOverlay() {
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
               <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                Very Weak Internet • Live Captions Mode
+                Live Captions Mode
               </span>
             </div>
             <button
@@ -508,12 +466,18 @@ function computeScrollableGrid(containerW: number) {
   return { cols, tileW, tileH };
 }
 
+import { detectDeviceCapability } from "@/lib/device-capability";
+
 const MIN_TILE_WIDTH = 160;
 const MIN_TILE_HEIGHT = 110;
 const MAX_TILES_PER_PAGE = 25;
 
 function GridLayout({ participants }: { participants: Participant[] }) {
   const { gridOverflowMode } = useMeeting();
+  const deviceMaxTiles = useMemo(
+    () => Math.min(MAX_TILES_PER_PAGE, detectDeviceCapability().maxDecodedVideoTiles),
+    []
+  );
   const count = participants.length;
   const containerRef = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState(0);
@@ -549,12 +513,13 @@ function GridLayout({ participants }: { participants: Participant[] }) {
     setPage(0);
   }, [gridOverflowMode]);
 
-  // Can everything fit without scrolling/paging? (≤6 always fits; 7+ depends)
+  // Can everything fit without scrolling/paging? (bounded by deviceMaxTiles on low-end hardware)
   const fitsInViewport = useMemo(() => {
+    if (count > deviceMaxTiles) return false;
     if (count <= 6) return true;
     const solution = computeBestGrid(count, containerSize.w, containerSize.h);
     return solution.tileW >= IDEAL_TILE_WIDTH * 0.75 && solution.tileH >= IDEAL_TILE_HEIGHT * 0.75;
-  }, [count, containerSize]);
+  }, [count, containerSize, deviceMaxTiles]);
 
   // ── Bespoke layout for small counts ──
   if (fitsInViewport) {
@@ -580,15 +545,15 @@ function GridLayout({ participants }: { participants: Participant[] }) {
       if (
         fullSolution.tileW >= MIN_TILE_WIDTH &&
         fullSolution.tileH >= MIN_TILE_HEIGHT &&
-        count <= MAX_TILES_PER_PAGE
+        count <= deviceMaxTiles
       ) {
         return count;
       }
-      for (let pp = MAX_TILES_PER_PAGE; pp >= 4; pp--) {
+      for (let pp = deviceMaxTiles; pp >= 4; pp--) {
         const s = computeBestGrid(pp, containerSize.w, containerSize.h);
         if (s.tileW >= MIN_TILE_WIDTH && s.tileH >= MIN_TILE_HEIGHT) return pp;
       }
-      return Math.min(count, 9);
+      return Math.min(count, deviceMaxTiles);
     })();
 
     const totalPages = Math.max(1, Math.ceil(count / perPage));

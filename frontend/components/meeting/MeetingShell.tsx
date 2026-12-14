@@ -20,6 +20,9 @@ import { LeaveDialog } from "./LeaveDialog";
 import { RecordingConsentModal } from "./RecordingConsentModal";
 import { MicIssueDialog } from "./MicIssueDialog";
 import { CamIssueDialog } from "./CamIssueDialog";
+import { AudioHealthBanner } from "./AudioHealthBanner";
+import { useAudioHealthDiagnostics } from "@/hooks/useAudioHealthDiagnostics";
+import { useSessionDataUsage } from "@/hooks/useSessionDataUsage";
 import { CaptionsOverlay } from "./CaptionsOverlay";
 import { QAPanel } from "./QAPanel";
 import { SecurityPanel } from "./SecurityPanel";
@@ -309,12 +312,21 @@ export function MeetingShell() {
     );
   }
 
+  const audioHealth = useAudioHealthDiagnostics(!isBot);
+  useSessionDataUsage(!isBot);
+
   return (
     <div
       className="flex flex-col h-[100dvh] overflow-hidden"
       style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}
     >
-      {audioPlaybackError && (
+      {!isBot && (
+        <AudioHealthBanner
+          diagnosis={audioHealth.diagnosis}
+          onResumeAudio={audioHealth.resumeAudio}
+        />
+      )}
+      {audioPlaybackError && !audioHealth.diagnosis.needsResumeAudio && (
         <div className="bg-red-500 text-white text-sm font-medium py-2.5 px-4 flex items-center justify-between shrink-0 z-50">
           <span>Your browser blocked incoming audio.</span>
           <button 
@@ -384,22 +396,41 @@ export function MeetingShell() {
             </span>
           )}
 
-          {/* WebRTC Connection Status Badge */}
-          <div className={cn(
-            "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0",
-            webrtcStatus === 'connected' ? "bg-brand-green/10 text-brand-green border-brand-green/20" :
-              (webrtcStatus === 'connecting' || webrtcStatus === 'reconnecting') ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20" :
-                "bg-red-400/10 text-red-400 border-red-400/20"
-          )}>
-            <div className={cn(
-              "w-1.5 h-1.5 rounded-full",
-              webrtcStatus === 'connected' ? "bg-brand-green" :
-                (webrtcStatus === 'connecting' || webrtcStatus === 'reconnecting') ? "bg-yellow-400 animate-pulse" :
-                  "bg-red-400"
-            )} />
-            {webrtcStatus === 'connected' ? 'Connected' :
-              webrtcStatus === 'reconnecting' ? 'Reconnecting...' :
-              webrtcStatus === 'connecting' ? 'Connecting...' : 'Disconnected'}
+          {/* WebRTC Connection Status Badge — never show green Connected if audio RTP is dead (STD-RTC v1.2) */}
+          <div
+            data-testid="webrtc-connection-badge"
+            className={cn(
+              "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0",
+              webrtcStatus === 'connected' && !audioHealth.diagnosis.isAudioRtpDead
+                ? "bg-brand-green/10 text-brand-green border-brand-green/20"
+                : (webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead) ||
+                  webrtcStatus === 'connecting' ||
+                  webrtcStatus === 'reconnecting'
+                ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20"
+                : "bg-red-400/10 text-red-400 border-red-400/20"
+            )}
+          >
+            <div
+              className={cn(
+                "w-1.5 h-1.5 rounded-full",
+                webrtcStatus === 'connected' && !audioHealth.diagnosis.isAudioRtpDead
+                  ? "bg-brand-green"
+                  : (webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead) ||
+                    webrtcStatus === 'connecting' ||
+                    webrtcStatus === 'reconnecting'
+                  ? "bg-yellow-400 animate-pulse"
+                  : "bg-red-400"
+              )}
+            />
+            {webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead
+              ? 'No audio flow'
+              : webrtcStatus === 'connected'
+              ? 'Connected'
+              : webrtcStatus === 'reconnecting'
+              ? 'Reconnecting...'
+              : webrtcStatus === 'connecting'
+              ? 'Connecting...'
+              : 'Disconnected'}
           </div>
 
           {/* Meeting duration timer badge beside Connected status (Desktop & Mobile) */}

@@ -1,0 +1,33 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: conn3ct-rtc-signaling-monitor
+  labels:
+    release: prometheus
+    standard: std-rtc-v1.2
+spec:
+  selector:
+    matchLabels:
+      app: conn3ct-signaling
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: conn3ct-rtc-media-monitor
+  labels:
+    release: prometheus
+    standard: std-rtc-v1.2
+spec:
+  selector:
+    matchLabels:
+      app: conn3ct-media
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
+      scrapeTimeout: 10s

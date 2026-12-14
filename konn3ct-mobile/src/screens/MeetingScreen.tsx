@@ -2727,8 +2727,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   <RTCView
                     key={`local-cam-${cameraKey}-${localStream!.id}`}
                     streamURL={localStream!.toURL ? localStream!.toURL() : ""}
-                    style={styles.rtcView}
-                    objectFit="cover"
+                    style={[styles.rtcView, { backgroundColor: "#111417" }]}
+                    objectFit="contain"
                     mirror={isFrontCamera}
                     zOrder={0}
                   />
@@ -2982,8 +2982,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 <RTCView
                   key={`remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}`}
                   streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
-                  style={styles.rtcView}
-                  objectFit="cover"
+                  style={[styles.rtcView, { backgroundColor: "#111417" }]}
+                  objectFit="contain"
                   zOrder={0}
                 />
               )}
@@ -3053,7 +3053,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   p.degradationMode !== "transcript_only" && (
                     <View style={styles.weakLinkPill}>
                       <WifiOff size={10} color="#f87171" />
-                      <Text style={styles.weakLinkPillText}>Weak Link</Text>
+                      <Text style={styles.weakLinkPillText}>Poor Network</Text>
                     </View>
                   )}
               </View>
@@ -3774,33 +3774,22 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      {/* Survival Mode Banner (dismissible compact floating pill) */}
-      {!isPipMode && degradationStage !== "normal" && !survivalBannerDismissed && (
+      {/* Transcript Mode Banner — shown ONLY in transcript_only so user can catch up; disappears automatically when network returns to good/normal */}
+      {!isPipMode && degradationStage === "transcript_only" && !survivalBannerDismissed && (
         <View style={[styles.survivalBanner, { top: safeTop + 62 }]} testID="survival-mode-banner">
           <View style={styles.survivalBannerInfo}>
             <WifiOff size={14} color="#f59e0b" />
             <Text style={styles.survivalBannerText} numberOfLines={2}>
-              {degradationReason ||
-                (degradationStage === "transcript_only"
-                  ? "Very weak internet — showing live captions so you don't miss anything"
-                  : "Weak internet — video paused to keep your audio clear")}
+              Transcript Mode — showing live captions so you can catch up
             </Text>
           </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <TouchableOpacity
               style={styles.survivalExitBtn}
-              onPress={() => {
-                if (degradationStage === "transcript_only") {
-                  serviceRef.current?.exitTranscriptOnlyMode();
-                } else {
-                  serviceRef.current?.exitAudioOnlyMode();
-                }
-              }}
+              onPress={() => serviceRef.current?.exitTranscriptOnlyMode()}
               testID="exit-survival-mode-btn"
             >
-              <Text style={styles.survivalExitBtnText}>
-                {degradationStage === "transcript_only" ? "Restore Audio" : "Restore Video"}
-              </Text>
+              <Text style={styles.survivalExitBtnText}>Restore Audio</Text>
             </TouchableOpacity>
             <TouchableOpacity
               onPress={() => setSurvivalBannerDismissed(true)}

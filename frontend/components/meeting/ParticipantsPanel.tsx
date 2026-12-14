@@ -520,11 +520,10 @@ function ParticipantRow({
         </div>
       </div>
 
-      {/* Status icons */}
+      {/* Status icons — only show actionable disconnect / transcript states, no noisy Weak Link pill */}
       {(participant.networkQuality === 'reconnecting' ||
         participant.degradationMode === 'reconnecting' ||
-        participant.degradationMode === 'transcript_only' ||
-        participant.networkQuality === 'poor_network') && (
+        participant.degradationMode === 'transcript_only') && (
         <div className="flex items-center gap-1.5 shrink-0">
           {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting') && (
             <span className="px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px] font-semibold animate-pulse" title="Connection dropped — reconnecting">
@@ -532,13 +531,8 @@ function ParticipantRow({
             </span>
           )}
           {participant.degradationMode === 'transcript_only' && participant.networkQuality !== 'reconnecting' && (
-            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts (audio off due to poor link)">
+            <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[10px] font-medium" title="Reading live transcripts">
               Transcript Only
-            </span>
-          )}
-          {participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
-            <span className="px-1.5 py-0.5 rounded bg-yellow-500/20 text-yellow-400 text-[10px] font-medium" title="Weak connection">
-              Weak Link
             </span>
           )}
         </div>

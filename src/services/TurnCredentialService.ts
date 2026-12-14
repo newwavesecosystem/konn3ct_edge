@@ -33,15 +33,66 @@ export interface TurnCredentialMetadata {
   refreshAt: number;
 }
 
+export interface TurnRegionPool {
+  region: string;
+  domain: string;
+  costPerGbUsd?: number;
+  priority?: number;
+}
+
 export interface TurnCredentialsBundle extends TurnCredentialMetadata {
   iceServers: TurnIceServer[];
+  sessionCorrelationId?: string;
+  selectedRegion?: string;
 }
 
 export interface GenerateTurnCredentialsOptions {
   ttlSeconds?: number;
   nowMs?: number;
   turnDomain?: string;
+  preferredRegion?: string;
+  regionalPools?: TurnRegionPool[];
   secret?: string;
+  sessionCorrelationId?: string;
+}
+
+export function parseRegionalTurnPools(rawJson?: string): TurnRegionPool[] {
+  const source = rawJson ?? process.env.TURN_REGIONS_JSON;
+  if (!source || !source.trim()) return [];
+  try {
+    const parsed = JSON.parse(source);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p: any) => p && typeof p.region === 'string' && typeof p.domain === 'string' && p.domain.trim())
+      .map((p: any) => ({
+        region: p.region.trim().toLowerCase(),
+        domain: p.domain.trim(),
+        costPerGbUsd: typeof p.costPerGbUsd === 'number' ? p.costPerGbUsd : undefined,
+        priority: typeof p.priority === 'number' ? p.priority : 100,
+      }))
+      .sort((a, b) => (a.priority ?? 100) - (b.priority ?? 100));
+  } catch {
+    return [];
+  }
+}
+
+export function selectRegionalTurnDomain(
+  preferredRegion?: string,
+  pools?: TurnRegionPool[]
+): { domain: string; region: string } {
+  const activePools = pools ?? parseRegionalTurnPools();
+  const normalized = preferredRegion?.trim().toLowerCase();
+  if (normalized && activePools.length > 0) {
+    const exact = activePools.find((p) => p.region === normalized);
+    if (exact) return { domain: exact.domain, region: exact.region };
+    const prefix = activePools.find((p) => p.region.startsWith(normalized) || normalized.startsWith(p.region));
+    if (prefix) return { domain: prefix.domain, region: prefix.region };
+  }
+  if (activePools.length > 0) {
+    return { domain: activePools[0].domain, region: activePools[0].region };
+  }
+  const fallbackDomain = (process.env.TURN_DOMAIN ?? DEFAULT_TURN_DOMAIN).trim() || DEFAULT_TURN_DOMAIN;
+  return { domain: fallbackDomain, region: 'default' };
 }
 
 export interface CoturnValidationResult {
@@ -133,15 +184,22 @@ export function generateTurnCredentials(
   }
 
   const sanitizedUserId = userId.trim();
+  const opaqueSubject =
+    options.sessionCorrelationId && /^scid_[a-f0-9]{12,32}$/i.test(options.sessionCorrelationId.trim())
+      ? options.sessionCorrelationId.trim()
+      : sanitizedUserId;
   const turnSecret = options.secret ?? getTurnSecret();
   const ttlSeconds = getTurnCredentialTtlSeconds(options.ttlSeconds);
-  const turnDomain = (options.turnDomain ?? process.env.TURN_DOMAIN ?? DEFAULT_TURN_DOMAIN).trim() || DEFAULT_TURN_DOMAIN;
+  const regionalSelection = options.turnDomain
+    ? { domain: options.turnDomain.trim() || DEFAULT_TURN_DOMAIN, region: options.preferredRegion?.trim().toLowerCase() || 'explicit' }
+    : selectRegionalTurnDomain(options.preferredRegion, options.regionalPools);
+  const turnDomain = regionalSelection.domain;
 
   const nowMs = options.nowMs ?? Date.now();
   const issuedAt = Math.floor(nowMs / 1000);
   const { expiresAt, refreshAfterSeconds, refreshAt } = computeTurnRefreshSchedule(issuedAt, ttlSeconds);
 
-  const username = `${expiresAt}:${sanitizedUserId}`;
+  const username = `${expiresAt}:${opaqueSubject}`;
   const credential = crypto.createHmac('sha1', turnSecret).update(username).digest('base64');
 
   const iceServers: TurnIceServer[] = [
@@ -163,6 +221,8 @@ export function generateTurnCredentials(
     expiresAt,
     refreshAfterSeconds,
     refreshAt,
+    selectedRegion: regionalSelection.region,
+    ...(options.sessionCorrelationId ? { sessionCorrelationId: opaqueSubject } : {}),
   };
 }
 
