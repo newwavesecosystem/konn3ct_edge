@@ -214,6 +214,14 @@ export function MeetingShell() {
   const { appName, iconPath } = getAppBranding();
 
   const isPreAdmissionConnecting = !hasBeenAdmitted && !isBot && searchParams?.get('bot') !== 'true' && ['disconnected', 'fetching-token', 'connecting', 'reconnecting'].includes(webrtcStatus);
+  const isMeetingStageActive =
+    webrtcStatus !== 'waiting' &&
+    !isPreAdmissionConnecting &&
+    !['denied', 'kicked', 'failed', 'invalid-session', 'ended'].includes(webrtcStatus);
+
+  // Hooks MUST be called unconditionally before any early returns (prevents React error #310)
+  const audioHealth = useAudioHealthDiagnostics(!isBot && isMeetingStageActive);
+  useSessionDataUsage(!isBot && isMeetingStageActive);
 
   if (webrtcStatus === 'waiting' || isPreAdmissionConnecting) {
     const isWaitingForHost = webrtcStatus === 'waiting';
@@ -311,9 +319,6 @@ export function MeetingShell() {
       </div>
     );
   }
-
-  const audioHealth = useAudioHealthDiagnostics(!isBot);
-  useSessionDataUsage(!isBot);
 
   return (
     <div

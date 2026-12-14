@@ -106,6 +106,13 @@ jobs:
             /tmp/mobile-test-deps/node_modules
           key: ${{ runner.os }}-node20-modules-${{ hashFiles('package-lock.json', 'prisma/schema.prisma') }}
 
+      - name: Cache frontend node_modules
+        id: frontend-node-modules-cache
+        uses: actions/cache@v4
+        with:
+          path: frontend/node_modules
+          key: ${{ runner.os }}-node20-frontend-modules-${{ hashFiles('frontend/package-lock.json') }}
+
       - name: Install Dependencies
         if: steps.node-modules-cache.outputs.cache-hit != 'true'
         env:
@@ -114,6 +121,10 @@ jobs:
           npm ci
           npx prisma generate
           npm install --prefix /tmp/mobile-test-deps --no-save --no-package-lock --ignore-scripts zustand@5.0.13 axios@1.16.1
+
+      - name: Install Frontend Dependencies
+        if: steps.frontend-node-modules-cache.outputs.cache-hit != 'true'
+        run: npm --prefix frontend ci
 
       - name: Prepare Mobile Parity Test Stubs & Android Prebuild
         run: |
@@ -287,6 +298,28 @@ jobs:
 
       - name: Linting (Code Quality)
         run: npm run lint
+
+      - name: Frontend React Rules-of-Hooks & Typecheck Gate
+        run: |
+          cd frontend
+          npx eslint components app lib \
+            --rule "react-hooks/rules-of-hooks: error" \
+            --rule "react-hooks/set-state-in-effect: off" \
+            --rule "react-hooks/purity: off" \
+            --rule "react-hooks/refs: off" \
+            --rule "react-hooks/immutability: off" \
+            --rule "react-hooks/preserve-manual-memoization: off" \
+            --quiet
+          npx tsc --noEmit
+          npx vitest run \
+            __tests__/meeting-shell-hooks-order.test.ts \
+            __tests__/webrtc-recv-and-audio-recovery.test.ts \
+            __tests__/video-aspect.test.ts \
+            __tests__/caption-language-detection.test.ts \
+            __tests__/parse-meeting-destination.test.ts \
+            lib/__tests__/webrtc.test.ts \
+            lib/__tests__/webrtc-mic-recovery.test.ts \
+            lib/__tests__/audio-fault-discriminator.test.ts
 
       - name: Typechecking & Prisma Schema Validation
         run: |
