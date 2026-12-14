@@ -769,16 +769,10 @@ export function ParticipantTile({
             </span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'unstable_network' && (
-            <span title="Unstable Network"><SignalMedium className="w-3.5 h-3.5 text-yellow-400 drop-shadow-md" /></span>
+            <span title="Moderate signal"><SignalMedium className="w-3.5 h-3.5 text-yellow-400/80 drop-shadow-md" /></span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
-            <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-950/80 border border-red-500/40 text-red-200 text-[10px] font-medium" title="Poor Network — may not hear you clearly">
-              <SignalLow className="w-3 h-3 text-red-400" />
-              Weak Link
-            </span>
-          )}
-          {false && roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && (
-            <span title="Poor Network"><SignalLow className="w-3.5 h-3.5 text-red-500 drop-shadow-md" /></span>
+            <span title="Low signal"><SignalLow className="w-3.5 h-3.5 text-amber-400/90 drop-shadow-md" /></span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'device_performance_issue' && (
             <span title="Device Performance Issue"><AlertTriangle className="w-3.5 h-3.5 text-purple-400 drop-shadow-md" /></span>
