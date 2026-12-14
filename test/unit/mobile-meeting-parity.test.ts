@@ -776,7 +776,8 @@ describe('Mobile Meeting Parity — MediasoupService Behavioral Tests', () => {
     expect(useMeetingStore.getState().degradationStage).toBe('transcript_only');
     expect(mockAudioConsumer.pause).toHaveBeenCalled();
 
-    // Exit Transcript-Only Mode: resumes consumers and sends request_catchup_summary
+    // Exit Transcript-Only Mode after >=30s muted outage: resumes consumers and sends request_catchup_summary
+    (service as any)._degradedSinceTimestamp = Date.now() - 35_000;
     sentMessages = [];
     service.exitTranscriptOnlyMode();
     expect(service.degradationStage).toBe('normal');

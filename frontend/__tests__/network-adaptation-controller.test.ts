@@ -160,4 +160,36 @@ describe('Web NetworkAdaptationController — Google Meet / Zoom Congestion Stan
     expect(recovered.downlink).toBe('GOOD');
     expect(recovered.overall).toBe('GOOD');
   });
+
+  it('keeps routine mobile 4G 4% packet loss + 40ms jitter at FAIR (not POOR) so weak-connection alarms do not spam', () => {
+    const controller = new NetworkAdaptationController(0);
+
+    let pkts = 100;
+    let lost = 0;
+    let lastQuality = controller.getCurrentQuality();
+
+    for (let i = 0; i < 6; i++) {
+      pkts += 96;
+      lost += 4; // 4% packet loss (routine 4G)
+      lastQuality = controller.processStatsSnapshot({
+        nowMs: 4000 + i * 2000,
+        rttMs: 110,
+        jitterMs: 40,
+        totalBytesSent: 100000 + i * 150000,
+        totalBytesRecv: 100000 + i * 150000,
+        totalPacketsSent: pkts,
+        totalPacketsRecv: pkts,
+        inboundPacketsLost: lost,
+        outboundPacketsLost: 0,
+        framesEncoded: 30 * (i + 1),
+        framesDropped: 0,
+        availableOutgoingBitrate: 1200000,
+        iceState: 'connected',
+      });
+    }
+
+    expect(['GOOD', 'FAIR']).toContain(lastQuality.downlink);
+    expect(lastQuality.overall).not.toBe('POOR');
+    expect(lastQuality.overall).not.toBe('CRITICAL');
+  });
 });
