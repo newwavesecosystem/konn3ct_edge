@@ -17,10 +17,20 @@ export class MeetingMetricsReporter {
   private lastAudioOnly = false;
   private pendingAbrDowngrades = 0;
   private pendingAudioFirstFallbacks = 0;
+  private sessionCorrelationId: string | null = null;
   private readonly heartbeatIntervalMs: number;
 
-  constructor(heartbeatIntervalMs = 12000) {
+  constructor(heartbeatIntervalMs = 12000, sessionCorrelationId: string | null = null) {
     this.heartbeatIntervalMs = heartbeatIntervalMs;
+    this.sessionCorrelationId = sessionCorrelationId;
+  }
+
+  public setSessionCorrelationId(id: string | null): void {
+    this.sessionCorrelationId = id;
+  }
+
+  public getSessionCorrelationId(): string | null {
+    return this.sessionCorrelationId;
   }
 
   public reset(): void {
@@ -56,6 +66,7 @@ export class MeetingMetricsReporter {
     send({
       type: 'client_metrics_join',
       joinToVideoMs: elapsedMs,
+      ...(this.sessionCorrelationId ? { sessionCorrelationId: this.sessionCorrelationId } : {}),
     });
     return elapsedMs;
   }
@@ -103,6 +114,7 @@ export class MeetingMetricsReporter {
       networkQuality: sample.networkQuality ?? null,
       abrDowngradesDelta,
       audioFirstFallbacksDelta,
+      ...(this.sessionCorrelationId ? { sessionCorrelationId: this.sessionCorrelationId } : {}),
     });
     return true;
   }

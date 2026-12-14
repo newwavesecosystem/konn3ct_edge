@@ -7,6 +7,11 @@ import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3
 import { db } from '../db';
 import { logger } from '../logger';
 import { redis } from '../redis';
+import {
+  evaluateRecordingContinuity,
+  isPlayableRecordingStatus,
+  RecordingGapInterval,
+} from './recordingContinuity';
 
 const execAsync = promisify(exec);
 
@@ -124,33 +129,83 @@ export async function stitchRecording(recordingId: string): Promise<boolean> {
       return false;
     }
 
+    // Wait/defer if transcoder uploads are still in-flight for this recording
+    const pendingUploadsKey = `recording:${recordingId}:pending-uploads`;
+    const pendingUploads = typeof (redis as any).scard === 'function'
+      ? await (redis as any).scard(pendingUploadsKey).catch(() => 0)
+      : 0;
+    if (pendingUploads > 0) {
+      logger.info(`[Stitcher] Deferring stitch for ${recordingId}: ${pendingUploads} transcoder upload(s) still in flight.`);
+      return false;
+    }
+
     const totalSegmentsCount = await db.recordingSegment.count({
       where: { recordingId, status: { in: ['uploaded', 'UPLOADED_VERIFIED', 'COMPLETED', 'PARTIAL'] } }
     });
 
-    // If already finalized and completed with a master URL, skip unless new segments arrived
-    if (recording.status === 'completed' && recording.url) {
+    // If already finalized with a master URL, skip unless new segments arrived
+    if (isPlayableRecordingStatus(recording.status) && recording.url) {
       if (totalSegmentsCount > 1 && !recording.url.includes('_complete_')) {
         logger.info(`[Stitcher] Recording ${recordingId} has ${totalSegmentsCount} segments but only single-segment URL. Upgrading to full stitched video.`);
       } else {
-        logger.info(`[Stitcher] Recording ${recordingId} is already completed.`);
+        logger.info(`[Stitcher] Recording ${recordingId} is already finalized (${recording.status}).`);
         return true;
       }
     }
 
-    const segments = await db.recordingSegment.findMany({
-      where: {
-        recordingId,
-        status: { in: ['uploaded', 'UPLOADED_VERIFIED', 'COMPLETED', 'PARTIAL'] }
-      },
+    // Fetch ALL segments (including CORRUPT/FAILED/PARTIAL) so continuity evaluator never hides gaps
+    const allSegments = await db.recordingSegment.findMany({
+      where: { recordingId },
       orderBy: { segmentIndex: 'asc' }
     });
+
+    // Load recorded restart/outage gaps from Redis (if any)
+    let recordedGaps: RecordingGapInterval[] = [];
+    if (typeof (redis as any).lrange === 'function') {
+      try {
+        const rawGaps: string[] = await (redis as any).lrange(`recording:${recordingId}:gaps`, 0, -1);
+        recordedGaps = (rawGaps || [])
+          .map((item) => {
+            try { return JSON.parse(item); } catch { return null; }
+          })
+          .filter(Boolean);
+      } catch {
+        recordedGaps = [];
+      }
+    }
+
+    const segments = allSegments.filter((s: any) =>
+      ['uploaded', 'UPLOADED_VERIFIED', 'COMPLETED', 'PARTIAL'].includes(s.status)
+    );
+
+    const finalizedAt = recording.endedAt || new Date();
+    const continuity = evaluateRecordingContinuity(
+      {
+        id: recording.id,
+        startedAt: recording.startedAt,
+        endedAt: finalizedAt,
+        restartCount: (recording as any).restartCount ?? 0,
+      },
+      allSegments as any[],
+      recordedGaps,
+      finalizedAt
+    );
 
     if (!segments || segments.length === 0) {
       logger.warn(`[Stitcher] No uploaded segments found for recording ${recordingId}. Marking as failed.`);
       await db.recording.update({
         where: { id: recordingId },
-        data: { status: 'failed', failureReason: 'No uploaded segments found', endedAt: recording.endedAt || new Date() }
+        data: {
+          status: 'failed',
+          failureReason: continuity.failureReason || 'No uploaded segments found',
+          endedAt: finalizedAt,
+          expectedDurationSec: continuity.expectedDurationSec,
+          capturedDurationSec: 0,
+          coveragePercent: 0,
+          missingIntervals: continuity.missingIntervals as any,
+          restartCount: continuity.restartCount,
+          manifest: continuity.manifest as any,
+        } as any
       });
       return false;
     }
@@ -161,12 +216,22 @@ export async function stitchRecording(recordingId: string): Promise<boolean> {
       logger.warn(`[Stitcher] No segments with valid HTTP URLs for recording ${recordingId}. Marking as failed.`);
       await db.recording.update({
         where: { id: recordingId },
-        data: { status: 'failed', failureReason: 'No valid segment URLs', endedAt: recording.endedAt || new Date() }
+        data: {
+          status: 'failed',
+          failureReason: continuity.failureReason || 'No valid segment URLs',
+          endedAt: finalizedAt,
+          expectedDurationSec: continuity.expectedDurationSec,
+          capturedDurationSec: 0,
+          coveragePercent: 0,
+          missingIntervals: continuity.missingIntervals as any,
+          restartCount: continuity.restartCount,
+          manifest: continuity.manifest as any,
+        } as any
       });
       return false;
     }
 
-    logger.info(`[Stitcher] Found ${validSegments.length} valid segments for recording ${recordingId}.`);
+    logger.info(`[Stitcher] Found ${validSegments.length} playable / ${allSegments.length} total segments for ${recordingId} (evaluated status=${continuity.finalStatus}, coverage=${continuity.coveragePercent}%).`);
 
     // CASE 1: Single segment recorded - only finalize if recording is stopped and capture is done
     if (validSegments.length === 1) {
@@ -186,14 +251,21 @@ export async function stitchRecording(recordingId: string): Promise<boolean> {
       await db.recording.update({
         where: { id: recordingId },
         data: {
-          status: 'completed',
+          status: continuity.finalStatus,
           url: single.url,
           duration: durationSec,
-          endedAt: recording.endedAt || new Date()
-        }
+          endedAt: finalizedAt,
+          expectedDurationSec: continuity.expectedDurationSec,
+          capturedDurationSec: continuity.capturedDurationSec,
+          coveragePercent: continuity.coveragePercent,
+          missingIntervals: continuity.missingIntervals as any,
+          restartCount: continuity.restartCount,
+          manifest: continuity.manifest as any,
+          failureReason: continuity.failureReason,
+        } as any
       });
 
-      logger.info(`[Stitcher] Single segment recording ${recordingId} marked as completed: ${single.url}`);
+      logger.info(`[Stitcher] Single segment recording ${recordingId} finalized as ${continuity.finalStatus} (${continuity.coveragePercent}% coverage): ${single.url}`);
       return true;
     }
 
@@ -273,15 +345,24 @@ export async function stitchRecording(recordingId: string): Promise<boolean> {
     await db.recording.update({
       where: { id: recordingId },
       data: {
-        status: 'completed',
+        status: continuity.finalStatus,
         url: masterUrl,
         storageKey,
         storageBucket: bucket,
         contentType: 'video/mp4',
         duration: totalDurationSec,
-        endedAt: recording.endedAt || new Date()
-      }
+        endedAt: finalizedAt,
+        expectedDurationSec: continuity.expectedDurationSec,
+        capturedDurationSec: continuity.capturedDurationSec,
+        coveragePercent: continuity.coveragePercent,
+        missingIntervals: continuity.missingIntervals as any,
+        restartCount: continuity.restartCount,
+        manifest: continuity.manifest as any,
+        failureReason: continuity.failureReason,
+      } as any
     });
+
+    logger.info(`[Stitcher] Multi-segment recording ${recordingId} finalized as ${continuity.finalStatus} (${continuity.coveragePercent}% coverage, ${continuity.missingIntervals.length} gap(s)).`);
 
     return true;
   } catch (err) {

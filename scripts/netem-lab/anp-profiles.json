@@ -1,0 +1,66 @@
+{
+  "standard": "STD-RTC-v1.2",
+  "description": "African Network Personas (ANP-01 to ANP-06) for real UDP/RTP packet-impairment testing via Linux tc netem",
+  "profiles": [
+    {
+      "id": "ANP-01",
+      "name": "Urban Fiber / Clean 4G Baseline",
+      "rateKbps": 5000,
+      "delayMs": 35,
+      "jitterMs": 8,
+      "lossPercent": 0.2,
+      "duplicatePercent": 0,
+      "blockUdp": false
+    },
+    {
+      "id": "ANP-02",
+      "name": "Congested Urban 4G / Peak-Hour LTE",
+      "rateKbps": 900,
+      "delayMs": 140,
+      "jitterMs": 45,
+      "lossPercent": 3.5,
+      "duplicatePercent": 0.2,
+      "blockUdp": false
+    },
+    {
+      "id": "ANP-03",
+      "name": "Constrained 3G / Peri-Urban Mobile",
+      "rateKbps": 350,
+      "delayMs": 260,
+      "jitterMs": 80,
+      "lossPercent": 6.0,
+      "duplicatePercent": 0.5,
+      "blockUdp": false
+    },
+    {
+      "id": "ANP-04",
+      "name": "Severe Rural 3G / Edge Audio-Survival",
+      "rateKbps": 120,
+      "delayMs": 450,
+      "jitterMs": 120,
+      "lossPercent": 12.0,
+      "duplicatePercent": 1.0,
+      "blockUdp": false
+    },
+    {
+      "id": "ANP-05",
+      "name": "High-Jitter Satellite / Asymmetric Link",
+      "rateKbps": 600,
+      "delayMs": 620,
+      "jitterMs": 160,
+      "lossPercent": 4.0,
+      "duplicatePercent": 0.3,
+      "blockUdp": false
+    },
+    {
+      "id": "ANP-06",
+      "name": "Strict Enterprise Firewall (UDP Blocked -> TURN/TLS 443)",
+      "rateKbps": 1200,
+      "delayMs": 110,
+      "jitterMs": 25,
+      "lossPercent": 1.5,
+      "duplicatePercent": 0,
+      "blockUdp": true
+    }
+  ]
+}

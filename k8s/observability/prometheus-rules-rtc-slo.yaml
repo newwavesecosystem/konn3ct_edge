@@ -1,0 +1,55 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: conn3ct-std-rtc-v1-2-slos
+  labels:
+    release: prometheus
+    standard: std-rtc-v1.2
+spec:
+  groups:
+    - name: conn3ct.rtc.slo
+      interval: 30s
+      rules:
+        - alert: Conn3ctHighIceFailureRate
+          expr: increase(konn3ct_ice_failure_total[5m]) > 10
+          for: 2m
+          labels:
+            severity: critical
+            standard: STD-RTC-v1.2
+            control: RTC12-CON
+          annotations:
+            summary: "High ICE failure rate detected on Konn3ct RTC"
+            description: "More than 10 ICE failures occurred in the last 5 minutes. Check TURN relays and media pod connectivity."
+
+        - alert: Conn3ctElevatedPacketLoss
+          expr: rate(konn3ct_packet_loss_total[5m]) > 50
+          for: 3m
+          labels:
+            severity: warning
+            standard: STD-RTC-v1.2
+            control: RTC12-OBS
+          annotations:
+            summary: "Elevated SFU packet loss rate"
+            description: "SFU packet loss rate exceeded 50 packets/sec over 3 minutes."
+
+        - alert: Conn3ctRedisLatencyDegraded
+          expr: konn3ct_redis_latency_ms > 100
+          for: 2m
+          labels:
+            severity: warning
+            standard: STD-RTC-v1.2
+            control: RTC12-SRE
+          annotations:
+            summary: "Redis latency above 100ms SLO"
+            description: "Redis round-trip latency is {{ $value }}ms, threatening signaling and recorder lease stability."
+
+        - alert: Conn3ctPostgresLatencyDegraded
+          expr: konn3ct_pg_latency_ms > 200
+          for: 2m
+          labels:
+            severity: warning
+            standard: STD-RTC-v1.2
+            control: RTC12-SRE
+          annotations:
+            summary: "PostgreSQL latency above 200ms SLO"
+            description: "PostgreSQL query latency is {{ $value }}ms."

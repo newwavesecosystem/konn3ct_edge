@@ -130,9 +130,11 @@ spec:
         - name: recorder
           env:
             - name: MAX_CONCURRENT_BROWSERS
-              value: "5"
+              value: "2"
             - name: MAX_CONCURRENT_TRANSCODES
-              value: "3"
+              value: "2"
+            - name: RECORDER_MAX_MEMORY_PCT
+              value: "80"
           resources:
             requests:
               cpu: "500m"

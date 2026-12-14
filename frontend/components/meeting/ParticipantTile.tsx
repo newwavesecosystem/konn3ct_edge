@@ -747,6 +747,15 @@ export function ParticipantTile({
           {!isCameraEffectivelyOn && (
             <VideoOff className={cn("text-red-400 drop-shadow-md", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
           )}
+          {isCameraEffectivelyOn && !isSelf && health === 'stalled' && (
+            <span
+              data-testid="frozen-video-badge"
+              className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-600/90 text-white text-[10px] font-semibold shadow-md"
+              title="Last video frame frozen due to packet loss or weak connection"
+            >
+              Video frozen
+            </span>
+          )}
           {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting' || participant.degradationMode === 'disconnected') && (
             <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600/90 text-white text-[10px] font-semibold shadow-md animate-pulse" title="Participant connection dropped — reconnecting">
               <Loader2 className="w-3 h-3 animate-spin" />

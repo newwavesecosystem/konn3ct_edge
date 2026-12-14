@@ -68,8 +68,8 @@ export interface AdaptationConfig {
 export const DEFAULT_ADAPTATION_CONFIG: AdaptationConfig = {
   ewmaAlpha: 0.35,
   downgradeConfirmWindowMs: 4000,
-  upgradeHoldWindowMs: 3000,
-  cameraReenableHoldWindowMs: 8000,
+  upgradeHoldWindowMs: 18000,       // STD-RTC v1.2: 15-30s upgrade dwell to prevent oscillation
+  cameraReenableHoldWindowMs: 20000,
   perSpeakerAudioBitrateBps: 42000, // ~32kbps Opus + RTP/SRTP/UDP/IP overhead
   baseControlReserveBps: 35000,     // Signaling + RTCP + safety reserve
   fairRttMs: 380,

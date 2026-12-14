@@ -672,14 +672,19 @@ router.get('/meetings/:roomId/recordings', async (req, res) => {
     }
 
     const recordings = await db.recording.findMany({
-      where: { roomId: room.id, status: 'completed' },
+      where: { roomId: room.id, status: { in: ['completed', 'partial', 'degraded'] } },
       select: {
         id: true,
         title: true,
         url: true,
+        status: true,
         duration: true,
+        expectedDurationSec: true,
+        capturedDurationSec: true,
+        coveragePercent: true,
+        missingIntervals: true,
         createdAt: true,
-      },
+      } as any,
       orderBy: { createdAt: 'desc' }
     });
 
@@ -712,11 +717,11 @@ router.get('/recordings', async (req, res) => {
 
     const whereClause: any = {};
 
-    // Defaults to 'completed' unless explicitly requested otherwise (e.g. status=all or status=processing)
+    // Defaults to playable statuses ('completed', 'partial', 'degraded') unless explicitly requested otherwise
     if (status && status !== 'all') {
       whereClause.status = String(status);
     } else if (!status) {
-      whereClause.status = 'completed';
+      whereClause.status = { in: ['completed', 'partial', 'degraded'] };
     }
 
     if (email) {

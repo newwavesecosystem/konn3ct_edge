@@ -508,12 +508,18 @@ function computeScrollableGrid(containerW: number) {
   return { cols, tileW, tileH };
 }
 
+import { detectDeviceCapability } from "@/lib/device-capability";
+
 const MIN_TILE_WIDTH = 160;
 const MIN_TILE_HEIGHT = 110;
 const MAX_TILES_PER_PAGE = 25;
 
 function GridLayout({ participants }: { participants: Participant[] }) {
   const { gridOverflowMode } = useMeeting();
+  const deviceMaxTiles = useMemo(
+    () => Math.min(MAX_TILES_PER_PAGE, detectDeviceCapability().maxDecodedVideoTiles),
+    []
+  );
   const count = participants.length;
   const containerRef = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState(0);
@@ -549,12 +555,13 @@ function GridLayout({ participants }: { participants: Participant[] }) {
     setPage(0);
   }, [gridOverflowMode]);
 
-  // Can everything fit without scrolling/paging? (≤6 always fits; 7+ depends)
+  // Can everything fit without scrolling/paging? (bounded by deviceMaxTiles on low-end hardware)
   const fitsInViewport = useMemo(() => {
+    if (count > deviceMaxTiles) return false;
     if (count <= 6) return true;
     const solution = computeBestGrid(count, containerSize.w, containerSize.h);
     return solution.tileW >= IDEAL_TILE_WIDTH * 0.75 && solution.tileH >= IDEAL_TILE_HEIGHT * 0.75;
-  }, [count, containerSize]);
+  }, [count, containerSize, deviceMaxTiles]);
 
   // ── Bespoke layout for small counts ──
   if (fitsInViewport) {
@@ -580,15 +587,15 @@ function GridLayout({ participants }: { participants: Participant[] }) {
       if (
         fullSolution.tileW >= MIN_TILE_WIDTH &&
         fullSolution.tileH >= MIN_TILE_HEIGHT &&
-        count <= MAX_TILES_PER_PAGE
+        count <= deviceMaxTiles
       ) {
         return count;
       }
-      for (let pp = MAX_TILES_PER_PAGE; pp >= 4; pp--) {
+      for (let pp = deviceMaxTiles; pp >= 4; pp--) {
         const s = computeBestGrid(pp, containerSize.w, containerSize.h);
         if (s.tileW >= MIN_TILE_WIDTH && s.tileH >= MIN_TILE_HEIGHT) return pp;
       }
-      return Math.min(count, 9);
+      return Math.min(count, deviceMaxTiles);
     })();
 
     const totalPages = Math.max(1, Math.ceil(count / perPage));

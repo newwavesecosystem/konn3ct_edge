@@ -170,10 +170,17 @@ model Recording {
   contentType String?
   isPaid     Boolean  @default(false)
   priceKobo  Int      @default(0)
-  status     String   @default("processing") // starting, recording, stopping, processing, completed, failed
+  status     String   @default("processing") // starting, recording, stopping, processing, completed, partial, degraded, failed
   startedAt  DateTime @default(now())
   endedAt    DateTime?
-  duration   Int?     // Duration in seconds
+  duration   Int?     // Captured duration in seconds
+  expectedDurationSec Int?
+  capturedDurationSec Int?
+  coveragePercent     Float?
+  missingIntervals    Json?    // Array of { startMs, endMs, durationMs, reason, segmentIndex?, workerGeneration? }
+  restartCount        Int      @default(0)
+  manifest            Json?    // Expected-timeline manifest & continuity audit record
+  sessionCorrelationId String?
   failureReason String?
   isPublished Boolean @default(false)
   publishedAt DateTime?
@@ -202,6 +209,8 @@ model RecordingSegment {
   startedAt           DateTime?
   endedAt             DateTime?
   durationMs          Int?
+  expectedDurationMs  Int?
+  validationWarnings  Json?
 
   storageKey          String?
   url                 String?
