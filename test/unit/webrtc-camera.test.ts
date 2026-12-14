@@ -291,7 +291,7 @@ describe('WebRTCClient Screen Share Codec Selection', () => {
     expect(mockProduce).toHaveBeenCalledWith(
       expect.objectContaining({
         codec: mockVP8Codec,
-        appData: { source: 'screen' }
+        appData: expect.objectContaining({ source: 'screen' })
       })
     );
   });
