@@ -1703,9 +1703,16 @@ export function MeetingProvider({
           const canShowToast = (now - lastDegradationToastAtRef.current) >= 15_000;
           if (stage === 'transcript_only') {
             setIsCaptionsEnabled(true);
+            if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
+              toast.warning("Transcript Mode active — live captions are on so you can catch up.", {
+                id: 'transcript-mode-notice',
+                duration: 8000,
+              });
+            }
           } else if (stage === 'audio_only') {
             resumeAudioPlayback();
           } else if (stage === 'normal') {
+            toast.dismiss('transcript-mode-notice');
             resumeAudioPlayback();
           }
         };

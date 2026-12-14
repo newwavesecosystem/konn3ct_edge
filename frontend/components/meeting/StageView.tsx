@@ -231,7 +231,6 @@ function ResilienceStageOverlay() {
   } = useMeeting();
   const [quickReply, setQuickReply] = useState("");
   const [catchUpExpanded, setCatchUpExpanded] = useState(false);
-  const [weakBannerDismissed, setWeakBannerDismissed] = useState(false);
 
   const activeSpeakers = participants.filter((p) => p.isSpeaking && !p.isMuted);
 
@@ -305,48 +304,7 @@ function ResilienceStageOverlay() {
         </div>
       )}
 
-      {/* Stage 1: Compact 1-Line Audio-Only Notice (dismissible, never pushes video off-screen) */}
-      {degradationStage === "audio_only" && !weakBannerDismissed && (
-        <div
-          data-testid="weak-connection-banner"
-          className={cn(
-            "fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-md flex items-center justify-between gap-2 flex-wrap rounded-full border border-white/15 bg-zinc-900/92 backdrop-blur-md px-3.5 py-1.5 text-xs text-zinc-100 shadow-lg",
-            catchUpSummary ? "top-28" : "top-14"
-          )}
-        >
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-            <span className="truncate font-medium">
-              Audio-Only Mode • Video paused
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={exitAudioOnlyMode}
-              className="px-2.5 py-0.5 rounded-full bg-brand-green hover:bg-brand-green/90 text-white text-[11px] font-semibold transition-colors"
-            >
-              Restore Video
-            </button>
-            <button
-              type="button"
-              onClick={enterTranscriptOnlyMode}
-              className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 text-[11px] font-medium transition-colors"
-            >
-              Captions
-            </button>
-            <button
-              type="button"
-              onClick={() => setWeakBannerDismissed(true)}
-              aria-label="Dismiss audio-only notice"
-              title="Dismiss for this meeting"
-              className="px-1.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 text-[11px] transition-colors"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Stage 1 weak-internet / video-paused notification banner removed per product UX decision — adaptation runs silently */}
 
       {/* Stage 2: Dignified Transcript-Only Survival Mode ("Text Radio") */}
       {degradationStage === "transcript_only" && (
