@@ -369,8 +369,8 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
     });
     expect(prodController.getOverallQualityIndicator()).toBe('poor_network');
 
-    // 3. Recover: even if candidate transitions from FAIR (t=28s) to GOOD (t=33s),
-    // the upgrade timer is preserved and exits poor_network within upgradeHoldWindowMs (4.5s)
+    // 3. Recover: even if candidate transitions from FAIR (t=28s) to GOOD (t=47s),
+    // the upgrade timer is preserved and exits poor_network once upgradeHoldWindowMs (18s) elapses
     prodController.ingestSample({
       rttMs: 250, // FAIR
       uplinkLossPercent: 0,
@@ -389,7 +389,7 @@ describe('Mobile Meeting Parity — NetworkAdaptationController', () => {
       downlinkBitrateBps: 1500000,
       jitterMs: 8,
       activeUnmutedSpeakerCount: 1,
-      now: 33000, // 5s after recovery started at 28s (>= 4500ms upgradeHoldWindowMs)
+      now: 47000, // 19s after recovery started at 28s (>= 18000ms upgradeHoldWindowMs)
     });
     expect(prodController.getOverallQualityIndicator()).toBe('good');
   });
