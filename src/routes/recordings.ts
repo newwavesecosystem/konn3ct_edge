@@ -4,6 +4,8 @@ import { db } from '../db';
 import { logger } from '../logger';
 import { requireAuth, optionalAuth } from '../middleware/auth';
 import { launchRecorderBot } from '../services/recorderLauncher';
+import { checkRecordingAdmission } from '../services/recordingAdmission';
+import { resolveSessionCorrelationId, SESSION_CORRELATION_HEADER } from '../utils/correlation';
 import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import { redis } from '../redis';
@@ -116,6 +118,27 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
     const room = await db.room.findUnique({ where: { slug: roomSlug } });
     if (!room) return res.status(404).json({ error: 'Room not found' });
 
+    // Check cluster concurrency admission control (unless this room already has an active recording)
+    const existingActiveForRoom = await db.recording.findFirst({
+      where: { roomId: room.id, status: { in: ['starting', 'recording', 'stopping'] } }
+    });
+    if (!existingActiveForRoom) {
+      const admission = await checkRecordingAdmission();
+      if (!admission.admitted) {
+        logger.warn(`[Recordings] Admission rejected for room ${room.slug}: ${admission.reason}`);
+        return res.status(503).json({
+          error: 'Recording service is at capacity. Please retry shortly.',
+          code: 'RECORDING_CAPACITY_EXCEEDED',
+          details: admission,
+        });
+      }
+    }
+
+    const sessionCorrelationId = resolveSessionCorrelationId(
+      req.headers[SESSION_CORRELATION_HEADER],
+      req.body?.sessionCorrelationId
+    );
+
     // Serialize concurrent start attempts for the same room (in-process queue + Postgres row lock)
     const result = await withRoomRecordingStartLock(room.id, async () => {
       return db.$transaction(async (tx: any) => {
@@ -137,8 +160,9 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
             url: '',
             roomId: room.id,
             ownerId: room.ownerId,
-            status: 'starting'
-          }
+            status: 'starting',
+            sessionCorrelationId,
+          } as any
         });
         return { newRecording: newRec };
       });
@@ -170,6 +194,7 @@ recordingsRouter.post('/start', requireAuth, async (req: Request, res: Response)
       roomSlug,
       recordingId: recording.id,
       botToken,
+      sessionCorrelationId,
       url: `${frontendDomain.includes('localhost') ? 'http' : 'https'}://${frontendDomain}/recording/${roomSlug}?botToken=${botToken}`
     });
 
@@ -295,7 +320,22 @@ recordingsRouter.post('/:id/segments', recordingWebhookLimiter, async (req: Requ
       return res.status(403).json({ error: 'Token mismatch' });
     }
 
-    const { segmentIndex, url, durationMs, fileSize, status, storageKey, workerGeneration, recordingGeneration, checksum } = req.body;
+    const {
+      segmentIndex,
+      url,
+      durationMs,
+      expectedDurationMs,
+      fileSize,
+      status,
+      storageKey,
+      workerGeneration,
+      recordingGeneration,
+      checksum,
+      failureReason,
+      validationWarnings,
+      startedAt,
+      endedAt,
+    } = req.body;
     
     if (segmentIndex === undefined) {
       return res.status(400).json({ error: 'Missing segment metadata' });
@@ -331,6 +371,8 @@ recordingsRouter.post('/:id/segments', recordingWebhookLimiter, async (req: Requ
        }
     }
 
+    const parsedStartedAt = startedAt ? new Date(startedAt) : undefined;
+    const parsedEndedAt = endedAt ? new Date(endedAt) : undefined;
     const segment = await db.recordingSegment.upsert({
       where: {
         recordingId_segmentIndex: {
@@ -341,34 +383,50 @@ recordingsRouter.post('/:id/segments', recordingWebhookLimiter, async (req: Requ
       update: {
         url,
         durationMs: durationMs || 0,
+        expectedDurationMs: expectedDurationMs || undefined,
         fileSize: fileSize || 0,
         status: status || 'uploaded',
         storageKey: storageKey,
+        failureReason: failureReason || undefined,
+        validationWarnings: validationWarnings || undefined,
+        startedAt: parsedStartedAt && !isNaN(parsedStartedAt.getTime()) ? parsedStartedAt : undefined,
+        endedAt: parsedEndedAt && !isNaN(parsedEndedAt.getTime()) ? parsedEndedAt : undefined,
         workerGeneration: workerGeneration || 1,
         recordingGeneration: recordingGeneration || 1,
-        uploadedAt: status === 'uploaded' ? new Date() : undefined
-      },
+        uploadedAt: (status === 'uploaded' || status === 'PARTIAL') ? new Date() : undefined
+      } as any,
       create: {
         recordingId: id,
         segmentIndex,
         url,
         durationMs: durationMs || 0,
+        expectedDurationMs: expectedDurationMs || undefined,
         fileSize: fileSize || 0,
         status: status || 'uploaded',
         storageKey: storageKey,
+        failureReason: failureReason || undefined,
+        validationWarnings: validationWarnings || undefined,
+        startedAt: parsedStartedAt && !isNaN(parsedStartedAt.getTime()) ? parsedStartedAt : undefined,
+        endedAt: parsedEndedAt && !isNaN(parsedEndedAt.getTime()) ? parsedEndedAt : undefined,
         workerGeneration: workerGeneration || 1,
         recordingGeneration: recordingGeneration || 1,
-        uploadedAt: status === 'uploaded' ? new Date() : undefined
-      }
+        uploadedAt: (status === 'uploaded' || status === 'PARTIAL') ? new Date() : undefined
+      } as any
     });
 
-      // If the recording was requested to stop or is stopping, trigger stitching of all segments
+      // Only trigger stitching when recording is stopping/stopped AND worker lease is released AND no uploads remain pending
       const parentRec = await db.recording.findUnique({ where: { id } });
       const controlState = await redis.get(`recording:${id}:control`);
       if (parentRec && (parentRec.status === 'stopping' || parentRec.status === 'processing' || controlState === 'STOP_REQUESTED' || controlState === 'STOPPING' || controlState === 'STOPPED')) {
-        setTimeout(() => {
-          stitchRecording(id).catch(e => logger.error(`[Stitcher] Failed to stitch recording ${id}`, e));
-        }, 2000);
+        const hasLease = await redis.exists(`recording:${id}:lease`);
+        const pendingUploads = typeof (redis as any).scard === 'function'
+          ? await (redis as any).scard(`recording:${id}:pending-uploads`).catch(() => 0)
+          : 0;
+        if (!hasLease && pendingUploads === 0) {
+          setTimeout(() => {
+            stitchRecording(id).catch(e => logger.error(`[Stitcher] Failed to stitch recording ${id}`, e));
+          }, 5000);
+        }
       }
 
       res.status(200).json({ success: true, segment });
@@ -376,6 +434,51 @@ recordingsRouter.post('/:id/segments', recordingWebhookLimiter, async (req: Requ
       logger.error('Error saving segment:', err);
       res.status(500).json({ error: 'Internal server error' });
     }
+});
+
+recordingsRouter.post('/:id/callback/refresh-token', recordingWebhookLimiter, async (req: Request, res: Response) => {
+  try {
+    const id = req.params.id as string;
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Missing token' });
+    }
+    const token = authHeader.split(' ')[1];
+
+    let decoded: any;
+    try {
+      decoded = jwt.verify(token, getJwtSecret());
+    } catch {
+      return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+
+    if (decoded.purpose !== 'recording_bot' || decoded.recordingId !== id) {
+      return res.status(403).json({ error: 'Token mismatch' });
+    }
+
+    const recording = await db.recording.findUnique({ where: { id } });
+    if (!recording || !['starting', 'recording', 'stopping'].includes(recording.status)) {
+      return res.status(409).json({ error: 'Recording is no longer active' });
+    }
+
+    const refreshedToken = jwt.sign(
+      {
+        role: 'recorder',
+        purpose: 'recording_bot',
+        roomId: decoded.roomId,
+        roomSlug: decoded.roomSlug,
+        recordingId: id,
+        participantId: decoded.participantId,
+      },
+      getJwtSecret(),
+      { expiresIn: '4h' }
+    );
+
+    res.status(200).json({ botToken: refreshedToken, expiresInSeconds: 14400 });
+  } catch (err) {
+    logger.error('Error refreshing recorder bot token:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
 });
 
 recordingsRouter.post('/:id/callback/status', recordingWebhookLimiter, async (req: Request, res: Response) => {
@@ -479,8 +582,8 @@ recordingsRouter.get('/:id/play', optionalAuth, async (req: Request, res: Respon
     const recording = await db.recording.findUnique({ where: { id } });
     if (!recording) return res.status(404).json({ error: 'Recording not found' });
 
-    if (recording.status !== 'completed') {
-      return res.status(400).json({ error: 'Recording is not completed' });
+    if (!['completed', 'partial', 'degraded'].includes(recording.status)) {
+      return res.status(400).json({ error: 'Recording is not ready for playback' });
     }
 
     if (!recording.storageKey && !recording.url) {
@@ -529,8 +632,13 @@ recordingsRouter.get('/:id/play', optionalAuth, async (req: Request, res: Respon
       playbackUrl,
       expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
       recordingId: recording.id,
+      status: recording.status,
       accessType: recording.accessType,
-      duration: recording.duration
+      duration: recording.duration,
+      expectedDurationSec: (recording as any).expectedDurationSec ?? null,
+      capturedDurationSec: (recording as any).capturedDurationSec ?? recording.duration ?? null,
+      coveragePercent: (recording as any).coveragePercent ?? null,
+      missingIntervals: (recording as any).missingIntervals ?? [],
     });
   } catch (error) {
     logger.error('Error accessing recording media', error);

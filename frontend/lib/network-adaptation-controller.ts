@@ -6,6 +6,8 @@
  * and differential Consumer layer & priority management.
  */
 
+import { evaluateDevicePressure, type CpuPressureLevel } from './device-pressure-monitor';
+
 export type QualityTier = 'GOOD' | 'FAIR' | 'POOR' | 'CRITICAL';
 
 export type DiagnosticType = 
@@ -29,6 +31,9 @@ export interface DirectionalNetworkStats {
   availableDownlinkBps: number;
   frameDropRate: number;
   diagnosticType: DiagnosticType;
+  cpuPressure?: CpuPressureLevel;
+  lastTransitionReason?: string | null;
+  sessionCorrelationId?: string | null;
   epoch: number;
 }
 
@@ -60,6 +65,8 @@ export interface AdaptationPlan {
   uplinkTier: QualityTier;
   uplinkMaxSpatialLayer: number; // 0 (180p), 1 (360p), 2 (720p/1080p)
   uplinkPausedByNetwork: boolean;
+  reason?: string | null;
+  sessionCorrelationId?: string | null;
   changes: ConsumerAdaptationChange[];
 }
 
@@ -79,7 +86,11 @@ export class NetworkAdaptationController {
   private downlinkRecoverStreak: number = 0;
   private lastDownlinkTransitionTime: number = 0;
   private lastUplinkTransitionTime: number = 0;
-  private readonly MIN_DWELL_TIME_MS = 8000; // Minimum 8s between tier shifts to prevent borderline flapping
+  private readonly DOWNGRADE_DWELL_MS = 3000; // Fast downgrade protection (3s; bypassed on critical spike)
+  private readonly UPGRADE_DWELL_MS = 18000;  // STD-RTC v1.2: 15-30s upgrade dwell to prevent quality oscillation
+  private lastTransitionReason: string | null = null;
+  private lastCpuPressure: CpuPressureLevel = 'nominal';
+  private sessionCorrelationId: string | null = null;
 
   // EWMA Smoothed Values & Baseline RTT (Google Meet / Zoom RTT-inflation model)
   private smoothedRtt: number = 50;
@@ -158,7 +169,15 @@ export class NetworkAdaptationController {
     availableOutgoingBitrate?: number | null;
     iceState?: string;
     isRepublishing?: boolean;
+    computePressureState?: 'nominal' | 'fair' | 'serious' | 'critical' | null;
+    qualityLimitationReason?: string | null;
+    avgEncodeTimeMs?: number | null;
+    eventLoopLagMs?: number | null;
+    sessionCorrelationId?: string | null;
   }): DirectionalNetworkStats {
+    if (rawStats.sessionCorrelationId) {
+      this.sessionCorrelationId = rawStats.sessionCorrelationId;
+    }
     const elapsedSinceJoin = rawStats.nowMs - this.joinedAt;
     const dt = Math.max(0.5, (rawStats.nowMs - this.lastSampleTime) / 1000);
     this.lastSampleTime = rawStats.nowMs;
@@ -267,7 +286,7 @@ export class NetworkAdaptationController {
       rawStats.isRepublishing,
       rttInflationMs
     );
-    const targetUplinkTier = this.classifyUplinkTier(
+    let targetUplinkTier = this.classifyUplinkTier(
       this.smoothedRtt, 
       this.smoothedUplinkLoss, 
       availableUplinkBps,
@@ -277,7 +296,25 @@ export class NetworkAdaptationController {
       rttInflationMs
     );
 
-    // 5. Update State Machines with Hysteresis
+    // 4b. Ingest device CPU / thermal pressure signals into uplink tier (STD-RTC v1.2 RTC12-ADP)
+    const devicePressure = evaluateDevicePressure({
+      computePressureState: rawStats.computePressureState,
+      qualityLimitationReason: rawStats.qualityLimitationReason,
+      avgEncodeTimeMs: rawStats.avgEncodeTimeMs,
+      eventLoopLagMs: rawStats.eventLoopLagMs,
+      frameDropRate,
+    });
+    this.lastCpuPressure = devicePressure.level;
+    const tierSeverity: Record<QualityTier, number> = { GOOD: 0, FAIR: 1, POOR: 2, CRITICAL: 3 };
+    if (devicePressure.shouldCapUplinkToLow && tierSeverity[targetUplinkTier] < tierSeverity.POOR) {
+      targetUplinkTier = 'POOR';
+      this.lastTransitionReason = devicePressure.reason;
+    } else if (devicePressure.shouldCapUplinkToMedium && tierSeverity[targetUplinkTier] < tierSeverity.FAIR) {
+      targetUplinkTier = 'FAIR';
+      this.lastTransitionReason = devicePressure.reason;
+    }
+
+    // 5. Update State Machines with Asymmetric Hysteresis (fast downgrade, 18s upgrade dwell)
     this.updateDownlinkHysteresis(targetDownlinkTier, rawStats.nowMs, instantDownlinkLoss);
     this.updateUplinkHysteresis(targetUplinkTier, rawStats.nowMs, instantUplinkLoss);
     this.overallTier = this.computeOverallTier(this.uplinkTier, this.downlinkTier, frameDropRate);
@@ -296,6 +333,9 @@ export class NetworkAdaptationController {
       availableDownlinkBps,
       frameDropRate: parseFloat(frameDropRate.toFixed(2)),
       diagnosticType: this.determineDiagnosticType(frameDropRate),
+      cpuPressure: this.lastCpuPressure,
+      lastTransitionReason: this.lastTransitionReason,
+      sessionCorrelationId: this.sessionCorrelationId,
       epoch: this.epoch
     };
   }
@@ -481,38 +521,38 @@ export class NetworkAdaptationController {
 
     const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
 
-    // Critical fast-path: severe packet loss, extreme queueing delay (RTT inflation >= 450ms),
-    // or extreme RTT (>= 700ms) accompanied by packet loss
+    // Critical fast-path: severe packet loss (>= 6% smoothed / >= 8.5% instant),
+    // extreme queueing delay (RTT inflation >= 450ms), or extreme RTT (>= 700ms) with loss
     if (
       smoothedLossPercent >= 6.0 ||
-      instantLossPercent >= 8.0 ||
+      instantLossPercent >= 8.5 ||
       rttInflationMs >= 450 ||
       ((smoothedRttMs >= 700 || instantRttMs >= 750) && hasLoss) ||
-      (smoothedJitterMs >= 60 && hasLoss)
+      (smoothedJitterMs >= 70 && smoothedLossPercent >= 3.0)
     ) {
       return 'CRITICAL';
     }
 
-    // Poor thresholds: packet loss >= 3%, severe RTT inflation (>= 250ms),
-    // or low downlink bitrate ONLY when accompanied by actual packet loss
+    // Poor thresholds: >= 4.5% smoothed / >= 4.6% instant loss, severe RTT inflation (>= 250ms),
+    // or constrained bitrate with >= 2% loss (silent background ABR — zero UI banner)
     if (
-      smoothedLossPercent >= 3.0 ||
-      instantLossPercent >= 3.5 ||
+      smoothedLossPercent >= 4.5 ||
+      instantLossPercent >= 4.6 ||
       rttInflationMs >= 250 ||
-      (availableDownlinkBps < 400000 && hasLoss) ||
-      (smoothedJitterMs >= 35 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0))
+      (availableDownlinkBps < 400000 && smoothedLossPercent >= 2.0) ||
+      (smoothedJitterMs >= 50 && smoothedLossPercent >= 2.0)
     ) {
       return 'POOR';
     }
 
-    // Fair thresholds: packet loss >= 1%, moderate RTT inflation (>= 130ms),
-    // or constrained bitrate with loss
+    // Fair thresholds: mild congestion (>= 1.5% loss, moderate RTT inflation >= 130ms,
+    // or constrained bitrate with >= 1% loss) — silently scales simulcast layers without banners
     if (
-      smoothedLossPercent >= 1.0 ||
-      instantLossPercent >= 1.5 ||
+      smoothedLossPercent >= 1.5 ||
+      instantLossPercent >= 1.8 ||
       rttInflationMs >= 130 ||
-      (availableDownlinkBps < 800000 && (smoothedLossPercent >= 0.5 || instantLossPercent >= 1.0)) ||
-      (smoothedJitterMs >= 15 && (smoothedLossPercent >= 0.5 || instantLossPercent > 0))
+      (availableDownlinkBps < 800000 && smoothedLossPercent >= 1.0) ||
+      (smoothedJitterMs >= 25 && smoothedLossPercent >= 1.0)
     ) {
       return 'FAIR';
     }
@@ -537,7 +577,7 @@ export class NetworkAdaptationController {
 
     if (
       smoothedLossPercent >= 6.0 ||
-      instantLossPercent >= 8.0 ||
+      instantLossPercent >= 8.5 ||
       (availableUplinkBps < 100000 && hasLoss) ||
       rttInflationMs >= 450 ||
       (smoothedRttMs >= 800 && hasLoss)
@@ -546,21 +586,21 @@ export class NetworkAdaptationController {
     }
 
     // Use RTT inflation (queueing delay) rather than raw geography RTT so steady 140-260ms
-    // cross-continent fiber links with 0% loss are never misclassified as POOR/FAIR.
+    // cross-continent fiber links and routine 3-4% 4G blips stay calm.
     if (
-      smoothedLossPercent >= 3.0 ||
-      instantLossPercent >= 3.5 ||
-      (availableUplinkBps < 400000 && hasLoss) ||
+      smoothedLossPercent >= 4.5 ||
+      instantLossPercent >= 4.6 ||
+      (availableUplinkBps < 400000 && smoothedLossPercent >= 2.0) ||
       rttInflationMs >= 250 ||
-      (smoothedRttMs >= 450 && smoothedLossPercent >= 0.5)
+      (smoothedRttMs >= 450 && smoothedLossPercent >= 2.0)
     ) {
       return 'POOR';
     }
 
     if (
-      smoothedLossPercent >= 1.0 ||
-      instantLossPercent >= 1.5 ||
-      (availableUplinkBps < 800000 && (smoothedLossPercent >= 0.5 || instantLossPercent >= 1.0)) ||
+      smoothedLossPercent >= 1.5 ||
+      instantLossPercent >= 1.8 ||
+      (availableUplinkBps < 800000 && smoothedLossPercent >= 1.0) ||
       rttInflationMs >= 130
     ) {
       return 'FAIR';
@@ -585,24 +625,27 @@ export class NetworkAdaptationController {
         (this.smoothedDownlinkLoss >= 5 && this.smoothedJitter >= 35) || 
         this.smoothedRtt >= 600
       );
-      const isDwellPassed = (nowMs - this.lastDownlinkTransitionTime) >= this.MIN_DWELL_TIME_MS;
+      const isDowngradeDwellPassed = (nowMs - this.lastDownlinkTransitionTime) >= this.DOWNGRADE_DWELL_MS;
 
-      if ((this.downlinkDegradeStreak >= 2 || isCriticalSpike) && isDwellPassed) {
+      if (isCriticalSpike || (this.downlinkDegradeStreak >= 2 && isDowngradeDwellPassed)) {
+        this.lastTransitionReason = isCriticalSpike ? `downlink_critical_spike:${target}` : `downlink_degrade:${this.downlinkTier}->${target}`;
         this.downlinkTier = target;
         this.downlinkDegradeStreak = 0;
         this.lastDownlinkTransitionTime = nowMs;
       }
     } else if (targetRank < currentRank) {
-      // Recovering: requires 5 consecutive clean windows (~10s)
+      // Recovering: requires 5 consecutive clean windows AND 18s upgrade dwell (STD-RTC v1.2)
       this.downlinkDegradeStreak = 0;
       this.downlinkRecoverStreak++;
 
-      const isDwellPassed = (nowMs - this.lastDownlinkTransitionTime) >= this.MIN_DWELL_TIME_MS;
+      const isUpgradeDwellPassed = (nowMs - this.lastDownlinkTransitionTime) >= this.UPGRADE_DWELL_MS;
 
-      if (this.downlinkRecoverStreak >= 5 && isDwellPassed) {
+      if (this.downlinkRecoverStreak >= 5 && isUpgradeDwellPassed) {
         // Step up by 1 tier gradually rather than jumping all the way to GOOD
         const ranks: QualityTier[] = ['GOOD', 'FAIR', 'POOR', 'CRITICAL'];
-        this.downlinkTier = ranks[currentRank - 1];
+        const nextTier = ranks[currentRank - 1];
+        this.lastTransitionReason = `downlink_recover:${this.downlinkTier}->${nextTier}`;
+        this.downlinkTier = nextTier;
         this.downlinkRecoverStreak = 0;
         this.lastDownlinkTransitionTime = nowMs;
       }
@@ -626,9 +669,10 @@ export class NetworkAdaptationController {
         this.smoothedUplinkLoss >= 8 || 
         this.smoothedRtt >= 600
       );
-      const isDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.MIN_DWELL_TIME_MS;
+      const isDowngradeDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.DOWNGRADE_DWELL_MS;
 
-      if ((this.uplinkDegradeStreak >= 2 || isCriticalSpike) && isDwellPassed) {
+      if (isCriticalSpike || (this.uplinkDegradeStreak >= 2 && isDowngradeDwellPassed)) {
+        this.lastTransitionReason = isCriticalSpike ? `uplink_critical_spike:${target}` : `uplink_degrade:${this.uplinkTier}->${target}`;
         this.uplinkTier = target;
         this.uplinkDegradeStreak = 0;
         this.lastUplinkTransitionTime = nowMs;
@@ -637,11 +681,13 @@ export class NetworkAdaptationController {
       this.uplinkDegradeStreak = 0;
       this.uplinkRecoverStreak++;
 
-      const isDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.MIN_DWELL_TIME_MS;
+      const isUpgradeDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.UPGRADE_DWELL_MS;
 
-      if (this.uplinkRecoverStreak >= 5 && isDwellPassed) {
+      if (this.uplinkRecoverStreak >= 5 && isUpgradeDwellPassed) {
         const ranks: QualityTier[] = ['GOOD', 'FAIR', 'POOR', 'CRITICAL'];
-        this.uplinkTier = ranks[currentRank - 1];
+        const nextTier = ranks[currentRank - 1];
+        this.lastTransitionReason = `uplink_recover:${this.uplinkTier}->${nextTier}`;
+        this.uplinkTier = nextTier;
         this.uplinkRecoverStreak = 0;
         this.lastUplinkTransitionTime = nowMs;
       }

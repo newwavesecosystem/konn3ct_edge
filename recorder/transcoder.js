@@ -141,6 +141,8 @@ async function run() {
   const workerGenerationStr = args[7];
   const workerGeneration = workerGenerationStr ? parseInt(workerGenerationStr) : 1;
   const isCrash = args[8] === 'true';
+  const startedAtIso = args[9] || null;
+  const endedAtIso = args[10] || null;
 
   if (!roomId || !recordingId || !botToken || !outputPathRaw) {
     console.error("Missing arguments");
@@ -174,39 +176,61 @@ async function run() {
     try {
         ffprobeResult = await checkFfprobe(outputPathRaw, recordingId);
     } catch(err) {
-        if (isCrash) {
-           console.error(`[${recordingId}] Crash segment is completely invalid or empty.`, err);
+        console.error(`[${recordingId}] Segment ${segmentIndex} failed ffprobe (isCrash=${isCrash}). Reporting CORRUPT to backend.`, err);
+        if (segmentIndex !== undefined && !isNaN(segmentIndex)) {
            await notifyBackendWithRetry(backendUrl, `/api/recordings/${recordingId}/segments`, recordingId, botToken, {
              segmentIndex: segmentIndex,
              url: null,
              durationMs: 0,
+             expectedDurationMs: 60000,
              fileSize: fs.existsSync(outputPathRaw) ? fs.statSync(outputPathRaw).size : 0,
              status: 'CORRUPT',
+             failureReason: err.message || 'ffprobe_failed',
+             startedAt: startedAtIso,
+             endedAt: endedAtIso,
              workerGeneration
            });
-           process.exit(0); // Exit successfully since we reported the corruption
-        } else {
-           throw err;
+           process.exit(0); // Reported corruption explicitly so continuity manifest tracks the gap
         }
+        throw err;
     }
 
     const outputPathMp4 = outputPathRaw;
 
     let finalDuration = 0;
     let finalStatus = 'uploaded';
+    const validationWarnings = [];
+    let validationFailureReason = null;
     try {
       finalDuration = await validateMp4(outputPathMp4, recordingId);
     } catch (e) {
-      if (isCrash) {
-          console.log(`[${recordingId}] Crash segment has defects but we will upload as PARTIAL.`, e.message);
-          finalStatus = 'PARTIAL';
-          // Estimate duration from ffprobe if validateMp4 failed but it's a crash
-          if (ffprobeResult && ffprobeResult.format && ffprobeResult.format.duration) {
-              finalDuration = parseFloat(ffprobeResult.format.duration);
-          }
+      const msg = e && e.message ? e.message : String(e);
+      if (ffprobeResult && ffprobeResult.format && ffprobeResult.format.duration) {
+        finalDuration = parseFloat(ffprobeResult.format.duration) || 0;
+      }
+      if (finalDuration > 0) {
+        // Upload the playable segment as PARTIAL with explicit warning rather than silently dropping it
+        console.warn(`[${recordingId}] Segment ${segmentIndex} had validation warning (isCrash=${isCrash}); uploading as PARTIAL: ${msg}`);
+        finalStatus = 'PARTIAL';
+        validationWarnings.push(msg);
+        validationFailureReason = msg;
       } else {
-          console.error(`[${recordingId}] Validation failed:`, e);
-          process.exit(1);
+        console.error(`[${recordingId}] Validation failed with 0s duration; reporting VALIDATION_FAILED:`, e);
+        if (segmentIndex !== undefined && !isNaN(segmentIndex)) {
+          await notifyBackendWithRetry(backendUrl, `/api/recordings/${recordingId}/segments`, recordingId, botToken, {
+            segmentIndex: segmentIndex,
+            url: null,
+            durationMs: 0,
+            expectedDurationMs: 60000,
+            fileSize: fs.existsSync(outputPathMp4) ? fs.statSync(outputPathMp4).size : 0,
+            status: 'VALIDATION_FAILED',
+            failureReason: msg,
+            startedAt: startedAtIso,
+            endedAt: endedAtIso,
+            workerGeneration
+          });
+        }
+        process.exit(1);
       }
     }
 
@@ -249,9 +273,14 @@ async function run() {
           {
             segmentIndex: segmentIndex,
             url: finalUrl,
-            durationMs: finalDuration * 1000,
+            durationMs: Math.round(finalDuration * 1000),
+            expectedDurationMs: 60000,
             fileSize: fs.statSync(outputPathMp4).size,
             status: finalStatus,
+            failureReason: validationFailureReason,
+            validationWarnings: validationWarnings.length > 0 ? validationWarnings : undefined,
+            startedAt: startedAtIso,
+            endedAt: endedAtIso,
             workerGeneration
           }
         );

@@ -27,9 +27,12 @@ import {
   Bell
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useSessionDataUsage } from "@/hooks/useSessionDataUsage";
+import { formatMB } from "@/lib/session-data-tracker";
 
 export function SettingsPanel() {
   const isIOS = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent);
+  const dataUsage = useSessionDataUsage(false);
   const { theme, setTheme } = useMeetingTheme();
   const { 
     devices, 
@@ -419,6 +422,23 @@ export function SettingsPanel() {
             checked={isAudioOnlyModeEnabled} 
             onChange={setIsAudioOnlyModeEnabled}
           />
+          <div
+            data-testid="settings-measured-data-usage"
+            className="rounded-xl px-3 py-2.5 text-xs space-y-1"
+            style={{ backgroundColor: "var(--mt-bg-control)", border: "1px solid var(--mt-border)" }}
+          >
+            <div className="flex items-center justify-between font-medium">
+              <span style={{ color: "var(--mt-text)" }}>Measured Media Data</span>
+              <span style={{ color: "var(--color-brand-green)" }}>{formatMB(dataUsage.totalMB)}</span>
+            </div>
+            <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--mt-text-muted)" }}>
+              <span>Upload: {formatMB(dataUsage.uploadMB)}</span>
+              <span>Download: {formatMB(dataUsage.downloadMB)}</span>
+            </div>
+            <p className="text-[10px]" style={{ color: "var(--mt-text-faint)" }}>
+              Measured WebRTC audio/video media bytes for this session.
+            </p>
+          </div>
           <SettingsToggle 
             label="Always mute on join" 
             checked={isAlwaysMuteOnJoin} 

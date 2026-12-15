@@ -2,8 +2,9 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Star, ArrowLeft, LogIn, LayoutDashboard, Video } from "lucide-react";
+import { Star, ArrowLeft, LogIn, LayoutDashboard, Video, Activity } from "lucide-react";
 import { parseMeetingDestination } from "@/lib/parse-meeting-destination";
+import { loadSessionDataSnapshot, formatMB, type MediaDataUsageSnapshot } from "@/lib/session-data-tracker";
 
 export default function PostMeetingPage({ params }: { params: Promise<{ roomId: string }> }) {
   const resolvedParams = React.use(params);
@@ -19,6 +20,8 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
   const [logoutUrl, setLogoutUrl] = useState<string | null>(null);
   const [joinInput, setJoinInput] = useState("");
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [mediaUsage, setMediaUsage] = useState<MediaDataUsageSnapshot | null>(null);
+  const showQaDiagnostics = process.env.NEXT_PUBLIC_QA_DIAGNOSTICS === "true";
 
   useEffect(() => {
     // Read parameters passed from the exit logic
@@ -27,7 +30,10 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (roleParam) setRole(roleParam);
     if (logoutParam) setLogoutUrl(logoutParam);
-  }, [searchParams]);
+    if (showQaDiagnostics && resolvedParams?.roomId) {
+      setMediaUsage(loadSessionDataSnapshot(resolvedParams.roomId));
+    }
+  }, [searchParams, resolvedParams?.roomId, showQaDiagnostics]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -94,9 +100,37 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
         
         <div className="relative z-10">
           <h1 className="text-3xl font-bold text-center mb-2">Meeting Ended</h1>
-          <p className="text-center text-white/60 mb-8">
+          <p className="text-center text-white/60 mb-6">
             Thank you for participating! How was your experience?
           </p>
+
+          {showQaDiagnostics && mediaUsage && mediaUsage.totalBytes > 0 && (
+            <div
+              data-testid="post-meeting-data-usage"
+              className="mb-6 rounded-2xl border border-white/10 bg-white/[0.04] p-4"
+            >
+              <div className="flex items-center justify-between text-xs text-white/60 mb-2">
+                <span className="flex items-center gap-1.5 font-medium text-white/80">
+                  <Activity className="w-3.5 h-3.5 text-brand-green" />
+                  Measured Media Data Used
+                </span>
+                <span className="font-semibold text-white">{formatMB(mediaUsage.totalMB)} total</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-lg bg-white/5 px-3 py-2">
+                  <span className="text-white/50 block">Uploaded</span>
+                  <span className="font-semibold text-white">{formatMB(mediaUsage.uploadMB)}</span>
+                </div>
+                <div className="rounded-lg bg-white/5 px-3 py-2">
+                  <span className="text-white/50 block">Downloaded</span>
+                  <span className="font-semibold text-white">{formatMB(mediaUsage.downloadMB)}</span>
+                </div>
+              </div>
+              <p className="text-[11px] text-white/40 mt-2">
+                Measured WebRTC audio and video media bytes for this browser session.
+              </p>
+            </div>
+          )}
 
           {!submitted ? (
             <form onSubmit={handleSubmit} className="space-y-6">

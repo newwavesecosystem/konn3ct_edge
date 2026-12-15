@@ -3,7 +3,9 @@
 import React, { useState } from "react";
 import { useMeeting } from "@/lib/meeting-context";
 import { getVisibleHumanParticipants } from "@/lib/participants";
-import { Copy, Check, Link2, Clock, Users, Shield, Radio, Gift, Timer } from "lucide-react";
+import { Copy, Check, Link2, Clock, Users, Shield, Radio, Gift, Timer, Activity } from "lucide-react";
+import { useSessionDataUsage } from "@/hooks/useSessionDataUsage";
+import { formatMB } from "@/lib/session-data-tracker";
 
 export function MeetingInfoPanel() {
   const { 
@@ -19,6 +21,7 @@ export function MeetingInfoPanel() {
     isRecording,
     recordingStatus
   } = useMeeting();
+  const dataUsage = useSessionDataUsage(false);
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -132,6 +135,11 @@ export function MeetingInfoPanel() {
             icon={<Radio className="w-4 h-4" />}
             label="Recording"
             value={isRecording || recordingStatus === 'recording' ? "ON" : (recordingStatus === 'starting' ? "Starting..." : (recordingStatus === 'processing' ? "Processing..." : "OFF"))}
+          />
+          <InfoStat
+            icon={<Activity className="w-4 h-4" />}
+            label="Media Data Used"
+            value={`↑ ${formatMB(dataUsage.uploadMB)} / ↓ ${formatMB(dataUsage.downloadMB)}`}
           />
         </div>
 

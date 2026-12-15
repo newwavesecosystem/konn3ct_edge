@@ -1624,57 +1624,14 @@ export function MeetingProvider({
           }
           setAudioTrackVersion(v => v + 1);
         };
-        let lastNetworkToastTime = 0;
         client.onNetworkQualityChange = (quality) => {
-          const now = Date.now();
-          const canToast = now - lastNetworkToastTime > 30000;
-
-          if (quality === 'poor_network') {
-            if (canToast) {
-              if (prefsRef.current.notifications.playSystemSound) {
-                // Play Warning Sound (triple beep)
-                playNotificationSound(300, 0.1, 0.1);
-                setTimeout(() => playNotificationSound(400, 0.1, 0.1), 150);
-                setTimeout(() => playNotificationSound(300, 0.1, 0.1), 300);
-              }
-            }
-
-            if (webrtcClient.current && !webrtcClient.current.isLowBandwidth) {
-              if (canToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-                toast.error("Network is extremely poor. Enabling Low Bandwidth mode to save bandwidth.", { duration: 6000 });
-                lastNetworkToastTime = now;
-              }
-              webrtcClient.current.isLowBandwidth = true;
-              setIsLowBandwidthEnabled(true);
-            }
-          } else if (quality === 'unstable_network') {
-            if (canToast) {
-              lastNetworkToastTime = now;
-            }
-          } else if (quality === 'good') {
-            if (webrtcClient.current && webrtcClient.current.isLowBandwidth) {
-              if (canToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-                toast.success("Network connection stabilized. Disabling Low Bandwidth mode.", { duration: 5000 });
-                lastNetworkToastTime = now;
-              }
-              webrtcClient.current.isLowBandwidth = false;
-              setIsLowBandwidthEnabled(false);
-            }
-          }
-          
-          // Always update local user's network quality indicator
+          // Silent background adaptation: never play alarming beeps, show noisy weak-network toasts,
+          // or override the user's manual Low Bandwidth setting.
           setParticipants(prev => prev.map(p => p.id === currentUser.id ? { ...p, networkQuality: quality } : p));
         };
 
-        client.onDirectionalNetworkQualityChange = (stats) => {
-          // Provide subtle feedback if downlink or uplink enters CRITICAL
-          const now = Date.now();
-          if (stats.downlink === 'CRITICAL' || stats.uplink === 'CRITICAL') {
-            if (now - lastNetworkToastTime > 30000 && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-              toast.error("Severe network degradation detected. Preserving audio and meeting controls.", { duration: 5000 });
-              lastNetworkToastTime = now;
-            }
-          }
+        client.onDirectionalNetworkQualityChange = () => {
+          // Adaptation runs silently in the background; actionable audio faults are surfaced by AudioHealthBanner.
         };
 
         client.onDonationStatusReceived = (active) => {
@@ -1720,16 +1677,13 @@ export function MeetingProvider({
             ) {
               const now = Date.now();
               const lastToast = peerPoorLinkToastRef.current.get(target.id) || 0;
-              const isSevere = quality === 'reconnecting' || quality === 'poor_network' || degradationMode === 'transcript_only' || degradationMode === 'reconnecting';
-              // World-class standard (Zoom / Meet / Teams): only toast peer network drops if the room is small (<= 10)
-              // OR if that peer is actively speaking / screen sharing. Never toast for 500 silent unmuted participants.
-              if (isSevere && (target.isSpeaking || target.isScreenSharing || prev.length <= 10) && (now - lastToast > 60000)) {
+              const isReconnecting = quality === 'reconnecting' || degradationMode === 'reconnecting';
+              // Only notify when an active speaker/sharer (or small-room peer) actually drops & reconnects;
+              // never toast for transient weak-link fluctuations.
+              if (isReconnecting && (target.isSpeaking || target.isScreenSharing || prev.length <= 10) && (now - lastToast > 60000)) {
                 peerPoorLinkToastRef.current.set(target.id, now);
                 if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-                  const statusMsg = quality === 'reconnecting' || degradationMode === 'reconnecting'
-                    ? `${target.name}'s connection dropped — reconnecting (they cannot hear you right now).`
-                    : `${target.name}'s connection is weak — they may not hear you clearly.`;
-                  toast.warning(statusMsg, { id: `peer-net-${target.id}`, duration: 4500 });
+                  toast.warning(`${target.name}'s connection dropped — reconnecting.`, { id: `peer-net-${target.id}`, duration: 4000 });
                 }
               }
             }
@@ -1750,21 +1704,16 @@ export function MeetingProvider({
           if (stage === 'transcript_only') {
             setIsCaptionsEnabled(true);
             if (prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-              lastDegradationToastAtRef.current = now;
-              toast.warning("Switched to Live Transcript Survival Mode so you don't miss the discussion while your signal is weak.", { id: 'degradation-stage', duration: 6000 });
+              toast.warning("Transcript Mode active — live captions are on so you can catch up.", {
+                id: 'transcript-mode-notice',
+                duration: 8000,
+              });
             }
           } else if (stage === 'audio_only') {
             resumeAudioPlayback();
-            if (canShowToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-              lastDegradationToastAtRef.current = now;
-              toast.info("Weak connection — video paused automatically to keep your voice clear.", { id: 'degradation-stage', duration: 4000 });
-            }
           } else if (stage === 'normal') {
+            toast.dismiss('transcript-mode-notice');
             resumeAudioPlayback();
-            if (canShowToast && prefsRef.current.notifications.enableAllToasts && prefsRef.current.notifications.showSystemToasts) {
-              lastDegradationToastAtRef.current = now;
-              toast.success("Connection restored to normal.", { id: 'degradation-stage', duration: 3000 });
-            }
           }
         };
 

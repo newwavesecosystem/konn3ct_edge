@@ -26,6 +26,7 @@ import {
 import type { Participant } from "@/lib/types/meeting";
 import { useMeeting } from "@/lib/meeting-context";
 import { useVideoHealth } from "../../hooks/useVideoHealth";
+import { computeVideoFitMode, type VideoFitMode } from "@/lib/video-aspect";
 
 interface ParticipantTileProps {
   participant: Participant;
@@ -123,6 +124,44 @@ export function ParticipantTile({
     if (containerRef.current) observer.observe(containerRef.current);
     return () => observer.disconnect();
   }, [isRecorderMode]);
+
+  // Orientation-aware Google Meet framing: track incoming video & tile dimensions
+  const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [tileDims, setTileDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [tileFitOverride, setTileFitOverride] = useState<VideoFitMode | null>(null);
+
+  React.useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncTileSize = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      setTileDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    syncTileSize();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncTileSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const syncVideoDimensions = React.useCallback((el: HTMLVideoElement | null) => {
+    if (!el) return;
+    const w = el.videoWidth || 0;
+    const h = el.videoHeight || 0;
+    if (w > 0 && h > 0) {
+      setVideoDims((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    }
+  }, []);
+
+  const effectiveFitMode = computeVideoFitMode({
+    videoWidth: videoDims.w,
+    videoHeight: videoDims.h,
+    tileWidth: tileDims.w,
+    tileHeight: tileDims.h,
+    forceOriginalRatio: isOriginalRatioEnabled,
+    userOverride: tileFitOverride,
+  });
 
   const isSelf =
     participant.id === currentUser.id ||
@@ -418,8 +457,8 @@ export function ParticipantTile({
         <div
           className="absolute inset-0 flex items-center justify-center"
           style={
-            isLarge
-              ? { backgroundColor: "#111111" }
+            isLarge || effectiveFitMode === "contain"
+              ? { backgroundColor: "#14171a" }
               : {
                   background:
                     "linear-gradient(135deg, var(--mt-bg-tile-camera), var(--mt-bg-tile), var(--mt-bg-tile-alt2))",
@@ -433,9 +472,11 @@ export function ParticipantTile({
             autoPlay
             playsInline
             muted
+            onLoadedMetadata={(e) => syncVideoDimensions(e.currentTarget)}
+            onResize={(e) => syncVideoDimensions(e.currentTarget)}
             className={cn(
               "w-full h-full",
-              isOriginalRatioEnabled ? "object-contain" : "object-cover",
+              effectiveFitMode === "contain" ? "object-contain" : "object-cover",
               health === 'recovering' && "opacity-50"
             )}
             style={{
@@ -577,6 +618,20 @@ export function ParticipantTile({
                       Stop Share
                     </button>
                   )}
+                  {isCameraEffectivelyOn && (
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-[var(--mt-text)] hover:bg-[var(--mt-bg-hover)] flex items-center gap-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTileFitOverride(effectiveFitMode === "contain" ? "cover" : "contain");
+                        setShowMenu(false);
+                      }}
+                    >
+                      <Maximize className="w-4 h-4 text-[var(--mt-text-muted)]" />
+                      {effectiveFitMode === "contain" ? "Crop to fill tile" : "Show full video"}
+                    </button>
+                  )}
                   {participant.id !== currentUser.id && (
                     <button
                       type="button"
@@ -692,6 +747,15 @@ export function ParticipantTile({
           {!isCameraEffectivelyOn && (
             <VideoOff className={cn("text-red-400 drop-shadow-md", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
           )}
+          {isCameraEffectivelyOn && !isSelf && health === 'stalled' && (
+            <span
+              data-testid="frozen-video-badge"
+              className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-600/90 text-white text-[10px] font-semibold shadow-md"
+              title="Last video frame frozen due to packet loss or weak connection"
+            >
+              Video frozen
+            </span>
+          )}
           {(participant.networkQuality === 'reconnecting' || participant.degradationMode === 'reconnecting' || participant.degradationMode === 'disconnected') && (
             <span className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600/90 text-white text-[10px] font-semibold shadow-md animate-pulse" title="Participant connection dropped — reconnecting">
               <Loader2 className="w-3 h-3 animate-spin" />
@@ -705,16 +769,10 @@ export function ParticipantTile({
             </span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'unstable_network' && (
-            <span title="Unstable Network"><SignalMedium className="w-3.5 h-3.5 text-yellow-400 drop-shadow-md" /></span>
+            <span title="Moderate signal"><SignalMedium className="w-3.5 h-3.5 text-yellow-400/80 drop-shadow-md" /></span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && participant.degradationMode !== 'transcript_only' && (
-            <span className="flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-950/80 border border-red-500/40 text-red-200 text-[10px] font-medium" title="Poor Network — may not hear you clearly">
-              <SignalLow className="w-3 h-3 text-red-400" />
-              Weak Link
-            </span>
-          )}
-          {false && roomSettings?.networkDetectionEnabled && participant.networkQuality === 'poor_network' && (
-            <span title="Poor Network"><SignalLow className="w-3.5 h-3.5 text-red-500 drop-shadow-md" /></span>
+            <span title="Low signal"><SignalLow className="w-3.5 h-3.5 text-amber-400/90 drop-shadow-md" /></span>
           )}
           {roomSettings?.networkDetectionEnabled && participant.networkQuality === 'device_performance_issue' && (
             <span title="Device Performance Issue"><AlertTriangle className="w-3.5 h-3.5 text-purple-400 drop-shadow-md" /></span>

@@ -1,0 +1,57 @@
+{
+  "title": "Konn3ct STD-RTC v1.2 Production Quality Cockpit",
+  "uid": "konn3ct-std-rtc-v1-2",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "tags": ["konn3ct", "webrtc", "std-rtc-v1.2"],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Active SFU Routers (Rooms)",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "targets": [{ "expr": "sum(konn3ct_active_routers)" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Active Producers / Consumers",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "targets": [
+        { "expr": "sum(konn3ct_active_producers)", "legendFormat": "Producers" },
+        { "expr": "sum(konn3ct_active_consumers)", "legendFormat": "Consumers" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "SFU Inbound vs Outbound Bitrate (bps)",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "sum(konn3ct_inbound_bitrate)", "legendFormat": "Inbound bps" },
+        { "expr": "sum(konn3ct_outbound_bitrate)", "legendFormat": "Outbound bps" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "ICE Failures & Packet Loss Rate",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "targets": [
+        { "expr": "rate(konn3ct_ice_failure_total[5m])", "legendFormat": "ICE Failures/s" },
+        { "expr": "rate(konn3ct_packet_loss_total[5m])", "legendFormat": "Packet Loss/s" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Redis & PostgreSQL Latency (ms)",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 6 },
+      "targets": [
+        { "expr": "max(konn3ct_redis_latency_ms)", "legendFormat": "Redis ms" },
+        { "expr": "max(konn3ct_pg_latency_ms)", "legendFormat": "Postgres ms" }
+      ]
+    }
+  ]
+}

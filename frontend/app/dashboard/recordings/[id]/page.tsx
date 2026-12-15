@@ -29,7 +29,7 @@ export default function RecordingPlaybackPage() {
       .then(resData => {
         if (!resData.error) {
           setData(resData);
-          if (resData.recording && resData.recording.status === 'completed') {
+          if (resData.recording && ['completed', 'partial', 'degraded'].includes(resData.recording.status)) {
             // eslint-disable-next-line react-hooks/immutability
             fetchPlaybackUrl();
           }
@@ -103,6 +103,21 @@ export default function RecordingPlaybackPage() {
         </div>
       </div>
 
+      {(recording.status === 'partial' || recording.status === 'degraded') && (
+        <div
+          role="alert"
+          data-testid="dashboard-recording-completeness-banner"
+          className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300"
+        >
+          <span className="font-semibold">
+            {recording.status === 'partial' ? 'Partial Recording:' : 'Degraded Recording:'}
+          </span>{' '}
+          {typeof recording.coveragePercent === 'number'
+            ? `Captured ${recording.coveragePercent}% of expected duration.`
+            : 'Some intervals were missing or affected during capture.'}
+        </div>
+      )}
+
       <div className="flex flex-col lg:flex-row gap-6 flex-1 min-h-0">
         {/* Main Video Area */}
         <div className="flex-1 flex flex-col min-h-0 bg-surface rounded-2xl border border-border/60 overflow-hidden shadow-sm">
@@ -141,7 +156,7 @@ export default function RecordingPlaybackPage() {
                   setPlaybackUrl(null);
                 }}
               />
-            ) : recording.status !== 'completed' ? (
+            ) : !['completed', 'partial', 'degraded'].includes(recording.status) ? (
               <div className="text-text-muted text-sm">Video is still processing...</div>
             ) : null}
           </div>

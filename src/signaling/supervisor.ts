@@ -68,6 +68,45 @@ export function startRecordingSupervisor() {
                    orderBy: { workerGeneration: 'desc' }
                  });
                  const nextWorkerGeneration = (currentMaxSegment?.workerGeneration || 0) + 1;
+                 const maxRecoveryAttempts = parseInt(process.env.RECORDING_MAX_RECOVERY_ATTEMPTS || '5', 10);
+
+                 if (nextWorkerGeneration > maxRecoveryAttempts + 1) {
+                   logger.error(`[Supervisor] Recording ${rec.id} exceeded max recovery attempts (${maxRecoveryAttempts}). Moving to stopping for partial finalization.`);
+                   await redis.set(`recording:${rec.id}:control`, 'STOP_REQUESTED', 'EX', 86400);
+                   if (typeof (db.recording as any).update === 'function') {
+                     await db.recording.update({
+                       where: { id: rec.id },
+                       data: { status: 'stopping', failureReason: `Exceeded max recorder recovery attempts (${maxRecoveryAttempts})` },
+                     }).catch(() => {});
+                   }
+                   continue;
+                 }
+
+                 // Record explicit worker_restart gap in Redis for the expected-timeline manifest
+                 const gapEndMs = Date.now();
+                 const lastSegEnd = (currentMaxSegment as any)?.endedAt
+                   ? new Date((currentMaxSegment as any).endedAt).getTime()
+                   : (currentMaxSegment as any)?.createdAt
+                     ? new Date((currentMaxSegment as any).createdAt).getTime()
+                     : gapEndMs - 30_000;
+                 const gapEntry = {
+                   startMs: Math.min(lastSegEnd, gapEndMs),
+                   endMs: gapEndMs,
+                   durationMs: Math.max(1000, gapEndMs - lastSegEnd),
+                   reason: 'worker_restart',
+                   workerGeneration: nextWorkerGeneration,
+                   detail: `Supervisor re-queued recording after lease expiry (Gen ${nextWorkerGeneration})`,
+                 };
+                 if (typeof (redis as any).rpush === 'function') {
+                   await (redis as any).rpush(`recording:${rec.id}:gaps`, JSON.stringify(gapEntry)).catch(() => {});
+                   await (redis as any).expire(`recording:${rec.id}:gaps`, 86400).catch(() => {});
+                 }
+                 if (typeof (db.recording as any).update === 'function') {
+                   await db.recording.update({
+                     where: { id: rec.id },
+                     data: { restartCount: { increment: 1 } } as any,
+                   }).catch(() => {});
+                 }
                  
                  // Authoritative current worker generation in Redis
                  await redis.set(`recording:${rec.id}:current-worker-generation`, nextWorkerGeneration);
@@ -95,6 +134,7 @@ export function startRecordingSupervisor() {
                     botToken: validToken,
                     workerGeneration: nextWorkerGeneration,
                     nextSegmentIndex: nextSegmentIndex,
+                    sessionCorrelationId: (rec as any).sessionCorrelationId || null,
                     jobId: `rec_job_${Date.now()}`
                  };
 
@@ -119,7 +159,15 @@ export function startRecordingSupervisor() {
         const leaseKey = `recording:${rec.id}:lease`;
         const hasLease = await redis.exists(leaseKey);
         if (!hasLease) {
-          // Worker is done capturing, trigger stitching sequentially by exact recordingId
+          const pendingUploads = typeof (redis as any).scard === 'function'
+            ? await (redis as any).scard(`recording:${rec.id}:pending-uploads`).catch(() => 0)
+            : 0;
+          const stopAgeMs = rec.endedAt ? Date.now() - new Date(rec.endedAt).getTime() : 0;
+          if (pendingUploads > 0 && stopAgeMs < 300_000) {
+            logger.info(`[Supervisor] Waiting for ${pendingUploads} in-flight transcoder upload(s) before stitching ${rec.id}.`);
+            continue;
+          }
+          // Worker is done capturing and uploads are settled, trigger stitching sequentially by exact recordingId
           await stitchRecording(rec.id).catch(e => logger.error(`[Supervisor] Stitching failed for ${rec.id}:`, e));
         }
       }

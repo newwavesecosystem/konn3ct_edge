@@ -452,7 +452,8 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
 
   const actionItems = parseActionItems(summary?.actionItems);
   const highlights = parseHighlights(summary?.highlights);
-  const isCompleted = !recording?.status || recording.status === "completed";
+  const isCompleted = !recording?.status || ["completed", "partial", "degraded"].includes(recording.status);
+  const isPartialOrDegraded = recording?.status === "partial" || recording?.status === "degraded";
   const isFailed = recording?.status === "failed";
   const canPlayVideo = isCompleted && Boolean(recording?.url) && !playbackError;
 
@@ -528,6 +529,31 @@ export default function RecordingViewerPage({ params }: { params: Promise<{ reco
       <main className="max-w-[1600px] mx-auto pt-24 pb-12 px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Video Column */}
         <div className="lg:col-span-2 space-y-6">
+          {isPartialOrDegraded && (
+            <div
+              role="alert"
+              data-testid="recording-completeness-banner"
+              className="flex items-start gap-3 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-amber-200"
+            >
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-sm">
+                <p className="font-semibold text-amber-300">
+                  {recording?.status === "partial"
+                    ? "Partial Recording — Some intervals were not captured"
+                    : "Degraded Recording — Quality warnings detected"}
+                </p>
+                <p className="text-xs text-amber-200/80 mt-0.5">
+                  {typeof (recording as any)?.coveragePercent === "number"
+                    ? `Captured ${(recording as any).coveragePercent}% of expected meeting duration`
+                    : "Some segments may be missing or affected by network/recorder recovery"}
+                  {Array.isArray((recording as any)?.missingIntervals) &&
+                  (recording as any).missingIntervals.length > 0
+                    ? ` (${(recording as any).missingIntervals.length} missing interval${(recording as any).missingIntervals.length === 1 ? "" : "s"}).`
+                    : "."}
+                </p>
+              </div>
+            </div>
+          )}
           {/* Video Player Container */}
           <div
             className={`relative w-full aspect-video bg-black rounded-3xl overflow-hidden shadow-2xl ring-1 ${isDarkMode ? "ring-white/10" : "ring-black/5"} group`}

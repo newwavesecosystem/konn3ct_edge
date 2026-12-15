@@ -131,7 +131,7 @@ describe('Secure Recording Playback (Step 7A)', () => {
     const res = await request(app).get(`/api/recordings/${rec.id}/play`).set('Authorization', `Bearer ${ownerToken}`);
     
     expect(res.status).toBe(400);
-    expect(res.body.error).toContain('not completed');
+    expect(res.body.error).toMatch(/not ready|not completed/i);
   });
 
   it('Recording with missing storageKey uses fallback or returns clear error', async () => {

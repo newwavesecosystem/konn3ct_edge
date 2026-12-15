@@ -170,14 +170,23 @@ describe('Batch B — Receive Transport Recovery, Degradation Ladder & AudioRend
     expect((client as any).degradationStage).toBe('normal');
 
     // Manual exitAudioOnlyMode() restores normal and enforces a 60s anti-fight cooldown
-    const poorStats: any = { ...criticalStats, overall: 'POOR', downlink: 'POOR', downlinkLossPercent: 6 };
+    // POOR stays silent (background ABR only — does NOT pop audio_only banner)
+    const poorStats: any = { ...criticalStats, overall: 'POOR', downlink: 'POOR', downlinkLossPercent: 8 };
     (client as any).evaluateDegradationLadder(poorStats, 'connected');
+    expect((client as any).degradationStage).toBe('normal');
+
+    // Genuine CRITICAL (video paused) enters audio_only, and manual exit restores normal with 60s cooldown
+    const critAudioOnlyStats: any = { ...criticalStats, overall: 'CRITICAL', downlink: 'CRITICAL', downlinkLossPercent: 18 };
+    const catchUpSpy = vi.spyOn(client, 'requestCatchUpSummary');
+    (client as any).evaluateDegradationLadder(critAudioOnlyStats, 'connected');
     expect((client as any).degradationStage).toBe('audio_only');
     client.exitAudioOnlyMode();
     expect((client as any).degradationStage).toBe('normal');
+    // Must NEVER request AI Catch-Up after audio_only (user heard the entire meeting)
+    expect(catchUpSpy).not.toHaveBeenCalled();
 
-    // Immediate POOR ticks during 60s cooldown must NOT push user back into audio_only
-    (client as any).evaluateDegradationLadder(poorStats, 'connected');
+    // Immediate CRITICAL ticks during 60s cooldown must NOT push user back into audio_only
+    (client as any).evaluateDegradationLadder(critAudioOnlyStats, 'connected');
     expect((client as any).degradationStage).toBe('normal');
 
     client.disconnect();

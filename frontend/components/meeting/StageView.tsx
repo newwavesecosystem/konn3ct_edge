@@ -230,6 +230,7 @@ function ResilienceStageOverlay() {
     sendMessage,
   } = useMeeting();
   const [quickReply, setQuickReply] = useState("");
+  const [catchUpExpanded, setCatchUpExpanded] = useState(false);
 
   const activeSpeakers = participants.filter((p) => p.isSpeaking && !p.isMuted);
 
@@ -242,25 +243,52 @@ function ResilienceStageOverlay() {
 
   return (
     <>
-      {/* Stage 4: "While You Were Out" AI Catch-Up Summary Card */}
+      {/* Stage 4: Compact Floating AI Catch-Up Chip (expands on click — never blocks the video stage) */}
       {catchUpSummary && (
-        <div className="mx-3 mt-2 z-30 rounded-2xl border border-brand-green/40 bg-zinc-900/95 backdrop-blur-md p-4 text-white shadow-2xl">
-          <div className="flex items-start justify-between gap-3">
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="px-2 py-0.5 rounded-full bg-brand-green/20 text-brand-green text-[11px] font-bold uppercase tracking-wide">
-                  AI Catch-Up
-                </span>
-                <h4 className="text-sm font-semibold">
-                  Welcome back! Here&apos;s what was discussed while your link was weak ({catchUpSummary.awayDurationSec}s)
-                </h4>
-                {catchUpSummary.mentionedYou && (
-                  <span className="px-2 py-0.5 rounded-full bg-amber-500/25 border border-amber-400/40 text-amber-300 text-[11px] font-semibold">
-                    ⚠️ Your name was mentioned
-                  </span>
-                )}
-              </div>
-              <ul className="mt-2 space-y-1 text-xs text-zinc-200 list-disc list-inside">
+        <div
+          data-testid="ai-catchup-banner"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-md rounded-2xl border border-brand-green/40 bg-zinc-900/95 backdrop-blur-md px-3.5 py-2 text-white shadow-2xl"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setCatchUpExpanded((v) => !v)}
+              className="flex items-center gap-2 min-w-0 text-left flex-1"
+            >
+              <span className="px-2 py-0.5 rounded-full bg-brand-green/20 text-brand-green text-[10px] font-bold uppercase tracking-wide shrink-0">
+                AI Catch-Up
+              </span>
+              <span className="text-xs font-medium text-zinc-100 truncate">
+                {catchUpSummary.mentionedYou
+                  ? `You were mentioned (${catchUpSummary.awayDurationSec}s)`
+                  : `Missed ${catchUpSummary.awayDurationSec}s • Tap to view`}
+              </span>
+            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setCatchUpExpanded((v) => !v)}
+                className="px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-brand-green/20 hover:bg-brand-green/30 text-brand-green transition-colors"
+              >
+                {catchUpExpanded ? "Hide" : "View"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCatchUpExpanded(false);
+                  dismissCatchUpSummary();
+                }}
+                aria-label="Dismiss AI Catch-Up"
+                className="px-1.5 py-0.5 rounded-lg text-xs font-medium bg-white/10 hover:bg-white/20 text-white transition-colors"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+
+          {catchUpExpanded && (
+            <div className="mt-2 pt-2 border-t border-white/10 max-h-48 overflow-y-auto">
+              <ul className="space-y-1 text-xs text-zinc-200 list-disc list-inside">
                 {catchUpSummary.bullets.map((b, idx) => (
                   <li key={idx}>{b}</li>
                 ))}
@@ -272,41 +300,11 @@ function ResilienceStageOverlay() {
                 </div>
               )}
             </div>
-            <button
-              onClick={dismissCatchUpSummary}
-              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-white/10 hover:bg-white/20 text-white shrink-0 transition-colors"
-            >
-              Dismiss
-            </button>
-          </div>
+          )}
         </div>
       )}
 
-      {/* Stage 1: Dignified Audio-Protected Mode Banner */}
-      {degradationStage === "audio_only" && (
-        <div className="mx-3 mt-2 z-30 flex items-center justify-between gap-3 flex-wrap rounded-xl border border-amber-500/30 bg-amber-950/85 backdrop-blur-md px-3.5 py-2 text-xs text-amber-100 shadow-lg">
-          <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-            <span>
-              {degradationReason || "Weak internet — video paused to keep your audio clear."}
-            </span>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              onClick={exitAudioOnlyMode}
-              className="px-2.5 py-1 rounded-lg bg-brand-green hover:bg-brand-green/90 text-white font-semibold transition-colors"
-            >
-              Restore Video
-            </button>
-            <button
-              onClick={enterTranscriptOnlyMode}
-              className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-amber-200 font-medium transition-colors"
-            >
-              Audio breaking up? Switch to Live Transcript Mode
-            </button>
-          </div>
-        </div>
-      )}
+      {/* Stage 1 weak-internet / video-paused notification banner removed per product UX decision — adaptation runs silently */}
 
       {/* Stage 2: Dignified Transcript-Only Survival Mode ("Text Radio") */}
       {degradationStage === "transcript_only" && (
@@ -315,7 +313,7 @@ function ResilienceStageOverlay() {
             <div className="flex items-center gap-2">
               <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping" />
               <span className="text-xs font-bold uppercase tracking-wider text-amber-400">
-                Very Weak Internet • Live Captions Mode
+                Live Captions Mode
               </span>
             </div>
             <button
@@ -468,12 +466,18 @@ function computeScrollableGrid(containerW: number) {
   return { cols, tileW, tileH };
 }
 
+import { detectDeviceCapability } from "@/lib/device-capability";
+
 const MIN_TILE_WIDTH = 160;
 const MIN_TILE_HEIGHT = 110;
 const MAX_TILES_PER_PAGE = 25;
 
 function GridLayout({ participants }: { participants: Participant[] }) {
   const { gridOverflowMode } = useMeeting();
+  const deviceMaxTiles = useMemo(
+    () => Math.min(MAX_TILES_PER_PAGE, detectDeviceCapability().maxDecodedVideoTiles),
+    []
+  );
   const count = participants.length;
   const containerRef = useRef<HTMLDivElement>(null);
   const [page, setPage] = useState(0);
@@ -509,12 +513,13 @@ function GridLayout({ participants }: { participants: Participant[] }) {
     setPage(0);
   }, [gridOverflowMode]);
 
-  // Can everything fit without scrolling/paging? (≤6 always fits; 7+ depends)
+  // Can everything fit without scrolling/paging? (bounded by deviceMaxTiles on low-end hardware)
   const fitsInViewport = useMemo(() => {
+    if (count > deviceMaxTiles) return false;
     if (count <= 6) return true;
     const solution = computeBestGrid(count, containerSize.w, containerSize.h);
     return solution.tileW >= IDEAL_TILE_WIDTH * 0.75 && solution.tileH >= IDEAL_TILE_HEIGHT * 0.75;
-  }, [count, containerSize]);
+  }, [count, containerSize, deviceMaxTiles]);
 
   // ── Bespoke layout for small counts ──
   if (fitsInViewport) {
@@ -540,15 +545,15 @@ function GridLayout({ participants }: { participants: Participant[] }) {
       if (
         fullSolution.tileW >= MIN_TILE_WIDTH &&
         fullSolution.tileH >= MIN_TILE_HEIGHT &&
-        count <= MAX_TILES_PER_PAGE
+        count <= deviceMaxTiles
       ) {
         return count;
       }
-      for (let pp = MAX_TILES_PER_PAGE; pp >= 4; pp--) {
+      for (let pp = deviceMaxTiles; pp >= 4; pp--) {
         const s = computeBestGrid(pp, containerSize.w, containerSize.h);
         if (s.tileW >= MIN_TILE_WIDTH && s.tileH >= MIN_TILE_HEIGHT) return pp;
       }
-      return Math.min(count, 9);
+      return Math.min(count, deviceMaxTiles);
     })();
 
     const totalPages = Math.max(1, Math.ceil(count / perPage));

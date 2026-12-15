@@ -193,6 +193,7 @@ export class WebRTCClient {
   public onSessionExpiredOrSlept?: (reason: 'sleep_timeout' | 'new_meeting_instance') => void;
   public degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected' = 'normal';
   public degradedSinceTimestamp: number | null = null;
+  private audioUnavailableSinceTimestamp: number | null = null;
   private lastWallClockAt: number = Date.now();
   private disconnectedSince: number | null = null;
   private criticalStrikeCount: number = 0;
@@ -1098,6 +1099,7 @@ export class WebRTCClient {
       if (!this.isIntentionalDisconnect) {
         if (!this.disconnectedSince) this.disconnectedSince = Date.now();
         if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+        this.audioUnavailableSinceTimestamp = this.audioUnavailableSinceTimestamp || Date.now();
         this.setDegradationStage('disconnected', 'Connection interrupted — holding your seat');
         this.onConnectionStateChange?.('reconnecting');
         this.attemptReconnect();
@@ -1967,15 +1969,18 @@ export class WebRTCClient {
       this.recoveryStrikeCount = 0;
       if (this.criticalStrikeCount >= 5 && this.degradationStage !== 'transcript_only') {
         if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+        if (!this.audioUnavailableSinceTimestamp) this.audioUnavailableSinceTimestamp = Date.now();
         // Mute broken remote audio consumers so user isn't subjected to robotic/choppy noise
         for (const [, consumer] of this.consumers.entries()) {
           if (consumer.kind === 'audio' && !consumer.paused) {
             try { consumer.pause(); } catch {}
           }
         }
-        this.setDegradationStage('transcript_only', 'Severe packet loss — switched to Live Transcript Survival Mode');
+        this.setDegradationStage('transcript_only', 'Very weak internet — switched to Live Captions Mode');
       }
-    } else if (directionalStats.overall === 'POOR' || directionalStats.overall === 'CRITICAL' || iceState === 'disconnected' || iceState === 'failed') {
+    } else if (directionalStats.overall === 'CRITICAL' || iceState === 'disconnected' || iceState === 'failed') {
+      // Only show the audio_only banner on genuine CRITICAL congestion (when video is actually paused)
+      // or ICE disconnected — keep POOR completely silent (background simulcast ABR only).
       this.criticalStrikeCount = 0;
       this.recoveryStrikeCount = 0;
       if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
@@ -1984,16 +1989,16 @@ export class WebRTCClient {
         this.resumePausedAudioConsumers();
       }
       if (this.degradationStage !== 'audio_only') {
-        this.setDegradationStage('audio_only', 'Weak connection — video paused to keep voice clear');
+        this.setDegradationStage('audio_only', 'Weak internet — video paused to keep your audio clear');
       }
-    } else if (directionalStats.overall === 'FAIR') {
+    } else if (directionalStats.overall === 'POOR' || directionalStats.overall === 'FAIR') {
       this.criticalStrikeCount = 0;
       if (this.degradationStage === 'transcript_only') {
-        // Never leave inbound audio paused when connection recovers to FAIR
+        // Never leave inbound audio paused when connection recovers to POOR/FAIR
         this.recoveryStrikeCount = 0;
         this.resumePausedAudioConsumers();
-        this.setDegradationStage('audio_only', 'Connection stabilizing — audio restored');
-      } else if (this.degradationStage === 'audio_only') {
+        this.setDegradationStage('audio_only', 'Connection improving — audio is back');
+      } else if (this.degradationStage === 'audio_only' && directionalStats.overall === 'FAIR') {
         // Allow audio_only -> normal recovery after 4 consecutive FAIR ticks (~8s)
         // so users on normal 4G/international links never get trapped in audio_only.
         this.recoveryStrikeCount++;
@@ -2003,13 +2008,14 @@ export class WebRTCClient {
           if (this.isAudioOnlyMode) {
             this.disableAudioOnlyMode();
           }
-          if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
-            const sinceTs = this.degradedSinceTimestamp;
-            this.degradedSinceTimestamp = null;
+          if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
+            const sinceTs = this.audioUnavailableSinceTimestamp;
+            this.audioUnavailableSinceTimestamp = null;
             this.requestCatchUpSummary(sinceTs);
           } else {
-            this.degradedSinceTimestamp = null;
+            this.audioUnavailableSinceTimestamp = null;
           }
+          this.degradedSinceTimestamp = null;
           this.setDegradationStage('normal', 'Connection restored');
         }
       }
@@ -2023,13 +2029,14 @@ export class WebRTCClient {
           if (this.isAudioOnlyMode) {
             this.disableAudioOnlyMode();
           }
-          if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
-            const sinceTs = this.degradedSinceTimestamp;
-            this.degradedSinceTimestamp = null;
+          if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
+            const sinceTs = this.audioUnavailableSinceTimestamp;
+            this.audioUnavailableSinceTimestamp = null;
             this.requestCatchUpSummary(sinceTs);
           } else {
-            this.degradedSinceTimestamp = null;
+            this.audioUnavailableSinceTimestamp = null;
           }
+          this.degradedSinceTimestamp = null;
           this.setDegradationStage('normal', 'Connection restored');
         }
       }
@@ -2042,13 +2049,14 @@ export class WebRTCClient {
       this.desiredCameraOn || (this.localVideoProducer && !this.localVideoProducer.closed && !this.localVideoProducer.paused)
     );
     if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+    if (!this.audioUnavailableSinceTimestamp) this.audioUnavailableSinceTimestamp = Date.now();
     for (const [, consumer] of this.consumers.entries()) {
       if (consumer.kind === 'audio' && !consumer.paused) {
         try { consumer.pause(); } catch {}
       }
     }
     this.enableAudioOnlyMode();
-    this.setDegradationStage('transcript_only', 'Transcript-Only Survival Mode active');
+    this.setDegradationStage('transcript_only', 'Live Captions Mode active');
   }
 
   public exitAudioOnlyMode() {
@@ -2057,13 +2065,8 @@ export class WebRTCClient {
     this.recoveryStrikeCount = 0;
     this.resumePausedAudioConsumers();
     this.disableAudioOnlyMode();
-    if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 10000)) {
-      const sinceTs = this.degradedSinceTimestamp;
-      this.degradedSinceTimestamp = null;
-      this.requestCatchUpSummary(sinceTs);
-    } else {
-      this.degradedSinceTimestamp = null;
-    }
+    this.degradedSinceTimestamp = null;
+    this.audioUnavailableSinceTimestamp = null;
     this.setDegradationStage('normal', 'Video restored');
   }
 
@@ -2080,13 +2083,14 @@ export class WebRTCClient {
     } else {
       this.cameraWasOnBeforeTranscriptOnly = false;
     }
-    if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 10000)) {
-      const sinceTs = this.degradedSinceTimestamp;
-      this.degradedSinceTimestamp = null;
+    if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
+      const sinceTs = this.audioUnavailableSinceTimestamp;
+      this.audioUnavailableSinceTimestamp = null;
       this.requestCatchUpSummary(sinceTs);
     } else {
-      this.degradedSinceTimestamp = null;
+      this.audioUnavailableSinceTimestamp = null;
     }
+    this.degradedSinceTimestamp = null;
     this.setDegradationStage('normal', 'Restored full audio & video');
   }
 
@@ -3798,7 +3802,7 @@ export class WebRTCClient {
     }
   }
 
-  public async enableScreenShare(): Promise<MediaStreamTrack> {
+  public async enableScreenShare(mode: 'detail' | 'motion' = 'detail'): Promise<MediaStreamTrack> {
     if (!this.device || !this.sendTransport) throw new Error("Device not initialized");
     if (this.screenShareProducer && !this.screenShareProducer.closed) {
       throw new Error("Screen share already active");
@@ -3810,11 +3814,19 @@ export class WebRTCClient {
       throw new Error("SCREEN_SHARE_UNSUPPORTED");
     }
 
+    const isMotion = mode === 'motion';
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: { ideal: 15, max: 30 } }, // Lower framerate = less CPU, still crisp
+      video: { frameRate: isMotion ? { ideal: 30, max: 30 } : { ideal: 15, max: 20 } },
       audio: true
     });
     const screenTrack = stream.getVideoTracks()[0];
+    try {
+      if ('contentHint' in screenTrack) {
+        (screenTrack as any).contentHint = mode;
+      }
+    } catch {
+      // Browser does not support contentHint
+    }
     this.localScreenTrack = screenTrack;
     
     // Prioritize VP8, fallback to H264 Baseline for Safari/iOS compatibility
@@ -3829,9 +3841,11 @@ export class WebRTCClient {
       track: screenTrack,
       stopTracks: false,
       codec: screenCodec, // Force H264 if available
-      appData: { source: 'screen' }, // Tag so remote peers render in screen overlay, not tile
+      appData: { source: 'screen', contentMode: mode }, // Tag so remote peers render in screen overlay, not tile
       encodings: [
-        { maxBitrate: 1500000, maxFramerate: 15 } // Single high-quality encoding, conservative framerate for MVP
+        isMotion
+          ? { maxBitrate: 2500000, maxFramerate: 30 }
+          : { maxBitrate: 1500000, maxFramerate: 15 }
       ],
       codecOptions: { videoGoogleStartBitrate: 1000 }
     });
@@ -4144,20 +4158,49 @@ export class WebRTCClient {
     }
   }
 
+  public async setScreenShareContentMode(mode: 'detail' | 'motion'): Promise<void> {
+    if (this.localScreenTrack && 'contentHint' in this.localScreenTrack) {
+      try {
+        (this.localScreenTrack as any).contentHint = mode;
+      } catch {
+        // ignore unsupported browser
+      }
+    }
+    const sender = this.screenShareProducer?.rtpSender;
+    if (sender && typeof sender.getParameters === 'function' && typeof sender.setParameters === 'function') {
+      try {
+        const params = sender.getParameters();
+        if (params.encodings && params.encodings.length > 0) {
+          params.encodings[0].maxBitrate = mode === 'motion' ? 2500000 : 1500000;
+          params.encodings[0].maxFramerate = mode === 'motion' ? 30 : 15;
+          await sender.setParameters(params);
+        }
+      } catch {
+        // ignore dynamic setParameters failure
+      }
+    }
+  }
+
   public async pauseRemoteVideoByTrack(trackId: string) {
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
-    if (consumer && !consumer.paused && consumer.appData?.source !== 'screen') {
-      consumer.pause();
-      this.request('pause_consumer', 'consumer_paused', { consumerId: consumer.id }).catch(console.error);
+    if (consumer && consumer.appData?.source !== 'screen') {
+      this.updateConsumerVisibility(consumer.id, false);
+      if (!consumer.paused) {
+        consumer.pause();
+        this.request('pause_consumer', 'consumer_paused', { consumerId: consumer.id }).catch(console.error);
+      }
     }
   }
 
   public async resumeRemoteVideoByTrack(trackId: string) {
-    if (this.isAudioOnlyMode) return;
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
-    if (consumer && consumer.paused) {
-      await this.request('resume', 'resumed', { consumerId: consumer.id }).catch(console.error);
-      consumer.resume();
+    if (consumer) {
+      this.updateConsumerVisibility(consumer.id, true);
+      if (this.isAudioOnlyMode) return;
+      if (consumer.paused) {
+        await this.request('resume', 'resumed', { consumerId: consumer.id }).catch(console.error);
+        consumer.resume();
+      }
     }
   }
 

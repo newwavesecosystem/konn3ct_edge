@@ -176,6 +176,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
   const initialCameraOn = cameraOn ?? true;
 
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
+  const [survivalBannerDismissed, setSurvivalBannerDismissed] = useState(false);
+  const [catchUpExpanded, setCatchUpExpanded] = useState(false);
   const audioOutputMode = useSettingsStore((s) => s.audioOutputMode);
   const setAudioOutputMode = useSettingsStore((s) => s.setAudioOutputMode);
   const [remoteStreams, setRemoteStreams] = useState<RemoteParticipant[]>([]);
@@ -2725,8 +2727,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   <RTCView
                     key={`local-cam-${cameraKey}-${localStream!.id}`}
                     streamURL={localStream!.toURL ? localStream!.toURL() : ""}
-                    style={styles.rtcView}
-                    objectFit="cover"
+                    style={[styles.rtcView, { backgroundColor: "#111417" }]}
+                    objectFit="contain"
                     mirror={isFrontCamera}
                     zOrder={0}
                   />
@@ -2980,8 +2982,8 @@ export default function MeetingScreen({ route, navigation }: Props) {
                 <RTCView
                   key={`remote-video-${p.userId}-${p.stream!.id}-${mediaRecoveryKey}`}
                   streamURL={typeof p.stream!.toURL === "function" ? p.stream!.toURL() : ""}
-                  style={styles.rtcView}
-                  objectFit="cover"
+                  style={[styles.rtcView, { backgroundColor: "#111417" }]}
+                  objectFit="contain"
                   zOrder={0}
                 />
               )}
@@ -3051,7 +3053,7 @@ export default function MeetingScreen({ route, navigation }: Props) {
                   p.degradationMode !== "transcript_only" && (
                     <View style={styles.weakLinkPill}>
                       <WifiOff size={10} color="#f87171" />
-                      <Text style={styles.weakLinkPillText}>Weak Link</Text>
+                      <Text style={styles.weakLinkPillText}>Poor Network</Text>
                     </View>
                   )}
               </View>
@@ -3772,63 +3774,69 @@ export default function MeetingScreen({ route, navigation }: Props) {
         </View>
       )}
 
-      {/* Survival Mode Banner */}
-      {!isPipMode && degradationStage !== "normal" && (
+      {/* Transcript Mode Banner — shown ONLY in transcript_only so user can catch up; disappears automatically when network returns to good/normal */}
+      {!isPipMode && degradationStage === "transcript_only" && !survivalBannerDismissed && (
         <View style={[styles.survivalBanner, { top: safeTop + 62 }]} testID="survival-mode-banner">
           <View style={styles.survivalBannerInfo}>
             <WifiOff size={14} color="#f59e0b" />
             <Text style={styles.survivalBannerText} numberOfLines={2}>
-              {degradationReason ||
-                (degradationStage === "transcript_only"
-                  ? "Very weak internet — showing live captions so you don't miss anything"
-                  : "Weak internet — video paused to keep your audio clear")}
+              Transcript Mode — showing live captions so you can catch up
             </Text>
           </View>
-          <TouchableOpacity
-            style={styles.survivalExitBtn}
-            onPress={() => {
-              if (degradationStage === "transcript_only") {
-                serviceRef.current?.exitTranscriptOnlyMode();
-              } else {
-                serviceRef.current?.exitAudioOnlyMode();
-              }
-            }}
-            testID="exit-survival-mode-btn"
-          >
-            <Text style={styles.survivalExitBtnText}>
-              {degradationStage === "transcript_only" ? "Restore Audio" : "Restore Video"}
-            </Text>
-          </TouchableOpacity>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <TouchableOpacity
+              style={styles.survivalExitBtn}
+              onPress={() => serviceRef.current?.exitTranscriptOnlyMode()}
+              testID="exit-survival-mode-btn"
+            >
+              <Text style={styles.survivalExitBtnText}>Restore Audio</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              onPress={() => setSurvivalBannerDismissed(true)}
+              testID="dismiss-survival-mode-btn"
+              style={{ paddingHorizontal: 6, paddingVertical: 4 }}
+            >
+              <Text style={{ color: "#fef3c7", fontSize: 13, fontWeight: "700" }}>✕</Text>
+            </TouchableOpacity>
+          </View>
         </View>
       )}
 
-      {/* AI Catch-Up Summary Card */}
+      {/* AI Catch-Up Summary Chip (starts collapsed — expands on tap so it never blocks the meeting) */}
       {!isPipMode && APP_CONFIG.SHOW_AI_INTELLIGENCE && catchUpSummary && (
         <View style={[styles.catchUpCard, { top: safeTop + 110 }]} testID="catchup-summary-card">
-          <View style={styles.catchUpHeader}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={[styles.catchUpHeader, !catchUpExpanded && { marginBottom: 0 }]}>
+            <TouchableOpacity
+              style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}
+              onPress={() => setCatchUpExpanded((v) => !v)}
+              activeOpacity={0.7}
+            >
               <Sparkles size={15} color={tokens.primary} />
-              <Text style={styles.catchUpTitle}>
-                Konn3ctAI Catch-Up ({catchUpSummary.awayDurationSec}s missed)
+              <Text style={styles.catchUpTitle} numberOfLines={1}>
+                AI Catch-Up ({catchUpSummary.awayDurationSec}s missed) • {catchUpExpanded ? "Hide" : "Tap to view"}
               </Text>
               {catchUpSummary.mentionedYou && (
                 <View style={styles.mentionPill}>
                   <Text style={styles.mentionPillText}>@You</Text>
                 </View>
               )}
-            </View>
+            </TouchableOpacity>
             <TouchableOpacity
-              onPress={() => setCatchUpSummary(null)}
+              onPress={() => {
+                setCatchUpExpanded(false);
+                setCatchUpSummary(null);
+              }}
               testID="dismiss-catchup-btn"
             >
               <Text style={styles.catchUpClose}>✕</Text>
             </TouchableOpacity>
           </View>
-          {catchUpSummary.bullets.slice(0, 4).map((b, idx) => (
-            <Text key={idx} style={styles.catchUpBullet}>
-              • {b}
-            </Text>
-          ))}
+          {catchUpExpanded &&
+            catchUpSummary.bullets.slice(0, 4).map((b, idx) => (
+              <Text key={idx} style={styles.catchUpBullet}>
+                • {b}
+              </Text>
+            ))}
         </View>
       )}
 

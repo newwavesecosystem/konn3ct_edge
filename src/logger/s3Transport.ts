@@ -1,6 +1,7 @@
 import Transport, { TransportStreamOptions } from 'winston-transport';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
 import crypto from 'crypto';
+import { scrubPii } from './piiScrubber';
 const uuidv4 = () => crypto.randomUUID();
 
 export interface S3TransportOptions extends TransportStreamOptions {
@@ -94,7 +95,8 @@ export class S3Transport extends Transport {
         Bucket: this.bucketName,
         Key: key,
         Body: jsonl,
-        ContentType: 'application/jsonx-lines'
+        ContentType: 'application/jsonx-lines',
+        Tagging: `retention-days=${Math.min(30, Math.max(14, parseInt(process.env.DIAGNOSTIC_RETENTION_DAYS || '30', 10) || 30))}&classification=rtc-diagnostics`,
       }));
     } catch (err) {
       console.error('[Logger] Failed to upload telemetry to S3:', err);
@@ -114,7 +116,7 @@ export class S3Transport extends Transport {
       if (this.logBuffer.length >= 500) {
         this.logBuffer.shift();
       }
-      this.logBuffer.push({ ...info, podId: this.podId, timestamp: new Date().toISOString() });
+      this.logBuffer.push(scrubPii({ ...info, podId: this.podId, timestamp: new Date().toISOString() }));
       if (this.logBuffer.length >= this.batchSize && !this.isFlushing && Date.now() >= this.nextRetryAt) {
         this.flush().catch(() => {});
       }
