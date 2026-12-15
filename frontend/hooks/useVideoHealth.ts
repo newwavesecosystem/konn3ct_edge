@@ -168,6 +168,7 @@ export function useVideoHealth({ videoRef, track, isVisible, onRecover }: UseVid
                     console.log('participant_tile_video_stalled');
                     setHealth('stalled');
                   }
+                  triggerRecovery('Playback currentTime stalled');
                   return;
                 }
              }
