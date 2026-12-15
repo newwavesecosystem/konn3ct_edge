@@ -67,17 +67,17 @@ export interface AdaptationConfig {
 
 export const DEFAULT_ADAPTATION_CONFIG: AdaptationConfig = {
   ewmaAlpha: 0.35,
-  downgradeConfirmWindowMs: 4000,
+  downgradeConfirmWindowMs: 3000,   // Aligned to deployed Web DOWNGRADE_DWELL_MS (3000ms); 2000ms pending Decision 16
   upgradeHoldWindowMs: 18000,       // STD-RTC v1.2: 15-30s upgrade dwell to prevent oscillation
   cameraReenableHoldWindowMs: 20000,
   perSpeakerAudioBitrateBps: 42000, // ~32kbps Opus + RTP/SRTP/UDP/IP overhead
   baseControlReserveBps: 35000,     // Signaling + RTCP + safety reserve
-  fairRttMs: 380,
-  poorRttMs: 750,
-  criticalRttMs: 1200,
-  fairLossPercent: 4,
-  poorLossPercent: 10,
-  criticalLossPercent: 18,
+  fairRttMs: 250,                   // Aligned to deployed Web NetworkAdaptationController parity
+  poorRttMs: 450,
+  criticalRttMs: 700,
+  fairLossPercent: 1.5,             // Aligned to deployed Web classifyDownlinkTier/classifyUplinkTier (1.5 / 4.5 / 6.0%)
+  poorLossPercent: 4.5,
+  criticalLossPercent: 6.0,
 };
 
 const TIER_SEVERITY: Record<NetworkQualityTier, number> = {
