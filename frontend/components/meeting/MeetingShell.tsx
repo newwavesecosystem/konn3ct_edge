@@ -428,7 +428,7 @@ export function MeetingShell() {
               )}
             />
             {webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead
-              ? 'No audio flow'
+              ? 'Audio problem'
               : webrtcStatus === 'connected'
               ? 'Connected'
               : webrtcStatus === 'reconnecting'
