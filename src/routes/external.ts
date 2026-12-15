@@ -26,6 +26,17 @@ function requireApiKey(req: Request, res: Response, next: Function) {
   next();
 }
 
+// Resolve a room by slug (exact match first, then case-insensitive fallback)
+async function findRoomBySlug(slug: string) {
+  let room = await db.room.findUnique({ where: { slug } });
+  if (!room && typeof (db.room as any).findFirst === 'function') {
+    room = await db.room.findFirst({
+      where: { slug: { equals: slug, mode: 'insensitive' } },
+    });
+  }
+  return room;
+}
+
 // Generate a random slug
 function generateRoomSlug() {
   const adjectives = ["quick", "bright", "smart", "cool", "calm", "vibrant", "blue", "swift"];
@@ -365,8 +376,8 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
       return res.status(400).json({ error: "Missing name" });
     }
 
-    // Verify room exists in DB
-    let room = await db.room.findUnique({ where: { slug: roomId } });
+    // Verify room exists in DB (case-insensitive fallback)
+    let room = await findRoomBySlug(roomId);
     if (!room) {
       return res.status(404).json({ error: "Room not found" });
     }
@@ -512,7 +523,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
     let finalSlug = meetingSlug;
 
     if (finalSlug) {
-      room = await db.room.findUnique({ where: { slug: finalSlug } });
+      room = await findRoomBySlug(finalSlug);
     } else {
       finalSlug = generateRoomSlug();
     }
@@ -666,7 +677,7 @@ router.get('/meetings/:roomId/recordings', async (req, res) => {
       return res.status(400).json({ error: "Missing roomId parameter" });
     }
 
-    const room = await db.room.findUnique({ where: { slug: roomId } });
+    const room = await findRoomBySlug(roomId);
     if (!room) {
       return res.status(404).json({ error: "Room not found" });
     }
@@ -733,7 +744,7 @@ router.get('/recordings', async (req, res) => {
     }
 
     if (roomSlug) {
-      const room = await db.room.findUnique({ where: { slug: String(roomSlug) } });
+      const room = await findRoomBySlug(String(roomSlug));
       if (!room) {
         return res.status(404).json({ error: "Room not found" });
       }
@@ -823,7 +834,7 @@ router.get('/insights', async (req, res) => {
     }
 
     if (roomSlug) {
-      const room = await db.room.findUnique({ where: { slug: String(roomSlug) } });
+      const room = await findRoomBySlug(String(roomSlug));
       if (!room) {
         return res.status(404).json({ error: 'Room not found' });
       }

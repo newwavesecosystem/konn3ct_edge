@@ -1,0 +1,14 @@
+-- AlterTable
+ALTER TABLE "Recording"
+ADD COLUMN IF NOT EXISTS "expectedDurationSec" INTEGER,
+ADD COLUMN IF NOT EXISTS "capturedDurationSec" INTEGER,
+ADD COLUMN IF NOT EXISTS "coveragePercent" DOUBLE PRECISION,
+ADD COLUMN IF NOT EXISTS "missingIntervals" JSONB,
+ADD COLUMN IF NOT EXISTS "restartCount" INTEGER NOT NULL DEFAULT 0,
+ADD COLUMN IF NOT EXISTS "manifest" JSONB,
+ADD COLUMN IF NOT EXISTS "sessionCorrelationId" TEXT;
+
+-- AlterTable
+ALTER TABLE "RecordingSegment"
+ADD COLUMN IF NOT EXISTS "expectedDurationMs" INTEGER,
+ADD COLUMN IF NOT EXISTS "validationWarnings" JSONB;
