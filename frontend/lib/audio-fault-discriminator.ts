@@ -29,6 +29,7 @@ export interface AudioHealthSnapshot {
   audioProducerPaused?: boolean | null;
   audioProducerActive?: boolean | null;
   activeRemoteAudioConsumerCount: number;
+  unmutedRemoteAudioSourceCount: number;
   audioContextState?: AudioContextState | 'unknown';
   audioElements: AudioElementSnapshot[];
   outboundZeroPacketTicks: number;
@@ -50,6 +51,33 @@ export interface AudioFaultDiagnosis {
 const OUTBOUND_STALL_TICKS_THRESHOLD = 4; // ~8s at 2s poll
 const INBOUND_STALL_TICKS_THRESHOLD = 4;  // ~8s at 2s poll
 const CAPTURE_SILENCE_TICKS_THRESHOLD = 5; // ~10s at 2s poll
+
+export interface RemoteAudioParticipantLike {
+  id: string;
+  isMuted?: boolean;
+  isBot?: boolean;
+  isRecorder?: boolean;
+  screenAudioTrack?: MediaStreamTrack | null;
+}
+
+/**
+ * Count remote non-bot/non-recorder participants who are actively unmuted or sharing live screen audio.
+ */
+export function countUnmutedRemoteAudioSources(
+  participants: RemoteAudioParticipantLike[] | undefined | null,
+  localParticipantIds: Array<string | null | undefined>
+): number {
+  if (!participants || participants.length === 0) return 0;
+  const localIds = new Set(localParticipantIds.filter((id): id is string => Boolean(id)));
+  let count = 0;
+  for (const p of participants) {
+    if (!p || localIds.has(p.id) || p.isBot || p.isRecorder) continue;
+    if (p.isMuted === false || p.screenAudioTrack?.readyState === 'live') {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 /**
  * Pure, stateless 6-domain audio fault discriminator per STD-RTC v1.2 (RTC12-AUD-001 to 005).
@@ -80,8 +108,8 @@ export function classifyAudioFault(snapshot: AudioHealthSnapshot): AudioFaultDia
     return {
       domain: 'OUTPUT_AUTOPLAY_OR_AUDIOCONTEXT_SUSPENDED',
       severity: 'critical',
-      title: 'Audio playback is paused by your browser',
-      message: 'Click Resume Audio to restore incoming meeting audio.',
+      title: 'Meeting sound is paused',
+      message: 'Click Resume Audio to hear the others.',
       actionLabel: 'Resume Audio',
       isUnmutedButSilent: false,
       isAudioRtpDead: false,
@@ -111,8 +139,8 @@ export function classifyAudioFault(snapshot: AudioHealthSnapshot): AudioFaultDia
     return {
       domain: 'LOCAL_TRACK_MUTED_OR_ENDED',
       severity: 'critical',
-      title: 'Microphone muted by system or disconnected',
-      message: 'Your UI shows unmuted, but your OS or microphone track is not supplying audio.',
+      title: "Your microphone isn't working",
+      message: "Others can't hear you. Make sure your microphone is plugged in and turned on.",
       actionLabel: 'Switch or Re-enable Mic',
       isUnmutedButSilent: true,
       isAudioRtpDead: true,
@@ -131,8 +159,8 @@ export function classifyAudioFault(snapshot: AudioHealthSnapshot): AudioFaultDia
     return {
       domain: 'OUTBOUND_RTP_STALL',
       severity: 'critical',
-      title: 'No outbound audio packets flowing',
-      message: 'You appear unmuted and connected, but zero audio packets are leaving your browser.',
+      title: "Others can't hear you",
+      message: "Your voice isn't getting through. Please check your internet connection.",
       actionLabel: 'Check Network / Mic',
       isUnmutedButSilent: true,
       isAudioRtpDead: true,
@@ -140,17 +168,18 @@ export function classifyAudioFault(snapshot: AudioHealthSnapshot): AudioFaultDia
     };
   }
 
-  // 5. Inbound audio RTP stall while remote audio consumers are active & recvTransport is connected
+  // 5. Inbound audio RTP stall while remote audio consumers are active & unmuted & recvTransport is connected
   if (
     snapshot.recvTransportState === 'connected' &&
     snapshot.activeRemoteAudioConsumerCount > 0 &&
+    snapshot.unmutedRemoteAudioSourceCount > 0 &&
     snapshot.inboundZeroPacketTicks >= INBOUND_STALL_TICKS_THRESHOLD
   ) {
     return {
       domain: 'INBOUND_RTP_STALL',
       severity: 'warning',
-      title: 'No incoming audio packets received',
-      message: 'Connected to the room, but incoming audio packets have stalled.',
+      title: "Can't hear others right now",
+      message: "Their voices aren't reaching you. Please check your internet connection.",
       actionLabel: 'Check Network',
       isUnmutedButSilent: false,
       isAudioRtpDead: true,
@@ -168,8 +197,8 @@ export function classifyAudioFault(snapshot: AudioHealthSnapshot): AudioFaultDia
     return {
       domain: 'CAPTURE_SILENCE',
       severity: 'warning',
-      title: 'Microphone is silent',
-      message: 'Your microphone is active, but no sound is being picked up. Check your input device or hardware mute switch.',
+      title: "We can't hear you",
+      message: "Your microphone isn't picking up any sound. Make sure it's on and not muted on your device.",
       actionLabel: 'Check Audio Input',
       isUnmutedButSilent: true,
       isAudioRtpDead: false,

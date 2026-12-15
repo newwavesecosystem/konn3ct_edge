@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   classifyAudioFault,
+  countUnmutedRemoteAudioSources,
   AudioHealthSnapshot,
 } from '../audio-fault-discriminator';
 
@@ -17,6 +18,7 @@ function baseSnapshot(overrides: Partial<AudioHealthSnapshot> = {}): AudioHealth
     audioProducerPaused: false,
     audioProducerActive: true,
     activeRemoteAudioConsumerCount: 1,
+    unmutedRemoteAudioSourceCount: 1,
     audioContextState: 'running',
     audioElements: [
       {
@@ -93,10 +95,28 @@ describe('STD-RTC v1.2 6-Domain Audio Fault Discriminator', () => {
     expect(res.isAudioRtpDead).toBe(true);
   });
 
-  it('detects Domain 5: INBOUND_RTP_STALL after 4 zero-packet ticks with active remote audio consumers', () => {
+  it('detects Domain 5: INBOUND_RTP_STALL after 4 zero-packet ticks with unmuted remote audio sources', () => {
     const res = classifyAudioFault(baseSnapshot({ inboundZeroPacketTicks: 4 }));
     expect(res.domain).toBe('INBOUND_RTP_STALL');
+    expect(res.title).toBe("Can't hear others right now");
     expect(res.isAudioRtpDead).toBe(true);
+  });
+
+  it('returns HEALTHY when all remote audio sources are muted even with zero inbound packets', () => {
+    const res = classifyAudioFault(
+      baseSnapshot({
+        inboundZeroPacketTicks: 10,
+        unmutedRemoteAudioSourceCount: 0,
+      })
+    );
+    expect(res.domain).toBe('HEALTHY');
+    expect(res.isAudioRtpDead).toBe(false);
+  });
+
+  it('uses plain user-facing copy without technical jargon for INBOUND_RTP_STALL', () => {
+    const res = classifyAudioFault(baseSnapshot({ inboundZeroPacketTicks: 4 }));
+    expect(res.title).not.toMatch(/packet|rtp/i);
+    expect(res.message).not.toMatch(/packet|rtp/i);
   });
 
   it('detects Domain 6: CAPTURE_SILENCE after 5 silent energy ticks while unmuted', () => {
@@ -104,5 +124,65 @@ describe('STD-RTC v1.2 6-Domain Audio Fault Discriminator', () => {
     expect(res.domain).toBe('CAPTURE_SILENCE');
     expect(res.isUnmutedButSilent).toBe(true);
     expect(res.isAudioRtpDead).toBe(false);
+  });
+
+  it('uses plain non-technical copy across all user-facing fault domains', () => {
+    const jargonPattern = /packet|rtp|outbound|inbound|track|\bOS\b|UI|input device|hardware/i;
+    const overridesList: Array<Partial<AudioHealthSnapshot>> = [
+      { audioContextState: 'suspended' },
+      { rawTrackMuted: true },
+      { outboundZeroPacketTicks: 4 },
+      { inboundZeroPacketTicks: 4 },
+      { captureSilenceTicks: 5 },
+    ];
+
+    for (const overrides of overridesList) {
+      const res = classifyAudioFault(baseSnapshot(overrides));
+      expect(res.title).not.toMatch(jargonPattern);
+      expect(res.message).not.toMatch(jargonPattern);
+    }
+  });
+});
+
+describe('countUnmutedRemoteAudioSources', () => {
+  it('returns 0 for null or empty participants', () => {
+    expect(countUnmutedRemoteAudioSources(null, ['local-1'])).toBe(0);
+    expect(countUnmutedRemoteAudioSources(undefined, ['local-1'])).toBe(0);
+    expect(countUnmutedRemoteAudioSources([], ['local-1'])).toBe(0);
+  });
+
+  it('excludes local participants, muted participants, bots, and recorders', () => {
+    const count = countUnmutedRemoteAudioSources(
+      [
+        { id: 'local-1', isMuted: false },
+        { id: 'local-user-id', isMuted: false },
+        { id: 'remote-muted', isMuted: true },
+        { id: 'bot-1', isMuted: false, isBot: true },
+        { id: 'rec-1', isMuted: false, isRecorder: true },
+      ],
+      ['local-1', 'local-user-id', null, undefined]
+    );
+    expect(count).toBe(0);
+  });
+
+  it('includes unmuted remote participants and muted participants sharing live screen audio', () => {
+    const count = countUnmutedRemoteAudioSources(
+      [
+        { id: 'local-1', isMuted: false },
+        { id: 'remote-unmuted', isMuted: false },
+        {
+          id: 'remote-screen-audio',
+          isMuted: true,
+          screenAudioTrack: { readyState: 'live' } as MediaStreamTrack,
+        },
+        {
+          id: 'remote-ended-screen-audio',
+          isMuted: true,
+          screenAudioTrack: { readyState: 'ended' } as MediaStreamTrack,
+        },
+      ],
+      ['local-1']
+    );
+    expect(count).toBe(2);
   });
 });

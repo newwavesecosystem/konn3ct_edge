@@ -6,6 +6,7 @@ import {
   AudioElementSnapshot,
   AudioFaultDiagnosis,
   classifyAudioFault,
+  countUnmutedRemoteAudioSources,
 } from "@/lib/audio-fault-discriminator";
 import { getOrCreateSessionCorrelationId } from "@/lib/session-correlation";
 
@@ -192,7 +193,15 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
     }
 
     const activeRemoteAudioConsumers = domAudioEls.filter((el) => el.hasLiveTrack).length;
-    if (diag.recvTransportState === "connected" && activeRemoteAudioConsumers > 0) {
+    const unmutedRemoteAudioSources = countUnmutedRemoteAudioSources(meeting.participants, [
+      meeting.clientParticipantId,
+      meeting.currentUser?.id,
+    ]);
+    if (
+      diag.recvTransportState === "connected" &&
+      activeRemoteAudioConsumers > 0 &&
+      unmutedRemoteAudioSources > 0
+    ) {
       inboundZeroTicksRef.current = currInDelta === 0 ? inboundZeroTicksRef.current + 1 : 0;
     } else {
       inboundZeroTicksRef.current = 0;
@@ -213,6 +222,7 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
       audioProducerPaused: typeof diag.producers?.audio?.paused === "boolean" ? diag.producers.audio.paused : null,
       audioProducerActive: Boolean(diag.producers?.audio?.active),
       activeRemoteAudioConsumerCount: activeRemoteAudioConsumers,
+      unmutedRemoteAudioSourceCount: unmutedRemoteAudioSources,
       audioContextState: purifyCtxState,
       audioElements: domAudioEls,
       outboundZeroPacketTicks: outboundZeroTicksRef.current,
@@ -231,8 +241,11 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
   }, [
     enabled,
     meeting.audioPlaybackError,
+    meeting.clientParticipantId,
+    meeting.currentUser,
     meeting.isMuted,
     meeting.micError,
+    meeting.participants,
     meeting.webrtcClientRef,
     meeting.webrtcStatus,
   ]);
