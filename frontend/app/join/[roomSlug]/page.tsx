@@ -37,7 +37,7 @@ export default function JoinPage({
   const hideSignupButton = process.env.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON === 'true';
   const [isCameraOn, setIsCameraOn] = useState(false);
   const [isJoining, setIsJoining] = useState(false);
-  const [autoCreateAccount, setAutoCreateAccount] = useState(!hideSignupButton);
+  const [autoCreateAccount, setAutoCreateAccount] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [serverStatus, setServerStatus] = useState<"checking" | "online" | "offline">("checking");
   const [vbMode, setVbMode] = useState<VirtualBackgroundMode>('none');
