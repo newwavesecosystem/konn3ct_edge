@@ -5016,6 +5016,10 @@ export function AudioRenderer({
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const assignmentGenRef = useRef<number>(0);
+  const setAudioPlaybackErrorRef = useRef(setAudioPlaybackError);
+  const onPlaybackErrorChangeRef = useRef(onPlaybackErrorChange);
+  setAudioPlaybackErrorRef.current = setAudioPlaybackError;
+  onPlaybackErrorChangeRef.current = onPlaybackErrorChange;
 
   const applyAudioSink = async (el: HTMLAudioElement, sinkId: string) => {
     if (sinkId && typeof (el as any).setSinkId === "function") {
@@ -5059,7 +5063,7 @@ export function AudioRenderer({
         audioRef.current.srcObject = null;
         audioRef.current.muted = true;
       }
-      onPlaybackErrorChange?.(errorKey, false);
+      onPlaybackErrorChangeRef.current?.(errorKey, false);
       return;
     }
 
@@ -5088,8 +5092,8 @@ export function AudioRenderer({
         audioRef.current.play().then(() => {
           abortRetryCount = 0;
           if (assignmentGenRef.current === currentGen) {
-            setAudioPlaybackError(false);
-            onPlaybackErrorChange?.(errorKey, false);
+            setAudioPlaybackErrorRef.current(false);
+            onPlaybackErrorChangeRef.current?.(errorKey, false);
           }
         }).catch((e) => {
           if (assignmentGenRef.current !== currentGen) return;
@@ -5111,19 +5115,19 @@ export function AudioRenderer({
               // Retry play() on THIS blocked element rather than assuming another playing element means this one succeeded
               audioRef.current.play().then(() => {
                 if (assignmentGenRef.current === currentGen) {
-                  setAudioPlaybackError(false);
-                  onPlaybackErrorChange?.(errorKey, false);
+                  setAudioPlaybackErrorRef.current(false);
+                  onPlaybackErrorChangeRef.current?.(errorKey, false);
                 }
               }).catch(() => {
                 if (assignmentGenRef.current !== currentGen) return;
                 const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
                   .some(a => !(a as HTMLAudioElement).paused);
                 if (!anyPlaying) {
-                  setAudioPlaybackError(true);
-                  onPlaybackErrorChange?.(errorKey, true);
+                  setAudioPlaybackErrorRef.current(true);
+                  onPlaybackErrorChangeRef.current?.(errorKey, true);
                 } else {
-                  setAudioPlaybackError(false);
-                  onPlaybackErrorChange?.(errorKey, false);
+                  setAudioPlaybackErrorRef.current(false);
+                  onPlaybackErrorChangeRef.current?.(errorKey, false);
                 }
               });
             }, 300);
@@ -5159,10 +5163,10 @@ export function AudioRenderer({
         if (audioEl) audioEl.removeEventListener('pause', onPause);
         document.removeEventListener('visibilitychange', handleVisibility);
         window.removeEventListener('pageshow', handleVisibility);
-        onPlaybackErrorChange?.(errorKey, false);
+        onPlaybackErrorChangeRef.current?.(errorKey, false);
       };
     }
-  }, [track, isLocalTrack, audioOutput, isLocalCapture, onPlaybackErrorChange, setAudioPlaybackError, slotId]);
+  }, [track, isLocalTrack, slotId]);
 
   return <audio data-participant-audio="true" ref={audioRef} autoPlay playsInline muted={isLocalTrack || outputVolume === 0} style={{ display: 'none' }} />;
 }
