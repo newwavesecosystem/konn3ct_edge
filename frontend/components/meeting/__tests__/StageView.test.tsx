@@ -437,4 +437,39 @@ describe('StageView - Mobile Rotation & Multi Screen Share', () => {
     const orderedAfter = sortStageParticipants(toggled, pins, 6);
     expect(orderedAfter.map((p) => p.id)).toEqual(orderedBefore.map((p) => p.id));
   });
+
+  it('stays silent during normal/POOR background ABR and renders dismissible Audio-Only notice only when degradationStage is audio_only (HF003.1)', () => {
+    const exitAudioOnlyMode = vi.fn();
+    mocks.meetingState = {
+      participants: [{ id: 'p_1', userId: 'u_1', name: 'Samuel', role: 'host' }],
+      layoutMode: 'grid',
+      isScreenSharing: false,
+      toggleScreenShare: vi.fn(),
+      currentUser: { id: 'p_1', userId: 'u_1', role: 'host' },
+      degradationStage: 'normal',
+      exitAudioOnlyMode,
+      enterTranscriptOnlyMode: vi.fn(),
+    };
+
+    const { rerender } = render(<StageView />);
+    expect(screen.queryByTestId('weak-connection-banner')).not.toBeInTheDocument();
+
+    mocks.meetingState = { ...mocks.meetingState, degradationStage: 'audio_only' };
+    rerender(<StageView />);
+    expect(screen.getByTestId('weak-connection-banner')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Restore Video/i }));
+    expect(exitAudioOnlyMode).toHaveBeenCalledTimes(1);
+
+    const dismissButton = screen.getByRole('button', { name: /Dismiss audio-only notice/i });
+    expect(dismissButton).toHaveAttribute('title', 'Dismiss');
+    fireEvent.click(dismissButton);
+    expect(screen.queryByTestId('weak-connection-banner')).not.toBeInTheDocument();
+
+    mocks.meetingState = { ...mocks.meetingState, degradationStage: 'normal' };
+    rerender(<StageView />);
+    mocks.meetingState = { ...mocks.meetingState, degradationStage: 'audio_only' };
+    rerender(<StageView />);
+    expect(screen.getByTestId('weak-connection-banner')).toBeInTheDocument();
+  });
 });
