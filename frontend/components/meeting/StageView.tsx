@@ -345,7 +345,7 @@ function ResilienceStageOverlay() {
               type="button"
               onClick={() => setWeakBannerDismissed(true)}
               aria-label="Dismiss audio-only notice"
-              title="Dismiss for this meeting"
+              title="Dismiss"
               className="px-1.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 text-[11px] transition-colors"
             >
               ✕

@@ -461,7 +461,15 @@ describe('StageView - Mobile Rotation & Multi Screen Share', () => {
     fireEvent.click(screen.getByRole('button', { name: /Restore Video/i }));
     expect(exitAudioOnlyMode).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole('button', { name: /Dismiss audio-only notice/i }));
+    const dismissButton = screen.getByRole('button', { name: /Dismiss audio-only notice/i });
+    expect(dismissButton).toHaveAttribute('title', 'Dismiss');
+    fireEvent.click(dismissButton);
     expect(screen.queryByTestId('weak-connection-banner')).not.toBeInTheDocument();
+
+    mocks.meetingState = { ...mocks.meetingState, degradationStage: 'normal' };
+    rerender(<StageView />);
+    mocks.meetingState = { ...mocks.meetingState, degradationStage: 'audio_only' };
+    rerender(<StageView />);
+    expect(screen.getByTestId('weak-connection-banner')).toBeInTheDocument();
   });
 });

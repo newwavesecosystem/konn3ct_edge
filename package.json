@@ -90,14 +90,16 @@
     "vitest-mock-extended": "^4.0.0"
   },
   "overrides": {
-    "puppeteer-core": "$puppeteer-core",
+    "puppeteer-core": "^25.8.0",
     "@vitest/mocker": "^4.1.12",
     "deepmerge-ts": "^8.0.0",
     "effect": "^3.22.1",
     "esbuild": "^0.28.1",
     "glob": "^15.0.3",
     "minimatch": "^11.0.12",
+    "semver": "^7.8.6",
     "tar": "^8.1.7",
+    "vite": "^8.3.8",
     "ws": "^8.23.2"
   }
 }
