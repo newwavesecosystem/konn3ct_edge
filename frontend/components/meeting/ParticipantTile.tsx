@@ -169,8 +169,11 @@ export function ParticipantTile({
     (!!clientParticipantId && (participant.id === clientParticipantId || participant.userId === clientParticipantId));
 
   const handleRecover = React.useCallback(() => {
-    // If recovery is triggered, we can try to re-attach the track to the srcObject
+    // Re-attach track and trigger bounded SFU keyframe/resume for stalled remote video consumer
     if (videoRef.current && participant.videoTrack) {
+      if (!isSelf) {
+        resumeRemoteVideo(participant.videoTrack.id);
+      }
       console.log('participant_tile_video_recovered');
       videoRef.current.srcObject = new MediaStream([participant.videoTrack]);
       videoRef.current.play().catch(e => {
@@ -182,7 +185,7 @@ export function ParticipantTile({
         }
       });
     }
-  }, [participant.videoTrack]);
+  }, [participant.videoTrack, isSelf, resumeRemoteVideo]);
 
   const { health, remountKey } = useVideoHealth({
     videoRef,

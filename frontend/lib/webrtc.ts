@@ -4192,6 +4192,9 @@ export class WebRTCClient {
     }
   }
 
+  private lastVideoKeyframeRequestAt = new Map<string, number>();
+  private static readonly VIDEO_KEYFRAME_COOLDOWN_MS = 5000;
+
   public async resumeRemoteVideoByTrack(trackId: string) {
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
     if (consumer) {
@@ -4200,6 +4203,15 @@ export class WebRTCClient {
       if (consumer.paused) {
         await this.request('resume', 'resumed', { consumerId: consumer.id }).catch(console.error);
         consumer.resume();
+      }
+      const now = Date.now();
+      const lastReqAt = this.lastVideoKeyframeRequestAt.get(consumer.id) ?? 0;
+      if (
+        this.ws?.readyState === WebSocket.OPEN &&
+        now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS
+      ) {
+        this.lastVideoKeyframeRequestAt.set(consumer.id, now);
+        this.ws.send(JSON.stringify({ type: 'request_video_keyframe', consumerId: consumer.id }));
       }
     }
   }
@@ -4214,6 +4226,7 @@ export class WebRTCClient {
     this.clearSendTransportDisconnectedRecovery();
     this.clearRecvTransportDisconnectedRecovery();
     this.clearAllIceRestartVerifyTimers();
+    this.lastVideoKeyframeRequestAt.clear();
     this.resetAudioFlowWatchdog(true);
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.networkInterval) clearInterval(this.networkInterval);

@@ -5711,10 +5711,18 @@ export function initializeSignaling(server: Server) {
         break;
       }
 
+      case 'request_video_keyframe':
       case 'request_screen_keyframe': {
         if (data.consumerId) {
-          logger.info(`Requesting keyframe for screen share consumer ${data.consumerId} by user ${userId}`);
-          await mediaController.requestConsumerKeyFrame(data.consumerId, roomId);
+          const cid = String(data.consumerId);
+          const now = Date.now();
+          const kfMap: Map<string, number> = ((client as any)._lastKeyframeReqAt ||= new Map<string, number>());
+          const lastAt = kfMap.get(cid) ?? 0;
+          if (now - lastAt >= 3000) {
+            kfMap.set(cid, now);
+            logger.info(`Requesting keyframe (${data.type}) for consumer ${cid} by user ${userId}`);
+            await mediaController.requestConsumerKeyFrame(cid, roomId);
+          }
         }
         break;
       }
