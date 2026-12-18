@@ -459,7 +459,9 @@ export class WebRTCClient {
     
     // Connect WebSocket — passing token in URL is required by backend upgrade handler
     const domain = process.env.NEXT_PUBLIC_BACKEND_DOMAIN || 'konn3ctedge.konn3ct.net';
-    const wsProtocol = (typeof window !== 'undefined' && window.location.protocol === 'https:') ? 'wss' : 'ws'; const wsUrl = `${wsProtocol}://${domain}/signal?roomId=${this.roomId}&token=${this.token}&isMobile=${isMobile}&participantId=${this.participantId}`;
+    const isLocalPlaintextBackend = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?$/i.test(domain);
+    const wsProtocol = ((typeof window !== 'undefined' && window.location.protocol === 'https:') || !isLocalPlaintextBackend) ? 'wss' : 'ws';
+    const wsUrl = `${wsProtocol}://${domain}/signal?roomId=${this.roomId}&token=${this.token}&isMobile=${isMobile}&participantId=${this.participantId}`;
     this.ws = new WebSocket(wsUrl);
 
     this.ws.onopen = async () => {
