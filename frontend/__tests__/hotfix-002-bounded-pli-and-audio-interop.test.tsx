@@ -53,6 +53,7 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
     client.updateConsumerVisibility = vi.fn();
     client.isAudioOnlyMode = false;
     client.lastVideoKeyframeRequestAt = new Map<string, number>();
+    client.videoKeyframeRequestHistory = new Map<string, number[]>();
     const sent: any[] = [];
     client.ws = {
       readyState: WebSocket.OPEN,
@@ -136,5 +137,86 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
       </>
     );
     expect(playMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('caps repeated request_video_keyframe events to at most 3 per 60,000ms sliding window per consumer (HF002.4 remediation)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.consumers = new Map([
+      [
+        'cons-video-burst',
+        {
+          id: 'cons-video-burst',
+          kind: 'video',
+          paused: false,
+          track: { id: 'track-video-burst' },
+          resume: vi.fn(),
+        },
+      ],
+    ]);
+    client.updateConsumerVisibility = vi.fn();
+    client.isAudioOnlyMode = false;
+    client.lastVideoKeyframeRequestAt = new Map<string, number>();
+    client.videoKeyframeRequestHistory = new Map<string, number[]>();
+    const sent: any[] = [];
+    client.ws = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((msg: string) => sent.push(JSON.parse(msg))),
+    };
+
+    // Simulate 9 recovery attempts spaced 6s apart over 48s (previously caused wsRecoveryEvents=9)
+    for (let i = 0; i < 9; i++) {
+      await client.resumeRemoteVideoByTrack('track-video-burst');
+      vi.advanceTimersByTime(6000);
+    }
+    expect(sent).toHaveLength(3);
+
+    // Once the 60s sliding window rolls past the 1st request, 1 new PLI is permitted
+    vi.advanceTimersByTime(10_000); // total elapsed = 64s
+    await client.resumeRemoteVideoByTrack('track-video-burst');
+    expect(sent).toHaveLength(4);
+  });
+
+  it('does not transition to failed or exhaust iceReconnectAttempts during a 30s blackout when WS is closed or half-open (HF002.4 remediation)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const states: string[] = [];
+    const wsCloseMock = vi.fn();
+
+    client.device = { loaded: true };
+    client.isRepublishing = false;
+    client.isIntentionalDisconnect = false;
+    client.isRecorderMode = false;
+    client.iceReconnectAttempts = 0;
+    client.maxIceReconnectAttempts = 5;
+    client.reconnectAttempts = 1;
+    client.maxReconnectAttempts = 10;
+    client.emitTelemetry = vi.fn();
+    client.onConnectionStateChange = (s: string) => states.push(s);
+    client.request = vi.fn().mockRejectedValue(new Error('Timeout waiting for transportCreated'));
+
+    // Case A: Half-open TCP socket during silent 30s netem drop (lastPongAt > 15s stale)
+    client.pendingMediaRepublishOnReconnect = false;
+    client.lastPongAt = Date.now() - 20_000;
+    client.ws = { readyState: WebSocket.OPEN, close: wsCloseMock };
+    await client.republishMedia();
+
+    expect(wsCloseMock).toHaveBeenCalledTimes(1);
+    expect(client.iceReconnectAttempts).toBe(0);
+    expect(client.pendingMediaRepublishOnReconnect).toBe(true);
+    expect(states).not.toContain('failed');
+
+    // Case B: Mid-flight WS close inside client.request() rejection (directly exercises catch deferral branch)
+    client.pendingMediaRepublishOnReconnect = false;
+    client.lastPongAt = Date.now();
+    client.ws = { readyState: WebSocket.OPEN, close: vi.fn() };
+    client.request = vi.fn().mockImplementation(() => {
+      client.ws.readyState = WebSocket.CLOSED;
+      return Promise.reject(new Error('Signaling socket closed before receiving transportCreated'));
+    });
+    await client.republishMedia();
+
+    expect(client.iceReconnectAttempts).toBe(0);
+    expect(client.pendingMediaRepublishOnReconnect).toBe(true);
+    expect(states).toContain('reconnecting');
+    expect(states).not.toContain('failed');
   });
 });
