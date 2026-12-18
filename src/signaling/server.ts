@@ -5714,20 +5714,25 @@ export function initializeSignaling(server: Server) {
       case 'request_video_keyframe':
       case 'request_screen_keyframe': {
         if (data.consumerId) {
+          const KEYFRAME_COOLDOWN_MS = 3000;
+          const KEYFRAME_WINDOW_MS = 60000;
+          const KEYFRAME_MAX_PER_WINDOW = 3;
           const cid = String(data.consumerId);
           const now = Date.now();
           const kfMap: Map<string, number> = ((client as any)._lastKeyframeReqAt ||= new Map<string, number>());
           const kfHistMap: Map<string, number[]> = ((client as any)._keyframeReqHistory ||= new Map<string, number[]>());
           const lastAt = kfMap.get(cid) ?? 0;
-          const recentReqs = (kfHistMap.get(cid) ?? []).filter((ts) => now - ts < 60000);
-          if (now - lastAt >= 3000 && recentReqs.length < 3) {
+          const recentReqs = (kfHistMap.get(cid) ?? []).filter((ts) => now - ts < KEYFRAME_WINDOW_MS);
+          if (now - lastAt >= KEYFRAME_COOLDOWN_MS && recentReqs.length < KEYFRAME_MAX_PER_WINDOW) {
             kfMap.set(cid, now);
             recentReqs.push(now);
             kfHistMap.set(cid, recentReqs);
             logger.info(`Requesting keyframe (${data.type}) for consumer ${cid} by user ${userId}`);
             await mediaController.requestConsumerKeyFrame(cid, roomId);
-          } else {
+          } else if (recentReqs.length > 0) {
             kfHistMap.set(cid, recentReqs);
+          } else {
+            kfHistMap.delete(cid);
           }
         }
         break;

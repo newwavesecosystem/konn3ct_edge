@@ -215,7 +215,10 @@ export function useVideoHealth({ videoRef, track, isVisible, onRecover }: UseVid
     };
 
     const handleMute = () => setHealth('muted');
-    const handleUnmute = () => setHealth('healthy');
+    const handleUnmute = () => {
+      healthyStartTimeRef.current = Date.now();
+      setHealth('healthy');
+    };
     const handleEnded = () => setHealth('ended');
 
     track.addEventListener('mute', handleMute);

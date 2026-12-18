@@ -4362,7 +4362,7 @@ export class WebRTCClient {
         ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
       );
       if (
-        this.ws?.readyState === WebSocket.OPEN &&
+        this.ws?.readyState === this.getWsOpenState() &&
         now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS &&
         history.length < WebRTCClient.VIDEO_KEYFRAME_MAX_PER_WINDOW
       ) {
@@ -4370,8 +4370,10 @@ export class WebRTCClient {
         history.push(now);
         this.videoKeyframeRequestHistory.set(consumer.id, history);
         this.ws.send(JSON.stringify({ type: 'request_video_keyframe', consumerId: consumer.id }));
-      } else {
+      } else if (history.length > 0) {
         this.videoKeyframeRequestHistory.set(consumer.id, history);
+      } else {
+        this.videoKeyframeRequestHistory.delete(consumer.id);
       }
     }
   }

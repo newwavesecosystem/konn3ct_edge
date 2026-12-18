@@ -194,19 +194,28 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
     client.request = vi.fn().mockRejectedValue(new Error('Timeout waiting for transportCreated'));
 
     // Case A: Half-open TCP socket during silent 30s netem drop (lastPongAt > 15s stale)
+    client.pendingMediaRepublishOnReconnect = false;
     client.lastPongAt = Date.now() - 20_000;
     client.ws = { readyState: WebSocket.OPEN, close: wsCloseMock };
     await client.republishMedia();
 
     expect(wsCloseMock).toHaveBeenCalledTimes(1);
     expect(client.iceReconnectAttempts).toBe(0);
+    expect(client.pendingMediaRepublishOnReconnect).toBe(true);
     expect(states).not.toContain('failed');
 
-    // Case B: Socket already closed/reconnecting while republishMedia fails
-    client.ws = { readyState: WebSocket.CLOSED, close: vi.fn() };
+    // Case B: Mid-flight WS close inside client.request() rejection (directly exercises catch deferral branch)
+    client.pendingMediaRepublishOnReconnect = false;
+    client.lastPongAt = Date.now();
+    client.ws = { readyState: WebSocket.OPEN, close: vi.fn() };
+    client.request = vi.fn().mockImplementation(() => {
+      client.ws.readyState = WebSocket.CLOSED;
+      return Promise.reject(new Error('Signaling socket closed before receiving transportCreated'));
+    });
     await client.republishMedia();
 
     expect(client.iceReconnectAttempts).toBe(0);
+    expect(client.pendingMediaRepublishOnReconnect).toBe(true);
     expect(states).toContain('reconnecting');
     expect(states).not.toContain('failed');
   });
