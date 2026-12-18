@@ -1369,6 +1369,9 @@ export function MeetingProvider({
   const retryConnection = useCallback(async () => {
     if (webrtcClient.current) {
       try {
+        if (!webrtcClient.current.isMediasoupDeviceLoaded()) {
+          hasInitializedMediaRef.current = false;
+        }
         setWebrtcStatus("connecting");
         await webrtcClient.current.manualReconnect();
         return;
@@ -1376,6 +1379,7 @@ export function MeetingProvider({
         console.warn("manualReconnect failed, falling back to full token fetch & connect:", e);
       }
     }
+    hasInitializedMediaRef.current = false;
     setConnectionRetryCount(prev => prev + 1);
   }, []);
 
@@ -2574,6 +2578,9 @@ export function MeetingProvider({
             const effectiveState = ((state === 'reconnecting' || state === 'connecting') && client?.sessionStatus === 'waiting') ? 'waiting' : state;
             setWebrtcStatus(effectiveState);
             if (['failed', 'kicked', 'denied'].includes(state)) {
+              if (state === 'failed') {
+                hasInitializedMediaRef.current = false;
+              }
               client?.disconnect();
             }
             if (state === 'reconnecting') {

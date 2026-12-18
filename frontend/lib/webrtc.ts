@@ -78,6 +78,7 @@ export class WebRTCClient {
   private recvIceReconnectAttempts = 0;
   private maxIceReconnectAttempts = 5;
   private isRepublishing = false;
+  private pendingMediaRepublishOnReconnect = false;
   // Priority 2: Send & Receive Transport 'disconnected' ICE recovery timers (6s) + post-restartIce verification (2.5s)
   private sendIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
   private readonly SEND_ICE_DISCONNECTED_RECOVERY_MS = 6000;
@@ -458,7 +459,9 @@ export class WebRTCClient {
     
     // Connect WebSocket — passing token in URL is required by backend upgrade handler
     const domain = process.env.NEXT_PUBLIC_BACKEND_DOMAIN || 'konn3ctedge.konn3ct.net';
-    const wsProtocol = (typeof window !== 'undefined' && window.location.protocol === 'https:') ? 'wss' : 'ws'; const wsUrl = `${wsProtocol}://${domain}/signal?roomId=${this.roomId}&token=${this.token}&isMobile=${isMobile}&participantId=${this.participantId}`;
+    const isLocalPlaintextBackend = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?$/i.test(domain);
+    const wsProtocol = ((typeof window !== 'undefined' && window.location.protocol === 'https:') || !isLocalPlaintextBackend) ? 'wss' : 'ws';
+    const wsUrl = `${wsProtocol}://${domain}/signal?roomId=${this.roomId}&token=${this.token}&isMobile=${isMobile}&participantId=${this.participantId}`;
     this.ws = new WebSocket(wsUrl);
 
     this.ws.onopen = async () => {
@@ -732,6 +735,8 @@ export class WebRTCClient {
           }
           if (msg.status === 'active') {
             this.iceReconnectAttempts = 0;
+            this.sendIceReconnectAttempts = 0;
+            this.recvIceReconnectAttempts = 0;
             this.disconnectedSince = null;
             if (this.degradedSinceTimestamp && (Date.now() - this.degradedSinceTimestamp >= 15000)) {
               const sinceTs = this.degradedSinceTimestamp;
@@ -755,11 +760,32 @@ export class WebRTCClient {
               this.setSpokenLanguage(this.preferredSpokenLanguage);
             }
             if (this.device?.loaded) {
-              // Selective reconciliation: Check if existing transports are still healthy (recorder is receive-only)
-              const sendHealthy = this.isRecorderMode || (this.sendTransport && (this.sendTransport.connectionState === 'connected' || this.sendTransport.connectionState === 'connecting' || this.sendTransport.connectionState === 'new'));
-              const recvHealthy = this.recvTransport && (this.recvTransport.connectionState === 'connected' || this.recvTransport.connectionState === 'connecting' || this.recvTransport.connectionState === 'new');
+              // Selective reconciliation: Check if existing transports AND local audio producer are still healthy
+              const expectsLocalAudio =
+                !this.isRecorderMode &&
+                (!!this.rawAudioTrack || !this.desiredMicMuted || this.audioConnectionStatus !== 'not_started');
+              const hasHealthyLocalAudioProducer =
+                !expectsLocalAudio || (!!this.localAudioProducer && !this.localAudioProducer.closed);
+              const sendHealthy =
+                this.isRecorderMode ||
+                (!!this.sendTransport &&
+                  (this.sendTransport.connectionState === 'connected' ||
+                    this.sendTransport.connectionState === 'connecting' ||
+                    (this.sendTransport.connectionState === 'new' && hasHealthyLocalAudioProducer)) &&
+                  hasHealthyLocalAudioProducer);
+              const recvHealthy =
+                !!this.recvTransport &&
+                (this.recvTransport.connectionState === 'connected' ||
+                  this.recvTransport.connectionState === 'connecting' ||
+                  this.recvTransport.connectionState === 'new');
+              const requiresDeferredRepublish =
+                this.pendingMediaRepublishOnReconnect &&
+                ((!this.isRecorderMode && this.sendTransport?.connectionState !== 'connected') ||
+                  this.recvTransport?.connectionState !== 'connected' ||
+                  !hasHealthyLocalAudioProducer);
+              this.pendingMediaRepublishOnReconnect = false;
 
-              if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy) {
+              if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy && !requiresDeferredRepublish) {
                 console.log("[WebRTC] Session resumed with healthy existing transports. Reconciling remote producers without duplicate republish...");
                 if (!this.isRecorderMode) {
                   this.sendMuteState(this.desiredMicMuted);
@@ -1155,9 +1181,51 @@ export class WebRTCClient {
     this.inFlightTurnRefresh = null;
     this.reconnectAttempts = 0;
     this.iceReconnectAttempts = 0;
+    this.sendIceReconnectAttempts = 0;
+    this.recvIceReconnectAttempts = 0;
+    this.pendingMediaRepublishOnReconnect = false;
     this.isIntentionalDisconnect = false;
     this.onConnectionStateChange?.('connecting');
     return this.connect();
+  }
+
+  public isMediasoupDeviceLoaded(): boolean {
+    return Boolean(this.device?.loaded);
+  }
+
+  private getWsOpenState(): number {
+    return typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number' ? WebSocket.OPEN : 1;
+  }
+
+  private getWsClosedState(): number {
+    return typeof WebSocket !== 'undefined' && typeof WebSocket.CLOSED === 'number' ? WebSocket.CLOSED : 3;
+  }
+
+  private isSignalingOfflineOrReconnecting(): boolean {
+    const openState = this.getWsOpenState();
+    if (this.ws && this.ws.readyState !== openState) {
+      return true;
+    }
+    if (!this.ws && (this.reconnectTimeoutId !== undefined || this.disconnectedSince !== null)) {
+      return true;
+    }
+    return false;
+  }
+
+  private ensureSignalingReconnectScheduled() {
+    if (this.isIntentionalDisconnect) return;
+    const hasActiveSessionContext = this.ws !== null || this.disconnectedSince !== null;
+    const wsClosed = !this.ws || this.ws.readyState === this.getWsClosedState();
+    if (
+      hasActiveSessionContext &&
+      wsClosed &&
+      !this.reconnectTimeoutId &&
+      this.reconnectAttempts < this.maxReconnectAttempts
+    ) {
+      if (!this.disconnectedSince) this.disconnectedSince = Date.now();
+      this.onConnectionStateChange?.('reconnecting');
+      this.attemptReconnect();
+    }
   }
 
   private request(sendType: string, expectType: string, payload: any = {}): Promise<any> {
@@ -2476,7 +2544,15 @@ export class WebRTCClient {
   }
 
   private async restartTransportIce(transport: any) {
-    if (!transport) return;
+    if (!transport || this.isIntentionalDisconnect) return;
+    if (this.isSignalingOfflineOrReconnecting()) {
+      console.warn(`[WebRTC] Signaling is offline/reconnecting; deferring ICE restart & media recovery for transport ${transport.id} until WebSocket resumes.`);
+      this.pendingMediaRepublishOnReconnect = true;
+      this.clearIceRestartVerifyTimer(transport.id);
+      this.ensureSignalingReconnectScheduled();
+      return;
+    }
+
     const isSend = transport === this.sendTransport;
     const isRecv = transport === this.recvTransport;
     if (isSend) this.sendIceReconnectAttempts++;
@@ -2501,6 +2577,11 @@ export class WebRTCClient {
         const verifyTimer = setTimeout(() => {
           this.iceRestartVerifyTimers.delete(transport.id);
           if (this.isIntentionalDisconnect || this.isRepublishing) return;
+          if (this.isSignalingOfflineOrReconnecting()) {
+            this.pendingMediaRepublishOnReconnect = true;
+            this.ensureSignalingReconnectScheduled();
+            return;
+          }
           const stillActive = this.sendTransport === transport || this.recvTransport === transport;
           const state = transport.connectionState;
           if (stillActive && (state === 'disconnected' || state === 'failed')) {
@@ -2510,24 +2591,58 @@ export class WebRTCClient {
         }, this.ICE_RESTART_VERIFY_MS);
         this.iceRestartVerifyTimers.set(transport.id, verifyTimer);
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error(`[WebRTC] ICE Restart failed for transport ${transport.id}:`, err);
       this.clearIceRestartVerifyTimer(transport.id);
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        // reset_webrtc_state is sent and awaited inside republishMedia()
+      if (this.isIntentionalDisconnect) return;
+
+      const errMsg = typeof err?.message === 'string' ? err.message : '';
+      if (
+        this.isSignalingOfflineOrReconnecting() ||
+        errMsg.includes('WebSocket is not connected') ||
+        errMsg.includes('Signaling socket closed')
+      ) {
+        console.warn(`[WebRTC] Deferring media recovery until signaling WebSocket reconnects.`);
+        this.pendingMediaRepublishOnReconnect = true;
+        this.ensureSignalingReconnectScheduled();
+        return;
       }
+
+      if (
+        errMsg.includes('Timeout waiting for') &&
+        this.ws &&
+        this.ws.readyState === this.getWsOpenState() &&
+        this.lastPongAt > 0 &&
+        (Date.now() - this.lastPongAt >= 15000)
+      ) {
+        console.warn(`[WebRTC] ICE restart timed out on stale WebSocket; closing socket to trigger clean reconnect & media recovery.`);
+        this.pendingMediaRepublishOnReconnect = true;
+        try {
+          this.ws.close();
+        } catch {}
+        return;
+      }
+
       this.republishMedia().catch(console.error);
     }
   }
 
   private async republishMedia() {
-    if (!this.device || this.isRepublishing) return;
-    
+    if (!this.device || this.isRepublishing || this.isIntentionalDisconnect) return;
+
+    if (this.isSignalingOfflineOrReconnecting()) {
+      console.warn('[WebRTC] Signaling is offline/reconnecting; deferring republishMedia() until WebSocket resumes.');
+      this.pendingMediaRepublishOnReconnect = true;
+      this.ensureSignalingReconnectScheduled();
+      return;
+    }
+
     if (this.iceReconnectAttempts >= this.maxIceReconnectAttempts) {
       console.error(`[WebRTC] Exceeded max ICE reconnect attempts (${this.maxIceReconnectAttempts}). Halting recovery.`);
       this.onConnectionStateChange?.('failed');
       return;
     }
+    this.pendingMediaRepublishOnReconnect = false;
     this.iceReconnectAttempts++;
     
     this.isRepublishing = true;
@@ -2883,32 +2998,45 @@ export class WebRTCClient {
       throw e; // Throw so the main catch block can trigger a retry
     }
     
-    } catch (err) {
+    } catch (err: any) {
       console.error("republishMedia failed", err);
       this.isRepublishing = false;
+      if (this.isIntentionalDisconnect) return;
 
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      const errMsg = typeof err?.message === 'string' ? err.message : '';
+      if (this.ws && this.ws.readyState === this.getWsOpenState()) {
         const pongStaleMs = this.lastPongAt > 0 ? (Date.now() - this.lastPongAt) : 0;
         if (pongStaleMs > 15000) {
           // Half-open TCP socket during silent blackout (e.g. 30s netem drop):
-          // Do not burn iceReconnectAttempts into permanent 'failed'; force WS close so attemptReconnect() recovers cleanly.
+          // Do not burn iceReconnectAttempts into permanent 'failed'; force WS close so reconnect recovers cleanly.
           this.iceReconnectAttempts = Math.max(0, this.iceReconnectAttempts - 1);
+          this.pendingMediaRepublishOnReconnect = true;
           console.warn(`[WebRTC] republishMedia failed on stale signaling socket (no pong for ${pongStaleMs}ms). Closing socket to trigger clean reconnect...`);
           try {
             this.ws.close();
           } catch {}
+          this.ensureSignalingReconnectScheduled();
           return;
         }
         setTimeout(() => {
-          console.warn("[WebRTC] Retrying republishMedia after failure...");
-          this.republishMedia().catch(console.error);
+          if (!this.isIntentionalDisconnect) {
+            console.warn("[WebRTC] Retrying republishMedia after failure...");
+            this.republishMedia().catch(console.error);
+          }
         }, 2000);
-      } else if (!this.isIntentionalDisconnect && this.reconnectAttempts < this.maxReconnectAttempts) {
+      } else if (
+        (this.isSignalingOfflineOrReconnecting() ||
+          errMsg.includes('WebSocket is not connected') ||
+          errMsg.includes('Signaling socket closed')) &&
+        this.reconnectAttempts < this.maxReconnectAttempts
+      ) {
         // Signaling socket is already closed/reconnecting (e.g. during 30s blackout):
-        // Preserve 'reconnecting' state so session_status('active') runs republishMedia() automatically upon reconnect.
+        // Preserve 'reconnecting' state and defer republish until WebSocket reconnects.
         this.iceReconnectAttempts = Math.max(0, this.iceReconnectAttempts - 1);
-        console.warn("[WebRTC] republishMedia deferred while signaling is reconnecting; awaiting session_status recovery.");
+        console.warn("[WebRTC] republishMedia interrupted by signaling disconnect; deferring until WebSocket reconnects.");
+        this.pendingMediaRepublishOnReconnect = true;
         this.onConnectionStateChange?.('reconnecting');
+        this.ensureSignalingReconnectScheduled();
       } else {
         this.onConnectionStateChange?.('failed');
       }
@@ -4260,6 +4388,9 @@ export class WebRTCClient {
     this.clearAllIceRestartVerifyTimers();
     this.lastVideoKeyframeRequestAt.clear();
     this.videoKeyframeRequestHistory.clear();
+    this.sendIceReconnectAttempts = 0;
+    this.recvIceReconnectAttempts = 0;
+    this.pendingMediaRepublishOnReconnect = false;
     this.resetAudioFlowWatchdog(true);
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.networkInterval) clearInterval(this.networkInterval);
