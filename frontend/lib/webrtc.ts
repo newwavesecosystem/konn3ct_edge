@@ -2848,6 +2848,8 @@ export class WebRTCClient {
     this.inFlightConsumes.clear();
     this.consumerMetadata.clear();
     this.consumerPauseReasons.clear();
+    this.lastVideoKeyframeRequestAt.clear();
+    this.videoKeyframeRequestHistory.clear();
     this.consumeQueue = [];
 
     // Re-fetch consumers
@@ -2884,12 +2886,29 @@ export class WebRTCClient {
     } catch (err) {
       console.error("republishMedia failed", err);
       this.isRepublishing = false;
-      
+
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        const pongStaleMs = this.lastPongAt > 0 ? (Date.now() - this.lastPongAt) : 0;
+        if (pongStaleMs > 15000) {
+          // Half-open TCP socket during silent blackout (e.g. 30s netem drop):
+          // Do not burn iceReconnectAttempts into permanent 'failed'; force WS close so attemptReconnect() recovers cleanly.
+          this.iceReconnectAttempts = Math.max(0, this.iceReconnectAttempts - 1);
+          console.warn(`[WebRTC] republishMedia failed on stale signaling socket (no pong for ${pongStaleMs}ms). Closing socket to trigger clean reconnect...`);
+          try {
+            this.ws.close();
+          } catch {}
+          return;
+        }
         setTimeout(() => {
           console.warn("[WebRTC] Retrying republishMedia after failure...");
           this.republishMedia().catch(console.error);
         }, 2000);
+      } else if (!this.isIntentionalDisconnect && this.reconnectAttempts < this.maxReconnectAttempts) {
+        // Signaling socket is already closed/reconnecting (e.g. during 30s blackout):
+        // Preserve 'reconnecting' state so session_status('active') runs republishMedia() automatically upon reconnect.
+        this.iceReconnectAttempts = Math.max(0, this.iceReconnectAttempts - 1);
+        console.warn("[WebRTC] republishMedia deferred while signaling is reconnecting; awaiting session_status recovery.");
+        this.onConnectionStateChange?.('reconnecting');
       } else {
         this.onConnectionStateChange?.('failed');
       }
@@ -4193,7 +4212,10 @@ export class WebRTCClient {
   }
 
   private lastVideoKeyframeRequestAt = new Map<string, number>();
+  private videoKeyframeRequestHistory = new Map<string, number[]>();
   private static readonly VIDEO_KEYFRAME_COOLDOWN_MS = 5000;
+  private static readonly VIDEO_KEYFRAME_WINDOW_MS = 60000;
+  private static readonly VIDEO_KEYFRAME_MAX_PER_WINDOW = 3;
 
   public async resumeRemoteVideoByTrack(trackId: string) {
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
@@ -4205,13 +4227,23 @@ export class WebRTCClient {
         consumer.resume();
       }
       const now = Date.now();
+      if (!this.lastVideoKeyframeRequestAt) this.lastVideoKeyframeRequestAt = new Map();
+      if (!this.videoKeyframeRequestHistory) this.videoKeyframeRequestHistory = new Map();
       const lastReqAt = this.lastVideoKeyframeRequestAt.get(consumer.id) ?? 0;
+      const history = (this.videoKeyframeRequestHistory.get(consumer.id) ?? []).filter(
+        ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
+      );
       if (
         this.ws?.readyState === WebSocket.OPEN &&
-        now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS
+        now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS &&
+        history.length < WebRTCClient.VIDEO_KEYFRAME_MAX_PER_WINDOW
       ) {
         this.lastVideoKeyframeRequestAt.set(consumer.id, now);
+        history.push(now);
+        this.videoKeyframeRequestHistory.set(consumer.id, history);
         this.ws.send(JSON.stringify({ type: 'request_video_keyframe', consumerId: consumer.id }));
+      } else {
+        this.videoKeyframeRequestHistory.set(consumer.id, history);
       }
     }
   }
@@ -4227,6 +4259,7 @@ export class WebRTCClient {
     this.clearRecvTransportDisconnectedRecovery();
     this.clearAllIceRestartVerifyTimers();
     this.lastVideoKeyframeRequestAt.clear();
+    this.videoKeyframeRequestHistory.clear();
     this.resetAudioFlowWatchdog(true);
     if (this.pingInterval) clearInterval(this.pingInterval);
     if (this.networkInterval) clearInterval(this.networkInterval);

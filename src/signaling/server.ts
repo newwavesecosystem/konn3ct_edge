@@ -5717,11 +5717,17 @@ export function initializeSignaling(server: Server) {
           const cid = String(data.consumerId);
           const now = Date.now();
           const kfMap: Map<string, number> = ((client as any)._lastKeyframeReqAt ||= new Map<string, number>());
+          const kfHistMap: Map<string, number[]> = ((client as any)._keyframeReqHistory ||= new Map<string, number[]>());
           const lastAt = kfMap.get(cid) ?? 0;
-          if (now - lastAt >= 3000) {
+          const recentReqs = (kfHistMap.get(cid) ?? []).filter((ts) => now - ts < 60000);
+          if (now - lastAt >= 3000 && recentReqs.length < 3) {
             kfMap.set(cid, now);
+            recentReqs.push(now);
+            kfHistMap.set(cid, recentReqs);
             logger.info(`Requesting keyframe (${data.type}) for consumer ${cid} by user ${userId}`);
             await mediaController.requestConsumerKeyFrame(cid, roomId);
+          } else {
+            kfHistMap.set(cid, recentReqs);
           }
         }
         break;

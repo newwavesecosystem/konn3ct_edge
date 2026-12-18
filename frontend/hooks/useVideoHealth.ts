@@ -143,8 +143,8 @@ export function useVideoHealth({ videoRef, track, isVisible, onRecover }: UseVid
              recoveryStartTimeRef.current = 0;
              healthyStartTimeRef.current = Date.now();
           } else if (health === 'healthy') {
-             if (recoveryCountRef.current > 0 && Date.now() - healthyStartTimeRef.current > 15000) {
-                logDev('Video has been healthy for >15s. Resetting recovery cap.');
+             if (recoveryCountRef.current > 0 && Date.now() - healthyStartTimeRef.current > 60000) {
+                logDev('Video has been healthy for >60s. Resetting recovery cap.');
                 recoveryCountRef.current = 0;
              }
           }
