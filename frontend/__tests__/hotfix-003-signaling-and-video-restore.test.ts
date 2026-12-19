@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WebRTCClient } from '@/lib/webrtc';
+import { NetworkAdaptationController } from '@/lib/network-adaptation-controller';
 
 describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Restore', () => {
   beforeEach(() => {
@@ -180,5 +181,295 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
     expect(client.desiredCameraOn).toBe(false);
     client.exitAudioOnlyMode();
     expect(enableCameraMock).not.toHaveBeenCalled();
+  });
+
+  it('recovers degradationStage from audio_only to normal after 4 consecutive POOR ticks and resumes video with bounded PLI even when isAudioOnlyMode is false (BOT-08)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const videoResume = vi.fn();
+    const sent: any[] = [];
+
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.cameraSuppressedByNetwork = false;
+    client.cameraWasOnBeforeAudioOnly = false;
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumerPauseReasons = new Map([['cons-vid-2', new Set(['NETWORK'])]]);
+    client.consumers = new Map([
+      ['cons-vid-2', { id: 'cons-vid-2', kind: 'video', paused: true, appData: { source: 'camera' }, resume: videoResume }],
+    ]);
+    client.ws = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((msg: string) => sent.push(JSON.parse(msg))),
+    };
+    client.request = vi.fn().mockResolvedValue({ consumerId: 'cons-vid-2' });
+    client.resumePausedAudioConsumers = vi.fn();
+
+    // Enter audio_only via CRITICAL
+    client.evaluateDegradationLadder({ overall: 'CRITICAL', downlinkLossPercent: 15 }, 'connected');
+    expect(client.degradationStage).toBe('audio_only');
+    expect(client.isAudioOnlyMode).toBe(false);
+
+    // 3 POOR ticks should stay in audio_only (anti-flap)
+    for (let i = 0; i < 3; i++) {
+      client.evaluateDegradationLadder({ overall: 'POOR', downlinkLossPercent: 4 }, 'connected');
+    }
+    expect(client.degradationStage).toBe('audio_only');
+
+    // 4th POOR tick (~8s after leaving CRITICAL) returns to normal and resumes video + bounded PLI
+    client.evaluateDegradationLadder({ overall: 'POOR', downlinkLossPercent: 4 }, 'connected');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(client.degradationStage).toBe('normal');
+    expect(client.consumerPauseReasons.get('cons-vid-2')?.has('NETWORK')).toBe(false);
+    expect(videoResume).toHaveBeenCalledTimes(1);
+    expect(sent.some((m) => m.type === 'request_video_keyframe' && m.consumerId === 'cons-vid-2')).toBe(true);
+  });
+
+  it('recovers degradationStage from CRITICAL back to normal within 65s while respecting 18s upgrade dwell (BOT-08)', () => {
+    const startMs = 10_000;
+    const controller = new NetworkAdaptationController(startMs);
+    const client = Object.create(WebRTCClient.prototype) as any;
+
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.resumePausedAudioConsumers = vi.fn();
+    client.restoreNetworkPausedVideo = vi.fn();
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn() };
+
+    let nowMs = startMs;
+    let totalPacketsRecv = 0;
+    let inboundPacketsLost = 0;
+    let totalPacketsSent = 0;
+    let outboundPacketsLost = 0;
+
+    // Warm-up + healthy baseline (6s)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      totalPacketsRecv += 100;
+      totalPacketsSent += 100;
+      const stats = controller.processStatsSnapshot({
+        nowMs,
+        rttMs: 40,
+        jitterMs: 4,
+        totalBytesSent: totalPacketsSent * 1000,
+        totalBytesRecv: totalPacketsRecv * 1000,
+        totalPacketsSent,
+        totalPacketsRecv,
+        inboundPacketsLost,
+        outboundPacketsLost,
+        framesEncoded: 60,
+        framesDropped: 0,
+        iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(stats, 'connected');
+    }
+    expect(client.degradationStage).toBe('normal');
+
+    // Inject severe impairment (20% downlink loss for 6s -> CRITICAL -> audio_only)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      totalPacketsRecv += 80;
+      inboundPacketsLost += 20;
+      totalPacketsSent += 100;
+      const stats = controller.processStatsSnapshot({
+        nowMs,
+        rttMs: 250,
+        jitterMs: 30,
+        totalBytesSent: totalPacketsSent * 1000,
+        totalBytesRecv: totalPacketsRecv * 1000,
+        totalPacketsSent,
+        totalPacketsRecv,
+        inboundPacketsLost,
+        outboundPacketsLost,
+        framesEncoded: 60,
+        framesDropped: 0,
+        iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(stats, 'connected');
+    }
+    expect(client.degradationStage).toBe('audio_only');
+
+    // Clear impairment (0% loss, 40ms RTT) and measure exact recovery time in 2s ticks
+    const recoveryStartMs = nowMs;
+    let recoveredElapsedSec: number | null = null;
+    for (let tick = 1; tick <= 32; tick++) {
+      nowMs += 2000;
+      totalPacketsRecv += 100;
+      totalPacketsSent += 100;
+      const stats = controller.processStatsSnapshot({
+        nowMs,
+        rttMs: 40,
+        jitterMs: 4,
+        totalBytesSent: totalPacketsSent * 1000,
+        totalBytesRecv: totalPacketsRecv * 1000,
+        totalPacketsSent,
+        totalPacketsRecv,
+        inboundPacketsLost,
+        outboundPacketsLost,
+        framesEncoded: 60,
+        framesDropped: 0,
+        iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(stats, 'connected');
+      if (client.degradationStage === 'normal' && recoveredElapsedSec === null) {
+        recoveredElapsedSec = (nowMs - recoveryStartMs) / 1000;
+        break;
+      }
+    }
+
+    expect(recoveredElapsedSec).not.toBeNull();
+    expect(recoveredElapsedSec!).toBeGreaterThanOrEqual(18); // Respects 18s STD-RTC v1.2 anti-oscillation dwell
+    expect(recoveredElapsedSec!).toBeLessThanOrEqual(45);    // Well inside BOT-08's 65s observation window
+    expect(client.restoreNetworkPausedVideo).toHaveBeenCalledTimes(1);
+  });
+
+  it('respects manual isAudioOnlyMode and non-NETWORK pause reasons in restoreNetworkPausedVideo (PR #139 review)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const netOnlyResume = vi.fn();
+    const visPausedResume = vi.fn();
+    const alreadyPlayingResume = vi.fn();
+    const sent: any[] = [];
+
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.cameraSuppressedByNetwork = false;
+    client.consumerPauseReasons = new Map([
+      ['cons-net-only', new Set(['NETWORK'])],
+      ['cons-vis-also', new Set(['NETWORK', 'VISIBILITY'])],
+      ['cons-already-playing', new Set(['NETWORK'])],
+    ]);
+    client.consumers = new Map([
+      ['cons-net-only', { id: 'cons-net-only', kind: 'video', paused: true, appData: { source: 'camera' }, resume: netOnlyResume }],
+      ['cons-vis-also', { id: 'cons-vis-also', kind: 'video', paused: true, appData: { source: 'camera' }, resume: visPausedResume }],
+      ['cons-already-playing', { id: 'cons-already-playing', kind: 'video', paused: false, appData: { source: 'camera' }, resume: alreadyPlayingResume }],
+    ]);
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn((msg: string) => sent.push(JSON.parse(msg))) };
+    client.request = vi.fn().mockResolvedValue({});
+
+    // Case A: User manually enabled Audio-Only Mode -> auto-recovery must leave it intact
+    client.isAudioOnlyMode = true;
+    client.restoreNetworkPausedVideo();
+    await Promise.resolve();
+    expect(client.isAudioOnlyMode).toBe(true);
+    expect(client.request).not.toHaveBeenCalled();
+    expect(netOnlyResume).not.toHaveBeenCalled();
+
+    // Case B: Auto-degradation (isAudioOnlyMode = false) -> only resumes paused consumer with no remaining reasons
+    client.isAudioOnlyMode = false;
+    client.restoreNetworkPausedVideo();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(client.request).toHaveBeenCalledTimes(1);
+    expect(client.request).toHaveBeenCalledWith('resume', 'resumed', { consumerId: 'cons-net-only' });
+    expect(netOnlyResume).toHaveBeenCalledTimes(1);
+    expect(visPausedResume).not.toHaveBeenCalled();
+    expect(alreadyPlayingResume).not.toHaveBeenCalled();
+    expect(client.consumerPauseReasons.get('cons-vis-also')?.has('VISIBILITY')).toBe(true);
+    expect(sent).toEqual([{ type: 'request_video_keyframe', consumerId: 'cons-net-only' }]);
+  });
+
+  it('re-emits pausedByNetwork=true on a second-wave POOR -> CRITICAL drop after recovery (PR #139 review)', () => {
+    const startMs = 10_000;
+    const controller = new NetworkAdaptationController(startMs);
+    const consumers = [
+      { consumerId: 'c1', producerId: 'p1', userId: 'u1', kind: 'video' as const, source: 'camera' as const, isVisibleOnScreen: true },
+    ];
+
+    let nowMs = startMs;
+    let recv = 0;
+    let lost = 0;
+    let sentPkts = 0;
+
+    // Warm-up (6s)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sentPkts += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 40, jitterMs: 4, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+
+    // Wave 1: CRITICAL -> pauses c1
+    nowMs += 2000;
+    recv += 80;
+    lost += 20;
+    sentPkts += 100;
+    controller.processStatsSnapshot({
+      nowMs, rttMs: 300, jitterMs: 30, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+      totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+    });
+    const wave1Plan = controller.generateAdaptationPlan(consumers, 200_000);
+    expect(wave1Plan.downlinkTier).toBe('CRITICAL');
+    expect(wave1Plan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBe(true);
+
+    // Recover CRITICAL -> POOR (18s+ clean ticks)
+    for (let i = 0; i < 12; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sentPkts += 100;
+      const s = controller.processStatsSnapshot({
+        nowMs, rttMs: 40, jitterMs: 4, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+      if (s.downlink === 'POOR') break;
+    }
+    expect(controller.getCurrentQuality().downlink).toBe('POOR');
+    // During POOR, cached pausedByNetwork=true prevents redundant re-pause diffs
+    const poorPlan = controller.generateAdaptationPlan(consumers, 500_000);
+    expect(poorPlan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBeUndefined();
+
+    // Wave 2: POOR -> CRITICAL must invalidate cached pausedByNetwork and emit pausedByNetwork=true again
+    nowMs += 2000;
+    recv += 80;
+    lost += 20;
+    sentPkts += 100;
+    controller.processStatsSnapshot({
+      nowMs, rttMs: 300, jitterMs: 30, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+      totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+    });
+    const wave2Plan = controller.generateAdaptationPlan(consumers, 200_000);
+    expect(wave2Plan.downlinkTier).toBe('CRITICAL');
+    expect(wave2Plan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBe(true);
+  });
+
+  it('does not exit disconnected degradationStage on GOOD stats while signaling is offline (PR #139 review)', () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.degradationStage = 'disconnected';
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.restoreNetworkPausedVideo = vi.fn();
+    client.resumePausedAudioConsumers = vi.fn();
+
+    for (let i = 0; i < 4; i++) {
+      client.evaluateDegradationLadder({ overall: 'GOOD', downlinkLossPercent: 0 }, 'connected');
+    }
+
+    expect(client.degradationStage).toBe('disconnected');
+    expect(client.restoreNetworkPausedVideo).not.toHaveBeenCalled();
   });
 });

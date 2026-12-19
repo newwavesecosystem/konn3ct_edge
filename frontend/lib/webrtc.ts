@@ -782,6 +782,7 @@ export class WebRTCClient {
             this.criticalStrikeCount = 0;
             if (this.degradationStage === 'disconnected' || this.degradationStage === 'transcript_only') {
               this.resumePausedAudioConsumers();
+              this.restoreNetworkPausedVideo();
               this.setDegradationStage('normal', 'Connection restored');
             }
             if (
@@ -2243,16 +2244,15 @@ export class WebRTCClient {
         this.recoveryStrikeCount = 0;
         this.resumePausedAudioConsumers();
         this.setDegradationStage('audio_only', 'Connection improving — audio is back');
-      } else if (this.degradationStage === 'audio_only' && directionalStats.overall === 'FAIR') {
-        // Allow audio_only -> normal recovery after 4 consecutive FAIR ticks (~8s)
-        // so users on normal 4G/international links never get trapped in audio_only.
+      } else if (this.degradationStage === 'audio_only') {
+        // Allow audio_only -> normal recovery after 4 consecutive non-CRITICAL ticks (~8s)
+        // once NetworkAdaptationController has already satisfied its 18s CRITICAL -> POOR dwell,
+        // so POOR background ABR or CPU-capped uplink never traps users in audio_only past 65s.
         this.recoveryStrikeCount++;
         if (this.recoveryStrikeCount >= 4) {
           this.recoveryStrikeCount = 0;
           this.resumePausedAudioConsumers();
-          if (this.isAudioOnlyMode) {
-            this.disableAudioOnlyMode();
-          }
+          this.restoreNetworkPausedVideo();
           if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
             const sinceTs = this.audioUnavailableSinceTimestamp;
             this.audioUnavailableSinceTimestamp = null;
@@ -2266,14 +2266,12 @@ export class WebRTCClient {
       }
     } else if (directionalStats.overall === 'GOOD') {
       this.criticalStrikeCount = 0;
-      if (this.degradationStage !== 'normal') {
+      if (this.degradationStage !== 'normal' && this.degradationStage !== 'disconnected') {
         this.recoveryStrikeCount++;
         if (this.recoveryStrikeCount >= 2) {
           this.recoveryStrikeCount = 0;
           this.resumePausedAudioConsumers();
-          if (this.isAudioOnlyMode) {
-            this.disableAudioOnlyMode();
-          }
+          this.restoreNetworkPausedVideo();
           if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
             const sinceTs = this.audioUnavailableSinceTimestamp;
             this.audioUnavailableSinceTimestamp = null;
@@ -4491,6 +4489,39 @@ export class WebRTCClient {
       if (consumer.kind === 'video' && consumer.appData?.source !== 'screen') {
         consumer.pause();
         this.request('pause_consumer', 'consumer_paused', { consumerId: id }).catch(console.error);
+      }
+    }
+  }
+
+  private restoreNetworkPausedVideo() {
+    // Respect user-selected manual Audio-Only Mode in Settings
+    if (this.isAudioOnlyMode) return;
+
+    for (const [id, consumer] of this.consumers.entries()) {
+      if (consumer.kind === 'video' && consumer.appData?.source !== 'screen') {
+        const reasons = this.consumerPauseReasons?.get(id);
+        const hadNetworkPause = reasons?.delete('NETWORK') ?? false;
+        const remainingReasons = reasons?.size ?? 0;
+        if (hadNetworkPause && remainingReasons === 0 && consumer.paused) {
+          this.request('resume', 'resumed', { consumerId: id })
+            .then(() => {
+              consumer.resume();
+              this.requestBoundedVideoKeyframe(id);
+            })
+            .catch((err) => {
+              console.error(err);
+              consumer.resume();
+              this.requestBoundedVideoKeyframe(id);
+            });
+        }
+      }
+    }
+
+    if (this.cameraSuppressedByNetwork && this.localVideoProducer && !this.localVideoProducer.closed) {
+      this.cameraSuppressedByNetwork = false;
+      if (this.desiredCameraOn && !this.hostCameraBlocked) {
+        this.localVideoProducer.resume();
+        console.log('[ADAPTATION] Camera publication resumed after network recovery');
       }
     }
   }
