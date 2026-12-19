@@ -2109,16 +2109,15 @@ export class WebRTCClient {
         this.recoveryStrikeCount = 0;
         this.resumePausedAudioConsumers();
         this.setDegradationStage('audio_only', 'Connection improving — audio is back');
-      } else if (this.degradationStage === 'audio_only' && directionalStats.overall === 'FAIR') {
-        // Allow audio_only -> normal recovery after 4 consecutive FAIR ticks (~8s)
-        // so users on normal 4G/international links never get trapped in audio_only.
+      } else if (this.degradationStage === 'audio_only') {
+        // Allow audio_only -> normal recovery after 4 consecutive non-CRITICAL ticks (~8s)
+        // once NetworkAdaptationController has already satisfied its 18s CRITICAL -> POOR dwell,
+        // so POOR background ABR or CPU-capped uplink never traps users in audio_only past 65s.
         this.recoveryStrikeCount++;
         if (this.recoveryStrikeCount >= 4) {
           this.recoveryStrikeCount = 0;
           this.resumePausedAudioConsumers();
-          if (this.isAudioOnlyMode) {
-            this.disableAudioOnlyMode();
-          }
+          this.disableAudioOnlyMode();
           if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
             const sinceTs = this.audioUnavailableSinceTimestamp;
             this.audioUnavailableSinceTimestamp = null;
@@ -2137,9 +2136,7 @@ export class WebRTCClient {
         if (this.recoveryStrikeCount >= 2) {
           this.recoveryStrikeCount = 0;
           this.resumePausedAudioConsumers();
-          if (this.isAudioOnlyMode) {
-            this.disableAudioOnlyMode();
-          }
+          this.disableAudioOnlyMode();
           if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
             const sinceTs = this.audioUnavailableSinceTimestamp;
             this.audioUnavailableSinceTimestamp = null;
