@@ -632,6 +632,13 @@ export class NetworkAdaptationController {
         this.downlinkTier = target;
         this.downlinkDegradeStreak = 0;
         this.lastDownlinkTransitionTime = nowMs;
+        if (target === 'CRITICAL') {
+          // Invalidate cached pausedByNetwork so a second-wave POOR -> CRITICAL drop re-pauses
+          // video consumers that were resumed by automatic degradation-stage recovery.
+          for (const applied of this.appliedConsumerState.values()) {
+            delete applied.pausedByNetwork;
+          }
+        }
       }
     } else if (targetRank < currentRank) {
       // Recovering: requires 5 consecutive clean windows AND 18s upgrade dwell (STD-RTC v1.2)
