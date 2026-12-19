@@ -201,6 +201,7 @@ export class WebRTCClient {
   private recoveryStrikeCount: number = 0;
   private manualTranscriptSurvivalMode: boolean = false;
   private manualDegradationCooldownUntil: number = 0;
+  private cameraWasOnBeforeAudioOnly: boolean = false;
   private cameraWasOnBeforeTranscriptOnly: boolean = false;
   public onDegradationStageChange?: (stage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected', reason?: string) => void;
   public onCatchUpSummaryReceived?: (summary: { bullets: string[]; mentionedYou: boolean; mentionSnippets: string[]; utteranceCount: number; awayDurationSec: number; sinceTimestamp: number }) => void;
@@ -498,7 +499,7 @@ export class WebRTCClient {
             // Watchdog: If we sent pings and haven't received a pong for >45s, socket is dead
             if (this.lastPingAt > 0 && this.lastPongAt > 0 && (now - this.lastPongAt > 45000)) {
               console.warn(`[WebRTC] Watchdog: No pong received in ${now - this.lastPongAt}ms (threshold 45000ms). Forcing reconnect.`);
-              this.ws.close();
+              this.forceStaleSignalingReconnect('watchdog_pong_timeout');
               return;
             }
             this.lastPingAt = now;
@@ -1225,6 +1226,48 @@ export class WebRTCClient {
       if (!this.disconnectedSince) this.disconnectedSince = Date.now();
       this.onConnectionStateChange?.('reconnecting');
       this.attemptReconnect();
+    }
+  }
+
+  private forceStaleSignalingReconnect(reason: string) {
+    if (this.pingInterval) {
+      clearInterval(this.pingInterval);
+      this.pingInterval = null;
+    }
+    if (this.statsInterval) {
+      clearInterval(this.statsInterval);
+      this.statsInterval = null;
+    }
+    this.pendingRequests?.forEach((queue, expectType) => {
+      queue.forEach(req => {
+        clearTimeout(req.timeoutId);
+        req.reject(new Error(`Signaling socket closed before receiving ${expectType}`));
+      });
+    });
+    this.pendingRequests?.clear();
+    this.inFlightConsumes?.clear();
+
+    if (this.ws) {
+      const staleWs = this.ws;
+      try {
+        staleWs.onopen = null;
+        staleWs.onmessage = null;
+        staleWs.onerror = null;
+        staleWs.onclose = null;
+      } catch {}
+      this.ws = null;
+      try {
+        staleWs.close();
+      } catch {}
+    }
+
+    if (!this.isIntentionalDisconnect) {
+      if (!this.disconnectedSince) this.disconnectedSince = Date.now();
+      if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
+      this.audioUnavailableSinceTimestamp = this.audioUnavailableSinceTimestamp || Date.now();
+      this.setDegradationStage?.('disconnected', 'Connection interrupted — holding your seat');
+      console.warn(`[WebRTC] Forced stale signaling socket detach (${reason}); scheduling immediate reconnect.`);
+      this.ensureSignalingReconnectScheduled();
     }
   }
 
@@ -2617,9 +2660,7 @@ export class WebRTCClient {
       ) {
         console.warn(`[WebRTC] ICE restart timed out on stale WebSocket; closing socket to trigger clean reconnect & media recovery.`);
         this.pendingMediaRepublishOnReconnect = true;
-        try {
-          this.ws.close();
-        } catch {}
+        this.forceStaleSignalingReconnect('ice_restart_stale_ws');
         return;
       }
 
@@ -3008,14 +3049,11 @@ export class WebRTCClient {
         const pongStaleMs = this.lastPongAt > 0 ? (Date.now() - this.lastPongAt) : 0;
         if (pongStaleMs > 15000) {
           // Half-open TCP socket during silent blackout (e.g. 30s netem drop):
-          // Do not burn iceReconnectAttempts into permanent 'failed'; force WS close so reconnect recovers cleanly.
+          // Do not burn iceReconnectAttempts into permanent 'failed'; detach stale WS so reconnect recovers cleanly.
           this.iceReconnectAttempts = Math.max(0, this.iceReconnectAttempts - 1);
           this.pendingMediaRepublishOnReconnect = true;
           console.warn(`[WebRTC] republishMedia failed on stale signaling socket (no pong for ${pongStaleMs}ms). Closing socket to trigger clean reconnect...`);
-          try {
-            this.ws.close();
-          } catch {}
-          this.ensureSignalingReconnectScheduled();
+          this.forceStaleSignalingReconnect('republish_stale_ws');
           return;
         }
         setTimeout(() => {
@@ -3293,6 +3331,8 @@ export class WebRTCClient {
       }));
     }
 
+    this.desiredCameraOn = true;
+    this.cameraSuppressedByNetwork = false;
     this.cameraStartInProgress = false;
     return videoTrack;
     } catch (e) {
@@ -3328,7 +3368,11 @@ export class WebRTCClient {
     return newTrack;
   }
 
-  public disableCamera() {
+  public disableCamera(preserveDesiredState: boolean = false) {
+    if (!preserveDesiredState) {
+      this.desiredCameraOn = false;
+      this.cameraSuppressedByNetwork = false;
+    }
     this.cameraPausedByMobileBackground = false;
     if (this.videoProcessor) {
       this.videoProcessor.stopProcessing();
@@ -4282,7 +4326,10 @@ export class WebRTCClient {
 
   public enableAudioOnlyMode() {
     this.isAudioOnlyMode = true;
-    this.disableCamera();
+    this.cameraWasOnBeforeAudioOnly = Boolean(
+      this.desiredCameraOn || (this.localVideoProducer && !this.localVideoProducer.closed)
+    );
+    this.disableCamera(true);
     
     // Pause all existing video consumers locally and on server, EXCEPT screenshares
     for (const [id, consumer] of this.consumers.entries()) {
@@ -4299,9 +4346,31 @@ export class WebRTCClient {
     // Resume all existing video consumers, EXCEPT screenshares (which never paused)
     for (const [id, consumer] of this.consumers.entries()) {
       if (consumer.kind === 'video' && consumer.appData?.source !== 'screen') {
-        this.request('resume', 'resumed', { consumerId: id }).catch(console.error);
-        consumer.resume();
+        this.consumerPauseReasons?.get(id)?.delete('NETWORK');
+        this.request('resume', 'resumed', { consumerId: id })
+          .then(() => {
+            consumer.resume();
+            this.requestBoundedVideoKeyframe(id);
+          })
+          .catch((err) => {
+            console.error(err);
+            consumer.resume();
+            this.requestBoundedVideoKeyframe(id);
+          });
       }
+    }
+
+    if (this.cameraSuppressedByNetwork && this.localVideoProducer && !this.localVideoProducer.closed) {
+      this.cameraSuppressedByNetwork = false;
+      if (this.desiredCameraOn && !this.hostCameraBlocked) {
+        this.localVideoProducer.resume();
+        console.log('[ADAPTATION] Camera publication resumed via Restore Video');
+      }
+    } else if (this.cameraWasOnBeforeAudioOnly && !this.localVideoProducer && !this.hostCameraBlocked) {
+      this.cameraWasOnBeforeAudioOnly = false;
+      this.enableCamera().catch(() => {});
+    } else {
+      this.cameraWasOnBeforeAudioOnly = false;
     }
   }
 
@@ -4345,6 +4414,30 @@ export class WebRTCClient {
   private static readonly VIDEO_KEYFRAME_WINDOW_MS = 60000;
   private static readonly VIDEO_KEYFRAME_MAX_PER_WINDOW = 3;
 
+  private requestBoundedVideoKeyframe(consumerId: string) {
+    const now = Date.now();
+    if (!this.lastVideoKeyframeRequestAt) this.lastVideoKeyframeRequestAt = new Map();
+    if (!this.videoKeyframeRequestHistory) this.videoKeyframeRequestHistory = new Map();
+    const lastReqAt = this.lastVideoKeyframeRequestAt.get(consumerId) ?? 0;
+    const history = (this.videoKeyframeRequestHistory.get(consumerId) ?? []).filter(
+      ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
+    );
+    if (
+      this.ws?.readyState === this.getWsOpenState() &&
+      now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS &&
+      history.length < WebRTCClient.VIDEO_KEYFRAME_MAX_PER_WINDOW
+    ) {
+      this.lastVideoKeyframeRequestAt.set(consumerId, now);
+      history.push(now);
+      this.videoKeyframeRequestHistory.set(consumerId, history);
+      this.ws.send(JSON.stringify({ type: 'request_video_keyframe', consumerId }));
+    } else if (history.length > 0) {
+      this.videoKeyframeRequestHistory.set(consumerId, history);
+    } else {
+      this.videoKeyframeRequestHistory.delete(consumerId);
+    }
+  }
+
   public async resumeRemoteVideoByTrack(trackId: string) {
     const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
     if (consumer) {
@@ -4354,27 +4447,7 @@ export class WebRTCClient {
         await this.request('resume', 'resumed', { consumerId: consumer.id }).catch(console.error);
         consumer.resume();
       }
-      const now = Date.now();
-      if (!this.lastVideoKeyframeRequestAt) this.lastVideoKeyframeRequestAt = new Map();
-      if (!this.videoKeyframeRequestHistory) this.videoKeyframeRequestHistory = new Map();
-      const lastReqAt = this.lastVideoKeyframeRequestAt.get(consumer.id) ?? 0;
-      const history = (this.videoKeyframeRequestHistory.get(consumer.id) ?? []).filter(
-        ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
-      );
-      if (
-        this.ws?.readyState === this.getWsOpenState() &&
-        now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS &&
-        history.length < WebRTCClient.VIDEO_KEYFRAME_MAX_PER_WINDOW
-      ) {
-        this.lastVideoKeyframeRequestAt.set(consumer.id, now);
-        history.push(now);
-        this.videoKeyframeRequestHistory.set(consumer.id, history);
-        this.ws.send(JSON.stringify({ type: 'request_video_keyframe', consumerId: consumer.id }));
-      } else if (history.length > 0) {
-        this.videoKeyframeRequestHistory.set(consumer.id, history);
-      } else {
-        this.videoKeyframeRequestHistory.delete(consumer.id);
-      }
+      this.requestBoundedVideoKeyframe(consumer.id);
     }
   }
 
