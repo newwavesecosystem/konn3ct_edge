@@ -751,6 +751,10 @@ export function MeetingProvider({
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("grid");
   const [gridOverflowMode, setGridOverflowMode] = useState<GridOverflowMode>("paginate");
   const [isMuted, setIsMuted] = useState(initialMuted);
+  const isMutedRef = useRef(initialMuted);
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
   const [isCameraOn, setIsCameraOn] = useState(initialCameraOn);
   useEffect(() => {
     if (typeof window === "undefined" || effectiveIsRecorderMode) return;
@@ -1619,6 +1623,7 @@ export function MeetingProvider({
             localAudioTrackRef.current = updatedTrack;
             registerLocalTrack(updatedTrack);
             const currentDesiredMuted = client ? client.getDesiredMicMuted() : true;
+            isMutedRef.current = currentDesiredMuted;
             setIsMuted(currentDesiredMuted);
             setParticipants(prev => prev.map(p =>
               (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!client?.participantId && p.id === client.participantId))
@@ -1631,7 +1636,17 @@ export function MeetingProvider({
         client.onNetworkQualityChange = (quality) => {
           // Silent background adaptation: never play alarming beeps, show noisy weak-network toasts,
           // or override the user's manual Low Bandwidth setting.
-          setParticipants(prev => prev.map(p => p.id === currentUser.id ? { ...p, networkQuality: quality } : p));
+          setParticipants(prev => {
+            const targetId = clientParticipantId || client?.participantId || initialCurrentUser.id;
+            let changed = false;
+            const next = prev.map(p => {
+              if (p.id !== targetId) return p;
+              if (p.networkQuality === quality) return p;
+              changed = true;
+              return { ...p, networkQuality: quality };
+            });
+            return changed ? next : prev;
+          });
         };
 
         client.onDirectionalNetworkQualityChange = () => {
@@ -1691,11 +1706,15 @@ export function MeetingProvider({
                 }
               }
             }
-            return prev.map(p =>
-              ((participantId && p.id === participantId) || p.userId === userId || p.id === userId)
-                ? { ...p, networkQuality: quality, degradationMode: (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode) }
-                : p
-            );
+            let changed = false;
+            const next = prev.map(p => {
+              if (!((participantId && p.id === participantId) || p.userId === userId || p.id === userId)) return p;
+              const nextDegradationMode = (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode);
+              if (p.networkQuality === quality && p.degradationMode === nextDegradationMode) return p;
+              changed = true;
+              return { ...p, networkQuality: quality, degradationMode: nextDegradationMode };
+            });
+            return changed ? next : prev;
           });
         };
 
@@ -2642,6 +2661,7 @@ export function MeetingProvider({
 
         client.onForceMute = (reason) => {
           if (currentUser.role === 'host' || currentUser.role === 'co-host') return;
+          isMutedRef.current = true;
           setIsMuted(true);
           webrtcClient.current?.setDesiredMicMuted(true, 'HOST_MUTE');
           webrtcClient.current?.pauseMic();
@@ -3072,6 +3092,16 @@ export function MeetingProvider({
                 id: backendLocal.participantId || currentLocalUser.id,
                 userId: backendLocal.userId || currentLocalUser.userId,
               };
+            } else if (
+              webrtcStatusRef.current === 'connected' &&
+              !hasLeftMeetingRef.current &&
+              !meta?.isLargeRoomRosterTruncated &&
+              backendParticipants.length > 0
+            ) {
+              // Server authoritative roster omitted this client: verify membership so evicted clients auto-rejoin
+              queueMicrotask(() => {
+                webrtcClient.current?.verifyRoomMembership();
+              });
             }
 
             // 2. Process remote participants with dedicated deduplication sets (A02, A15)
@@ -3460,9 +3490,10 @@ export function MeetingProvider({
           client.emitTelemetry('join_started');
 
           // Audio pipeline (synchronous within the init flow, decoupled from video)
+          const effectiveMuted = isMutedRef.current;
           try {
-            client.setDesiredMicMuted(isMuted, 'INIT_MEDIA');
-            audioTrack = await client.enableMic(false, isMuted);
+            client.setDesiredMicMuted(effectiveMuted, 'INIT_MEDIA');
+            audioTrack = await client.enableMic(false, effectiveMuted);
             localAudioTrackRef.current = audioTrack;
             registerLocalTrack(audioTrack);
             const currentDesiredMuted = client.getDesiredMicMuted();
@@ -3477,7 +3508,7 @@ export function MeetingProvider({
           setParticipants((prev) =>
             prev.map((p) => {
               if (p.id === (clientParticipantId || initialCurrentUser.id)) {
-                return { ...p, audioTrack: audioTrack || undefined, isMuted };
+                return { ...p, audioTrack: audioTrack || undefined, isMuted: client.getDesiredMicMuted() };
               }
               return p;
             })
@@ -3640,10 +3671,17 @@ export function MeetingProvider({
     };
   }, [meetingStartedAt]);
 
-  // Handle browser close or page hide to immediately notify server of departure
+  // Handle browser close to immediately notify server of departure.
+  // Skip persisted bfcache suspensions and mobile pagehide (which fires on lock/app-switch/calls on iOS Safari).
   useEffect(() => {
-    const handlePageDeparture = () => {
+    const handlePageDeparture = (event?: Event) => {
       try {
+        if (event?.type === 'pagehide') {
+          const isPersisted = Boolean((event as PageTransitionEvent).persisted);
+          if (isPersisted || isMobileClient) {
+            return;
+          }
+        }
         if (!hasLeftMeetingRef.current && webrtcClient.current) {
           hasLeftMeetingRef.current = true;
           webrtcClient.current.sendLeaveMeeting();
@@ -3651,13 +3689,23 @@ export function MeetingProvider({
         }
       } catch (e) {}
     };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event?.persisted && hasLeftMeetingRef.current) {
+        hasLeftMeetingRef.current = false;
+        void retryConnection();
+      } else if (event?.persisted && webrtcClient.current) {
+        webrtcClient.current.verifyRoomMembership();
+      }
+    };
     window.addEventListener('pagehide', handlePageDeparture);
     window.addEventListener('beforeunload', handlePageDeparture);
+    window.addEventListener('pageshow', handlePageShow);
     return () => {
       window.removeEventListener('pagehide', handlePageDeparture);
       window.removeEventListener('beforeunload', handlePageDeparture);
+      window.removeEventListener('pageshow', handlePageShow);
     };
-  }, []);
+  }, [isMobileClient, retryConnection]);
 
   // ── Mic Monitoring (Muted Talking & System Mute) ────────────────────────────
   const [audioTrackVersion, setAudioTrackVersion] = useState(0);
@@ -3676,10 +3724,11 @@ export function MeetingProvider({
     let silentFrames = 0;
     let hasWarnedSystemMute = false;
 
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioContextClass) return;
-
-    const audioContext = new AudioContextClass();
+    const audioContext = getSharedAudioContext();
+    if (!audioContext) return;
+    if (audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {});
+    }
     const analyser = audioContext.createAnalyser();
     const microphone = audioContext.createMediaStreamSource(new MediaStream([trackToMonitor]));
     microphone.connect(analyser);
@@ -3688,7 +3737,7 @@ export function MeetingProvider({
     const bufferLength = analyser.frequencyBinCount;
     const dataArray = new Uint8Array(bufferLength);
 
-    let animationFrameId: number;
+    let vadIntervalId: ReturnType<typeof setInterval>;
 
     const checkVolume = () => {
       analyser.getByteFrequencyData(dataArray);
@@ -3738,8 +3787,8 @@ export function MeetingProvider({
 
         if (average === 0) {
           silentFrames++;
-          // Approx 60 frames per second. 60 * 15 = 900 frames for 15 seconds of absolute silence
-          if (silentFrames > 900 && !hasWarnedSystemMute) {
+          // At 100ms per tick, 150 ticks = 15 seconds of absolute silence
+          if (silentFrames > 150 && !hasWarnedSystemMute) {
             toast.error("We aren't receiving any audio. Your system mic might be muted or blocked.", { duration: 6000 });
             hasWarnedSystemMute = true;
           }
@@ -3749,10 +3798,9 @@ export function MeetingProvider({
           hasWarnedSystemMute = false;
         }
       }
-
-      animationFrameId = requestAnimationFrame(checkVolume);
     };
     checkVolume();
+    vadIntervalId = setInterval(checkVolume, 100);
     webrtcClient.current?.emitTelemetry('local_vad_bound_to_track');
 
     const handleHardwareMute = () => {
@@ -3764,8 +3812,9 @@ export function MeetingProvider({
 
     return () => {
       webrtcClient.current?.emitTelemetry('local_vad_old_track_cleanup');
-      cancelAnimationFrame(animationFrameId);
-      audioContext.close().catch(() => { });
+      clearInterval(vadIntervalId);
+      try { microphone.disconnect(); } catch {}
+      try { analyser.disconnect(); } catch {}
       trackToMonitor.removeEventListener("mute", handleHardwareMute);
     };
   }, [isMuted, audioTrackVersion, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
@@ -3774,6 +3823,7 @@ export function MeetingProvider({
   const toggleMute = useCallback(() => {
     if (isRecorderMode) return;
     const newState = !isMuted;
+    isMutedRef.current = newState;
     webrtcClient.current?.setDesiredMicMuted(newState, newState ? 'USER_MUTE' : 'USER_UNMUTE');
     if (newState) {
       webrtcClient.current?.pauseMic();

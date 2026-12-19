@@ -250,14 +250,18 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
     meeting.webrtcStatus,
   ]);
 
+  const pollOnceRef = useRef(pollOnce);
+  pollOnceRef.current = pollOnce;
+
   useEffect(() => {
     if (!enabled) return;
+    void pollOnceRef.current();
     const interval = setInterval(() => {
-      void pollOnce();
+      void pollOnceRef.current();
     }, 2000);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void pollOnce();
+        void pollOnceRef.current();
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -265,11 +269,19 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
       clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [enabled, pollOnce]);
+  }, [enabled]);
 
   const resumeAudio = useCallback(async () => {
     try {
       meeting.resumeAudioPlayback?.();
+    } catch {
+      // ignore
+    }
+    try {
+      const purifyCtx = (meeting.webrtcClientRef?.current as any)?.purifyInstance?.audioContext;
+      if (purifyCtx && purifyCtx.state === "suspended" && typeof purifyCtx.resume === "function") {
+        await purifyCtx.resume().catch(() => {});
+      }
     } catch {
       // ignore
     }

@@ -79,6 +79,13 @@ export class WebRTCClient {
   private maxIceReconnectAttempts = 5;
   private isRepublishing = false;
   private pendingMediaRepublishOnReconnect = false;
+  private wakePongTimer?: ReturnType<typeof setTimeout>;
+  private readonly WAKE_PONG_TIMEOUT_MS = 5000;
+  private lastEvictionReconnectAt = 0;
+  private lastBroadcastedNetworkLabel?: NetworkQualityLabel;
+  private lastBroadcastedDegradationStage?: string;
+  private lastBroadcastedNetworkAt = 0;
+  private readonly NETWORK_QUALITY_HEARTBEAT_MS = 30000;
   // Priority 2: Send & Receive Transport 'disconnected' ICE recovery timers (6s) + post-restartIce verification (2.5s)
   private sendIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
   private readonly SEND_ICE_DISCONNECTED_RECOVERY_MS = 6000;
@@ -467,6 +474,10 @@ export class WebRTCClient {
 
     this.ws.onopen = async () => {
       try {
+        if (this.reconnectTimeoutId) {
+          clearTimeout(this.reconnectTimeoutId);
+          this.reconnectTimeoutId = undefined;
+        }
         this.reconnectAttempts = 0; // Reset on success
         this.socketConnectTime = Date.now();
         this.lastPingAt = 0;
@@ -483,6 +494,14 @@ export class WebRTCClient {
         }
 
         // Keep-alive to prevent DO Load Balancer from dropping idle connections & watchdog
+        if (this.pingInterval) {
+          clearInterval(this.pingInterval);
+          this.pingInterval = null;
+        }
+        if (this.statsInterval) {
+          clearInterval(this.statsInterval);
+          this.statsInterval = null;
+        }
         this.pingInterval = setInterval(() => {
           const wallNow = Date.now();
           const wallGap = wallNow - this.lastWallClockAt;
@@ -582,8 +601,23 @@ export class WebRTCClient {
       switch (msg.type) {
         case 'pong':
           this.lastPongAt = Date.now();
+          this.clearWakePongTimer();
           if (msg.timestamp) {
             this.pingRtt = this.lastPongAt - msg.timestamp;
+          }
+          if (
+            msg.inRoom === false &&
+            msg.status !== 'waiting' &&
+            this.sessionStatus === 'active' &&
+            !this.isIntentionalDisconnect &&
+            this.socketConnectTime > 0 &&
+            Date.now() - this.socketConnectTime > 5000 &&
+            Date.now() - this.lastEvictionReconnectAt > 5000
+          ) {
+            this.lastEvictionReconnectAt = Date.now();
+            this.pendingMediaRepublishOnReconnect = true;
+            console.warn('[WebRTC] Server pong reports participant missing from active room roster. Rejoining session cleanly...');
+            this.forceStaleSignalingReconnect('evicted_from_room_roster');
           }
           break;
         case 'transportConnectError':
@@ -789,6 +823,22 @@ export class WebRTCClient {
               if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy && !requiresDeferredRepublish) {
                 console.log("[WebRTC] Session resumed with healthy existing transports. Reconciling remote producers without duplicate republish...");
                 if (!this.isRecorderMode) {
+                  if (this.localAudioProducer && !this.localAudioProducer.closed && this.rawAudioTrack?.readyState === 'live') {
+                    if (this.audioConnectionTimeoutId) {
+                      clearTimeout(this.audioConnectionTimeoutId);
+                      this.audioConnectionTimeoutId = undefined;
+                    }
+                    if (this.desiredMicMuted) {
+                      if (!this.localAudioProducer.paused) this.localAudioProducer.pause();
+                      this.rawAudioTrack.enabled = false;
+                      if (this.localAudioProducer.track) this.localAudioProducer.track.enabled = false;
+                      if (this.audioConnectionStatus === 'failed' || this.audioConnectionStatus === 'reconnecting' || this.audioConnectionStatus === 'connecting') {
+                        this.setAudioConnectionStatus('muted');
+                      }
+                    } else if (!this.localAudioProducer.paused && (this.audioConnectionStatus === 'failed' || this.audioConnectionStatus === 'reconnecting' || this.audioConnectionStatus === 'connecting')) {
+                      this.setAudioConnectionStatus('connected');
+                    }
+                  }
                   this.sendMuteState(this.desiredMicMuted);
                 }
                 this.resumePausedAudioConsumers();
@@ -796,6 +846,19 @@ export class WebRTCClient {
                   this.refreshTurnCredentials().catch(() => {});
                 }
                 this.request('getProducers', 'producersList').then((res) => {
+                  if (
+                    res?.inRoom === false &&
+                    !this.isIntentionalDisconnect &&
+                    this.socketConnectTime > 0 &&
+                    Date.now() - this.socketConnectTime > 5000 &&
+                    Date.now() - this.lastEvictionReconnectAt > 5000
+                  ) {
+                    this.lastEvictionReconnectAt = Date.now();
+                    this.pendingMediaRepublishOnReconnect = true;
+                    console.warn('[WebRTC] getProducers reports participant missing from active room roster. Rejoining session cleanly...');
+                    this.forceStaleSignalingReconnect('missing_from_server_roster');
+                    return;
+                  }
                   if (
                     !this.isRecorderMode &&
                     this.localAudioProducer &&
@@ -1111,6 +1174,7 @@ export class WebRTCClient {
     this.ws.onclose = (event: CloseEvent) => {
       if (this.pingInterval) clearInterval(this.pingInterval);
       if (this.statsInterval) clearInterval(this.statsInterval);
+      this.clearWakePongTimer();
       this.lastCloseCode = event.code;
       this.lastCloseReason = event.reason;
       console.log(`[WebRTC] Signaling socket closed (code=${event.code}, reason="${event.reason}", intentional=${this.isIntentionalDisconnect})`);
@@ -1145,7 +1209,12 @@ export class WebRTCClient {
     const delay = Math.min(1000 * Math.pow(2, this.reconnectAttempts), 10000); // Max 10s backoff
     console.log(`Reconnecting signaling in ${delay}ms (Attempt ${this.reconnectAttempts})...`);
     
+    if (this.reconnectTimeoutId) {
+      clearTimeout(this.reconnectTimeoutId);
+      this.reconnectTimeoutId = undefined;
+    }
     this.reconnectTimeoutId = setTimeout(() => {
+      this.reconnectTimeoutId = undefined;
       this.connect();
     }, delay);
   }
@@ -1159,6 +1228,7 @@ export class WebRTCClient {
       clearInterval(this.statsInterval);
       this.statsInterval = null;
     }
+    this.clearWakePongTimer();
     this.manualTranscriptSurvivalMode = false;
     this.criticalStrikeCount = 0;
     if (this.ws) {
@@ -1229,6 +1299,52 @@ export class WebRTCClient {
     }
   }
 
+  private clearWakePongTimer() {
+    if (this.wakePongTimer) {
+      clearTimeout(this.wakePongTimer);
+      this.wakePongTimer = undefined;
+    }
+  }
+
+  private sendWakePingWithTimeout() {
+    this.clearWakePongTimer();
+    if (!this.ws || this.ws.readyState !== this.getWsOpenState()) return;
+    const pingSentAt = Date.now();
+    this.lastPingAt = pingSentAt;
+    try {
+      this.ws.send(JSON.stringify({ type: 'ping', timestamp: pingSentAt }));
+    } catch {
+      this.forceStaleSignalingReconnect('wake_ping_send_failed');
+      return;
+    }
+    const timeoutMs = this.WAKE_PONG_TIMEOUT_MS ?? 5000;
+    this.wakePongTimer = setTimeout(() => {
+      this.wakePongTimer = undefined;
+      if (this.isIntentionalDisconnect) return;
+      if (this.lastPongAt < pingSentAt) {
+        console.warn(`[WebRTC] No pong received within ${timeoutMs}ms of wake/membership check. Forcing clean reconnect...`);
+        this.pendingMediaRepublishOnReconnect = true;
+        this.forceStaleSignalingReconnect('wake_pong_timeout');
+      }
+    }, timeoutMs);
+  }
+
+  public verifyRoomMembership() {
+    const connectTime = this.socketConnectTime || 0;
+    const lastEvict = this.lastEvictionReconnectAt || 0;
+    if (
+      this.isIntentionalDisconnect ||
+      this.sessionStatus !== 'active' ||
+      !this.ws ||
+      this.ws.readyState !== this.getWsOpenState() ||
+      (connectTime > 0 && Date.now() - connectTime <= 5000) ||
+      Date.now() - lastEvict <= 5000
+    ) {
+      return;
+    }
+    this.sendWakePingWithTimeout();
+  }
+
   private forceStaleSignalingReconnect(reason: string) {
     if (this.pingInterval) {
       clearInterval(this.pingInterval);
@@ -1238,6 +1354,7 @@ export class WebRTCClient {
       clearInterval(this.statsInterval);
       this.statsInterval = null;
     }
+    this.clearWakePongTimer();
     this.pendingRequests?.forEach((queue, expectType) => {
       queue.forEach(req => {
         clearTimeout(req.timeoutId);
@@ -1663,6 +1780,9 @@ export class WebRTCClient {
     // Clear states
     (this as any).pendingCandidate = undefined;
     (this as any).pendingStreak = 0;
+    this.lastBroadcastedNetworkLabel = undefined;
+    this.lastBroadcastedDegradationStage = undefined;
+    this.lastBroadcastedNetworkAt = 0;
     console.log('[WebRTC] network_monitor_stopped');
     console.log('[WebRTC] network_quality_state_cleared');
     this.broadcastNetworkLabelChange('good');
@@ -2022,8 +2142,22 @@ export class WebRTCClient {
   }
   
   private broadcastNetworkLabelChange(label: NetworkQualityLabel) {
-    this.onNetworkQualityChange?.(label);
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    const now = Date.now();
+    const changed =
+      label !== this.lastBroadcastedNetworkLabel ||
+      this.degradationStage !== this.lastBroadcastedDegradationStage;
+    const heartbeatMs = this.NETWORK_QUALITY_HEARTBEAT_MS ?? 30000;
+    const heartbeatDue = now - (this.lastBroadcastedNetworkAt || 0) >= heartbeatMs;
+    if (!changed && !heartbeatDue) {
+      return;
+    }
+    this.lastBroadcastedNetworkLabel = label;
+    this.lastBroadcastedDegradationStage = this.degradationStage;
+    this.lastBroadcastedNetworkAt = now;
+    if (changed) {
+      this.onNetworkQualityChange?.(label);
+    }
+    if (this.ws && this.ws.readyState === this.getWsOpenState()) {
       this.ws.send(JSON.stringify({ type: 'network_quality', quality: label, degradationMode: this.degradationStage }));
     }
   }
@@ -2863,6 +2997,7 @@ export class WebRTCClient {
             await this.enableMic(true, this.desiredMicMuted);
             if (this.desiredMicMuted) {
               this.pauseMic();
+              this.sendMuteState(true);
             }
           } catch (err) {
             console.error('Failed to re-initialize mic after track ended:', err);
@@ -2895,15 +3030,22 @@ export class WebRTCClient {
           zeroRtpOnPause: true
         });
         this.onAudioTrackReplaced?.();
+        if (this.audioConnectionTimeoutId) {
+          clearTimeout(this.audioConnectionTimeoutId);
+          this.audioConnectionTimeoutId = undefined;
+        }
         if (this.desiredMicMuted) {
           this.localAudioProducer.pause();
           if (this.rawAudioTrack) this.rawAudioTrack.enabled = false;
           if (audioTrack) audioTrack.enabled = false;
+          if (this.localAudioProducer.track) this.localAudioProducer.track.enabled = false;
+          this.setAudioConnectionStatus('muted');
           this.sendMuteState(true);
         } else {
           if (this.localAudioProducer.paused) this.localAudioProducer.resume();
           if (this.rawAudioTrack) this.rawAudioTrack.enabled = true;
           if (audioTrack) audioTrack.enabled = true;
+          if (this.localAudioProducer.track) this.localAudioProducer.track.enabled = true;
           this.setAudioConnectionStatus('connected');
           this.sendMuteState(false);
         }
@@ -3648,6 +3790,7 @@ export class WebRTCClient {
           await this.enableMic(true, this.desiredMicMuted);
           if (this.desiredMicMuted) {
             this.pauseMic();
+            this.sendMuteState(true);
           }
         } catch (err) {
           console.error("Failed to re-initialize mic:", err);
@@ -3736,6 +3879,11 @@ export class WebRTCClient {
           stopTracks: false, 
           appData: { source: 'mic' }, 
           codec: opusCodec, 
+          codecOptions: {
+            opusFec: true,
+            opusDtx: true,
+            opusMaxAverageBitrate: 32000
+          },
           disableTrackOnPause: true, 
           zeroRtpOnPause: true 
         });
@@ -3867,6 +4015,11 @@ export class WebRTCClient {
           stopTracks: false, 
           appData: { source: 'mic' }, 
           codec: opusCodec, 
+          codecOptions: {
+            opusFec: true,
+            opusDtx: true,
+            opusMaxAverageBitrate: 32000
+          },
           disableTrackOnPause: true, 
           zeroRtpOnPause: true 
         });
@@ -3965,6 +4118,8 @@ export class WebRTCClient {
       }
     } else if (this.localAudioProducer.paused) {
       this.localAudioProducer.resume();
+      this.setAudioConnectionStatus('connected');
+    } else if (this.audioConnectionStatus === 'failed') {
       this.setAudioConnectionStatus('connected');
     }
     if (this.rawAudioTrack) {
@@ -4461,6 +4616,7 @@ export class WebRTCClient {
     this.clearSendTransportDisconnectedRecovery();
     this.clearRecvTransportDisconnectedRecovery();
     this.clearAllIceRestartVerifyTimers();
+    this.clearWakePongTimer();
     this.lastVideoKeyframeRequestAt.clear();
     this.videoKeyframeRequestHistory.clear();
     this.sendIceReconnectAttempts = 0;
@@ -4521,22 +4677,42 @@ export class WebRTCClient {
         this.onSessionExpiredOrSlept?.('sleep_timeout');
         return;
       }
-      if (!this.desiredMicMuted && this.rawAudioTrack && this.rawAudioTrack.readyState === 'ended') {
-        console.warn('[WebRTC] Hardware mic track ended while tab was hidden/asleep. Re-acquiring microphone...');
-        this.enableMic(true, false).catch((err) => {
-          console.error('[WebRTC] Background mic re-acquire failed on wake:', err);
-          this.setAudioConnectionStatus('failed');
-        });
+      if (!this.desiredMicMuted) {
+        const rawNeedsRecovery = !!this.rawAudioTrack && (this.rawAudioTrack.readyState === 'ended' || this.rawAudioTrack.muted === true);
+        const producerTrackEnded = !!this.localAudioProducer?.track && this.localAudioProducer.track.readyState === 'ended';
+        if (rawNeedsRecovery || producerTrackEnded) {
+          console.warn('[WebRTC] Hardware mic track ended or OS-muted while tab was hidden/asleep. Re-acquiring microphone...');
+          this.enableMic(true, false).catch((err) => {
+            console.error('[WebRTC] Background mic re-acquire failed on wake:', err);
+            this.setAudioConnectionStatus('failed');
+          });
+        }
+        if (this.isAINoiseSuppressionEnabled && (this.purifyInstance as any)?.audioContext?.state === 'suspended') {
+          (this.purifyInstance as any).audioContext.resume().catch(() => {});
+        }
       }
       if (this.cameraPausedByMobileBackground) {
         void this.recoverMobileBackgroundCamera();
       }
-      if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      const wsOpenState = this.getWsOpenState();
+      const wsClosedState = this.getWsClosedState();
+      const wsClosingState = typeof WebSocket !== 'undefined' && typeof WebSocket.CLOSING === 'number' ? WebSocket.CLOSING : 2;
+      if (!this.ws || this.ws.readyState === wsClosedState || this.ws.readyState === wsClosingState) {
         console.warn('[WebRTC] Socket dead or closed while backgrounded. Triggering reconnect.');
-        this.attemptReconnect();
-      } else if (this.ws.readyState === WebSocket.OPEN) {
-        this.lastPingAt = Date.now();
-        this.ws.send(JSON.stringify({ type: 'ping', timestamp: this.lastPingAt }));
+        if (this.ws && this.ws.readyState === wsClosingState) {
+          this.pendingMediaRepublishOnReconnect = true;
+          this.forceStaleSignalingReconnect('wake_ws_closing');
+        } else if (!this.reconnectTimeoutId) {
+          this.attemptReconnect();
+        }
+      } else if (this.ws.readyState === wsOpenState) {
+        this.sendWakePingWithTimeout();
+        if (this.sendTransport && (this.sendTransport.connectionState === 'disconnected' || this.sendTransport.connectionState === 'failed')) {
+          void this.restartTransportIce(this.sendTransport);
+        }
+        if (this.recvTransport && (this.recvTransport.connectionState === 'disconnected' || this.recvTransport.connectionState === 'failed')) {
+          void this.restartTransportIce(this.recvTransport);
+        }
         if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
           this.refreshTurnCredentials().catch(() => {});
         }
