@@ -1,6 +1,5 @@
 import { Device, types } from 'mediasoup-client';
 import { MediaStream, mediaDevices } from 'react-native-webrtc';
-import { useAuthStore } from '../store/useAuthStore';
 import { useMeetingStore, type ConnectionState, type CatchUpSummary } from '../store/useMeetingStore';
 import { NetworkAdaptationController, type DirectionalStats } from './NetworkAdaptationController';
 import PipService from '../native/KonnPip';
@@ -35,6 +34,7 @@ export interface PendingConsumeItem {
 export class MediasoupService {
   private static activeInstance: MediasoupService | null = null;
   public participantId: string = Math.random().toString(36).substring(2, 15);
+  public displayName: string = '';
   private ws: WebSocket | null = null;
   private device: Device | null = null;
   
@@ -982,16 +982,20 @@ export class MediasoupService {
     this.pendingRequests.clear();
   }
 
-  public async connect(meetingToken?: string, customSignalUrl?: string) {
+  public async connect(meetingToken?: string, customSignalUrl?: string, displayName?: string) {
     if (!meetingToken) {
       throw new Error(
-        'No meeting JWT provided \u2013 the signal server requires a JWT, not a Sanctum token. '
+        'No meeting JWT provided – the signal server requires a JWT, not a Sanctum token. '
         + 'Obtain one via getAttendeeToken() or startRoom() before calling connect().'
       );
     }
     const token = meetingToken;
     this._lastMeetingToken = meetingToken;
     this._lastSignalUrl = customSignalUrl;
+
+    if (displayName && displayName.trim()) {
+      this.displayName = displayName.trim();
+    }
 
     // Ensure any previous zombie meeting instance is cleanly torn down before connecting
     if (MediasoupService.activeInstance && MediasoupService.activeInstance !== this) {
@@ -1001,6 +1005,8 @@ export class MediasoupService {
       } catch (_) {}
     }
     MediasoupService.activeInstance = this;
+
+    let tokenUserName: string | null = null;
 
     // Synchronize roomId with the authoritative roomId claim inside the signed meeting JWT
     // so case differences (e.g. user typed "Konn3ct" while canonical slug is "konn3ct")
@@ -1029,6 +1035,11 @@ export class MediasoupService {
         if (payload?.roomId && typeof payload.roomId === 'string' && payload.roomId.trim()) {
           this.roomId = payload.roomId.trim();
         }
+        tokenUserName =
+          (typeof payload?.name === 'string' && payload.name.trim()) ||
+          (typeof payload?.userName === 'string' && payload.userName.trim()) ||
+          (typeof payload?.user?.name === 'string' && payload.user.name.trim()) ||
+          null;
         const tokenRoomName =
           (typeof payload?.roomName === 'string' && payload.roomName.trim()) ||
           (typeof payload?.room_name === 'string' && payload.room_name.trim()) ||
@@ -1050,8 +1061,9 @@ export class MediasoupService {
       // Ignore if token is opaque/non-JWT in unit tests
     }
 
+    const resolvedName = this.displayName || tokenUserName || 'Mobile User';
+    const encodedName = encodeURIComponent(resolvedName);
     let wsUrl = '';
-    const encodedName = encodeURIComponent(useAuthStore.getState().user?.name || 'Mobile User');
 
     if (customSignalUrl && customSignalUrl.trim()) {
       let formattedUrl = customSignalUrl.trim();
@@ -1074,11 +1086,11 @@ export class MediasoupService {
       wsUrl = `wss://${BACKEND_DOMAIN}/signal?roomId=${this.roomId}&isMobile=true&token=${token}&name=${encodedName}&participantId=${this.participantId}`;
     }
     
-    // Log masked connection info \u2014 never expose the JWT
+    // Log masked connection info – never expose the JWT
     const maskedHost = customSignalUrl ? new URL(customSignalUrl.startsWith('ws') ? customSignalUrl.replace(/^ws/, 'http') : customSignalUrl).hostname : BACKEND_DOMAIN;
     console.log(`[WS] Connecting: host=${maskedHost}, room=${this.roomId}, participantId=${this.participantId}, socketGen=${this._socketGeneration + 1}`);
     
-    // Bump socket generation \u2014 stale events from old sockets will be ignored
+    // Bump socket generation – stale events from old sockets will be ignored
     const socketGen = ++this._socketGeneration;
     this._rejectAllPendingRequests('Socket generation changed');
 
@@ -1106,8 +1118,7 @@ export class MediasoupService {
       newWs.onopen = () => {
         if (socketGen !== this._socketGeneration) return;
         console.log(`[WS] Connected (socketGen=${socketGen})`);
-        const userName = useAuthStore.getState().user?.name || 'Mobile User';
-        newWs.send(JSON.stringify({ type: 'auth', token, name: userName, participantId: this.participantId }));
+        newWs.send(JSON.stringify({ type: 'auth', token, name: resolvedName, participantId: this.participantId }));
 
         // Attempt session resumption if we have a valid resumeToken from a previous connection
         if (this.resumeToken && this._isReconnecting) {

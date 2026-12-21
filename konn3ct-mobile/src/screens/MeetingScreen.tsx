@@ -167,9 +167,14 @@ import { detectDeviceCaptionLanguages } from "../utils/localeLanguage";
 import { Shield } from "lucide-react-native";
 import { SecurityControlsPanel } from "../components/meeting/SecurityControlsPanel";
 
-type Props = NativeStackScreenProps<RootStackParamList, "Meeting">;
+type Props = Partial<NativeStackScreenProps<RootStackParamList, "Meeting">> & {
+  route?: any;
+  navigation?: any;
+  onSdkLeave?: (reason?: string) => void;
+  onSdkError?: (error: Error) => void;
+};
 
-export default function MeetingScreen({ route, navigation }: Props) {
+export default function MeetingScreen({ route, navigation, onSdkLeave, onSdkError }: Props) {
   const { roomId, meetingToken, signalUrl, micOn, cameraOn } =
     route.params as any;
   const initialMicOn = micOn ?? true;
@@ -1939,14 +1944,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
       serviceRef.current.disconnect();
       serviceRef.current = null;
     }
+    if (onSdkLeave) {
+      onSdkLeave('user_left');
+      return;
+    }
     // Guest users (no token) go back to the GuestJoin screen; logged-in users go to MainTabs
     const isGuest = !useAuthStore.getState().token;
-    if (isGuest) {
-      navigation.reset({ index: 0, routes: [{ name: "GuestJoin" as any }] });
-    } else {
-      navigation.replace("MainTabs");
+    if (navigation?.reset) {
+      if (isGuest) {
+        navigation.reset({ index: 0, routes: [{ name: "GuestJoin" as any }] });
+      } else {
+        navigation.replace("MainTabs");
+      }
     }
-  }, [navigation]);
+  }, [navigation, onSdkLeave]);
 
   doLeaveRef.current = doLeave;
 
