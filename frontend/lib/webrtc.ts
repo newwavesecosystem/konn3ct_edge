@@ -3921,6 +3921,7 @@ export class WebRTCClient {
     } else {
       this.cameraSwitchInProgress = true;
       try {
+        this.selectedVideoInputId = deviceId;
         stream = await this.acquireCameraStream(deviceId);
         newTrack = stream.getVideoTracks()[0];
       } catch (e) {

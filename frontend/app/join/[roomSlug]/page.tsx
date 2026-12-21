@@ -70,6 +70,7 @@ export default function JoinPage({
     videoInput: "",
     audioOutput: "",
   });
+  const [isBackCameraPreview, setIsBackCameraPreview] = useState(false);
 
   const roomName = resolvedParams.roomSlug
     .replace(/-/g, " ")
@@ -319,21 +320,21 @@ export default function JoinPage({
     }
     const isMobileDevice = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
     
-    const constraints: MediaStreamConstraints = { 
-      video: isMobileDevice ? { facingMode: "user" } : true 
+    const constraints: MediaStreamConstraints = {
+      video: selectedDevices.videoInput
+        ? { deviceId: { exact: selectedDevices.videoInput } }
+        : (isMobileDevice ? { facingMode: "user" } : true)
     };
-    
-    if (selectedDevices.videoInput) {
-      if (typeof constraints.video === "object") {
-        constraints.video = { ...constraints.video, deviceId: { exact: selectedDevices.videoInput } };
-      } else {
-        constraints.video = { deviceId: { exact: selectedDevices.videoInput } };
-      }
-    }
     navigator.mediaDevices
       .getUserMedia(constraints)
       .then((stream) => {
         streamRef.current = stream;
+        const activeVideoTrack = stream.getVideoTracks()[0];
+        const trackFacing = activeVideoTrack?.getSettings?.()?.facingMode?.toLowerCase();
+        const isRear =
+          trackFacing === "environment" ||
+          (trackFacing !== "user" && /\b(back|rear|environment)\b/i.test(activeVideoTrack?.label || ""));
+        setIsBackCameraPreview(isRear);
         const processed = processorRef.current!.startProcessing(stream);
         if (videoRef.current) videoRef.current.srcObject = processed;
 
@@ -546,6 +547,9 @@ export default function JoinPage({
                   autoPlay
                   muted
                   playsInline
+                  style={{
+                    transform: isBackCameraPreview ? "none" : "scaleX(-1)",
+                  }}
                   className={cn(
                     "absolute inset-0 w-full h-full transition-opacity duration-300",
                     isOriginalRatioEnabled ? "object-contain" : "object-cover",

@@ -23,6 +23,7 @@ import {
   MicOff,
   Video,
   VideoOff,
+  SwitchCamera,
   ArrowLeft,
   ClipboardPaste,
 } from 'lucide-react-native';
@@ -79,6 +80,7 @@ export default function GuestJoinScreen() {
   const [error, setError] = useState('');
   const [micOn, setMicOn] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
+  const [isFrontCamera, setIsFrontCamera] = useState(true);
   const [previewStream, setPreviewStream] = useState<any>(null);
   const [cameraPreviewKey, setCameraPreviewKey] = useState(0);
   const [cameraStarting, setCameraStarting] = useState(false);
@@ -158,7 +160,7 @@ export default function GuestJoinScreen() {
     try {
       const stream = await mediaDevices.getUserMedia({
         video: {
-          facingMode: 'user',
+          facingMode: isFrontCamera ? 'user' : 'environment',
           width: { ideal: 640 },
           height: { ideal: 480 },
           frameRate: { ideal: 24 },
@@ -176,6 +178,21 @@ export default function GuestJoinScreen() {
       setError(err?.message || 'Unable to start camera preview.');
     } finally {
       setCameraStarting(false);
+    }
+  };
+
+  const handleFlipCamera = () => {
+    const track = previewStreamRef.current?.getVideoTracks?.()?.[0];
+    if (track && track.readyState !== 'ended' && typeof track._switchCamera === 'function') {
+      track._switchCamera();
+      const postFacing = track.getSettings?.()?.facingMode?.toLowerCase?.();
+      if (postFacing === 'environment') {
+        setIsFrontCamera(false);
+      } else if (postFacing === 'user') {
+        setIsFrontCamera(true);
+      } else {
+        setIsFrontCamera((prev) => !prev);
+      }
     }
   };
 
@@ -397,7 +414,7 @@ export default function GuestJoinScreen() {
                   }
                   style={styles.previewRtcView}
                   objectFit="cover"
-                  mirror={true}
+                  mirror={isFrontCamera}
                   zOrder={1}
                   testID="guest-camera-rtcview"
                 />
@@ -500,6 +517,20 @@ export default function GuestJoinScreen() {
                         : 'Camera Off'}
                   </Text>
                 </TouchableOpacity>
+
+                {cameraOn && previewStream ? (
+                  <TouchableOpacity
+                    style={[styles.mediaPillBtn, styles.mediaPillBtnOn]}
+                    onPress={handleFlipCamera}
+                    activeOpacity={0.82}
+                    testID="guest-camera-flip"
+                  >
+                    <SwitchCamera size={18} color={AUTH_COLORS.white} strokeWidth={2.2} />
+                    <Text style={[styles.mediaPillText, styles.mediaPillTextOn]}>
+                      Flip
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
             </View>
           </View>

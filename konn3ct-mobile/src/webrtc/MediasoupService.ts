@@ -3283,10 +3283,18 @@ export class MediasoupService {
       const track = localStream
         ? localStream.getVideoTracks()[0]
         : (this._lastVideoTrack || this.localVideoProducer?.track);
-      if (track && typeof (track as any)._switchCamera === 'function') {
+      if (track && track.readyState !== 'ended' && typeof (track as any)._switchCamera === 'function') {
+        const prevFacing = track.getSettings?.()?.facingMode?.toLowerCase?.();
         (track as any)._switchCamera();
-        const nextIsFront = !useMeetingStore.getState().isFrontCamera;
-        useMeetingStore.getState().setIsFrontCamera(nextIsFront);
+        const postFacing = track.getSettings?.()?.facingMode?.toLowerCase?.();
+        if (postFacing === 'environment' && postFacing !== prevFacing) {
+          useMeetingStore.getState().setIsFrontCamera(false);
+        } else if (postFacing === 'user' && postFacing !== prevFacing) {
+          useMeetingStore.getState().setIsFrontCamera(true);
+        } else {
+          const nextIsFront = !useMeetingStore.getState().isFrontCamera;
+          useMeetingStore.getState().setIsFrontCamera(nextIsFront);
+        }
       }
     } catch (e) {
       console.warn('switchCamera failed:', e);

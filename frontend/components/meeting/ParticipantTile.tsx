@@ -44,6 +44,25 @@ const roleIcon: Record<string, React.ReactNode> = {
 };
 
 /**
+ * Returns true when a MediaStreamTrack belongs to a rear/back ("environment") camera.
+ * Rear cameras must never be horizontally mirrored so printed text and scenes render naturally (KV1-PLS-115).
+ */
+export function isRearCameraTrack(track?: MediaStreamTrack | null): boolean {
+  if (!track) return false;
+  try {
+    const facing = track.getSettings?.()?.facingMode;
+    if (typeof facing === "string") {
+      if (facing.toLowerCase() === "environment") return true;
+      if (facing.toLowerCase() === "user") return false;
+    }
+  } catch {
+    // Ignore getSettings errors on synthetic or unsupported tracks
+  }
+  const label = typeof track.label === "string" ? track.label : "";
+  return /\b(back|rear|environment)\b/i.test(label);
+}
+
+/**
  * A single participant tile.
  *
  * The tile is *fluid* by default — it fills 100% of its parent on both axes.
@@ -484,7 +503,9 @@ export function ParticipantTile({
             )}
             style={{
               transform:
-                isSelf && isMirrorVideoEnabled ? "scaleX(-1)" : "none",
+                isSelf && isMirrorVideoEnabled && !isRearCameraTrack(participant.videoTrack)
+                  ? "scaleX(-1)"
+                  : "none",
             }}
           />
         </div>
