@@ -10,6 +10,7 @@ import bcrypt from 'bcryptjs';
 import { redis } from '../redis';
 import { getActiveMeetingInstanceId, setMeetingInstanceWaitingRoom } from '../helpers/sessionResumption';
 import { generateMeetingSummaryData } from '../ai/summarizer';
+import { extractAiCoverageMetadata } from '../services/meetingInsightWebhook';
 import { MeetingMetricsService } from '../services/MeetingMetricsService';
 
 const router = Router();
@@ -205,6 +206,7 @@ function parseHighlights(raw: unknown): string[] {
 }
 
 export function formatMeetingInsight(record: any) {
+  const coverage = extractAiCoverageMetadata(record.summary, record.minutes);
   return {
     id: record.id,
     roomId: record.room?.slug ?? null,
@@ -221,6 +223,10 @@ export function formatMeetingInsight(record: any) {
     highlights: parseHighlights(record.highlights),
     summary: record.summary,
     actionPoints: parseActionPoints(record.actionItems),
+    coverageStatus: coverage.coverageStatus,
+    truncated: coverage.truncated,
+    incompleteTranscript: coverage.incompleteTranscript,
+    disclaimer: coverage.disclaimer,
   };
 }
 
