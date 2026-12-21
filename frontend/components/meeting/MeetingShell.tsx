@@ -33,7 +33,8 @@ import dynamic from "next/dynamic";
 const DonationModal = dynamic(() => import("./DonationModal").then(mod => mod.DonationModal), { ssr: false });
 const GroupPhotoModal = dynamic(() => import("./GroupPhotoModal").then(mod => mod.GroupPhotoModal), { ssr: false });
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Circle, RefreshCw, Clock } from "lucide-react";
+import { X, Circle, RefreshCw, Clock, Video } from "lucide-react";
+import { parseMeetingDestination } from "@/lib/parse-meeting-destination";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { useWakeLock } from "@/hooks/useWakeLock";
@@ -66,6 +67,7 @@ export function MeetingShell() {
     retryConnection,
     endMeetingForAll,
     leaveMeeting,
+    webrtcClientRef,
   } = useMeeting();
 
   const formatDuration = (s: number) => {
@@ -80,7 +82,32 @@ export function MeetingShell() {
   const router = useRouter();
   const isBot = !!searchParams?.get('botToken');
   const [isRetrying, setIsRetrying] = React.useState(false);
+  const [joinAnotherInput, setJoinAnotherInput] = React.useState("");
+  const [joinAnotherError, setJoinAnotherError] = React.useState<string | null>(null);
   const [hasBeenAdmitted, setHasBeenAdmitted] = React.useState(webrtcStatus === 'connected');
+
+  const handleJoinAnotherMeeting = (e: React.FormEvent) => {
+    e.preventDefault();
+    const allowedHosts = [
+      typeof window !== "undefined" ? window.location.hostname : "",
+      process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || "",
+      process.env.NEXT_PUBLIC_FRONTEND_URL || "",
+    ].filter(Boolean);
+
+    const parsed = parseMeetingDestination(joinAnotherInput, allowedHosts);
+    if (!parsed.ok) {
+      setJoinAnotherError(parsed.error);
+      return;
+    }
+
+    setJoinAnotherError(null);
+    try {
+      webrtcClientRef?.current?.disconnect?.();
+    } catch {
+      // Best-effort cleanup; session is already ended
+    }
+    router.push(parsed.path);
+  };
   const firedDurationWarningsRef = React.useRef<Set<number>>(new Set());
   const hasForcedMaxDurationEndRef = React.useRef(false);
   const [durationWarningBanner, setDurationWarningBanner] = React.useState<string | null>(null);
@@ -263,13 +290,13 @@ export function MeetingShell() {
     }[webrtcStatus as 'denied' | 'kicked' | 'failed' | 'invalid-session' | 'ended'];
 
     return (
-      <div className="flex flex-col items-center justify-center h-[100dvh]" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
-        <div className="p-8 rounded-3xl max-w-sm w-full text-center shadow-2xl flex flex-col items-center" style={{ backgroundColor: "var(--mt-dialog-bg)", border: "1px solid var(--mt-border-strong)" }}>
-          <div className="w-16 h-16 rounded-full bg-red-500/10 text-red-500 flex items-center justify-center mb-5 ring-8 ring-red-500/5">
+      <div className="flex flex-col items-center justify-center min-h-[100dvh] overflow-y-auto px-4 py-6" style={{ backgroundColor: "var(--mt-bg)", color: "var(--mt-text)" }}>
+        <div className="p-6 sm:p-8 rounded-3xl max-w-md w-full text-center shadow-2xl flex flex-col items-center" style={{ backgroundColor: "var(--mt-dialog-bg)", border: "1px solid var(--mt-border-strong)" }}>
+          <div className="w-16 h-16 rounded-full bg-red-500/10 text-red-500 flex items-center justify-center mb-5 ring-8 ring-red-500/5 shrink-0">
             <X className="w-8 h-8" />
           </div>
           <h2 className="text-xl font-bold mb-2" style={{ color: "var(--mt-text)" }}>{errorDetails.title}</h2>
-          <p className="text-sm mb-8" style={{ color: "var(--mt-text-muted)" }}>
+          <p className="text-sm mb-6" style={{ color: "var(--mt-text-muted)" }}>
             {errorDetails.desc}
           </p>
           {webrtcStatus === 'failed' || webrtcStatus === 'invalid-session' ? (
@@ -302,18 +329,62 @@ export function MeetingShell() {
               </button>
             </div>
           ) : (
-            <button
-              onClick={() => {
-                if (logoutUrl) {
-                  window.location.href = logoutUrl;
-                } else {
-                  router.push('/dashboard');
-                }
-              }}
-              className="w-full px-5 py-3 rounded-xl bg-brand-green hover:bg-brand-green/90 text-white font-medium transition-all duration-200 active:scale-95 shadow-lg shadow-brand-green/20"
-            >
-              Return to Dashboard
-            </button>
+            <div className="w-full space-y-4">
+              <form onSubmit={handleJoinAnotherMeeting} className="w-full space-y-2.5 text-left">
+                <label
+                  htmlFor="meeting-ended-join-another"
+                  className="block text-xs font-medium"
+                  style={{ color: "var(--mt-text-muted)" }}
+                >
+                  Enter a meeting link or room code
+                </label>
+                <input
+                  id="meeting-ended-join-another"
+                  type="text"
+                  value={joinAnotherInput}
+                  onChange={(e) => {
+                    setJoinAnotherInput(e.target.value);
+                    if (joinAnotherError) setJoinAnotherError(null);
+                  }}
+                  placeholder="Enter meeting link or room code..."
+                  className="w-full px-4 py-2.5 rounded-xl text-sm border focus:outline-none focus:ring-2 focus:ring-brand-green/50"
+                  style={{
+                    backgroundColor: "var(--mt-bg)",
+                    borderColor: "var(--mt-border-strong)",
+                    color: "var(--mt-text)",
+                  }}
+                />
+                {joinAnotherError && (
+                  <p className="text-xs text-red-400" role="alert">
+                    {joinAnotherError}
+                  </p>
+                )}
+                <button
+                  type="submit"
+                  className="w-full flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-brand-green hover:bg-brand-green/90 text-white font-medium transition-all duration-200 active:scale-95 shadow-lg shadow-brand-green/20"
+                >
+                  <Video className="w-4 h-4 shrink-0" />
+                  <span>Join Another Meeting</span>
+                </button>
+              </form>
+              <button
+                type="button"
+                onClick={() => {
+                  if (logoutUrl) {
+                    window.location.href = logoutUrl;
+                  } else {
+                    router.push('/dashboard');
+                  }
+                }}
+                className="w-full px-5 py-2.5 rounded-xl text-sm font-medium border transition-all duration-200 active:scale-95 hover:opacity-90"
+                style={{
+                  borderColor: "var(--mt-border-strong)",
+                  color: "var(--mt-text)",
+                }}
+              >
+                Return to Dashboard
+              </button>
+            </div>
           )}
         </div>
       </div>

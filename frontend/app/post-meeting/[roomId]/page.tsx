@@ -221,7 +221,7 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
 
             <form onSubmit={handleJoinAnotherMeeting} className="pt-6 border-t border-white/10 space-y-2">
               <label htmlFor="join-another-meeting" className="block text-sm font-medium text-white/80">
-                Join Another Meeting
+                Enter a meeting link or room code
               </label>
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <input
@@ -237,9 +237,9 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
                 />
                 <button
                   type="submit"
-                  className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-brand-green hover:bg-green-600 text-white transition-colors shadow-lg shadow-brand-green/20 shrink-0"
+                  className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium bg-brand-green hover:bg-green-600 text-white transition-colors shadow-lg shadow-brand-green/20 shrink-0 whitespace-nowrap"
                 >
-                  <Video className="w-4 h-4" /> Join
+                  <Video className="w-4 h-4 shrink-0" /> Join Another Meeting
                 </button>
               </div>
               {joinError && (
