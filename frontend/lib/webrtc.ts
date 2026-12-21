@@ -3901,6 +3901,10 @@ export class WebRTCClient {
     return undefined;
   }
 
+  public getRawCameraTrack(): MediaStreamTrack | null {
+    return this.rawCameraStream?.getVideoTracks?.()?.[0] ?? null;
+  }
+
   public async switchDevice(kind: 'audio' | 'video', deviceId: string): Promise<MediaStreamTrack> {
     if (!this.device || !this.sendTransport) throw new Error("Device not initialized");
 
@@ -3962,6 +3966,7 @@ export class WebRTCClient {
             }
           }
           await producer.replaceTrack({ track: newTrack });
+          this.selectedVideoInputId = deviceId;
           // Only stop old track AFTER successful replacement
           if (oldTrack && oldTrack !== newTrack) {
             oldTrack.stop();
@@ -4061,6 +4066,7 @@ export class WebRTCClient {
           codec: videoCodec,
           codecOptions: { videoGoogleStartBitrate: this.isLowBandwidth ? 50 : 1000 }
         });
+        this.selectedVideoInputId = deviceId;
         this.cameraSwitchInProgress = false;
       }
     }

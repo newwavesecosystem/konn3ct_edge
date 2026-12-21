@@ -23,6 +23,7 @@ import {
   MicOff,
   Video,
   VideoOff,
+  SwitchCamera,
   ArrowLeft,
   ClipboardPaste,
 } from 'lucide-react-native';
@@ -65,6 +66,18 @@ function getDisplayInitials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+export function resolveFlippedCameraIsFront(
+  prevIsFront: boolean,
+  prevFacing?: string | null,
+  postFacing?: string | null
+): boolean {
+  const normalizedPrev = typeof prevFacing === 'string' ? prevFacing.toLowerCase() : undefined;
+  const normalizedPost = typeof postFacing === 'string' ? postFacing.toLowerCase() : undefined;
+  if (normalizedPost === 'environment' && normalizedPost !== normalizedPrev) return false;
+  if (normalizedPost === 'user' && normalizedPost !== normalizedPrev) return true;
+  return !prevIsFront;
+}
+
 export default function GuestJoinScreen() {
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
@@ -79,6 +92,7 @@ export default function GuestJoinScreen() {
   const [error, setError] = useState('');
   const [micOn, setMicOn] = useState(false);
   const [cameraOn, setCameraOn] = useState(false);
+  const [isFrontCamera, setIsFrontCamera] = useState(true);
   const [previewStream, setPreviewStream] = useState<any>(null);
   const [cameraPreviewKey, setCameraPreviewKey] = useState(0);
   const [cameraStarting, setCameraStarting] = useState(false);
@@ -158,7 +172,7 @@ export default function GuestJoinScreen() {
     try {
       const stream = await mediaDevices.getUserMedia({
         video: {
-          facingMode: 'user',
+          facingMode: isFrontCamera ? 'user' : 'environment',
           width: { ideal: 640 },
           height: { ideal: 480 },
           frameRate: { ideal: 24 },
@@ -176,6 +190,16 @@ export default function GuestJoinScreen() {
       setError(err?.message || 'Unable to start camera preview.');
     } finally {
       setCameraStarting(false);
+    }
+  };
+
+  const handleFlipCamera = () => {
+    const track = previewStreamRef.current?.getVideoTracks?.()?.[0];
+    if (track && track.readyState !== 'ended' && typeof track._switchCamera === 'function') {
+      const prevFacing = track.getSettings?.()?.facingMode;
+      track._switchCamera();
+      const postFacing = track.getSettings?.()?.facingMode;
+      setIsFrontCamera((prev) => resolveFlippedCameraIsFront(prev, prevFacing, postFacing));
     }
   };
 
@@ -397,7 +421,7 @@ export default function GuestJoinScreen() {
                   }
                   style={styles.previewRtcView}
                   objectFit="cover"
-                  mirror={true}
+                  mirror={isFrontCamera}
                   zOrder={1}
                   testID="guest-camera-rtcview"
                 />
@@ -500,6 +524,20 @@ export default function GuestJoinScreen() {
                         : 'Camera Off'}
                   </Text>
                 </TouchableOpacity>
+
+                {cameraOn && previewStream ? (
+                  <TouchableOpacity
+                    style={[styles.mediaPillBtn, styles.mediaPillBtnCompact, styles.mediaPillBtnOn]}
+                    onPress={handleFlipCamera}
+                    activeOpacity={0.82}
+                    testID="guest-camera-flip"
+                  >
+                    <SwitchCamera size={18} color={AUTH_COLORS.white} strokeWidth={2.2} />
+                    <Text style={[styles.mediaPillText, styles.mediaPillTextOn]}>
+                      Flip
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
             </View>
           </View>
@@ -779,6 +817,10 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     borderRadius: 14,
     borderWidth: 1,
+  },
+  mediaPillBtnCompact: {
+    flex: 0,
+    paddingHorizontal: 14,
   },
   mediaPillBtnOn: {
     backgroundColor: AUTH_COLORS.brandGreen,
