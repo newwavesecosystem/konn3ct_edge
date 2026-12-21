@@ -39,3 +39,7 @@ yarn-error.*
 # generated native folders
 /ios
 /android
+
+# Whitelist custom native SDK wrapper files for git tracking
+!android/app/src/main/java/com/konn3ct/sdk/Konn3ctSDKActivity.kt
+!ios/Konn3ct/Konn3ctSDKViewController.swift
