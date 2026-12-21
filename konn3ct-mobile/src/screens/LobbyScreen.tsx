@@ -510,9 +510,25 @@ export default function LobbyScreen({ route, navigation }: Props) {
                   </View>
                 )}
                 {(status === 'denied' || status === 'ended') && (
-                  <TouchableOpacity style={styles.dashBtn} onPress={handleLeave} activeOpacity={0.85}>
-                    <Text style={styles.dashBtnText}>Return to Dashboard</Text>
-                  </TouchableOpacity>
+                  <View style={{ width: '100%', gap: 10 }}>
+                    <TouchableOpacity
+                      style={styles.retryBtn}
+                      testID="lobby-join-another-meeting"
+                      onPress={() => {
+                        if (serviceRef.current) {
+                          serviceRef.current.disconnect();
+                          serviceRef.current = null;
+                        }
+                        navigation.reset({ index: 0, routes: [{ name: 'GuestJoin' as any }] });
+                      }}
+                      activeOpacity={0.85}
+                    >
+                      <Text style={styles.retryBtnText}>Join Another Meeting</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity style={styles.dashBtn} onPress={handleLeave} activeOpacity={0.85}>
+                      <Text style={styles.dashBtnText}>Return to Dashboard</Text>
+                    </TouchableOpacity>
+                  </View>
                 )}
               </View>
             )}
