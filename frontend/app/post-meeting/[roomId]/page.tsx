@@ -221,7 +221,7 @@ export default function PostMeetingPage({ params }: { params: Promise<{ roomId: 
 
             <form onSubmit={handleJoinAnotherMeeting} className="pt-6 border-t border-white/10 space-y-2">
               <label htmlFor="join-another-meeting" className="block text-sm font-medium text-white/80">
-                Join Another Meeting
+                Enter a meeting link or room code
               </label>
               <div className="flex flex-col sm:flex-row gap-2.5">
                 <input

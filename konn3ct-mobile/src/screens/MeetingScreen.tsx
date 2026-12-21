@@ -1920,15 +1920,14 @@ export default function MeetingScreen({ route, navigation }: Props) {
     };
     
     setTimeout(() => {
-      const buttons: Array<{ text: string; onPress?: () => void }> = isGuest
-        ? [{ text: "OK" }]
-        : [
-            {
-              text: "Join Another Meeting",
-              onPress: () => navigation.reset({ index: 0, routes: [{ name: "GuestJoin" as any }] }),
-            },
-            { text: "OK" },
-          ];
+      const targetRoute = isGuest ? "GuestJoin" : "MainTabs";
+      const buttons: Array<{ text: string; onPress?: () => void }> = [
+        {
+          text: "Join Another Meeting",
+          onPress: () => navigation.reset({ index: 0, routes: [{ name: targetRoute as any }] }),
+        },
+        { text: "OK" },
+      ];
       Alert.alert(
         reason === 'ended' ? "Meeting Ended" : reason === 'kicked' ? "Removed from Meeting" : "Entry Denied",
         messages[reason] || messages.ended,

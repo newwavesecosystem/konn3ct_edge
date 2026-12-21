@@ -510,16 +510,16 @@ export default function LobbyScreen({ route, navigation }: Props) {
                   </View>
                 )}
                 {(status === 'denied' || status === 'ended') && (
-                  <View style={{ width: '100%', gap: 10 }}>
+                  <View style={{ width: '100%' }}>
                     <TouchableOpacity
-                      style={styles.retryBtn}
+                      style={styles.joinAnotherBtn}
                       testID="lobby-join-another-meeting"
                       onPress={() => {
                         if (serviceRef.current) {
                           serviceRef.current.disconnect();
                           serviceRef.current = null;
                         }
-                        navigation.reset({ index: 0, routes: [{ name: 'GuestJoin' as any }] });
+                        navigation.reset({ index: 0, routes: [{ name: homeRoute as any }] });
                       }}
                       activeOpacity={0.85}
                     >
@@ -888,6 +888,15 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: COLORS.textSecondary,
+  },
+  joinAnotherBtn: {
+    width: '100%',
+    height: 46,
+    borderRadius: 12,
+    backgroundColor: COLORS.brandGreen,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 8,
   },
   dashBtn: {
     width: '100%',

@@ -89,6 +89,19 @@ describe('KV1-PLS-077 — Meeting Ended "Join Another Meeting" CTA', () => {
 
     expect(disconnectMock).toHaveBeenCalledTimes(1);
     expect(pushMock).toHaveBeenCalledWith('/join/next-standup-room');
+    expect(disconnectMock.mock.invocationCallOrder[0]).toBeLessThan(
+      pushMock.mock.invocationCallOrder[pushMock.mock.calls.length - 1]
+    );
+  });
+
+  it('also renders Join Another Meeting on denied and kicked states', () => {
+    for (const status of ['denied', 'kicked'] as const) {
+      mockMeetingContext.webrtcStatus = status;
+      const { unmount } = render(<MeetingShell />);
+      expect(screen.getByRole('button', { name: /Join Another Meeting/i })).toBeTruthy();
+      expect(screen.getByRole('button', { name: /Return to Dashboard/i })).toBeTruthy();
+      unmount();
+    }
   });
 
   it('shows a friendly validation error on empty or invalid room code without navigating (Negative test)', () => {
@@ -132,7 +145,10 @@ describe('KV1-PLS-077 — Meeting Ended "Join Another Meeting" CTA', () => {
 
     expect(postMeetingSrc).toContain('Join Another Meeting');
     expect(lobbySrc).toContain('testID="lobby-join-another-meeting"');
-    expect(lobbySrc).toContain('Join Another Meeting');
+    expect(lobbySrc).toContain('style={styles.joinAnotherBtn}');
+    expect(lobbySrc).toContain('name: homeRoute as any');
+    expect(lobbySrc).not.toContain("name: 'GuestJoin' as any");
+    expect(mobileMeetingSrc).toContain('const targetRoute = isGuest ? "GuestJoin" : "MainTabs"');
     expect(mobileMeetingSrc).toContain('text: "Join Another Meeting"');
   });
 });

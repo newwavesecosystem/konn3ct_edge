@@ -90,8 +90,8 @@ export function MeetingShell() {
     e.preventDefault();
     const allowedHosts = [
       typeof window !== "undefined" ? window.location.hostname : "",
-      process.env.NEXT_PUBLIC_APP_URL || "",
-      process.env.NEXT_PUBLIC_MEET_URL || "",
+      process.env.NEXT_PUBLIC_FRONTEND_DOMAIN || "",
+      process.env.NEXT_PUBLIC_FRONTEND_URL || "",
     ].filter(Boolean);
 
     const parsed = parseMeetingDestination(joinAnotherInput, allowedHosts);
