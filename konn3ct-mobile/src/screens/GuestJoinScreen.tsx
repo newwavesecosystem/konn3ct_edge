@@ -66,6 +66,18 @@ function getDisplayInitials(name: string): string {
   return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
 }
 
+export function resolveFlippedCameraIsFront(
+  prevIsFront: boolean,
+  prevFacing?: string | null,
+  postFacing?: string | null
+): boolean {
+  const normalizedPrev = typeof prevFacing === 'string' ? prevFacing.toLowerCase() : undefined;
+  const normalizedPost = typeof postFacing === 'string' ? postFacing.toLowerCase() : undefined;
+  if (normalizedPost === 'environment' && normalizedPost !== normalizedPrev) return false;
+  if (normalizedPost === 'user' && normalizedPost !== normalizedPrev) return true;
+  return !prevIsFront;
+}
+
 export default function GuestJoinScreen() {
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
@@ -184,15 +196,10 @@ export default function GuestJoinScreen() {
   const handleFlipCamera = () => {
     const track = previewStreamRef.current?.getVideoTracks?.()?.[0];
     if (track && track.readyState !== 'ended' && typeof track._switchCamera === 'function') {
+      const prevFacing = track.getSettings?.()?.facingMode;
       track._switchCamera();
-      const postFacing = track.getSettings?.()?.facingMode?.toLowerCase?.();
-      if (postFacing === 'environment') {
-        setIsFrontCamera(false);
-      } else if (postFacing === 'user') {
-        setIsFrontCamera(true);
-      } else {
-        setIsFrontCamera((prev) => !prev);
-      }
+      const postFacing = track.getSettings?.()?.facingMode;
+      setIsFrontCamera((prev) => resolveFlippedCameraIsFront(prev, prevFacing, postFacing));
     }
   };
 
@@ -520,7 +527,7 @@ export default function GuestJoinScreen() {
 
                 {cameraOn && previewStream ? (
                   <TouchableOpacity
-                    style={[styles.mediaPillBtn, styles.mediaPillBtnOn]}
+                    style={[styles.mediaPillBtn, styles.mediaPillBtnCompact, styles.mediaPillBtnOn]}
                     onPress={handleFlipCamera}
                     activeOpacity={0.82}
                     testID="guest-camera-flip"
@@ -810,6 +817,10 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     borderRadius: 14,
     borderWidth: 1,
+  },
+  mediaPillBtnCompact: {
+    flex: 0,
+    paddingHorizontal: 14,
   },
   mediaPillBtnOn: {
     backgroundColor: AUTH_COLORS.brandGreen,

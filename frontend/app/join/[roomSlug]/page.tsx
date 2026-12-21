@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import { getAppBranding } from "@/lib/branding";
 import { Avatar } from "@/components/ui/Avatar";
 import { VideoProcessor, VirtualBackgroundMode } from "@/lib/video-processor";
+import { isRearCameraTrack } from "@/components/meeting/ParticipantTile";
 import {
   Mic,
   MicOff,
@@ -318,6 +319,7 @@ export default function JoinPage({
       if (videoRef.current) videoRef.current.srcObject = null;
       return;
     }
+    let cancelled = false;
     const isMobileDevice = typeof navigator !== 'undefined' && /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
     
     const constraints: MediaStreamConstraints = {
@@ -328,30 +330,38 @@ export default function JoinPage({
     navigator.mediaDevices
       .getUserMedia(constraints)
       .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach(t => t.stop());
+          return;
+        }
         streamRef.current = stream;
         const activeVideoTrack = stream.getVideoTracks()[0];
-        const trackFacing = activeVideoTrack?.getSettings?.()?.facingMode?.toLowerCase();
-        const isRear =
-          trackFacing === "environment" ||
-          (trackFacing !== "user" && /\b(back|rear|environment)\b/i.test(activeVideoTrack?.label || ""));
-        setIsBackCameraPreview(isRear);
+        setIsBackCameraPreview(isRearCameraTrack(activeVideoTrack));
         const processed = processorRef.current!.startProcessing(stream);
         if (videoRef.current) videoRef.current.srcObject = processed;
 
         // Update the device list now that we have camera permission
         navigator.mediaDevices.enumerateDevices().then(dev => {
+          if (cancelled) return;
           const videoInputs = dev.filter(d => d.kind === 'videoinput');
           setDevices(prev => ({ ...prev, videoInputs }));
           
           if (videoInputs.length > 0 && (!selectedDevices.videoInput || !videoInputs.find(d => d.deviceId === selectedDevices.videoInput))) {
-            setSelectedDevices(prev => ({ ...prev, videoInput: videoInputs[0].deviceId }));
+            const activeDeviceId = activeVideoTrack?.getSettings?.()?.deviceId;
+            const preferredId =
+              activeDeviceId && videoInputs.some(d => d.deviceId === activeDeviceId)
+                ? activeDeviceId
+                : videoInputs[0].deviceId;
+            setSelectedDevices(prev => ({ ...prev, videoInput: preferredId }));
           }
         }).catch(() => {});
       })
       .catch(() => {
+        if (cancelled) return;
         setIsCameraOn(false);
       });
     return () => {
+      cancelled = true;
       streamRef.current?.getTracks().forEach(t => t.stop());
     };
   }, [isCameraOn, selectedDevices.videoInput]);

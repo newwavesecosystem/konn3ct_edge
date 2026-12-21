@@ -47,19 +47,27 @@ const roleIcon: Record<string, React.ReactNode> = {
  * Returns true when a MediaStreamTrack belongs to a rear/back ("environment") camera.
  * Rear cameras must never be horizontally mirrored so printed text and scenes render naturally (KV1-PLS-115).
  */
-export function isRearCameraTrack(track?: MediaStreamTrack | null): boolean {
-  if (!track) return false;
-  try {
-    const facing = track.getSettings?.()?.facingMode;
-    if (typeof facing === "string") {
-      if (facing.toLowerCase() === "environment") return true;
-      if (facing.toLowerCase() === "user") return false;
+export function isRearCameraTrack(
+  track?: MediaStreamTrack | null,
+  fallbackDeviceLabel?: string | null
+): boolean {
+  if (track) {
+    try {
+      const facing = track.getSettings?.()?.facingMode;
+      if (typeof facing === "string") {
+        if (facing.toLowerCase() === "environment") return true;
+        if (facing.toLowerCase() === "user") return false;
+      }
+    } catch {
+      // Ignore getSettings errors on synthetic or unsupported tracks
     }
-  } catch {
-    // Ignore getSettings errors on synthetic or unsupported tracks
+    const label = typeof track.label === "string" ? track.label : "";
+    if (/\b(back|rear|environment)\b/i.test(label)) return true;
   }
-  const label = typeof track.label === "string" ? track.label : "";
-  return /\b(back|rear|environment)\b/i.test(label);
+  if (typeof fallbackDeviceLabel === "string" && fallbackDeviceLabel) {
+    return /\b(back|rear|environment)\b/i.test(fallbackDeviceLabel);
+  }
+  return false;
 }
 
 /**
@@ -95,7 +103,7 @@ export function ParticipantTile({
   className,
 }: ParticipantTileProps) {
   const {
-    roomSettings, currentUser, selectedDevices, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
+    roomSettings, currentUser, selectedDevices, devices, webrtcClientRef, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
     isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId,
     pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone,
     participants = [], webrtcStatus,
@@ -502,10 +510,16 @@ export function ParticipantTile({
               health === 'recovering' && "opacity-50"
             )}
             style={{
-              transform:
-                isSelf && isMirrorVideoEnabled && !isRearCameraTrack(participant.videoTrack)
-                  ? "scaleX(-1)"
-                  : "none",
+              transform: (() => {
+                if (!isSelf || !isMirrorVideoEnabled) return "none";
+                const rawCameraTrack = webrtcClientRef?.current?.getRawCameraTrack?.() ?? null;
+                const selectedVideoLabel =
+                  devices?.videoInputs?.find((d) => d.deviceId === selectedDevices?.videoInput)?.label ?? null;
+                const isRear =
+                  isRearCameraTrack(rawCameraTrack) ||
+                  isRearCameraTrack(participant.videoTrack, selectedVideoLabel);
+                return isRear ? "none" : "scaleX(-1)";
+              })(),
             }}
           />
         </div>
