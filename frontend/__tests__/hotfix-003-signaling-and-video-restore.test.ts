@@ -472,4 +472,370 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
     expect(client.degradationStage).toBe('disconnected');
     expect(client.restoreNetworkPausedVideo).not.toHaveBeenCalled();
   });
+
+  it('deduplicates concurrent restartTransportIce calls on the same transport during a 15s blackout and ignores stale responses after transport replacement (BOT-05 HF003.1)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    let resolveIceRestart!: (val: any) => void;
+    const restartIcePromise = new Promise((res) => {
+      resolveIceRestart = res;
+    });
+    const transportRestartIce = vi.fn().mockResolvedValue(undefined);
+    const oldSendTransport = { id: 'send-t-15s', connectionState: 'disconnected', restartIce: transportRestartIce };
+
+    client.isIntentionalDisconnect = false;
+    client.isRepublishing = false;
+    client.sendTransport = oldSendTransport;
+    client.recvTransport = null;
+    client.sendIceReconnectAttempts = 0;
+    client.iceRestartVerifyTimers = new Map();
+    client.iceRestartInFlight = new Set();
+    client.ws = { readyState: WebSocket.OPEN };
+    client.isTurnCredentialExpired = () => false;
+    client.isTurnCredentialExpiringSoon = () => false;
+    client.emitTelemetry = vi.fn();
+    client.request = vi.fn().mockReturnValue(restartIcePromise);
+
+    // Concurrent calls (e.g., 6s disconnected timer + 'failed' state transition around t=12-15s)
+    const p1 = client.restartTransportIce(oldSendTransport);
+    const p2 = client.restartTransportIce(oldSendTransport);
+    expect(client.request).toHaveBeenCalledTimes(1);
+
+    // Simulate republishMedia replacing sendTransport while restart_ice was in flight
+    client.sendTransport = { id: 'send-t-new', connectionState: 'connected', restartIce: vi.fn() };
+    resolveIceRestart({ iceParameters: { usernameFragment: 'u', password: 'p' } });
+    await Promise.all([p1, p2]);
+
+    expect(transportRestartIce).not.toHaveBeenCalled();
+    expect(client.iceRestartVerifyTimers.size).toBe(0);
+    expect(client.iceRestartInFlight.has('send-t-15s')).toBe(false);
+  });
+
+  it('clears stale ICE timers and resets outbound audio flow watchdog across republishMedia so fresh producer SSRC does not false-trip stall healing (BOT-05 HF003.1)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const oldSendClose = vi.fn();
+    const oldRecvClose = vi.fn();
+    const staleTimerCallback = vi.fn();
+    const staleVerifyTimer = setTimeout(staleTimerCallback, 1000);
+    const audioTrack = { id: 'mic-track-1', readyState: 'live', enabled: true };
+    const newProducer = { id: 'prod-audio-new', closed: false, paused: false, track: audioTrack, resume: vi.fn(), pause: vi.fn() };
+
+    client.device = {
+      loaded: true,
+      rtpCapabilities: { codecs: [{ mimeType: 'audio/opus' }] },
+      createSendTransport: vi.fn().mockReturnValue({
+        id: 'send-new',
+        connectionState: 'connected',
+        on: vi.fn(),
+        produce: vi.fn().mockResolvedValue(newProducer),
+        close: vi.fn(),
+      }),
+      createRecvTransport: vi.fn().mockReturnValue({
+        id: 'recv-new',
+        connectionState: 'connected',
+        on: vi.fn(),
+        close: vi.fn(),
+      }),
+    };
+    client.isRepublishing = false;
+    client.isIntentionalDisconnect = false;
+    client.isRecorderMode = false;
+    client.desiredMicMuted = false;
+    client.audioConnectionStatus = 'connected';
+    client.iceReconnectAttempts = 0;
+    client.maxIceReconnectAttempts = 5;
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn() };
+    client.sendTransport = { id: 'send-old', close: oldSendClose };
+    client.recvTransport = { id: 'recv-old', close: oldRecvClose };
+    client.localAudioProducer = { id: 'prod-audio-old', track: audioTrack, closed: false };
+    client.rawAudioTrack = audioTrack;
+    client.consumers = new Map();
+    client.producerToConsumer = new Map();
+    client.inFlightConsumes = new Map();
+    client.consumerMetadata = new Map();
+    client.consumerPauseReasons = new Map();
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumeQueue = [];
+    client.pendingConsumes = [];
+    client.iceRestartVerifyTimers = new Map([['send-old', staleVerifyTimer]]);
+    client.iceRestartInFlight = new Set(['send-old']);
+    client.lastAudioPacketsSent = 9500;
+    client.audioStallConsecutiveTicks = 3;
+    client.emitTelemetry = vi.fn();
+    client.extractAndScheduleTurnRefresh = vi.fn();
+    client.setAudioConnectionStatus = vi.fn();
+    client.sendMuteState = vi.fn();
+    client.request = vi.fn(async (type: string) => {
+      if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+      if (type === 'createWebRtcTransport') return { transportParams: { id: 't-new' } };
+      if (type === 'getProducers') return { producers: [] };
+      return {};
+    });
+
+    await client.republishMedia();
+    vi.advanceTimersByTime(2000);
+
+    expect(staleTimerCallback).not.toHaveBeenCalled();
+    expect(client.iceRestartVerifyTimers.size).toBe(0);
+    expect(client.iceRestartInFlight.size).toBe(0);
+    expect(client.lastAudioPacketsSent).toBeNull();
+    expect(client.audioStallConsecutiveTicks).toBe(0);
+    expect(client.localAudioProducer?.id).toBe('prod-audio-new');
+    expect(client.emitTelemetry).toHaveBeenCalledWith(
+      'audio_producer_republished',
+      expect.objectContaining({ producerId: 'prod-audio-new', trackId: 'mic-track-1', desiredMicMuted: false })
+    );
+  });
+
+  it('recovers degradationStage deterministically across 3 consecutive BOT-08 CRITICAL -> POOR -> normal cycles within 45s each (BOT-08 HF003.1)', () => {
+    let nowMs = 10_000;
+    const controller = new NetworkAdaptationController(nowMs);
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const sent: any[] = [];
+
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn((m: string) => sent.push(JSON.parse(m))) };
+    client.request = vi.fn().mockResolvedValue({});
+    client.resumePausedAudioConsumers = vi.fn();
+
+    let recv = 0;
+    let lost = 0;
+    let sentPkts = 0;
+
+    // Warm-up (3s+)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sentPkts += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 40, jitterMs: 5, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      // Inject CRITICAL impairment (20% loss)
+      for (let i = 0; i < 3; i++) {
+        nowMs += 2000;
+        recv += 80;
+        lost += 20;
+        sentPkts += 100;
+        const stats = controller.processStatsSnapshot({
+          nowMs, rttMs: 300, jitterMs: 30, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+          totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+          framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+        });
+        client.evaluateDegradationLadder(stats, 'connected');
+      }
+      expect(client.degradationStage).toBe('audio_only');
+
+      const clearStart = nowMs;
+      let recoveredAt: number | null = null;
+      for (let i = 0; i < 30; i++) {
+        nowMs += 2000;
+        recv += 100;
+        sentPkts += 100;
+        const stats = controller.processStatsSnapshot({
+          nowMs, rttMs: 40, jitterMs: 4, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+          totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+          framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+        });
+        client.evaluateDegradationLadder(stats, 'connected');
+        if (client.degradationStage === 'normal') {
+          recoveredAt = nowMs;
+          break;
+        }
+      }
+      expect(recoveredAt).not.toBeNull();
+      const recoveryMs = recoveredAt! - clearStart;
+      expect(recoveryMs).toBeGreaterThanOrEqual(18_000);
+      expect(recoveryMs).toBeLessThanOrEqual(45_000);
+    }
+  });
+
+  it('defers restart_ice during a 15s half-open blackout so UDP self-heal keeps the original transport and audio producer intact (BOT-05 RTC-FM-004)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const sendMock = vi.fn();
+    const closeMock = vi.fn();
+    const sendTransport: any = { id: 'send-t-halfopen-15s', connectionState: 'disconnected', close: closeMock, restartIce: vi.fn() };
+    const audioProducer = { id: 'prod-audio-orig', closed: false, paused: false };
+
+    client.isIntentionalDisconnect = false;
+    client.isRepublishing = false;
+    client.sendTransport = sendTransport;
+    client.recvTransport = null;
+    client.localAudioProducer = audioProducer;
+    client.sendIceReconnectAttempts = 0;
+    client.SEND_ICE_DISCONNECTED_RECOVERY_MS = 6000;
+    client.ICE_DISCONNECTED_STALE_WS_FALLBACK_MS = 8000;
+    client.isTurnCredentialExpired = () => false;
+    client.isTurnCredentialExpiringSoon = () => false;
+    client.lastPingAt = 0;
+    client.lastPongAt = Date.now() - 1000;
+    client.iceRestartVerifyTimers = new Map();
+    client.iceRestartInFlight = new Set();
+    client.transportDisconnectedSince = new Map();
+    client.deferredIceRestartTransports = new Set();
+    client.staleWsIceFallbackTimers = new Map();
+    client.ws = { readyState: WebSocket.OPEN, send: sendMock, close: vi.fn() };
+    client.request = vi.fn().mockResolvedValue({ iceParameters: { usernameFragment: 'u', password: 'p' } });
+    client.republishMedia = vi.fn().mockResolvedValue(undefined);
+    client.forceStaleSignalingReconnect = vi.fn();
+    client.emitTelemetry = vi.fn();
+
+    // t=5.1s: ICE enters disconnected during 15s blackout (ping probe sent, no pong arrives)
+    vi.advanceTimersByTime(5100);
+    client.scheduleSendTransportDisconnectedRecovery(sendTransport);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sendMock.mock.calls[0][0]).type).toBe('ping');
+
+    // t=11.1s: 6s disconnected timer fires while blackout is still active -> MUST defer restart_ice
+    vi.advanceTimersByTime(6000);
+    await Promise.resolve();
+    expect(client.request).not.toHaveBeenCalled();
+    expect(client.deferredIceRestartTransports.has('send-t-halfopen-15s')).toBe(true);
+
+    // t=15.2s: Blackout ends; UDP STUN self-heals original transport to 'connected'
+    vi.advanceTimersByTime(4100);
+    sendTransport.connectionState = 'connected';
+    client.markTransportConnectedOrClosed('send-t-halfopen-15s');
+
+    // t=17.5s: Late pong arrives & t=25s passes -> zero restart_ice, zero republishMedia, original producer preserved
+    vi.advanceTimersByTime(2300);
+    client.lastPongAt = Date.now();
+    vi.advanceTimersByTime(10000);
+    await Promise.resolve();
+
+    expect(client.request).not.toHaveBeenCalled();
+    expect(client.republishMedia).not.toHaveBeenCalled();
+    expect(client.forceStaleSignalingReconnect).not.toHaveBeenCalled();
+    expect(closeMock).not.toHaveBeenCalled();
+    expect(client.localAudioProducer).toBe(audioProducer);
+  });
+
+  it('executes deferred restartTransportIce immediately when pong arrives while transport is still disconnected', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const sendMock = vi.fn();
+    const restartIceMock = vi.fn().mockResolvedValue(undefined);
+    const sendTransport: any = { id: 'send-t-deferred', connectionState: 'disconnected', restartIce: restartIceMock, close: vi.fn() };
+    let messageHandler: ((ev: any) => Promise<void>) | undefined;
+    const GlobalWS = (globalThis as any).WebSocket;
+    (globalThis as any).WebSocket = Object.assign(
+      function () {
+        const ws: any = { readyState: 1, send: sendMock, close: vi.fn() };
+        Object.defineProperty(ws, 'onmessage', {
+          set(fn) { messageHandler = fn; },
+          get() { return messageHandler; },
+        });
+        return ws;
+      },
+      { OPEN: 1, CLOSED: 3, CONNECTING: 0, CLOSING: 2 }
+    );
+
+    try {
+      const c = new WebRTCClient('room-def', 'tok-def', 'part-def');
+      await c.connect();
+      (c as any).sendTransport = sendTransport;
+      (c as any).lastPongAt = Date.now() - 1000;
+      const reqSpy = vi.spyOn(c as any, 'request').mockResolvedValue({ iceParameters: { usernameFragment: 'u', password: 'p' } });
+      vi.spyOn(c as any, 'isTurnCredentialExpired').mockReturnValue(false);
+      vi.spyOn(c as any, 'isTurnCredentialExpiringSoon').mockReturnValue(false);
+
+      (c as any).scheduleSendTransportDisconnectedRecovery(sendTransport);
+      vi.advanceTimersByTime(6000);
+      await Promise.resolve();
+      expect(reqSpy).not.toHaveBeenCalled();
+      expect((c as any).deferredIceRestartTransports.has('send-t-deferred')).toBe(true);
+
+      // Signaling pong arrives while ICE is still disconnected -> triggers deferred restart_ice immediately
+      await messageHandler!({ data: JSON.stringify({ type: 'pong', timestamp: Date.now() }) });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(reqSpy).toHaveBeenCalledWith('restart_ice', 'ice_restarted', { transportId: 'send-t-deferred' });
+      expect(restartIceMock).toHaveBeenCalledTimes(1);
+      c.disconnect();
+    } finally {
+      (globalThis as any).WebSocket = GlobalWS;
+    }
+  });
+
+  it('skips fallback republishMedia and forceStaleSignalingReconnect when transport already recovered to connected before restart_ice timeout', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const sendTransport: any = { id: 'send-t-race', connectionState: 'disconnected', restartIce: vi.fn() };
+    let rejectRequest!: (err: Error) => void;
+    const reqPromise = new Promise((_res, rej) => { rejectRequest = rej; });
+
+    client.isIntentionalDisconnect = false;
+    client.isRepublishing = false;
+    client.sendTransport = sendTransport;
+    client.recvTransport = null;
+    client.sendIceReconnectAttempts = 0;
+    client.iceRestartVerifyTimers = new Map();
+    client.iceRestartInFlight = new Set();
+    client.transportDisconnectedSince = new Map();
+    client.deferredIceRestartTransports = new Set();
+    client.staleWsIceFallbackTimers = new Map();
+    client.lastPongAt = Date.now() - 20_000;
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() };
+    client.isTurnCredentialExpired = () => false;
+    client.isTurnCredentialExpiringSoon = () => false;
+    client.emitTelemetry = vi.fn();
+    client.republishMedia = vi.fn().mockResolvedValue(undefined);
+    client.forceStaleSignalingReconnect = vi.fn();
+    client.request = vi.fn().mockReturnValue(reqPromise);
+
+    const p = client.restartTransportIce(sendTransport);
+    // Transport recovers to 'connected' via UDP before the 10s restart_ice timeout fires
+    sendTransport.connectionState = 'connected';
+    rejectRequest(new Error('Timeout waiting for ice_restarted'));
+    await p;
+
+    expect(client.republishMedia).not.toHaveBeenCalled();
+    expect(client.forceStaleSignalingReconnect).not.toHaveBeenCalled();
+    expect(client.iceRestartInFlight.has('send-t-race')).toBe(false);
+  });
+
+  it('logs transient signaling errors during recoverable disconnect as warn rather than console.error (BOT-12 Task 2656)', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const client = Object.create(WebRTCClient.prototype) as any;
+
+    client.isIntentionalDisconnect = false;
+    client.isRepublishing = false;
+    client.device = { loaded: true };
+    client.reconnectAttempts = 1;
+    client.maxReconnectAttempts = 10;
+    client.iceReconnectAttempts = 0;
+    client.maxIceReconnectAttempts = 5;
+    client.ws = { readyState: WebSocket.CLOSED, send: vi.fn(), close: vi.fn() };
+    client.disconnectedSince = Date.now();
+    client.consumers = new Map([
+      ['c-vid-1', { id: 'c-vid-1', kind: 'video', paused: false, appData: { source: 'camera' }, pause: vi.fn(), resume: vi.fn() }],
+    ]);
+    client.consumerPauseReasons = new Map();
+    client.request = vi.fn().mockRejectedValue(new Error('Signaling socket closed before receiving consumer_paused'));
+    client.ensureSignalingReconnectScheduled = vi.fn();
+    client.onConnectionStateChange = vi.fn();
+
+    client.setConsumerPauseReason('c-vid-1', 'NETWORK', true);
+    await client.republishMedia();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(errSpy).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalled();
+  });
 });

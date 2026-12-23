@@ -163,21 +163,27 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
     }
 
     const currOutDelta =
-      prevOutboundPacketsRef.current !== null && outAudioPackets >= prevOutboundPacketsRef.current
-        ? outAudioPackets - prevOutboundPacketsRef.current
-        : 0;
+      prevOutboundPacketsRef.current === null
+        ? 0
+        : outAudioPackets >= prevOutboundPacketsRef.current
+          ? outAudioPackets - prevOutboundPacketsRef.current
+          : outAudioPackets;
     prevOutboundPacketsRef.current = outAudioPackets;
 
     const currInDelta =
-      prevInboundPacketsRef.current !== null && inAudioPackets >= prevInboundPacketsRef.current
-        ? inAudioPackets - prevInboundPacketsRef.current
-        : 0;
+      prevInboundPacketsRef.current === null
+        ? 0
+        : inAudioPackets >= prevInboundPacketsRef.current
+          ? inAudioPackets - prevInboundPacketsRef.current
+          : inAudioPackets;
     prevInboundPacketsRef.current = inAudioPackets;
 
     const energyDelta =
-      prevTotalEnergyRef.current !== null && totalAudioEnergy >= prevTotalEnergyRef.current
-        ? totalAudioEnergy - prevTotalEnergyRef.current
-        : 0;
+      prevTotalEnergyRef.current === null
+        ? 0
+        : totalAudioEnergy >= prevTotalEnergyRef.current
+          ? totalAudioEnergy - prevTotalEnergyRef.current
+          : totalAudioEnergy;
     prevTotalEnergyRef.current = totalAudioEnergy;
 
     if (!meeting.isMuted && diag.sendTransportState === "connected" && diag.producers?.audio?.active && !diag.producers?.audio?.paused) {

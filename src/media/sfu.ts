@@ -148,7 +148,93 @@ setInterval(async () => {
   nackCountGauge.set(nackCount);
   pliCountGauge.set(pliCount);
   firCountGauge.set(firCount);
+
+  if (process.env.SFU_QA_TELEMETRY_ENABLED === 'true') {
+    await emitSfuQaTelemetrySnapshot();
+  }
 }, 15000);
+
+export interface SfuQaMediaEntry {
+  id: string;
+  kind: string;
+  paused: boolean;
+  ssrc?: number;
+  packetsReceived?: number;
+  packetsSent?: number;
+  packetsLost?: number;
+  bitrate?: number;
+}
+
+/**
+ * Authorized staging/QA SFU RTP & SSRC diagnostic snapshot (PII-free per KV12-11).
+ * Only emitted when SFU_QA_TELEMETRY_ENABLED=true.
+ */
+export async function collectSfuQaTelemetrySnapshot(): Promise<{
+  event: 'sfu_qa_rtp_snapshot';
+  timestamp: string;
+  routers: number;
+  transports: number;
+  producers: SfuQaMediaEntry[];
+  consumers: SfuQaMediaEntry[];
+}> {
+  const producerEntries: SfuQaMediaEntry[] = [];
+  for (const [id, producer] of producers.entries()) {
+    try {
+      const stats = await producer.getStats();
+      const rtp = (stats as any[])?.find((s) => s.type === 'inbound-rtp') || (stats as any[])?.[0];
+      producerEntries.push({
+        id,
+        kind: producer.kind,
+        paused: producer.paused,
+        ssrc: rtp?.ssrc,
+        packetsReceived: rtp?.packetCount ?? rtp?.packetsReceived,
+        packetsLost: rtp?.packetsLost,
+        bitrate: rtp?.bitrate,
+      });
+    } catch {
+      // producer may be closed during polling
+    }
+  }
+
+  const consumerEntries: SfuQaMediaEntry[] = [];
+  for (const [id, consumer] of consumers.entries()) {
+    try {
+      const stats = await consumer.getStats();
+      const rtp = (stats as any[])?.find((s) => s.type === 'outbound-rtp') || (stats as any[])?.[0];
+      consumerEntries.push({
+        id,
+        kind: consumer.kind,
+        paused: consumer.paused,
+        ssrc: rtp?.ssrc,
+        packetsSent: rtp?.packetCount ?? rtp?.packetsSent,
+        packetsLost: rtp?.packetsLost,
+        bitrate: rtp?.bitrate,
+      });
+    } catch {
+      // consumer may be closed during polling
+    }
+  }
+
+  return {
+    event: 'sfu_qa_rtp_snapshot',
+    timestamp: new Date().toISOString(),
+    routers: routers.size,
+    transports: transports.size,
+    producers: producerEntries,
+    consumers: consumerEntries,
+  };
+}
+
+async function emitSfuQaTelemetrySnapshot(): Promise<void> {
+  try {
+    const snapshot = await collectSfuQaTelemetrySnapshot();
+    if (snapshot.producers.length > 0 || snapshot.consumers.length > 0) {
+      logger.info(`[SFU_QA_TELEMETRY] ${JSON.stringify(snapshot)}`);
+    }
+  } catch (e) {
+    logger.warn('[SFU_QA_TELEMETRY] Failed to collect snapshot', e);
+  }
+}
 // ----------------------------------
 
 
