@@ -838,4 +838,65 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
     expect(errSpy).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalled();
   });
+
+  it('expedites a sleeping signaling reconnect backoff when transport/RTP recovers or window comes online', async () => {
+    const client = new WebRTCClient('room-exp', 'tok-exp', 'part-exp') as any;
+    const connectSpy = vi.fn().mockResolvedValue(undefined);
+    client.isIntentionalDisconnect = false;
+    client.ws = { readyState: WebSocket.CLOSED };
+    client.connect = connectSpy;
+    client.lastExpeditedReconnectAt = 0;
+
+    // Simulate sleeping on an 8s exponential backoff timer after a brief network drop
+    client.reconnectTimeoutId = setTimeout(() => {
+      client.reconnectTimeoutId = undefined;
+      client.connect();
+    }, 8000);
+
+    client.expediteSignalingReconnectIfOffline('send_transport_connected');
+    // Second call within 1500ms must be throttled and not reset the timer or double-connect
+    vi.advanceTimersByTime(20);
+    client.handleWindowOnline();
+
+    vi.advanceTimersByTime(40);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+    expect(client.reconnectTimeoutId).toBeUndefined();
+
+    // Advance past original 8s backoff — no duplicate reconnect fires
+    vi.advanceTimersByTime(8500);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('throttles repeated expediteSignalingReconnectIfOffline calls within 1500ms', () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const connectSpy = vi.fn().mockResolvedValue(undefined);
+    client.isIntentionalDisconnect = false;
+    client.ws = { readyState: WebSocket.CLOSED };
+    client.connect = connectSpy;
+    client.lastExpeditedReconnectAt = 0;
+
+    client.reconnectTimeoutId = setTimeout(() => {
+      client.reconnectTimeoutId = undefined;
+      client.connect();
+    }, 8000);
+
+    client.expediteSignalingReconnectIfOffline('recv_transport_connected');
+    vi.advanceTimersByTime(60);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+
+    // Within 1500ms cooldown, another sleeping timer must NOT be expedited immediately
+    client.reconnectTimeoutId = setTimeout(() => {
+      client.reconnectTimeoutId = undefined;
+      client.connect();
+    }, 8000);
+    client.expediteSignalingReconnectIfOffline('inbound_rtp_active');
+    vi.advanceTimersByTime(100);
+    expect(connectSpy).toHaveBeenCalledTimes(1);
+
+    // Once cooldown expires, the next signal can expedite
+    vi.advanceTimersByTime(1500);
+    client.expediteSignalingReconnectIfOffline('window_online');
+    vi.advanceTimersByTime(60);
+    expect(connectSpy).toHaveBeenCalledTimes(2);
+  });
 });

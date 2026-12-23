@@ -73,6 +73,9 @@ export class WebRTCClient {
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 10;
   private reconnectTimeoutId?: NodeJS.Timeout;
+  private lastExpeditedReconnectAt = 0;
+  private lastMonitorPacketsRecv: number | null = null;
+  private isOnlineListenerAttached = false;
   private iceReconnectAttempts = 0;
   private sendIceReconnectAttempts = 0;
   private recvIceReconnectAttempts = 0;
@@ -534,6 +537,10 @@ export class WebRTCClient {
         if (typeof document !== 'undefined' && !this.isVisibilityListenerAttached) {
           document.addEventListener('visibilitychange', this.handleVisibilityChange);
           this.isVisibilityListenerAttached = true;
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !this.isOnlineListenerAttached) {
+          window.addEventListener('online', this.handleWindowOnline);
+          this.isOnlineListenerAttached = true;
         }
 
         // WebRTC Client Stats Collection (Every 30s)
@@ -1337,6 +1344,27 @@ export class WebRTCClient {
     }
   }
 
+  private expediteSignalingReconnectIfOffline(reason: string) {
+    if (this.isIntentionalDisconnect) return;
+    const wsClosedOrMissing = !this.ws || this.ws.readyState === this.getWsClosedState();
+    if (!wsClosedOrMissing || !this.reconnectTimeoutId) return;
+    const now = Date.now();
+    if (now - (this.lastExpeditedReconnectAt || 0) < 1500) return;
+    this.lastExpeditedReconnectAt = now;
+    clearTimeout(this.reconnectTimeoutId);
+    this.reconnectTimeoutId = setTimeout(() => {
+      this.reconnectTimeoutId = undefined;
+      if (!this.isIntentionalDisconnect) {
+        this.connect();
+      }
+    }, 50);
+    console.log(`[WebRTC] Expediting signaling reconnect (${reason})...`);
+  }
+
+  private handleWindowOnline = () => {
+    this.expediteSignalingReconnectIfOffline('window_online');
+  };
+
   private clearWakePongTimer() {
     if (this.wakePongTimer) {
       clearTimeout(this.wakePongTimer);
@@ -1740,6 +1768,7 @@ export class WebRTCClient {
           }
           this.clearSendTransportDisconnectedRecovery();
           this.markTransportConnectedOrClosed(this.sendTransport?.id);
+          this.expediteSignalingReconnectIfOffline?.('send_transport_connected');
         } else if (state === 'disconnected') {
           console.warn('[WebRTC] Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
           this.scheduleSendTransportDisconnectedRecovery(this.sendTransport);
@@ -1786,6 +1815,7 @@ export class WebRTCClient {
         }
         this.clearRecvTransportDisconnectedRecovery();
         this.markTransportConnectedOrClosed(this.recvTransport?.id);
+        this.expediteSignalingReconnectIfOffline?.('recv_transport_connected');
       } else if (state === 'disconnected') {
         console.warn('[WebRTC] Receive Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
         this.scheduleRecvTransportDisconnectedRecovery(this.recvTransport);
@@ -1820,6 +1850,7 @@ export class WebRTCClient {
     // Clear states
     (this as any).pendingCandidate = undefined;
     (this as any).pendingStreak = 0;
+    this.lastMonitorPacketsRecv = null;
     this.lastBroadcastedNetworkLabel = undefined;
     this.lastBroadcastedDegradationStage = undefined;
     this.lastBroadcastedNetworkAt = 0;
@@ -2032,6 +2063,11 @@ export class WebRTCClient {
             }
           });
         }
+
+        if (this.lastMonitorPacketsRecv !== null && packetsRecv > this.lastMonitorPacketsRecv) {
+          this.expediteSignalingReconnectIfOffline?.('inbound_rtp_active');
+        }
+        this.lastMonitorPacketsRecv = packetsRecv;
 
         // 1. Process directional stats snapshot with EWMA & 3-stage classification
         const directionalStats = this.adaptationController.processStatsSnapshot({
@@ -3094,6 +3130,7 @@ export class WebRTCClient {
           }
           this.clearSendTransportDisconnectedRecovery();
           this.markTransportConnectedOrClosed(this.sendTransport?.id);
+          this.expediteSignalingReconnectIfOffline?.('send_transport_connected');
         } else if (state === 'disconnected') {
           console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
           this.scheduleSendTransportDisconnectedRecovery(this.sendTransport);
@@ -3132,6 +3169,7 @@ export class WebRTCClient {
         }
         this.clearRecvTransportDisconnectedRecovery();
         this.markTransportConnectedOrClosed(this.recvTransport?.id);
+        this.expediteSignalingReconnectIfOffline?.('recv_transport_connected');
       } else if (state === 'disconnected') {
         console.warn('[WebRTC] Republish Receive Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
         this.scheduleRecvTransportDisconnectedRecovery(this.recvTransport);
@@ -4899,6 +4937,10 @@ export class WebRTCClient {
     if (typeof document !== 'undefined' && this.isVisibilityListenerAttached) {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
       this.isVisibilityListenerAttached = false;
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function' && this.isOnlineListenerAttached) {
+      window.removeEventListener('online', this.handleWindowOnline);
+      this.isOnlineListenerAttached = false;
     }
     this.ws?.close();
     
