@@ -5448,10 +5448,6 @@ export function initializeSignaling(server: Server) {
         for (const tid of transportsToClose) {
           try { await mediaController.closeTransport(tid, roomId); } catch (_) {}
         }
-        for (const tid of client.transports) {
-          mediaController.closeTransport(tid, roomId);
-        }
-        client.transports = [];
         
         // Clean up consumer owners to prevent invalid ownership spam on reconnect
         for (const [consumerId, owner] of consumerOwners.entries()) {
@@ -5822,13 +5818,6 @@ export function initializeSignaling(server: Server) {
           inRoom,
           status: client.status
         }));
-        break;
-      }
-
-      case 'reset_webrtc_state': {
-        logger.info(`[ResetWebRTC] Room ${roomId} | User ${client.userId}: Cleaning up old media state`);
-        await cleanupParticipantMedia(client, roomId);
-        client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', timestamp: Date.now() }));
         break;
       }
 

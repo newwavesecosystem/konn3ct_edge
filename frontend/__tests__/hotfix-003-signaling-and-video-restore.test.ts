@@ -472,4 +472,196 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
     expect(client.degradationStage).toBe('disconnected');
     expect(client.restoreNetworkPausedVideo).not.toHaveBeenCalled();
   });
+
+  it('deduplicates concurrent restartTransportIce calls on the same transport during a 15s blackout and ignores stale responses after transport replacement (BOT-05 HF003.1)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    let resolveIceRestart!: (val: any) => void;
+    const restartIcePromise = new Promise((res) => {
+      resolveIceRestart = res;
+    });
+    const transportRestartIce = vi.fn().mockResolvedValue(undefined);
+    const oldSendTransport = { id: 'send-t-15s', connectionState: 'disconnected', restartIce: transportRestartIce };
+
+    client.isIntentionalDisconnect = false;
+    client.isRepublishing = false;
+    client.sendTransport = oldSendTransport;
+    client.recvTransport = null;
+    client.sendIceReconnectAttempts = 0;
+    client.iceRestartVerifyTimers = new Map();
+    client.iceRestartInFlight = new Set();
+    client.ws = { readyState: WebSocket.OPEN };
+    client.isTurnCredentialExpired = () => false;
+    client.isTurnCredentialExpiringSoon = () => false;
+    client.emitTelemetry = vi.fn();
+    client.request = vi.fn().mockReturnValue(restartIcePromise);
+
+    // Concurrent calls (e.g., 6s disconnected timer + 'failed' state transition around t=12-15s)
+    const p1 = client.restartTransportIce(oldSendTransport);
+    const p2 = client.restartTransportIce(oldSendTransport);
+    expect(client.request).toHaveBeenCalledTimes(1);
+
+    // Simulate republishMedia replacing sendTransport while restart_ice was in flight
+    client.sendTransport = { id: 'send-t-new', connectionState: 'connected', restartIce: vi.fn() };
+    resolveIceRestart({ iceParameters: { usernameFragment: 'u', password: 'p' } });
+    await Promise.all([p1, p2]);
+
+    expect(transportRestartIce).not.toHaveBeenCalled();
+    expect(client.iceRestartVerifyTimers.size).toBe(0);
+    expect(client.iceRestartInFlight.has('send-t-15s')).toBe(false);
+  });
+
+  it('clears stale ICE timers and resets outbound audio flow watchdog across republishMedia so fresh producer SSRC does not false-trip stall healing (BOT-05 HF003.1)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const oldSendClose = vi.fn();
+    const oldRecvClose = vi.fn();
+    const staleTimerCallback = vi.fn();
+    const staleVerifyTimer = setTimeout(staleTimerCallback, 1000);
+    const audioTrack = { id: 'mic-track-1', readyState: 'live', enabled: true };
+    const newProducer = { id: 'prod-audio-new', closed: false, paused: false, track: audioTrack, resume: vi.fn(), pause: vi.fn() };
+
+    client.device = {
+      loaded: true,
+      rtpCapabilities: { codecs: [{ mimeType: 'audio/opus' }] },
+      createSendTransport: vi.fn().mockReturnValue({
+        id: 'send-new',
+        connectionState: 'connected',
+        on: vi.fn(),
+        produce: vi.fn().mockResolvedValue(newProducer),
+        close: vi.fn(),
+      }),
+      createRecvTransport: vi.fn().mockReturnValue({
+        id: 'recv-new',
+        connectionState: 'connected',
+        on: vi.fn(),
+        close: vi.fn(),
+      }),
+    };
+    client.isRepublishing = false;
+    client.isIntentionalDisconnect = false;
+    client.isRecorderMode = false;
+    client.desiredMicMuted = false;
+    client.audioConnectionStatus = 'connected';
+    client.iceReconnectAttempts = 0;
+    client.maxIceReconnectAttempts = 5;
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn() };
+    client.sendTransport = { id: 'send-old', close: oldSendClose };
+    client.recvTransport = { id: 'recv-old', close: oldRecvClose };
+    client.localAudioProducer = { id: 'prod-audio-old', track: audioTrack, closed: false };
+    client.rawAudioTrack = audioTrack;
+    client.consumers = new Map();
+    client.producerToConsumer = new Map();
+    client.inFlightConsumes = new Map();
+    client.consumerMetadata = new Map();
+    client.consumerPauseReasons = new Map();
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumeQueue = [];
+    client.pendingConsumes = [];
+    client.iceRestartVerifyTimers = new Map([['send-old', staleVerifyTimer]]);
+    client.iceRestartInFlight = new Set(['send-old']);
+    client.lastAudioPacketsSent = 9500;
+    client.audioStallConsecutiveTicks = 3;
+    client.emitTelemetry = vi.fn();
+    client.extractAndScheduleTurnRefresh = vi.fn();
+    client.setAudioConnectionStatus = vi.fn();
+    client.sendMuteState = vi.fn();
+    client.request = vi.fn(async (type: string) => {
+      if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+      if (type === 'createWebRtcTransport') return { transportParams: { id: 't-new' } };
+      if (type === 'getProducers') return { producers: [] };
+      return {};
+    });
+
+    await client.republishMedia();
+    vi.advanceTimersByTime(2000);
+
+    expect(staleTimerCallback).not.toHaveBeenCalled();
+    expect(client.iceRestartVerifyTimers.size).toBe(0);
+    expect(client.iceRestartInFlight.size).toBe(0);
+    expect(client.lastAudioPacketsSent).toBeNull();
+    expect(client.audioStallConsecutiveTicks).toBe(0);
+    expect(client.localAudioProducer?.id).toBe('prod-audio-new');
+    expect(client.emitTelemetry).toHaveBeenCalledWith(
+      'audio_producer_republished',
+      expect.objectContaining({ producerId: 'prod-audio-new', trackId: 'mic-track-1', desiredMicMuted: false })
+    );
+  });
+
+  it('recovers degradationStage deterministically across 3 consecutive BOT-08 CRITICAL -> POOR -> normal cycles within 45s each (BOT-08 HF003.1)', () => {
+    let nowMs = 10_000;
+    const controller = new NetworkAdaptationController(nowMs);
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const sent: any[] = [];
+
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn((m: string) => sent.push(JSON.parse(m))) };
+    client.request = vi.fn().mockResolvedValue({});
+    client.resumePausedAudioConsumers = vi.fn();
+
+    let recv = 0;
+    let lost = 0;
+    let sentPkts = 0;
+
+    // Warm-up (3s+)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sentPkts += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 40, jitterMs: 5, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      // Inject CRITICAL impairment (20% loss)
+      for (let i = 0; i < 3; i++) {
+        nowMs += 2000;
+        recv += 80;
+        lost += 20;
+        sentPkts += 100;
+        const stats = controller.processStatsSnapshot({
+          nowMs, rttMs: 300, jitterMs: 30, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+          totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+          framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+        });
+        client.evaluateDegradationLadder(stats, 'connected');
+      }
+      expect(client.degradationStage).toBe('audio_only');
+
+      const clearStart = nowMs;
+      let recoveredAt: number | null = null;
+      for (let i = 0; i < 30; i++) {
+        nowMs += 2000;
+        recv += 100;
+        sentPkts += 100;
+        const stats = controller.processStatsSnapshot({
+          nowMs, rttMs: 40, jitterMs: 4, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+          totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+          framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+        });
+        client.evaluateDegradationLadder(stats, 'connected');
+        if (client.degradationStage === 'normal') {
+          recoveredAt = nowMs;
+          break;
+        }
+      }
+      expect(recoveredAt).not.toBeNull();
+      const recoveryMs = recoveredAt! - clearStart;
+      expect(recoveryMs).toBeGreaterThanOrEqual(18_000);
+      expect(recoveryMs).toBeLessThanOrEqual(45_000);
+    }
+  });
 });

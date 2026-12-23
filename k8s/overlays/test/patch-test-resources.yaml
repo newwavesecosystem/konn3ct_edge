@@ -26,6 +26,9 @@ spec:
     spec:
       containers:
         - name: backend
+          env:
+            - name: SFU_QA_TELEMETRY_ENABLED
+              value: "true"
           resources:
             requests:
               cpu: "500m"

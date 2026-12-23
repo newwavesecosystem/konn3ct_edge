@@ -93,6 +93,7 @@ export class WebRTCClient {
   private readonly RECV_ICE_DISCONNECTED_RECOVERY_MS = 6000;
   private readonly ICE_RESTART_VERIFY_MS = 2500;
   private iceRestartVerifyTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private iceRestartInFlight: Set<string> = new Set();
   // Priority 2 & 3: Zombie-track (muted > 3s) & Unmuted-Only Outbound Audio Flow Watchdog
   private rawAudioMutedSince: number | null = null;
   private readonly RAW_AUDIO_MUTED_RECOVERY_MS = 3000;
@@ -819,7 +820,13 @@ export class WebRTCClient {
                 ((!this.isRecorderMode && this.sendTransport?.connectionState !== 'connected') ||
                   this.recvTransport?.connectionState !== 'connected' ||
                   !hasHealthyLocalAudioProducer);
-              this.pendingMediaRepublishOnReconnect = false;
+              if (!this.isRepublishing) {
+                this.pendingMediaRepublishOnReconnect = false;
+              } else {
+                // Keep deferred republish armed so if the in-flight republish belongs to a stale
+                // socket or fails mid-flight, a clean follow-up reconciliation still executes.
+                this.pendingMediaRepublishOnReconnect = true;
+              }
 
               if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy && !requiresDeferredRepublish) {
                 console.log("[WebRTC] Session resumed with healthy existing transports. Reconciling remote producers without duplicate republish...");
@@ -2578,6 +2585,7 @@ export class WebRTCClient {
   }
 
   private clearAllIceRestartVerifyTimers() {
+    if (!this.iceRestartVerifyTimers) return;
     for (const timer of this.iceRestartVerifyTimers.values()) {
       clearTimeout(timer);
     }
@@ -2719,7 +2727,14 @@ export class WebRTCClient {
   }
 
   private async restartTransportIce(transport: any) {
-    if (!transport || this.isIntentionalDisconnect) return;
+    if (!transport || this.isIntentionalDisconnect || this.isRepublishing) return;
+    if (!this.iceRestartInFlight) {
+      this.iceRestartInFlight = new Set();
+    }
+    if (this.iceRestartInFlight.has(transport.id)) {
+      console.log(`[WebRTC] ICE restart already in flight for transport ${transport.id}; skipping duplicate trigger.`);
+      return;
+    }
     if (this.isSignalingOfflineOrReconnecting()) {
       console.warn(`[WebRTC] Signaling is offline/reconnecting; deferring ICE restart & media recovery for transport ${transport.id} until WebSocket resumes.`);
       this.pendingMediaRepublishOnReconnect = true;
@@ -2733,12 +2748,23 @@ export class WebRTCClient {
     if (isSend) this.sendIceReconnectAttempts++;
     if (isRecv) this.recvIceReconnectAttempts++;
 
+    this.iceRestartInFlight.add(transport.id);
+    this.emitTelemetry?.('ice_restart_started', {
+      transportId: transport.id,
+      direction: isSend ? 'send' : isRecv ? 'recv' : 'unknown',
+    });
+
     try {
       if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
         await this.refreshTurnCredentials().catch(() => false);
       }
       console.log(`[WebRTC] Requesting ICE Restart for transport ${transport.id}`);
       const res = await this.request('restart_ice', 'ice_restarted', { transportId: transport.id });
+      if (this.isIntentionalDisconnect || this.isRepublishing) return;
+      if (this.sendTransport?.id !== transport.id && this.recvTransport?.id !== transport.id) {
+        console.log(`[WebRTC] Transport ${transport.id} was replaced while restart_ice was in flight; ignoring stale response.`);
+        return;
+      }
       if (Array.isArray(res?.iceServers) && res.iceServers.length > 0) {
         this.extractAndScheduleTurnRefresh(res);
         await this.updateTransportsIceServers(res.iceServers);
@@ -2746,6 +2772,13 @@ export class WebRTCClient {
       if (res.iceParameters) {
         await transport.restartIce({ iceParameters: res.iceParameters });
         console.log(`[WebRTC] ICE Restart successful for transport ${transport.id}`);
+        if (isSend) {
+          this.resetAudioFlowWatchdog?.();
+        }
+        this.emitTelemetry?.('ice_restart_succeeded', {
+          transportId: transport.id,
+          direction: isSend ? 'send' : isRecv ? 'recv' : 'unknown',
+        });
 
         // Verify ICE actually reconnects; if still disconnected/failed after 2.5s, fall back to republishMedia()
         this.clearIceRestartVerifyTimer(transport.id);
@@ -2769,9 +2802,17 @@ export class WebRTCClient {
     } catch (err: any) {
       console.error(`[WebRTC] ICE Restart failed for transport ${transport.id}:`, err);
       this.clearIceRestartVerifyTimer(transport.id);
-      if (this.isIntentionalDisconnect) return;
+      if (this.isIntentionalDisconnect || this.isRepublishing) return;
+      if (this.sendTransport?.id !== transport.id && this.recvTransport?.id !== transport.id) {
+        return;
+      }
 
       const errMsg = typeof err?.message === 'string' ? err.message : '';
+      this.emitTelemetry?.('ice_restart_failed', {
+        transportId: transport.id,
+        direction: isSend ? 'send' : isRecv ? 'recv' : 'unknown',
+        reason: errMsg || 'unknown',
+      });
       if (
         this.isSignalingOfflineOrReconnecting() ||
         errMsg.includes('WebSocket is not connected') ||
@@ -2797,6 +2838,8 @@ export class WebRTCClient {
       }
 
       this.republishMedia().catch(console.error);
+    } finally {
+      this.iceRestartInFlight?.delete(transport.id);
     }
   }
 
@@ -2819,6 +2862,11 @@ export class WebRTCClient {
     this.iceReconnectAttempts++;
     
     this.isRepublishing = true;
+    this.clearSendTransportDisconnectedRecovery?.();
+    this.clearRecvTransportDisconnectedRecovery?.();
+    this.clearAllIceRestartVerifyTimers?.();
+    this.iceRestartInFlight?.clear();
+    this.resetAudioFlowWatchdog?.();
     this.emitTelemetry('media_recovery_started');
     try {
     // Save current tracks
@@ -3028,6 +3076,12 @@ export class WebRTCClient {
           zeroRtpOnPause: true
         });
         this.onAudioTrackReplaced?.();
+        this.resetAudioFlowWatchdog?.();
+        this.emitTelemetry?.('audio_producer_republished', {
+          producerId: this.localAudioProducer?.id,
+          trackId: audioTrack?.id,
+          desiredMicMuted: this.desiredMicMuted,
+        });
         if (this.audioConnectionTimeoutId) {
           clearTimeout(this.audioConnectionTimeoutId);
           this.audioConnectionTimeoutId = undefined;
@@ -3221,6 +3275,18 @@ export class WebRTCClient {
       return;
     } finally {
       this.isRepublishing = false;
+      if (
+        this.pendingMediaRepublishOnReconnect &&
+        !this.isIntentionalDisconnect &&
+        this.ws &&
+        this.ws.readyState === this.getWsOpenState()
+      ) {
+        setTimeout(() => {
+          if (!this.isIntentionalDisconnect && !this.isRepublishing && this.pendingMediaRepublishOnReconnect) {
+            this.republishMedia().catch(console.error);
+          }
+        }, 250);
+      }
     }
   }
 
@@ -4036,6 +4102,7 @@ export class WebRTCClient {
           if (this.localAudioProducer.paused) this.localAudioProducer.resume();
         }
         this.onAudioTrackReplaced?.();
+        this.resetAudioFlowWatchdog?.();
       } else {
         this.rawCameraStream = stream;
         if (this.videoProcessor && this.videoProcessor.getMode() !== 'none') {
