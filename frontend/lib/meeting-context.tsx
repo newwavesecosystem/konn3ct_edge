@@ -202,6 +202,7 @@ interface MeetingContextValue {
 
   pauseRemoteVideo: (trackId: string) => void;
   resumeRemoteVideo: (trackId: string) => void;
+  syncRemoteVideoVisibility?: (trackId: string, isVisible: boolean) => void;
 
   roomSettings: RoomSettings;
   updateRoomSettings: (settings: Partial<RoomSettings>) => void;
@@ -4379,13 +4380,21 @@ export function MeetingProvider({
     webrtcClient.current?.sendECinemaAction(action, time);
   }, []);
 
-  const pauseRemoteVideo = (trackId: string) => {
+  const pauseRemoteVideo = useCallback((trackId: string) => {
     webrtcClient.current?.pauseRemoteVideoByTrack(trackId);
-  };
+  }, []);
 
-  const resumeRemoteVideo = (trackId: string) => {
+  const resumeRemoteVideo = useCallback((trackId: string) => {
     webrtcClient.current?.resumeRemoteVideoByTrack(trackId);
-  };
+  }, []);
+
+  const syncRemoteVideoVisibility = useCallback((trackId: string, isVisible: boolean) => {
+    if (isVisible) {
+      webrtcClient.current?.resumeRemoteVideoByTrack(trackId, { requestKeyframe: false });
+    } else {
+      webrtcClient.current?.pauseRemoteVideoByTrack(trackId);
+    }
+  }, []);
 
   // Alone-in-Room & Idle User Timeout Detector (Zoom/Google Meet standard)
   useEffect(() => {
@@ -4746,6 +4755,7 @@ export function MeetingProvider({
         logoutUrl,
         pauseRemoteVideo,
         resumeRemoteVideo,
+        syncRemoteVideoVisibility,
         micError,
         setMicError,
         camError,

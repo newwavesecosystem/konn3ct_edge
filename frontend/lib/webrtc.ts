@@ -126,6 +126,7 @@ export class WebRTCClient {
   private inFlightTurnRefresh: Promise<boolean> | null = null;
   private pendingConsumes: any[] = [];
   private inFlightConsumes: Map<string, Promise<any>> = new Map();
+  private inFlightConsumerResumes: Map<string, Promise<any>> = new Map();
   private producerToConsumer: Map<string, string> = new Map();
   private lastSpeakerAudioReconcileAt: Map<string, number> = new Map();
 
@@ -1890,10 +1891,28 @@ export class WebRTCClient {
     }
   }
 
+  private resumeConsumerOnServer(consumerId: string): Promise<any> {
+    if (!this.inFlightConsumerResumes) {
+      this.inFlightConsumerResumes = new Map();
+    }
+    const existing = this.inFlightConsumerResumes.get(consumerId);
+    if (existing) {
+      return existing;
+    }
+    const basePromise = this.request('resume', 'resumed', { consumerId });
+    const cleanup = () => {
+      this.inFlightConsumerResumes?.delete(consumerId);
+    };
+    basePromise.then(cleanup, cleanup);
+    this.inFlightConsumerResumes.set(consumerId, basePromise);
+    return basePromise;
+  }
+
   public setConsumerPauseReason(
     consumerId: string, 
     reason: 'NETWORK' | 'PRODUCER' | 'POLICY' | 'USER' | 'VISIBILITY', 
-    isPaused: boolean
+    isPaused: boolean,
+    skipSignaling: boolean = false
   ) {
     let reasons = this.consumerPauseReasons.get(consumerId);
     if (!reasons) {
@@ -1913,11 +1932,17 @@ export class WebRTCClient {
     const shouldBePaused = reasons.size > 0;
     if (shouldBePaused && !consumer.paused) {
       consumer.pause();
-      this.request('pause_consumer', 'consumer_paused', { consumerId }).catch((err) => this.logRecoverableSignalingError(`pause_consumer(${consumerId})`, err));
+      if (!skipSignaling) {
+        this.request('pause_consumer', 'consumer_paused', { consumerId }).catch((err) => this.logRecoverableSignalingError(`pause_consumer(${consumerId})`, err));
+      }
     } else if (!shouldBePaused && consumer.paused) {
-      this.request('resume', 'resumed', { consumerId }).then(() => {
+      if (skipSignaling) {
         consumer.resume();
-      }).catch((err) => this.logRecoverableSignalingError(`resume(${consumerId})`, err));
+      } else {
+        this.resumeConsumerOnServer(consumerId).then(() => {
+          consumer.resume();
+        }).catch((err) => this.logRecoverableSignalingError(`resume(${consumerId})`, err));
+      }
     }
   }
 
@@ -2096,14 +2121,15 @@ export class WebRTCClient {
 
         // 3. Dispatch batched differential layer/pause updates if changes exist
         if (plan.changes.length > 0) {
-          // Apply local pause reasons
+          const willSendAdaptationBatch = Boolean(this.ws && this.ws.readyState === this.getWsOpenState());
+          // Apply local pause reasons (skip duplicate pause_consumer/resume WS frames when set_consumer_adaptation is sent immediately)
           for (const change of plan.changes) {
             if (typeof change.pausedByNetwork === 'boolean') {
-              this.setConsumerPauseReason(change.consumerId, 'NETWORK', change.pausedByNetwork);
+              this.setConsumerPauseReason(change.consumerId, 'NETWORK', change.pausedByNetwork, willSendAdaptationBatch);
             }
           }
 
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          if (willSendAdaptationBatch && this.ws) {
             this.ws.send(JSON.stringify({
               type: 'set_consumer_adaptation',
               adaptationEpoch: plan.adaptationEpoch,
@@ -3384,16 +3410,17 @@ export class WebRTCClient {
     this.emitTelemetry('media_recovery_completed');
     
     // Cleanup old ghosts before re-fetching
+    // Preserve lastVideoKeyframeRequestAt & videoKeyframeRequestHistory across republishMedia()
+    // so transport/consumer replacement never resets the 5s cooldown or 3-PLI/60s cap (HF002.4 / GOV-006).
     this.consumers.forEach((consumer) => {
       consumer.close();
     });
     this.consumers.clear();
     this.producerToConsumer.clear();
     this.inFlightConsumes.clear();
+    this.inFlightConsumerResumes?.clear();
     this.consumerMetadata.clear();
     this.consumerPauseReasons.clear();
-    this.lastVideoKeyframeRequestAt.clear();
-    this.videoKeyframeRequestHistory.clear();
     this.consumeQueue = [];
 
     // Re-fetch consumers
@@ -3704,10 +3731,18 @@ export class WebRTCClient {
       console.log('camera_producer_track_replaced');
     } else {
       this.emitTelemetry('video_producer_creating');
+      const videoCodec = isSVC
+        ? firstVideoCodec
+        : (this.device?.rtpCapabilities?.codecs?.find(
+            (c: any) => c.mimeType?.toLowerCase() === 'video/vp8'
+          ) || this.device?.rtpCapabilities?.codecs?.find(
+            (c: any) => c.mimeType?.toLowerCase() === 'video/h264' && c.parameters?.['profile-level-id'] === '42e01f'
+          ));
       this.localVideoProducer = await this.sendTransport.produce({ 
         track: videoTrack,
         stopTracks: false,
         encodings,
+        ...(videoCodec ? { codec: videoCodec } : {}),
         codecOptions: { videoGoogleStartBitrate: 1000 },
         appData: { source: 'camera' } 
       });
@@ -4409,9 +4444,7 @@ export class WebRTCClient {
   }
 
   public requestScreenKeyframe(consumerId: string) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'request_screen_keyframe', consumerId }));
-    }
+    this.requestBoundedVideoKeyframe(consumerId, 'request_screen_keyframe');
   }
 
   public resumeCamera() {
@@ -4716,7 +4749,7 @@ export class WebRTCClient {
         } else {
           console.log(`[WebRTC] Resuming consumer ${id} on server...`);
           try {
-            await this.request('resume', 'resumed', { consumerId: consumer.id });
+            await this.resumeConsumerOnServer(consumer.id);
             console.log(`[WebRTC] Consumer ${id} successfully resumed! Media should flow now.`);
           } catch (resumeErr) {
             console.error(`[WebRTC] Failed to resume consumer ${id}, closing consumer only (R1):`, resumeErr);
@@ -4777,15 +4810,13 @@ export class WebRTCClient {
         const hadNetworkPause = reasons?.delete('NETWORK') ?? false;
         const remainingReasons = reasons?.size ?? 0;
         if (hadNetworkPause && remainingReasons === 0 && consumer.paused) {
-          this.request('resume', 'resumed', { consumerId: id })
+          this.resumeConsumerOnServer(id)
             .then(() => {
               consumer.resume();
               this.requestBoundedVideoKeyframe(id);
             })
             .catch((err) => {
               this.logRecoverableSignalingError(`restoreNetworkPausedVideo resume(${id})`, err);
-              consumer.resume();
-              this.requestBoundedVideoKeyframe(id);
             });
         }
       }
@@ -4806,17 +4837,19 @@ export class WebRTCClient {
     // Resume all existing video consumers, EXCEPT screenshares (which never paused)
     for (const [id, consumer] of this.consumers.entries()) {
       if (consumer.kind === 'video' && consumer.appData?.source !== 'screen') {
-        this.consumerPauseReasons?.get(id)?.delete('NETWORK');
-        this.request('resume', 'resumed', { consumerId: id })
-          .then(() => {
-            consumer.resume();
-            this.requestBoundedVideoKeyframe(id);
-          })
-          .catch((err) => {
-            this.logRecoverableSignalingError(`disableAudioOnlyMode resume(${id})`, err);
-            consumer.resume();
-            this.requestBoundedVideoKeyframe(id);
-          });
+        const reasons = this.consumerPauseReasons?.get(id);
+        const hadNetworkPause = reasons?.delete('NETWORK') ?? false;
+        const remainingReasons = reasons?.size ?? 0;
+        if (remainingReasons === 0 && (consumer.paused || hadNetworkPause)) {
+          this.resumeConsumerOnServer(id)
+            .then(() => {
+              consumer.resume();
+              this.requestBoundedVideoKeyframe(id);
+            })
+            .catch((err) => {
+              this.logRecoverableSignalingError(`disableAudioOnlyMode resume(${id})`, err);
+            });
+        }
       }
     }
 
@@ -4858,9 +4891,16 @@ export class WebRTCClient {
   }
 
   public async pauseRemoteVideoByTrack(trackId: string) {
-    const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
+    const consumer = Array.from(this.consumers.values()).find(c => c.track?.id === trackId && c.kind === 'video');
     if (consumer && consumer.appData?.source !== 'screen') {
       this.updateConsumerVisibility(consumer.id, false);
+      if (!this.consumerPauseReasons) this.consumerPauseReasons = new Map();
+      let reasons = this.consumerPauseReasons.get(consumer.id);
+      if (!reasons) {
+        reasons = new Set();
+        this.consumerPauseReasons.set(consumer.id, reasons);
+      }
+      reasons.add('VISIBILITY');
       if (!consumer.paused) {
         consumer.pause();
         this.request('pause_consumer', 'consumer_paused', { consumerId: consumer.id }).catch((err) => this.logRecoverableSignalingError(`pauseRemoteVideoByTrack(${consumer.id})`, err));
@@ -4874,40 +4914,91 @@ export class WebRTCClient {
   private static readonly VIDEO_KEYFRAME_WINDOW_MS = 60000;
   private static readonly VIDEO_KEYFRAME_MAX_PER_WINDOW = 3;
 
-  private requestBoundedVideoKeyframe(consumerId: string) {
+  private getKeyframeRateLimitScopeKey(
+    consumerId: string,
+    type: 'request_video_keyframe' | 'request_screen_keyframe' = 'request_video_keyframe'
+  ): string {
+    const fallbackSource = type === 'request_screen_keyframe' ? 'screen' : 'camera';
+    const meta = this.consumerMetadata?.get(consumerId);
+    const consumer = this.consumers?.get(consumerId);
+    const peerId = meta?.participantId || meta?.userId;
+    const source = meta?.source || (consumer?.appData?.source as string | undefined) || fallbackSource;
+    return peerId ? `${peerId}:${source}` : consumerId;
+  }
+
+  private requestBoundedVideoKeyframe(
+    consumerId: string,
+    type: 'request_video_keyframe' | 'request_screen_keyframe' = 'request_video_keyframe'
+  ): boolean {
+    if (!consumerId || this.ws?.readyState !== this.getWsOpenState()) {
+      return false;
+    }
+    const consumer = this.consumers?.get(consumerId);
+    if (consumer && (consumer.closed || consumer.track?.readyState === 'ended')) {
+      return false;
+    }
+
     const now = Date.now();
     if (!this.lastVideoKeyframeRequestAt) this.lastVideoKeyframeRequestAt = new Map();
     if (!this.videoKeyframeRequestHistory) this.videoKeyframeRequestHistory = new Map();
-    const lastReqAt = this.lastVideoKeyframeRequestAt.get(consumerId) ?? 0;
-    const history = (this.videoKeyframeRequestHistory.get(consumerId) ?? []).filter(
-      ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
-    );
-    if (
-      this.ws?.readyState === this.getWsOpenState() &&
-      now - lastReqAt >= WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS &&
-      history.length < WebRTCClient.VIDEO_KEYFRAME_MAX_PER_WINDOW
-    ) {
-      this.lastVideoKeyframeRequestAt.set(consumerId, now);
-      history.push(now);
-      this.videoKeyframeRequestHistory.set(consumerId, history);
-      this.ws.send(JSON.stringify({ type: 'request_video_keyframe', consumerId }));
-    } else if (history.length > 0) {
-      this.videoKeyframeRequestHistory.set(consumerId, history);
-    } else {
-      this.videoKeyframeRequestHistory.delete(consumerId);
+
+    const scopeKey = this.getKeyframeRateLimitScopeKey(consumerId, type);
+    const keysToCheck = scopeKey === consumerId ? [scopeKey] : [scopeKey, consumerId];
+
+    for (const key of keysToCheck) {
+      const lastReqAt = this.lastVideoKeyframeRequestAt.get(key) ?? -Infinity;
+      const history = (this.videoKeyframeRequestHistory.get(key) ?? []).filter(
+        ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
+      );
+      if (history.length > 0) {
+        this.videoKeyframeRequestHistory.set(key, history);
+      } else {
+        this.videoKeyframeRequestHistory.delete(key);
+      }
+
+      if (
+        now - lastReqAt < WebRTCClient.VIDEO_KEYFRAME_COOLDOWN_MS ||
+        history.length >= WebRTCClient.VIDEO_KEYFRAME_MAX_PER_WINDOW
+      ) {
+        return false;
+      }
     }
+
+    for (const key of keysToCheck) {
+      this.lastVideoKeyframeRequestAt.set(key, now);
+      const history = (this.videoKeyframeRequestHistory.get(key) ?? []).filter(
+        ts => now - ts < WebRTCClient.VIDEO_KEYFRAME_WINDOW_MS
+      );
+      history.push(now);
+      this.videoKeyframeRequestHistory.set(key, history);
+    }
+
+    this.ws.send(JSON.stringify({ type, consumerId }));
+    return true;
   }
 
-  public async resumeRemoteVideoByTrack(trackId: string) {
-    const consumer = Array.from(this.consumers.values()).find(c => c.track.id === trackId && c.kind === 'video');
+  public async resumeRemoteVideoByTrack(trackId: string, options?: { requestKeyframe?: boolean }) {
+    const shouldRequestKeyframe = options?.requestKeyframe !== false;
+    const consumer = Array.from(this.consumers.values()).find(c => c.track?.id === trackId && c.kind === 'video');
     if (consumer) {
       this.updateConsumerVisibility(consumer.id, true);
+      this.consumerPauseReasons?.get(consumer.id)?.delete('VISIBILITY');
       if (this.isAudioOnlyMode) return;
+      const remainingPauseReasons = this.consumerPauseReasons?.get(consumer.id)?.size ?? 0;
+      if (remainingPauseReasons > 0) return;
+
       if (consumer.paused) {
-        await this.request('resume', 'resumed', { consumerId: consumer.id }).catch((err) => this.logRecoverableSignalingError(`resumeRemoteVideoByTrack(${consumer.id})`, err));
+        let resumedOnServer = true;
+        await this.resumeConsumerOnServer(consumer.id).catch((err) => {
+          resumedOnServer = false;
+          this.logRecoverableSignalingError(`resumeRemoteVideoByTrack(${consumer.id})`, err);
+        });
+        if (!resumedOnServer) return;
         consumer.resume();
       }
-      this.requestBoundedVideoKeyframe(consumer.id);
+      if (shouldRequestKeyframe) {
+        this.requestBoundedVideoKeyframe(consumer.id);
+      }
     }
   }
 
@@ -4954,6 +5045,7 @@ export class WebRTCClient {
     this.pendingRequests.clear();
     this.pendingConsumes = [];
     this.inFlightConsumes.clear();
+    this.inFlightConsumerResumes?.clear();
     this.producerToConsumer.clear();
     this.sessionGeneration = (this.sessionGeneration || 0) + 1;
     

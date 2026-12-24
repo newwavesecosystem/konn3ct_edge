@@ -59,6 +59,13 @@ import {
   setMeetingInstanceWaitingRoom,
 } from '../helpers/sessionResumption';
 import { setRecordingControlState } from '../helpers/recordingControl';
+import {
+  registerConsumerKeyframeStream,
+  unregisterConsumerKeyframeStream,
+  clearRoomKeyframeRateLimits,
+  acquireKeyframeSlot,
+  finalizeKeyframeSlot,
+} from '../helpers/keyframeRateLimiter';
 
 // --- Event Loop & GC Telemetry ---
 if (process.env.NODE_ENV !== 'test') {
@@ -430,6 +437,7 @@ async function cleanupParticipantMedia(client: Client, roomId: string) {
   for (const [consumerId, owner] of consumerOwners.entries()) {
     if (owner === client) {
       consumerOwners.delete(consumerId);
+      unregisterConsumerKeyframeStream(consumerId);
     }
   }
 
@@ -1084,9 +1092,10 @@ async function cleanupRoomData(roomId: string) {
     await redis.del(`room:${roomId}:permissions`);
     await redis.del(`room:${roomId}:participantPermissions`);
 
-    // 4. Clear memory state for eCinema
+    // 4. Clear memory state for eCinema & bounded PLI rate limiter
     roomECinema.delete(roomId);
     roomECinemaState.delete(roomId);
+    clearRoomKeyframeRateLimits(roomId);
   } catch (error) {
     logger.error(`Error during cleanupRoomData for room ${roomId}:`, error);
   }
@@ -1992,6 +2001,7 @@ export function initializeSignaling(server: Server) {
       }));
     }
     consumerOwners.delete(consumerId);
+    unregisterConsumerKeyframeStream(consumerId);
   });
 
   mediaController.on('activeSpeaker', async (data) => {
@@ -2846,6 +2856,7 @@ export function initializeSignaling(server: Server) {
       for (const [consumerId, owner] of consumerOwners.entries()) {
         if (owner === client) {
           consumerOwners.delete(consumerId);
+          unregisterConsumerKeyframeStream(consumerId);
         }
       }
 
@@ -5415,8 +5426,13 @@ export function initializeSignaling(server: Server) {
             data.rtpCapabilities,
             roomId
           );
-          // Track which client owns this consumer for cleanup
+          // Track which client owns this consumer and its logical stream key for bounded PLI enforcement
           consumerOwners.set(consumerParams.id, client);
+          registerConsumerKeyframeStream(
+            consumerParams.id,
+            targetProducer?.participantId || targetProducer?.userId || data.producerId,
+            targetProducer?.appData?.source || targetProducer?.kind || 'camera'
+          );
           client.ws.send(JSON.stringify({ type: 'consumed', requestId: data.requestId, ...consumerParams }));
         } catch (e: any) {
           logger.warn(`Consume failed for producer ${data.producerId}:`, e);
@@ -5453,6 +5469,7 @@ export function initializeSignaling(server: Server) {
         for (const [consumerId, owner] of consumerOwners.entries()) {
           if (owner === client) {
             consumerOwners.delete(consumerId);
+            unregisterConsumerKeyframeStream(consumerId);
           }
         }
         
@@ -5757,25 +5774,38 @@ export function initializeSignaling(server: Server) {
       case 'request_video_keyframe':
       case 'request_screen_keyframe': {
         if (data.consumerId) {
-          const KEYFRAME_COOLDOWN_MS = 3000;
-          const KEYFRAME_WINDOW_MS = 60000;
-          const KEYFRAME_MAX_PER_WINDOW = 3;
           const cid = String(data.consumerId);
-          const now = Date.now();
-          const kfMap: Map<string, number> = ((client as any)._lastKeyframeReqAt ||= new Map<string, number>());
-          const kfHistMap: Map<string, number[]> = ((client as any)._keyframeReqHistory ||= new Map<string, number[]>());
-          const lastAt = kfMap.get(cid) ?? 0;
-          const recentReqs = (kfHistMap.get(cid) ?? []).filter((ts) => now - ts < KEYFRAME_WINDOW_MS);
-          if (now - lastAt >= KEYFRAME_COOLDOWN_MS && recentReqs.length < KEYFRAME_MAX_PER_WINDOW) {
-            kfMap.set(cid, now);
-            recentReqs.push(now);
-            kfHistMap.set(cid, recentReqs);
-            logger.info(`Requesting keyframe (${data.type}) for consumer ${cid} by user ${userId}`);
-            await mediaController.requestConsumerKeyFrame(cid, roomId);
-          } else if (recentReqs.length > 0) {
-            kfHistMap.set(cid, recentReqs);
-          } else {
-            kfHistMap.delete(cid);
+          if (consumerOwners.get(cid) !== client) {
+            logger.warn(`[PLI] User ${userId} ignored ${data.type} for unowned or stale consumer ${cid}`);
+            break;
+          }
+          const requesterKey = getParticipantIdentityKey(client.userId) || client.participantId;
+          const fallbackSource = data.type === 'request_screen_keyframe' ? 'screen' : 'camera';
+          const slot = acquireKeyframeSlot({
+            roomId,
+            requesterKey,
+            consumerId: cid,
+            fallbackSource,
+          });
+          if (slot.allowed && typeof slot.recordedTimestamp === 'number') {
+            let transmitted = false;
+            try {
+              const res = await mediaController.requestConsumerKeyFrame(cid, roomId);
+              transmitted = res !== false;
+              if (transmitted) {
+                logger.info(`Requesting keyframe (${data.type}) for consumer ${cid} (stream=${slot.streamKey}) by user ${userId}`);
+              }
+            } catch (err) {
+              logger.warn(`[PLI] Failed keyframe request (${data.type}) for consumer ${cid}:`, err);
+              transmitted = false;
+            } finally {
+              finalizeKeyframeSlot({
+                roomId,
+                rateLimitKey: slot.rateLimitKey,
+                recordedTimestamp: slot.recordedTimestamp,
+                transmitted,
+              });
+            }
           }
         }
         break;

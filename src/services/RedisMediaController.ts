@@ -256,7 +256,7 @@ export class RedisMediaController extends EventEmitter implements MediaControlle
   async pauseConsumer(consumerId: string, roomId?: string): Promise<void> {
     return this.rpcCall('pauseConsumer', [consumerId], roomId);
   }
-  async requestConsumerKeyFrame(consumerId: string, roomId?: string): Promise<void> {
+  async requestConsumerKeyFrame(consumerId: string, roomId?: string): Promise<boolean | void> {
     return this.rpcCall('requestConsumerKeyFrame', [consumerId], roomId);
   }
   async setConsumerPreferredLayersAndPriority(consumerId: string, spatialLayer?: number, temporalLayer?: number, priority?: number, roomId?: string): Promise<void> {

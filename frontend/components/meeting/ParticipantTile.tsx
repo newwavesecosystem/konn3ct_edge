@@ -103,7 +103,7 @@ export function ParticipantTile({
   className,
 }: ParticipantTileProps) {
   const {
-    roomSettings, currentUser, selectedDevices, devices, webrtcClientRef, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
+    roomSettings, currentUser, selectedDevices, devices, webrtcClientRef, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo, syncRemoteVideoVisibility,
     isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId,
     pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone,
     participants = [], webrtcStatus,
@@ -221,15 +221,30 @@ export function ParticipantTile({
     onRecover: handleRecover
   });
 
+  const wasHiddenByViewportRef = React.useRef(false);
+  React.useEffect(() => {
+    wasHiddenByViewportRef.current = false;
+  }, [participant.videoTrack?.id]);
+
   React.useEffect(() => {
     if (!isSelf && participant.videoTrack) {
       if (!isVisible) {
-        pauseRemoteVideo(participant.videoTrack.id);
-      } else {
-        resumeRemoteVideo(participant.videoTrack.id);
+        wasHiddenByViewportRef.current = true;
+        if (syncRemoteVideoVisibility) {
+          syncRemoteVideoVisibility(participant.videoTrack.id, false);
+        } else {
+          pauseRemoteVideo(participant.videoTrack.id);
+        }
+      } else if (wasHiddenByViewportRef.current) {
+        wasHiddenByViewportRef.current = false;
+        if (syncRemoteVideoVisibility) {
+          syncRemoteVideoVisibility(participant.videoTrack.id, true);
+        } else {
+          resumeRemoteVideo(participant.videoTrack.id);
+        }
       }
     }
-  }, [isVisible, isSelf, participant.videoTrack, pauseRemoteVideo, resumeRemoteVideo]);
+  }, [isVisible, isSelf, participant.videoTrack, pauseRemoteVideo, resumeRemoteVideo, syncRemoteVideoVisibility]);
 
   const initials = (participant.name || "")
     .trim()

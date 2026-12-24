@@ -30,7 +30,7 @@ let nextWorkerIdx = 0;
 export const routers = new Map<string, Router>();
 export const transports = new Map<string, Transport>();
 export const producers = new Map<string, Producer>();
-const consumers = new Map<string, Consumer>();
+export const consumers = new Map<string, Consumer>();
 const audioObservers = new Map<string, AudioLevelObserver>();
 
 // Multi-Worker Router and Pipe Routing Maps
@@ -941,15 +941,32 @@ export async function pauseConsumer(consumerId: string) {
   }
 }
 
-export async function requestConsumerKeyFrame(consumerId: string) {
+export async function requestConsumerKeyFrame(consumerId: string): Promise<boolean> {
   const consumer = consumers.get(consumerId);
-  if (!consumer) throw new Error(`Consumer ${consumerId} not found`);
-  
-  if (consumer.kind !== 'video') {
-    return;
+  if (!consumer || consumer.closed) {
+    logger.info(`[SFU] sfu_keyframe_skipped: consumer not found or closed for ${consumerId}`);
+    return false;
   }
-  
-  await consumer.requestKeyFrame();
+
+  if (consumer.kind !== 'video' || consumer.paused) {
+    logger.info(`[SFU] sfu_keyframe_skipped: non-video or paused consumer ${consumerId} (kind=${consumer.kind}, paused=${consumer.paused})`);
+    return false;
+  }
+
+  const producer = producers.get(consumer.producerId);
+  if (producer && (producer.closed || producer.paused)) {
+    logger.info(`[SFU] sfu_keyframe_skipped: producer closed or paused for consumer ${consumerId}`);
+    return false;
+  }
+
+  try {
+    await consumer.requestKeyFrame();
+    logger.info(`[SFU] sfu_keyframe_pli_transmitted: consumer=${consumerId}, producer=${consumer.producerId}`);
+    return true;
+  } catch (err: any) {
+    logger.warn(`[SFU] sfu_keyframe_failed: consumer=${consumerId}, error=${err?.message || err}`);
+    return false;
+  }
 }
 
 export async function setConsumerPreferredLayersAndPriority(
