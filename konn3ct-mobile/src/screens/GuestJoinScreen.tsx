@@ -18,6 +18,7 @@ import * as Clipboard from 'expo-clipboard';
 import { LinearGradient } from 'expo-linear-gradient';
 import {
   User,
+  Mail,
   Hash,
   Mic,
   MicOff,
@@ -26,6 +27,7 @@ import {
   SwitchCamera,
   ArrowLeft,
   ClipboardPaste,
+  Check,
 } from 'lucide-react-native';
 import { validateMeetingKv4 } from '../api/rooms';
 import { getAttendeeToken } from '../api/edgeApi';
@@ -87,6 +89,8 @@ export default function GuestJoinScreen() {
   const initialDeepLinkRoomId =
     typeof route.params?.roomId === 'string' ? route.params.roomId.trim() : '';
   const [guestName, setGuestName] = useState(authUser?.name || '');
+  const [guestEmail, setGuestEmail] = useState(authUser?.email || '');
+  const [autoCreateAccount, setAutoCreateAccount] = useState(false);
   const [roomId, setRoomId] = useState(initialDeepLinkRoomId);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -101,6 +105,7 @@ export default function GuestJoinScreen() {
   const micPreviewStreamRef = useRef<any>(null);
 
   const [nameFocused, setNameFocused] = useState(false);
+  const [emailFocused, setEmailFocused] = useState(false);
   const [roomFocused, setRoomFocused] = useState(false);
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
@@ -302,6 +307,11 @@ export default function GuestJoinScreen() {
       setError('Please enter the Room ID.');
       return;
     }
+    const trimmedEmail = guestEmail.trim();
+    if (!authUser && autoCreateAccount && (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail))) {
+      setError('Please enter a valid email address to create an account.');
+      return;
+    }
 
     setLoading(true);
     try {
@@ -314,13 +324,15 @@ export default function GuestJoinScreen() {
       }
 
       // 2. Obtain a WebSocket meeting token via the guest pre-join flow
-      const userEmail = authUser?.email || `guest-${Date.now()}@konn3ct.guest`;
+      const userEmail = authUser?.email || trimmedEmail || `guest-${Date.now()}@konn3ct.guest`;
+      const explicitOptIn = !authUser && Boolean(autoCreateAccount);
       const tokenRes = await getAttendeeToken(
         room,
         name,
         userEmail,
         cameraOn,
         micOn,
+        explicitOptIn,
       );
 
       const meetingToken = typeof tokenRes === 'string' ? tokenRes : tokenRes.token;
@@ -619,6 +631,63 @@ export default function GuestJoinScreen() {
               </View>
             </View>
 
+            {/* Optional Email + Explicit Account Creation Consent (KV1-PLS-124, unchecked by default) */}
+            {!authUser ? (
+              <>
+                <View style={styles.fieldContainer}>
+                  <Text style={styles.label}>Your Email (Optional)</Text>
+                  <View
+                    style={[
+                      styles.inputWrapper,
+                      emailFocused && styles.inputWrapperFocused,
+                    ]}
+                  >
+                    <Mail
+                      color={emailFocused ? AUTH_COLORS.brandGreen : AUTH_COLORS.textMuted}
+                      size={18}
+                      style={styles.inputIcon}
+                    />
+                    <TextInput
+                      style={styles.input}
+                      placeholder="e.g. john@example.com"
+                      placeholderTextColor={AUTH_COLORS.textMuted}
+                      value={guestEmail}
+                      onChangeText={setGuestEmail}
+                      onFocus={() => setEmailFocused(true)}
+                      onBlur={() => setEmailFocused(false)}
+                      keyboardType="email-address"
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      testID="guest-email-input"
+                    />
+                  </View>
+                </View>
+
+                <TouchableOpacity
+                  style={styles.consentRow}
+                  onPress={() => setAutoCreateAccount((prev) => !prev)}
+                  activeOpacity={0.8}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: autoCreateAccount }}
+                  testID="guest-auto-create-account-checkbox"
+                >
+                  <View
+                    style={[
+                      styles.consentBox,
+                      autoCreateAccount && styles.consentBoxChecked,
+                    ]}
+                  >
+                    {autoCreateAccount ? (
+                      <Check size={13} color={AUTH_COLORS.white} strokeWidth={3} />
+                    ) : null}
+                  </View>
+                  <Text style={styles.consentText}>
+                    Create a Konn3ct account for me automatically using my name and email.
+                  </Text>
+                </TouchableOpacity>
+              </>
+            ) : null}
+
             {/* Join Meeting Primary CTA */}
             <TouchableOpacity
               style={[styles.primaryButton, loading && styles.primaryButtonDisabled]}
@@ -914,6 +983,39 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: AUTH_COLORS.brandGreen,
+  },
+
+  consentRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+    backgroundColor: AUTH_COLORS.brandGreenSoft,
+    borderWidth: 1,
+    borderColor: AUTH_COLORS.brandGreenBorder,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 14,
+  },
+  consentBox: {
+    width: 20,
+    height: 20,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: AUTH_COLORS.textMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 1,
+  },
+  consentBoxChecked: {
+    backgroundColor: AUTH_COLORS.brandGreen,
+    borderColor: AUTH_COLORS.brandGreen,
+  },
+  consentText: {
+    flex: 1,
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: AUTH_COLORS.textSecondary,
   },
 
   primaryButton: {

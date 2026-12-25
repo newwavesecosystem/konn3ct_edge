@@ -131,7 +131,8 @@ export async function joinRoomKv4(
   name?: string,
   email?: string,
   cam: boolean = false,
-  mic: boolean = false
+  mic: boolean = false,
+  autoCreateAccount: boolean = false
 ): Promise<any> {
   const user = useAuthStore.getState().user;
   const finalName = (name && name.trim()) ? name.trim() : (user?.name || 'Guest');
@@ -144,6 +145,7 @@ export async function joinRoomKv4(
     cam,
     mic,
     mobile: true,
+    auto_create_account: Boolean(autoCreateAccount),
   };
 
   const res = await apiClient.post('/kv4/join-room', payload);
