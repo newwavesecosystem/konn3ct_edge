@@ -228,23 +228,37 @@ export function ParticipantTile({
 
   React.useEffect(() => {
     if (!isSelf && participant.videoTrack) {
+      const trackId = participant.videoTrack.id;
       if (!isVisible) {
         wasHiddenByViewportRef.current = true;
         if (syncRemoteVideoVisibility) {
-          syncRemoteVideoVisibility(participant.videoTrack.id, false);
+          syncRemoteVideoVisibility(trackId, false);
         } else {
-          pauseRemoteVideo(participant.videoTrack.id);
+          pauseRemoteVideo(trackId);
         }
       } else if (wasHiddenByViewportRef.current) {
         wasHiddenByViewportRef.current = false;
         if (syncRemoteVideoVisibility) {
-          syncRemoteVideoVisibility(participant.videoTrack.id, true);
+          syncRemoteVideoVisibility(trackId, true);
         } else {
-          resumeRemoteVideo(participant.videoTrack.id);
+          resumeRemoteVideo(trackId);
         }
       }
     }
   }, [isVisible, isSelf, participant.videoTrack, pauseRemoteVideo, resumeRemoteVideo, syncRemoteVideoVisibility]);
+
+  React.useEffect(() => {
+    if (isSelf || !participant.videoTrack) return;
+    const trackId = participant.videoTrack.id;
+    return () => {
+      if (wasHiddenByViewportRef.current) {
+        wasHiddenByViewportRef.current = false;
+        if (syncRemoteVideoVisibility) {
+          syncRemoteVideoVisibility(trackId, true);
+        }
+      }
+    };
+  }, [isSelf, participant.videoTrack, syncRemoteVideoVisibility]);
 
   const initials = (participant.name || "")
     .trim()

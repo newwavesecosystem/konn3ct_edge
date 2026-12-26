@@ -129,6 +129,11 @@ export class WebRTCClient {
   private inFlightConsumerResumes: Map<string, Promise<any>> = new Map();
   private producerToConsumer: Map<string, string> = new Map();
   private lastSpeakerAudioReconcileAt: Map<string, number> = new Map();
+  private prevRemoteInboundRttMeasurements: Map<string, number> = new Map();
+  private prevInboundPacketsByStatId: Map<string, number> = new Map();
+  private prevInboundLossByStatId: Map<string, number> = new Map();
+  private prevInboundActiveByStatId: Map<string, boolean> = new Map();
+  private cumulativeActiveInboundLoss: number = 0;
 
   public getConsumerKey(producerId: string, transportId: string, generation: number = 0): string {
     return `${producerId}:${transportId}:${generation}`;
@@ -816,6 +821,7 @@ export class WebRTCClient {
             this.manualTranscriptSurvivalMode = false;
             this.criticalStrikeCount = 0;
             if (this.degradationStage === 'disconnected' || this.degradationStage === 'transcript_only') {
+              this.adaptationController?.recoverFromTransientBlackout?.(performance.now());
               this.resumePausedAudioConsumers();
               this.restoreNetworkPausedVideo();
               this.setDegradationStage('normal', 'Connection restored');
@@ -982,10 +988,29 @@ export class WebRTCClient {
         case 'catchup_summary':
           this.onCatchUpSummaryReceived?.(msg);
           break;
-        case 'user_left':
-          this.onUserLeft?.(msg.participantId || msg.userId);
-          // Cleanup consumers for this user
+        case 'user_left': {
+          const departedPid = msg.participantId;
+          const departedUid = msg.userId;
+          // Clean up consumers and adaptation metadata for the departed participant
+          for (const [consumerId, meta] of Array.from(this.consumerMetadata.entries())) {
+            if (
+              (departedPid && meta.participantId === departedPid) ||
+              (departedUid && meta.userId === departedUid)
+            ) {
+              const c = this.consumers.get(consumerId);
+              if (c) {
+                try { c.close(); } catch {}
+                this.consumers.delete(consumerId);
+                this.producerToConsumer.delete(c.producerId);
+              } else if (meta.producerId) {
+                this.producerToConsumer.delete(meta.producerId);
+              }
+              this.unregisterConsumerMetadata(consumerId);
+            }
+          }
+          this.onUserLeft?.(departedPid || departedUid);
           break;
+        }
         case 'role_changed':
           this.onRoleChanged?.(msg.userId, msg.role, msg.participantId);
           if (msg.userId === this.userId || (msg.participantId && msg.participantId === this.userId)) {
@@ -1094,19 +1119,34 @@ export class WebRTCClient {
           if (isSelf && (this.screenShareProducer || this.localScreenTrack)) {
             this.stopScreenShareProducer({ serverAlreadyClosed: true });
           }
+          if (msg.producerId) {
+            for (const [consumerId, consumer] of Array.from(this.consumers.entries())) {
+              if (consumer.producerId === msg.producerId) {
+                try { consumer.close(); } catch {}
+                this.consumers.delete(consumerId);
+                this.unregisterConsumerMetadata(consumerId);
+              }
+            }
+            this.producerToConsumer.delete(msg.producerId);
+          }
           this.onScreenShareStopped?.(msg.userId, msg.producerId, msg.participantId);
           break;
         }
         case 'producer_closed': {
-          // The remote producer was closed — clean up our local consumer
+          // The remote producer was closed — clean up our local consumer and adaptation metadata
           let closedConsumerId = msg.consumerId;
-          this.consumers.forEach((consumer, consumerId) => {
-            if (consumerId === msg.consumerId || consumer.producerId === msg.producerId) {
+          for (const [consumerId, consumer] of Array.from(this.consumers.entries())) {
+            if (consumerId === msg.consumerId || (msg.producerId && consumer.producerId === msg.producerId)) {
               closedConsumerId = consumerId;
-              consumer.close();
+              try { consumer.close(); } catch {}
               this.consumers.delete(consumerId);
+              this.producerToConsumer.delete(consumer.producerId);
+              this.unregisterConsumerMetadata(consumerId);
             }
-          });
+          }
+          if (closedConsumerId) {
+            this.unregisterConsumerMetadata(closedConsumerId);
+          }
           if (msg.producerId) {
             this.producerToConsumer.delete(msg.producerId);
           }
@@ -1768,7 +1808,7 @@ export class WebRTCClient {
             this.iceReconnectAttempts = 0;
           }
           this.clearSendTransportDisconnectedRecovery();
-          this.markTransportConnectedOrClosed(this.sendTransport?.id);
+          this.markTransportConnectedOrClosed(this.sendTransport?.id, true);
           this.expediteSignalingReconnectIfOffline?.('send_transport_connected');
         } else if (state === 'disconnected') {
           console.warn('[WebRTC] Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
@@ -1815,7 +1855,7 @@ export class WebRTCClient {
           this.iceReconnectAttempts = 0;
         }
         this.clearRecvTransportDisconnectedRecovery();
-        this.markTransportConnectedOrClosed(this.recvTransport?.id);
+        this.markTransportConnectedOrClosed(this.recvTransport?.id, true);
         this.expediteSignalingReconnectIfOffline?.('recv_transport_connected');
       } else if (state === 'disconnected') {
         console.warn('[WebRTC] Receive Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
@@ -2031,8 +2071,13 @@ export class WebRTCClient {
       
       try {
         const now = performance.now();
-        let rtt = 0;
-        let jitter = 0;
+        let candidatePairRtt = 0;
+        let freshAudioRemoteRtt = 0;
+        let freshAnyRemoteRtt = 0;
+        let activeAudioJitter = 0;
+        let hasActiveAudioJitter = false;
+        let activeVideoJitter = 0;
+        let freshRemoteJitter = 0;
         let bytesSent = 0;
         let bytesRecv = 0;
         let packetsSent = 0;
@@ -2050,17 +2095,44 @@ export class WebRTCClient {
           (sendState === 'disconnected' || recvState === 'disconnected') ? 'disconnected' :
           (sendState || recvState || 'new');
 
+        if (!this.prevRemoteInboundRttMeasurements) this.prevRemoteInboundRttMeasurements = new Map();
+        if (!this.prevInboundPacketsByStatId) this.prevInboundPacketsByStatId = new Map();
+        if (!this.prevInboundLossByStatId) this.prevInboundLossByStatId = new Map();
+        if (!this.prevInboundActiveByStatId) this.prevInboundActiveByStatId = new Map();
+        if (typeof this.cumulativeActiveInboundLoss !== 'number') this.cumulativeActiveInboundLoss = 0;
+
         if (this.sendTransport) {
           const sendStats = await this.sendTransport.getStats();
           sendStats.forEach((stat: any) => {
             if (stat.type === 'candidate-pair' && stat.state === 'succeeded') {
-              rtt = Math.max(rtt, stat.currentRoundTripTime ? stat.currentRoundTripTime * 1000 : 0);
+              const pairRttMs = stat.currentRoundTripTime ? stat.currentRoundTripTime * 1000 : 0;
+              if (pairRttMs > 0 && (stat.nominated === true || candidatePairRtt === 0)) {
+                candidatePairRtt = stat.nominated === true ? pairRttMs : Math.max(candidatePairRtt, pairRttMs);
+              }
               if (stat.availableOutgoingBitrate) availableOutgoingBitrate = stat.availableOutgoingBitrate;
             }
             if (stat.type === 'remote-inbound-rtp') {
-              rtt = Math.max(rtt, stat.roundTripTime ? stat.roundTripTime * 1000 : 0);
-              jitter = Math.max(jitter, stat.jitter ? stat.jitter * 1000 : 0);
-              outboundLoss += stat.packetsLost || 0;
+              outboundLoss += Math.max(0, stat.packetsLost || 0);
+              const statKey = String(stat.id || stat.ssrc || '');
+              const meas = typeof stat.roundTripTimeMeasurements === 'number' ? stat.roundTripTimeMeasurements : null;
+              const prevMeas = statKey ? this.prevRemoteInboundRttMeasurements.get(statKey) : undefined;
+              const isFresh = meas !== null ? (prevMeas === undefined ? meas > 0 : meas > prevMeas) : true;
+              if (statKey && meas !== null) {
+                this.prevRemoteInboundRttMeasurements.set(statKey, meas);
+              }
+              if (isFresh) {
+                const rrRttMs = stat.roundTripTime ? stat.roundTripTime * 1000 : 0;
+                const isAudioStat = stat.kind === 'audio' || stat.mediaType === 'audio';
+                if (rrRttMs > 0) {
+                  freshAnyRemoteRtt = Math.max(freshAnyRemoteRtt, rrRttMs);
+                  if (isAudioStat) {
+                    freshAudioRemoteRtt = Math.max(freshAudioRemoteRtt, rrRttMs);
+                  }
+                }
+                if (isAudioStat && stat.jitter) {
+                  freshRemoteJitter = Math.max(freshRemoteJitter, stat.jitter * 1000);
+                }
+              }
             }
             if (stat.type === 'outbound-rtp') {
               bytesSent += stat.bytesSent || 0;
@@ -2080,14 +2152,56 @@ export class WebRTCClient {
         if (this.recvTransport) {
           const recvStats = await this.recvTransport.getStats();
           recvStats.forEach((stat: any) => {
+            if (stat.type === 'candidate-pair' && stat.state === 'succeeded') {
+              const pairRttMs = stat.currentRoundTripTime ? stat.currentRoundTripTime * 1000 : 0;
+              if (pairRttMs > 0 && (stat.nominated === true || candidatePairRtt === 0)) {
+                candidatePairRtt = Math.max(candidatePairRtt, pairRttMs);
+              }
+            }
             if (stat.type === 'inbound-rtp') {
+              const pkts = Number(stat.packetsReceived || 0);
+              const rawLost = Math.max(0, Number(stat.packetsLost || 0));
+              const statKey = String(stat.id || stat.ssrc || '');
+              const prevPkts = statKey ? this.prevInboundPacketsByStatId.get(statKey) : undefined;
+              const prevLost = statKey ? this.prevInboundLossByStatId.get(statKey) : undefined;
+              const wasActive = statKey ? (this.prevInboundActiveByStatId.get(statKey) ?? false) : false;
+              const isActive = prevPkts === undefined ? pkts > 0 : pkts > prevPkts;
+              if (statKey) {
+                this.prevInboundPacketsByStatId.set(statKey, pkts);
+                this.prevInboundLossByStatId.set(statKey, rawLost);
+                this.prevInboundActiveByStatId.set(statKey, isActive);
+              }
               bytesRecv += stat.bytesReceived || 0;
-              packetsRecv += stat.packetsReceived || 0;
-              inboundLoss += stat.packetsLost || 0;
-              jitter = Math.max(jitter, stat.jitter ? stat.jitter * 1000 : 0);
+              packetsRecv += pkts;
+              // Only accumulate packet loss deltas for streams that were already actively receiving
+              // on the prior tick, so resuming a paused consumer never counts its pause-gap sequence jump as loss.
+              if (statKey && wasActive && isActive && prevLost !== undefined && rawLost > prevLost) {
+                this.cumulativeActiveInboundLoss += (rawLost - prevLost);
+              } else if (!statKey) {
+                inboundLoss += rawLost;
+              }
+              if (isActive && stat.jitter) {
+                const jitterMs = stat.jitter * 1000;
+                if (stat.kind === 'audio' || stat.mediaType === 'audio') {
+                  activeAudioJitter = Math.max(activeAudioJitter, jitterMs);
+                  hasActiveAudioJitter = true;
+                } else {
+                  activeVideoJitter = Math.max(activeVideoJitter, jitterMs);
+                }
+              }
             }
           });
         }
+        inboundLoss += this.cumulativeActiveInboundLoss;
+
+        // Prefer live ICE candidate-pair RTT + fresh audio RTCP RTT (ignoring frozen inactive simulcast-layer reports),
+        // and prefer active Opus audio jitter (avoiding 200-400ms video frame-gap/simulcast-switch jitter artifacts).
+        const rtt = candidatePairRtt > 0
+          ? Math.max(candidatePairRtt, freshAudioRemoteRtt)
+          : (freshAudioRemoteRtt > 0 ? freshAudioRemoteRtt : freshAnyRemoteRtt);
+        const jitter = hasActiveAudioJitter
+          ? Math.max(activeAudioJitter, freshRemoteJitter)
+          : Math.max(activeVideoJitter, freshRemoteJitter);
 
         if (this.lastMonitorPacketsRecv !== null && packetsRecv > this.lastMonitorPacketsRecv) {
           this.expediteSignalingReconnectIfOffline?.('inbound_rtp_active');
@@ -2112,30 +2226,41 @@ export class WebRTCClient {
           isRepublishing: this.isRepublishing
         });
 
-        // 2. Generate and apply differential adaptation plan
-        const consumersList = Array.from(this.consumerMetadata.values());
-        const plan = this.adaptationController.generateAdaptationPlan(
-          consumersList, 
-          directionalStats.availableDownlinkBps
-        );
+        // 2. Generate and apply differential adaptation plan only when signaling is open
+        // so appliedConsumerState never diverges from actual server consumer state during blackouts.
+        const wsIsOpen = Boolean(this.ws && this.ws.readyState === this.getWsOpenState());
+        const consumersList = Array.from(this.consumerMetadata.values()).filter((meta) => {
+          const consumer = this.consumers.get(meta.consumerId);
+          return Boolean(consumer && !consumer.closed);
+        });
+        const plan = wsIsOpen
+          ? this.adaptationController.generateAdaptationPlan(
+              consumersList, 
+              directionalStats.availableDownlinkBps
+            )
+          : {
+              adaptationEpoch: this.adaptationController.getEpoch(),
+              downlinkTier: directionalStats.downlink,
+              uplinkTier: directionalStats.uplink,
+              uplinkMaxSpatialLayer: directionalStats.uplink === 'GOOD' ? 2 : directionalStats.uplink === 'FAIR' ? 1 : 0,
+              uplinkPausedByNetwork: directionalStats.uplink === 'CRITICAL',
+              changes: [] as any[],
+            };
 
         // 3. Dispatch batched differential layer/pause updates if changes exist
-        if (plan.changes.length > 0) {
-          const willSendAdaptationBatch = Boolean(this.ws && this.ws.readyState === this.getWsOpenState());
-          // Apply local pause reasons (skip duplicate pause_consumer/resume WS frames when set_consumer_adaptation is sent immediately)
+        if (wsIsOpen && plan.changes.length > 0 && this.ws) {
+          // Apply local pause reasons (skip duplicate pause_consumer/resume WS frames because set_consumer_adaptation is sent immediately)
           for (const change of plan.changes) {
             if (typeof change.pausedByNetwork === 'boolean') {
-              this.setConsumerPauseReason(change.consumerId, 'NETWORK', change.pausedByNetwork, willSendAdaptationBatch);
+              this.setConsumerPauseReason(change.consumerId, 'NETWORK', change.pausedByNetwork, true);
             }
           }
 
-          if (willSendAdaptationBatch && this.ws) {
-            this.ws.send(JSON.stringify({
-              type: 'set_consumer_adaptation',
-              adaptationEpoch: plan.adaptationEpoch,
-              changes: plan.changes
-            }));
-          }
+          this.ws.send(JSON.stringify({
+            type: 'set_consumer_adaptation',
+            adaptationEpoch: plan.adaptationEpoch,
+            changes: plan.changes
+          }));
         }
 
         // 4. Adapt local webcam uplink
@@ -2673,12 +2798,22 @@ export class WebRTCClient {
     this.staleWsIceFallbackTimers.clear();
   }
 
-  private markTransportConnectedOrClosed(transportId?: string) {
+  private markTransportConnectedOrClosed(transportId?: string, recoveredToConnected: boolean = false) {
     if (!transportId) return;
+    const wasDisconnected = Boolean(this.transportDisconnectedSince?.has(transportId));
     this.clearIceRestartVerifyTimer?.(transportId);
     this.clearStaleWsIceFallbackTimer?.(transportId);
     this.transportDisconnectedSince?.delete(transportId);
     this.deferredIceRestartTransports?.delete(transportId);
+    if (recoveredToConnected && wasDisconnected) {
+      this.adaptationController?.recoverFromIceReconnect?.(performance.now());
+      this.criticalStrikeCount = 0;
+      this.recoveryStrikeCount = 0;
+      this.restoreNetworkPausedVideo?.();
+      if (this.degradationStage === 'audio_only' && !this.isAudioOnlyMode) {
+        this.setDegradationStage?.('normal', 'Connection restored');
+      }
+    }
   }
 
   private clearSendTransportDisconnectedRecovery() {
@@ -3155,7 +3290,7 @@ export class WebRTCClient {
             this.iceReconnectAttempts = 0;
           }
           this.clearSendTransportDisconnectedRecovery();
-          this.markTransportConnectedOrClosed(this.sendTransport?.id);
+          this.markTransportConnectedOrClosed(this.sendTransport?.id, true);
           this.expediteSignalingReconnectIfOffline?.('send_transport_connected');
         } else if (state === 'disconnected') {
           console.warn('[WebRTC] Republish Send Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
@@ -3194,7 +3329,7 @@ export class WebRTCClient {
           this.iceReconnectAttempts = 0;
         }
         this.clearRecvTransportDisconnectedRecovery();
-        this.markTransportConnectedOrClosed(this.recvTransport?.id);
+        this.markTransportConnectedOrClosed(this.recvTransport?.id, true);
         this.expediteSignalingReconnectIfOffline?.('recv_transport_connected');
       } else if (state === 'disconnected') {
         console.warn('[WebRTC] Republish Receive Transport ICE State disconnected. Scheduling 6s ICE restart recovery...');
@@ -3421,7 +3556,19 @@ export class WebRTCClient {
     this.inFlightConsumerResumes?.clear();
     this.consumerMetadata.clear();
     this.consumerPauseReasons.clear();
+    this.prevRemoteInboundRttMeasurements?.clear();
+    this.prevInboundPacketsByStatId?.clear();
+    this.prevInboundLossByStatId?.clear();
+    this.prevInboundActiveByStatId?.clear();
+    this.cumulativeActiveInboundLoss = 0;
     this.consumeQueue = [];
+    this.cameraSuppressedByNetwork = false;
+    this.criticalStrikeCount = 0;
+    this.recoveryStrikeCount = 0;
+    this.adaptationController?.resetForFreshTransports?.(performance.now());
+    if (this.degradationStage === 'audio_only' && !this.isAudioOnlyMode) {
+      this.setDegradationStage('normal', 'Connection restored');
+    }
 
     // Re-fetch consumers
     try {
@@ -3768,6 +3915,7 @@ export class WebRTCClient {
 
     this.desiredCameraOn = true;
     this.cameraSuppressedByNetwork = false;
+    this.adaptationController?.recoverFromTransientBlackout?.(performance.now());
     this.cameraStartInProgress = false;
     return videoTrack;
     } catch (e) {
@@ -5047,6 +5195,11 @@ export class WebRTCClient {
     this.inFlightConsumes.clear();
     this.inFlightConsumerResumes?.clear();
     this.producerToConsumer.clear();
+    this.prevRemoteInboundRttMeasurements?.clear();
+    this.prevInboundPacketsByStatId?.clear();
+    this.prevInboundLossByStatId?.clear();
+    this.prevInboundActiveByStatId?.clear();
+    this.cumulativeActiveInboundLoss = 0;
     this.sessionGeneration = (this.sessionGeneration || 0) + 1;
     
     this.disableCamera();

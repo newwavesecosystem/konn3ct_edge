@@ -2,6 +2,7 @@ import React from 'react';
 import { render, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WebRTCClient } from '@/lib/webrtc';
+import { NetworkAdaptationController } from '@/lib/network-adaptation-controller';
 import { useVideoHealth } from '@/hooks/useVideoHealth';
 import { AudioRenderer } from '@/lib/meeting-context';
 import * as meetingContext from '@/lib/meeting-context';
@@ -509,6 +510,20 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
           { trackId: 'remote-track-1', isVisible: true },
         ]);
         expect(resumeCalls).toHaveLength(0);
+
+        // Unmounting while hidden (e.g. layout switch when screen share ends) releases VISIBILITY pause
+        await act(async () => {
+          intersectionCb!([{ isIntersecting: false }]);
+        });
+        await act(async () => {
+          view.unmount();
+        });
+        expect(syncVisibilityCalls).toEqual([
+          { trackId: 'remote-track-1', isVisible: false },
+          { trackId: 'remote-track-1', isVisible: true },
+          { trackId: 'remote-track-1', isVisible: false },
+          { trackId: 'remote-track-1', isVisible: true },
+        ]);
       }
     } finally {
       useMeetingSpy.mockRestore();
@@ -516,5 +531,307 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
       (global as any).MediaStream = prevMediaStream;
       HTMLMediaElement.prototype.play = origPlay;
     }
+  });
+
+  it('keeps ANP-04 Poor (9% loss, 340ms RTT) in POOR with primary visible camera active at 180p, while ANP-06 Extreme (18% loss, 650ms RTT) pauses video in CRITICAL (HF002.4 & BOT-04/06/08)', () => {
+    let nowMs = 10_000;
+    const controller = new NetworkAdaptationController(nowMs);
+    const consumers = [
+      { consumerId: 'cam-primary', producerId: 'p1', userId: 'u1', kind: 'video' as const, source: 'camera' as const, isVisibleOnScreen: true },
+      { consumerId: 'cam-secondary', producerId: 'p2', userId: 'u2', kind: 'video' as const, source: 'camera' as const, isVisibleOnScreen: true },
+    ];
+    let recv = 0;
+    let lost = 0;
+    let sent = 0;
+
+    // Warm-up on ANP-01 Strong (20ms RTT, 0% loss)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 20, jitterMs: 3, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+
+    // Apply ANP-04 Poor (350kbps, 340ms RTT, 70ms jitter, 9% loss) for 4s (matching HF002 Check #10)
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 91;
+      lost += 9;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 340, jitterMs: 70, totalBytesSent: sent * 600, totalBytesRecv: recv * 800,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    const poorPlan = controller.generateAdaptationPlan(consumers, 350_000);
+    expect(poorPlan.downlinkTier).toBe('POOR');
+    expect(poorPlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(false);
+    expect(poorPlan.changes.find((c) => c.consumerId === 'cam-primary')?.spatialLayer).toBe(0);
+    expect(poorPlan.changes.find((c) => c.consumerId === 'cam-secondary')?.pausedByNetwork).toBe(true);
+
+    // Even if noisy ANP-04 loss continues (2 ticks at 10% -> CRITICAL pauses cam-primary),
+    // returning to ANP-01 Strong for 4s (2 clean ticks) fast-recovers video immediately.
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 90;
+      lost += 10;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 340, jitterMs: 70, totalBytesSent: sent * 600, totalBytesRecv: recv * 800,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    const noisyCriticalPlan = controller.generateAdaptationPlan(consumers, 350_000);
+    expect(noisyCriticalPlan.downlinkTier).toBe('CRITICAL');
+    expect(noisyCriticalPlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(true);
+
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 20, jitterMs: 3, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    const bwRecoveredPlan = controller.generateAdaptationPlan(consumers, 2_000_000);
+    expect(bwRecoveredPlan.downlinkTier).toBe('POOR');
+    expect(bwRecoveredPlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(false);
+
+    // Apply ANP-06 Extreme (96kbps, 650ms RTT, 140ms jitter, 18% loss) -> CRITICAL pauses all cameras
+    nowMs += 2000;
+    recv += 82;
+    lost += 18;
+    sent += 100;
+    controller.processStatsSnapshot({
+      nowMs, rttMs: 650, jitterMs: 140, totalBytesSent: sent * 200, totalBytesRecv: recv * 200,
+      totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+    });
+    const extremePlan = controller.generateAdaptationPlan(consumers, 96_000);
+    expect(extremePlan.downlinkTier).toBe('CRITICAL');
+    expect(extremePlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(true);
+  });
+
+  it('fast-recovers video within ~4s after a brief 3s-5s blackout single-tick loss spike, ignores zero-loss RTT spikes, and resets stale CRITICAL state on republishMedia (HF002.4 regression)', () => {
+    let nowMs = 10_000;
+    const controller = new NetworkAdaptationController(nowMs);
+    const consumers = [
+      { consumerId: 'cam-1', producerId: 'p1', userId: 'u1', kind: 'video' as const, source: 'camera' as const, isVisibleOnScreen: true },
+    ];
+    let recv = 0;
+    let lost = 0;
+    let sent = 0;
+    let outLost = 0;
+
+    // Warm-up on clean network
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 20, jitterMs: 4, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: outLost,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+
+    // Zero-loss GC/event-loop RTT spike (607ms, 0% loss) must NOT jump to CRITICAL
+    nowMs += 2000;
+    recv += 100;
+    sent += 100;
+    const gcSpike = controller.processStatsSnapshot({
+      nowMs, rttMs: 607, jitterMs: 89, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+      totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: outLost,
+      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+    });
+    expect(gcSpike.downlink).not.toBe('CRITICAL');
+    expect(gcSpike.uplink).not.toBe('CRITICAL');
+
+    // Brief 3s-5s blackout: 1 catch-up RTCP loss burst (70% loss on both directions) -> CRITICAL
+    nowMs += 2000;
+    recv += 40;
+    lost += 90;
+    sent += 40;
+    outLost += 90;
+    controller.processStatsSnapshot({
+      nowMs, rttMs: 120, jitterMs: 30, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+      totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: outLost,
+      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+    });
+    const duringDropPlan = controller.generateAdaptationPlan(consumers, 200_000);
+    expect(duringDropPlan.downlinkTier).toBe('CRITICAL');
+    expect(duringDropPlan.uplinkPausedByNetwork).toBe(true);
+    expect(duringDropPlan.changes.find((c) => c.consumerId === 'cam-1')?.pausedByNetwork).toBe(true);
+
+    // 2 clean 0%-loss ticks (~4s after blackout cleared) -> fast-recovers out of CRITICAL and resumes both remote & local camera
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 120;
+      sent += 120;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 25, jitterMs: 4, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: outLost,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    const recoveredPlan = controller.generateAdaptationPlan(consumers, 2_000_000);
+    expect(recoveredPlan.downlinkTier).not.toBe('CRITICAL');
+    expect(recoveredPlan.uplinkPausedByNetwork).toBe(false);
+    expect(recoveredPlan.changes.find((c) => c.consumerId === 'cam-1')?.pausedByNetwork).toBe(false);
+
+    // After republishMedia() transport replacement, resetForFreshTransports resets stale CRITICAL state & counters
+    nowMs += 2000;
+    controller.processStatsSnapshot({
+      nowMs, rttMs: 20, jitterMs: 4, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+      totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: outLost,
+      framesEncoded: 60, framesDropped: 0, iceState: 'failed', isRepublishing: true,
+    });
+    controller.resetForFreshTransports(nowMs + 1000);
+    const freshPlan = controller.generateAdaptationPlan(consumers, 2_000_000);
+    expect(freshPlan.downlinkTier).toBe('GOOD');
+    expect(freshPlan.uplinkTier).toBe('GOOD');
+    expect(freshPlan.uplinkPausedByNetwork).toBe(false);
+    expect(freshPlan.changes.find((c) => c.consumerId === 'cam-1')?.pausedByNetwork).toBe(false);
+  });
+
+  it('unregisters closed consumer metadata on producer_closed / user_left so a recreated camera consumer is never paused as a secondary tile in POOR (HF002.4 Camera OFF->ON & BOT-10)', async () => {
+    let messageHandler: ((ev: any) => Promise<void>) | undefined;
+    const GlobalWS = (globalThis as any).WebSocket;
+    (globalThis as any).WebSocket = Object.assign(
+      function () {
+        const ws: any = { readyState: 1, send: vi.fn(), close: vi.fn() };
+        Object.defineProperty(ws, 'onmessage', {
+          set(fn) { messageHandler = fn; },
+          get() { return messageHandler; },
+        });
+        return ws;
+      },
+      { OPEN: 1, CLOSED: 3, CONNECTING: 0, CLOSING: 2 }
+    );
+
+    try {
+      const client = new WebRTCClient('room-meta-clean', 'tok', 'part-local');
+      await client.connect();
+      const c1Close = vi.fn();
+      const c2Close = vi.fn();
+
+      (client as any).consumers.set('cons-cam-old', { id: 'cons-cam-old', producerId: 'prod-cam-old', kind: 'video', closed: false, close: c1Close });
+      (client as any).producerToConsumer.set('prod-cam-old', 'cons-cam-old');
+      client.registerConsumerMetadata({
+        consumerId: 'cons-cam-old',
+        producerId: 'prod-cam-old',
+        participantId: 'peer-1',
+        userId: 'user-1',
+        kind: 'video',
+        source: 'camera',
+        isVisibleOnScreen: true,
+      });
+
+      (client as any).consumers.set('cons-peer2', { id: 'cons-peer2', producerId: 'prod-peer2', kind: 'video', closed: false, close: c2Close });
+      (client as any).producerToConsumer.set('prod-peer2', 'cons-peer2');
+      client.registerConsumerMetadata({
+        consumerId: 'cons-peer2',
+        producerId: 'prod-peer2',
+        participantId: 'peer-2',
+        userId: 'user-2',
+        kind: 'video',
+        source: 'camera',
+        isVisibleOnScreen: true,
+      });
+
+      // Remote peer turns camera OFF -> server sends producer_closed
+      await messageHandler!({ data: JSON.stringify({ type: 'producer_closed', producerId: 'prod-cam-old', consumerId: 'cons-cam-old' }) });
+      expect(c1Close).toHaveBeenCalledTimes(1);
+      expect((client as any).consumers.has('cons-cam-old')).toBe(false);
+      expect((client as any).consumerMetadata.has('cons-cam-old')).toBe(false);
+      expect((client as any).producerToConsumer.has('prod-cam-old')).toBe(false);
+
+      // 3rd peer leaves room -> server sends user_left
+      await messageHandler!({ data: JSON.stringify({ type: 'user_left', participantId: 'peer-2', userId: 'user-2' }) });
+      expect(c2Close).toHaveBeenCalledTimes(1);
+      expect((client as any).consumers.has('cons-peer2')).toBe(false);
+      expect((client as any).consumerMetadata.has('cons-peer2')).toBe(false);
+
+      // Brand-new camera consumer after Camera ON is the sole live metadata entry -> stays unpaused even in POOR
+      (client as any).consumers.set('cons-cam-new', { id: 'cons-cam-new', producerId: 'prod-cam-new', kind: 'video', closed: false, close: vi.fn() });
+      client.registerConsumerMetadata({
+        consumerId: 'cons-cam-new',
+        producerId: 'prod-cam-new',
+        participantId: 'peer-1',
+        userId: 'user-1',
+        kind: 'video',
+        source: 'camera',
+        isVisibleOnScreen: true,
+      });
+      const liveMeta = Array.from((client as any).consumerMetadata.values());
+      expect(liveMeta).toHaveLength(1);
+      expect((liveMeta[0] as any).consumerId).toBe('cons-cam-new');
+      client.disconnect();
+    } finally {
+      (globalThis as any).WebSocket = GlobalWS;
+    }
+  });
+
+  it('recovers blackout-induced CRITICAL adaptation state and resumes paused video immediately when ICE recovers disconnected -> connected (HF002.4 30s blackout)', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const controller = new NetworkAdaptationController(0);
+    const videoResume = vi.fn();
+    const sent: any[] = [];
+
+    // Push controller into sustained CRITICAL during a simulated 30s ICE blackout
+    let nowMs = 4000;
+    let recv = 100;
+    let lost = 0;
+    controller.processStatsSnapshot({
+      nowMs, rttMs: 20, jitterMs: 3, totalBytesSent: 100_000, totalBytesRecv: 100_000,
+      totalPacketsSent: 100, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+    });
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 50;
+      lost += 60;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 10_000, jitterMs: 120, totalBytesSent: 120_000, totalBytesRecv: 120_000,
+        totalPacketsSent: 150, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    expect(controller.getCurrentQuality().downlink).toBe('CRITICAL');
+
+    client.adaptationController = controller;
+    client.degradationStage = 'audio_only';
+    client.isAudioOnlyMode = false;
+    client.cameraSuppressedByNetwork = false;
+    client.transportDisconnectedSince = new Map([['recv-t-30s', Date.now() - 25_000]]);
+    client.deferredIceRestartTransports = new Set();
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumerPauseReasons = new Map([['cons-vid-30s', new Set(['NETWORK'])]]);
+    client.consumers = new Map([
+      ['cons-vid-30s', { id: 'cons-vid-30s', kind: 'video', paused: true, closed: false, appData: { source: 'camera' }, track: { id: 't-30s', readyState: 'live' }, resume: videoResume }],
+    ]);
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn((m: string) => sent.push(JSON.parse(m))) };
+    client.request = vi.fn().mockResolvedValue({ consumerId: 'cons-vid-30s' });
+    client.setDegradationStage = vi.fn((stage: string) => { client.degradationStage = stage; });
+
+    // ICE recovers from disconnected -> connected
+    client.markTransportConnectedOrClosed('recv-t-30s', true);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(controller.getCurrentQuality().downlink).toBe('GOOD');
+    expect(client.degradationStage).toBe('normal');
+    expect(client.consumerPauseReasons.get('cons-vid-30s')?.has('NETWORK')).toBe(false);
+    expect(videoResume).toHaveBeenCalledTimes(1);
+    expect(sent.some((m) => m.type === 'request_video_keyframe' && m.consumerId === 'cons-vid-30s')).toBe(true);
   });
 });
