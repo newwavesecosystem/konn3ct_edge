@@ -663,12 +663,13 @@ export class NetworkAdaptationController {
 
     const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
 
-    // Critical fast-path (ANP-06 Extreme: 96kbps / 650ms RTT / 140ms jitter / 18% loss):
-    // Keep ANP-04 Poor (350kbps / 340ms RTT / 70ms jitter / 9% loss) in POOR (low 180p video)
+    // Critical fast-path (ANP-06 Extreme: 96kbps / 650ms RTT / 140ms jitter / 18% loss; Lossy 10%):
+    // Keep brief ANP-04 Poor (350kbps / 340ms RTT / 70ms jitter / 9% loss) in POOR (low 180p video),
+    // enter CRITICAL on sustained >= 6.5% smoothed / >= 9.05% instant loss (Profile 5 Lossy 10%),
     // and never trigger CRITICAL on zero-loss GC/event-loop RTT spikes.
     if (
-      smoothedLossPercent >= 12.0 ||
-      instantLossPercent >= 15.0 ||
+      smoothedLossPercent >= 6.5 ||
+      instantLossPercent >= 9.05 ||
       (rttInflationMs >= 450 && hasLoss) ||
       ((smoothedRttMs >= 700 || instantRttMs >= 750) && hasLoss) ||
       (smoothedJitterMs >= 90 && smoothedLossPercent >= 6.0) ||
@@ -720,8 +721,8 @@ export class NetworkAdaptationController {
     const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
 
     if (
-      smoothedLossPercent >= 12.0 ||
-      instantLossPercent >= 15.0 ||
+      smoothedLossPercent >= 6.5 ||
+      instantLossPercent >= 9.05 ||
       (availableUplinkBps < 100000 && hasLoss) ||
       (rttInflationMs >= 450 && hasLoss) ||
       (smoothedRttMs >= 800 && hasLoss)

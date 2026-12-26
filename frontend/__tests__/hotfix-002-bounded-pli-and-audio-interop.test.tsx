@@ -556,8 +556,8 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
       });
     }
 
-    // Apply ANP-04 Poor (350kbps, 340ms RTT, 70ms jitter, 9% loss) for 6s
-    for (let i = 0; i < 3; i++) {
+    // Apply ANP-04 Poor (350kbps, 340ms RTT, 70ms jitter, 9% loss) for 4s (matching HF002 Check #10)
+    for (let i = 0; i < 2; i++) {
       nowMs += 2000;
       recv += 91;
       lost += 9;
@@ -573,6 +573,37 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
     expect(poorPlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(false);
     expect(poorPlan.changes.find((c) => c.consumerId === 'cam-primary')?.spatialLayer).toBe(0);
     expect(poorPlan.changes.find((c) => c.consumerId === 'cam-secondary')?.pausedByNetwork).toBe(true);
+
+    // Even if noisy ANP-04 loss continues (2 ticks at 10% -> CRITICAL pauses cam-primary),
+    // returning to ANP-01 Strong for 4s (2 clean ticks) fast-recovers video immediately.
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 90;
+      lost += 10;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 340, jitterMs: 70, totalBytesSent: sent * 600, totalBytesRecv: recv * 800,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    const noisyCriticalPlan = controller.generateAdaptationPlan(consumers, 350_000);
+    expect(noisyCriticalPlan.downlinkTier).toBe('CRITICAL');
+    expect(noisyCriticalPlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(true);
+
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 100;
+      sent += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 20, jitterMs: 3, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
+    const bwRecoveredPlan = controller.generateAdaptationPlan(consumers, 2_000_000);
+    expect(bwRecoveredPlan.downlinkTier).toBe('POOR');
+    expect(bwRecoveredPlan.changes.find((c) => c.consumerId === 'cam-primary')?.pausedByNetwork).toBe(false);
 
     // Apply ANP-06 Extreme (96kbps, 650ms RTT, 140ms jitter, 18% loss) -> CRITICAL pauses all cameras
     nowMs += 2000;
