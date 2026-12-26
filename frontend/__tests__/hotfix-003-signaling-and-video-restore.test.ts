@@ -390,6 +390,7 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
     const controller = new NetworkAdaptationController(startMs);
     const consumers = [
       { consumerId: 'c1', producerId: 'p1', userId: 'u1', kind: 'video' as const, source: 'camera' as const, isVisibleOnScreen: true },
+      { consumerId: 'c2', producerId: 'p2', userId: 'u2', kind: 'video' as const, source: 'camera' as const, isVisibleOnScreen: true },
     ];
 
     let nowMs = startMs;
@@ -409,19 +410,22 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
       });
     }
 
-    // Wave 1: CRITICAL -> pauses c1
-    nowMs += 2000;
-    recv += 80;
-    lost += 20;
-    sentPkts += 100;
-    controller.processStatsSnapshot({
-      nowMs, rttMs: 300, jitterMs: 30, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
-      totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
-      framesEncoded: 60, framesDropped: 0, iceState: 'connected',
-    });
+    // Wave 1: CRITICAL (sustained 2 ticks of 20% loss) -> pauses both c1 and c2
+    for (let i = 0; i < 2; i++) {
+      nowMs += 2000;
+      recv += 80;
+      lost += 20;
+      sentPkts += 100;
+      controller.processStatsSnapshot({
+        nowMs, rttMs: 300, jitterMs: 30, totalBytesSent: sentPkts * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sentPkts, totalPacketsRecv: recv, inboundPacketsLost: lost, outboundPacketsLost: 0,
+        framesEncoded: 60, framesDropped: 0, iceState: 'connected',
+      });
+    }
     const wave1Plan = controller.generateAdaptationPlan(consumers, 200_000);
     expect(wave1Plan.downlinkTier).toBe('CRITICAL');
     expect(wave1Plan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBe(true);
+    expect(wave1Plan.changes.find((c) => c.consumerId === 'c2')?.pausedByNetwork).toBe(true);
 
     // Recover CRITICAL -> POOR (18s+ clean ticks)
     for (let i = 0; i < 12; i++) {
@@ -436,11 +440,12 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
       if (s.downlink === 'POOR') break;
     }
     expect(controller.getCurrentQuality().downlink).toBe('POOR');
-    // During POOR, cached pausedByNetwork=true prevents redundant re-pause diffs
+    // During POOR, primary visible camera c1 resumes at 180p (pausedByNetwork=false) while secondary c2 remains cached-paused (no redundant diff)
     const poorPlan = controller.generateAdaptationPlan(consumers, 500_000);
-    expect(poorPlan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBeUndefined();
+    expect(poorPlan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBe(false);
+    expect(poorPlan.changes.find((c) => c.consumerId === 'c2')?.pausedByNetwork).toBeUndefined();
 
-    // Wave 2: POOR -> CRITICAL must invalidate cached pausedByNetwork and emit pausedByNetwork=true again
+    // Wave 2: POOR -> CRITICAL must invalidate cached pausedByNetwork and emit pausedByNetwork=true again for both c1 and c2
     nowMs += 2000;
     recv += 80;
     lost += 20;
@@ -453,6 +458,7 @@ describe('HOTFIX-003 HF003.4 Remediation — Stale Signaling Detach & Video Rest
     const wave2Plan = controller.generateAdaptationPlan(consumers, 200_000);
     expect(wave2Plan.downlinkTier).toBe('CRITICAL');
     expect(wave2Plan.changes.find((c) => c.consumerId === 'c1')?.pausedByNetwork).toBe(true);
+    expect(wave2Plan.changes.find((c) => c.consumerId === 'c2')?.pausedByNetwork).toBe(true);
   });
 
   it('does not exit disconnected degradationStage on GOOD stats while signaling is offline (PR #139 review)', () => {
