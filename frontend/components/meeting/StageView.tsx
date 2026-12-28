@@ -315,14 +315,16 @@ function ResilienceStageOverlay() {
       {degradationStage === "audio_only" && !weakBannerDismissed && (
         <div
           data-testid="weak-connection-banner"
+          role="status"
+          aria-live="polite"
           className={cn(
-            "fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-md flex items-center justify-between gap-2 flex-wrap rounded-full border border-white/15 bg-zinc-900/92 backdrop-blur-md px-3.5 py-1.5 text-xs text-zinc-100 shadow-lg",
+            "fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-md flex items-center justify-between gap-2 flex-wrap rounded-2xl border border-white/15 bg-zinc-900/92 backdrop-blur-md px-3.5 py-2 text-xs text-zinc-100 shadow-lg",
             catchUpSummary ? "top-28" : "top-14"
           )}
         >
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
-            <span className="truncate font-medium">
+            <span className="font-medium leading-snug break-words">
               Audio-Only Mode • Video paused for voice clarity
             </span>
           </div>
