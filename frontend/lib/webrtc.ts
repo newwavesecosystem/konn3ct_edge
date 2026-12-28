@@ -4917,7 +4917,7 @@ export class WebRTCClient {
               this.adaptationController.getCurrentQuality().downlink === 'GOOD' &&
               this.ws?.readyState === this.getWsOpenState()
             ) {
-              this.send({
+              this.ws.send(JSON.stringify({
                 type: 'set_consumer_adaptation',
                 adaptationEpoch: this.adaptationController.getCurrentQuality().epoch,
                 changes: [{
@@ -4927,7 +4927,7 @@ export class WebRTCClient {
                   priority: source === 'screen' ? 255 : 192,
                   pausedByNetwork: false,
                 }],
-              });
+              }));
             }
           } catch (resumeErr) {
             console.error(`[WebRTC] Failed to resume consumer ${id}, closing consumer only (R1):`, resumeErr);
