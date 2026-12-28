@@ -386,12 +386,15 @@ export function ParticipantTile({
   const isRemoteConnectionDropped =
     !isSelf && (webrtcStatus === 'reconnecting' || webrtcStatus === 'disconnected');
 
-  const isCameraEffectivelyOn =
+  const shouldMountVideoElement =
     effectiveVideoState === 'video-active' &&
-    health !== 'black' &&
     participant.networkQuality !== 'reconnecting' &&
     !isRemoteConnectionDropped &&
     (isVisible || isSelf);
+
+  const isCameraEffectivelyOn =
+    shouldMountVideoElement &&
+    health !== 'black';
 
   // Determine diagnosis hint
   let diagnosisHint = 'video-healthy';
@@ -512,9 +515,14 @@ export function ParticipantTile({
       )}
 
       {/* ── Video / avatar area ── */}
-      {isCameraEffectivelyOn ? (
+      {/* HF003.1: Keep <video> mounted when health === 'black' so Chromium can decode arriving
+          IDR frames and useVideoHealth can automatically recover from 'black' -> 'healthy'. */}
+      {shouldMountVideoElement && (
         <div
-          className="absolute inset-0 flex items-center justify-center"
+          className={cn(
+            "absolute inset-0 flex items-center justify-center",
+            !isCameraEffectivelyOn && "opacity-0 pointer-events-none"
+          )}
           style={
             isLarge || effectiveFitMode === "contain"
               ? { backgroundColor: "#14171a" }
@@ -552,7 +560,8 @@ export function ParticipantTile({
             }}
           />
         </div>
-      ) : (
+      )}
+      {!isCameraEffectivelyOn && (
         <div
           className="absolute inset-0 flex items-center justify-center"
           style={{

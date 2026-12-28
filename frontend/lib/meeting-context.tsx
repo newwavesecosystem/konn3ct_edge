@@ -3378,8 +3378,11 @@ export function MeetingProvider({
                         }
                       };
                     } else {
-                      // Do not override isCameraOn to true if audioOnlyMode is active or explicit camera-off
-                      const canonicalCameraOff = p.audioOnlyMode || p.videoSuspendedReason === 'network' || p.isCameraOn === false;
+                      // Do not override isCameraOn to true if audioOnlyMode is active or explicit user camera-off,
+                      // but DO clear stale network suspension when a fresh live video consumer arrives (HF003.1).
+                      const canonicalCameraOff =
+                        p.audioOnlyMode ||
+                        (p.isCameraOn === false && p.videoSuspendedReason !== 'network');
                       const newCameraOn = canonicalCameraOff ? false : true;
                       return { 
                         ...p, 
@@ -3389,6 +3392,7 @@ export function MeetingProvider({
                         cameraConsumerId: consumer.id,
                         cameraTrackId: consumer.track.id,
                         isCameraOn: newCameraOn,
+                        videoSuspendedReason: newCameraOn ? undefined : p.videoSuspendedReason,
                         cameraStats: {
                           ...p.cameraStats,
                           consumerExists: true,

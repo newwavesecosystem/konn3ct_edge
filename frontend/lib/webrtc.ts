@@ -162,6 +162,7 @@ export class WebRTCClient {
   // Telemetry state
   private firstAudioEmitted = false;
   private firstVideoEmitted = false;
+  private iceDisconnectedTickCount = 0;
 
   // Camera state tracking
   public lastCameraErrorName: string | null = null;
@@ -2436,6 +2437,12 @@ export class WebRTCClient {
     const isAudioBreaking =
       directionalStats.overall === 'CRITICAL' && directionalStats.downlinkLossPercent >= 30;
 
+    if (iceState === 'disconnected') {
+      this.iceDisconnectedTickCount++;
+    } else {
+      this.iceDisconnectedTickCount = 0;
+    }
+
     if (isAudioBreaking) {
       this.criticalStrikeCount++;
       this.recoveryStrikeCount = 0;
@@ -2450,9 +2457,9 @@ export class WebRTCClient {
         }
         this.setDegradationStage('transcript_only', 'Very weak internet — switched to Live Captions Mode');
       }
-    } else if (directionalStats.overall === 'CRITICAL' || iceState === 'disconnected' || iceState === 'failed') {
-      // Only show the audio_only banner on genuine CRITICAL congestion (when video is actually paused)
-      // or ICE disconnected — keep POOR completely silent (background simulcast ABR only).
+    } else if (directionalStats.overall === 'CRITICAL' || this.iceDisconnectedTickCount >= 2 || iceState === 'failed') {
+      // Only show the audio_only banner on genuine CRITICAL congestion (when video is actually paused),
+      // failed ICE, or sustained ICE disconnected (>= 2 ticks / ~4s) — never on a single-tick 320ms RTT blip (HF003.1).
       this.criticalStrikeCount = 0;
       this.recoveryStrikeCount = 0;
       if (!this.degradedSinceTimestamp) this.degradedSinceTimestamp = Date.now();
@@ -3377,7 +3384,12 @@ export class WebRTCClient {
             codec: videoCodec,
             codecOptions: { videoGoogleStartBitrate: 1000 }
           });
-          if (isVideoPaused) this.localVideoProducer.pause();
+          if (isVideoPaused) {
+            this.localVideoProducer.pause();
+          } else {
+            // HF003.1: Notify peers that camera is active after republish so stale network-suspended UI clears
+            this.sendCameraState(true, false);
+          }
           console.log('camera_reconnect_republish_completed');
         } catch (err) {
           console.log('camera_reconnect_republish_failed', err);
@@ -4899,6 +4911,24 @@ export class WebRTCClient {
           try {
             await this.resumeConsumerOnServer(consumer.id);
             console.log(`[WebRTC] Consumer ${id} successfully resumed! Media should flow now.`);
+            // HF003.1: Immediately request High layer on GOOD downlink so 2-party calls don't start at 80x60 Layer 0
+            if (
+              consumerKind === 'video' &&
+              this.adaptationController.getCurrentQuality().downlink === 'GOOD' &&
+              this.ws?.readyState === this.getWsOpenState()
+            ) {
+              this.send({
+                type: 'set_consumer_adaptation',
+                adaptationEpoch: this.adaptationController.getCurrentQuality().epoch,
+                changes: [{
+                  consumerId: consumer.id,
+                  spatialLayer: 2,
+                  temporalLayer: 2,
+                  priority: source === 'screen' ? 255 : 192,
+                  pausedByNetwork: false,
+                }],
+              });
+            }
           } catch (resumeErr) {
             console.error(`[WebRTC] Failed to resume consumer ${id}, closing consumer only (R1):`, resumeErr);
             // Targeted cleanup of failed consumer ONLY — NEVER close shared recvTransport (R1)
@@ -5272,6 +5302,10 @@ export class WebRTCClient {
         }
         if (this.isTurnCredentialExpired() || this.isTurnCredentialExpiringSoon()) {
           this.refreshTurnCredentials().catch(() => {});
+        }
+        // HF003.1 (J4): Resume any network-paused remote video consumers when returning from background tab
+        if (!this.isAudioOnlyMode && this.degradationStage === 'normal') {
+          this.restoreNetworkPausedVideo();
         }
       }
     }
