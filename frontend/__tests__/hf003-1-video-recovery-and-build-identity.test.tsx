@@ -84,4 +84,57 @@ describe('HF003.1 Dec 28 Remediation — High Layer Allocation, Hysteresis & Bui
       else process.env.NEXT_PUBLIC_BUILD_SHA = prev;
     }
   });
+
+  it('unpauses network-suppressed camera producer and broadcasts camera_state(true, false) on republishMedia (20s/30s blackout)', async () => {
+    const client = new WebRTCClient('room-blk', 'u1', 'User 1');
+    const pauseSpy = vi.fn();
+    const sendCameraStateSpy = vi.spyOn(client, 'sendCameraState').mockReturnValue('evt-1');
+
+    (client as any).ws = { readyState: 1, send: vi.fn() };
+    (client as any).getWsOpenState = () => 1;
+    (client as any).device = {
+      rtpCapabilities: { codecs: [{ kind: 'video', mimeType: 'video/VP8' }] },
+      createSendTransport: vi.fn(() => ({
+        id: 'send-2',
+        on: vi.fn(),
+        close: vi.fn(),
+        produce: vi.fn(async () => ({
+          id: 'prod-vid-2',
+          track: { readyState: 'live', kind: 'video' },
+          paused: false,
+          closed: false,
+          pause: pauseSpy,
+          resume: vi.fn(),
+        })),
+      })),
+      createRecvTransport: vi.fn(() => ({
+        id: 'recv-2',
+        on: vi.fn(),
+        close: vi.fn(),
+      })),
+    };
+    (client as any).request = vi.fn(async (action: string) => {
+      if (action === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+      if (action === 'createWebRtcTransport') return { transportParams: { id: 't-new' } };
+      if (action === 'getProducers') return { producers: [] };
+      return {};
+    });
+    (client as any).desiredMicMuted = true;
+    (client as any).audioConnectionStatus = 'not_started';
+    (client as any).cameraSuppressedByNetwork = true;
+    (client as any).isAudioOnlyMode = false;
+    (client as any).cameraPausedByMobileBackground = false;
+    const mockVideoTrack = { readyState: 'live', kind: 'video', enabled: false };
+    (client as any).localVideoProducer = {
+      id: 'prod-vid-old',
+      paused: true,
+      track: mockVideoTrack,
+    };
+
+    await (client as any).republishMedia();
+
+    expect(mockVideoTrack.enabled).toBe(true);
+    expect(pauseSpy).not.toHaveBeenCalled();
+    expect(sendCameraStateSpy).toHaveBeenCalledWith(true, false);
+  });
 });

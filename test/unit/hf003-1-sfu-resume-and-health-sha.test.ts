@@ -31,4 +31,11 @@ describe('HF003.1 Dec 28 Remediation — Server Resume Keyframe, Deadlock Guard 
     expect(rootDocker).toContain('ARG BUILD_SHA=unknown');
     expect(feDocker).toContain('ARG NEXT_PUBLIC_BUILD_SHA=unknown');
   });
+
+  it('syncs client.isCameraOn=true when live unpaused camera video producer is created and overlays live camera state in getActiveRoomParticipants', () => {
+    const serverSrc = fs.readFileSync(path.resolve(__dirname, '../../src/signaling/server.ts'), 'utf8');
+    expect(serverSrc).toContain("if (data.kind === 'video' && source === 'camera' && !startPaused) {");
+    expect(serverSrc).toContain('client.isCameraOn = true;');
+    expect(serverSrc).toContain('isCameraOn: lc.isCameraOn,');
+  });
 });

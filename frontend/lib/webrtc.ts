@@ -3238,7 +3238,10 @@ export class WebRTCClient {
       this.rawAudioTrack = audioTrack;
     }
     const shouldRecoverAudio = !this.isRecorderMode && (!!audioTrack || !this.desiredMicMuted || this.audioConnectionStatus !== 'not_started');
-    const isVideoPaused = this.localVideoProducer?.paused;
+    // HF003.1: Do not carry over automatic network-adaptation pause onto freshly republished transports
+    // (20s/30s blackout recovery). Only preserve pause if user explicitly enabled Audio-Only or backgrounded mobile.
+    const wasPausedOnlyByNetwork = this.cameraSuppressedByNetwork && !this.isAudioOnlyMode && !this.cameraPausedByMobileBackground;
+    const isVideoPaused = wasPausedOnlyByNetwork ? false : this.localVideoProducer?.paused;
     
     // Check screen share track
     const screenTrack = this.localScreenTrack;
@@ -3375,6 +3378,12 @@ export class WebRTCClient {
           ) || this.device?.rtpCapabilities?.codecs?.find(
             (c: any) => c.mimeType.toLowerCase() === 'video/h264' && c.parameters?.['profile-level-id'] === '42e01f'
           );
+
+          // HF003.1: mediasoup-client producer.pause() sets track.enabled = false on the underlying
+          // MediaStreamTrack. Re-enable the track before republishing unpaused video after a blackout.
+          if (!isVideoPaused && videoTrack.enabled === false) {
+            videoTrack.enabled = true;
+          }
 
           this.localVideoProducer = await this.sendTransport.produce({ 
             track: videoTrack,

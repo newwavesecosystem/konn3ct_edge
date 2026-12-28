@@ -1245,7 +1245,18 @@ export async function getActiveRoomParticipants(roomId: string, options?: { thro
         if ((activeIdentityKeys.has(idKey) || isLocalActive || isRecentlySynced) && !seenUserIds.has(p.userId) && !seenParticipantIds.has(p.participantId)) {
           seenUserIds.add(p.userId);
           seenParticipantIds.add(p.participantId);
-          activeParticipants.push(p);
+          // HF003.1: Overlay live in-memory camera state for locally active clients so a debounced
+          // Redis snapshot (e.g. isCameraOn=false written on reconnect) never overwrites live video state.
+          activeParticipants.push(
+            isLocalActive && lc
+              ? {
+                  ...p,
+                  isCameraOn: lc.isCameraOn,
+                  audioOnlyMode: lc.audioOnlyMode,
+                  videoSuspendedReason: lc.videoSuspendedReason,
+                }
+              : p
+          );
         } else {
           // Stale ghost participant from previous connection / ungraceful disconnect
           toDelete.push(pId);
@@ -5252,6 +5263,15 @@ export function initializeSignaling(server: Server) {
         // Track for late joiners — store appData and paused state so late joiners know source type and mute state
         const newProd = { producerId, userId, participantId: client.participantId, name: client.name, role: client.role, kind: data.kind, appData, paused: startPaused };
         await redis.hset(`room:${roomId}:producers`, producerId, JSON.stringify(newProd));
+
+        // HF003.1: Keep authoritative server camera state in sync with live unpaused camera video production
+        // so reconnect/republish room-state broadcasts never report isCameraOn=false while video is live.
+        if (data.kind === 'video' && source === 'camera' && !startPaused) {
+          client.isCameraOn = true;
+          client.audioOnlyMode = false;
+          delete client.videoSuspendedReason;
+          syncRoomStateToRedis(roomId, client.roomSlug);
+        }
 
         client.ws.send(JSON.stringify({ type: 'produced', id: producerId, kind: data.kind, requestId: data.requestId, paused: startPaused }));
         if (clientEventId) emitActionAck(client, clientEventId, 'produce', producerId, 'accepted');
