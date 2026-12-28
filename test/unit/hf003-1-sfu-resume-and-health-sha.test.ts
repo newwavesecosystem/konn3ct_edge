@@ -5,7 +5,7 @@ import path from 'path';
 describe('HF003.1 Dec 28 Remediation — Server Resume Keyframe, Deadlock Guard & Build Identity', () => {
   it('requests a server-side IDR keyframe on paused -> resumed video consumer transitions in src/media/sfu.ts', () => {
     const sfuSrc = fs.readFileSync(path.resolve(__dirname, '../../src/media/sfu.ts'), 'utf8');
-    expect(sfuSrc).toContain("if (consumer.kind === 'video') {");
+    expect(sfuSrc).toContain("if (consumer.kind === 'video' && typeof consumer.requestKeyFrame === 'function') {");
     expect(sfuSrc).toContain('consumer.requestKeyFrame().catch(');
   });
 

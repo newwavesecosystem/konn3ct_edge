@@ -779,7 +779,7 @@ export async function resumeConsumer(consumerId: string, clientCleanupStarted?: 
     await consumer.resume();
     // HF003.1: Request 1 server-side IDR keyframe on paused -> resumed video transitions
     // so decoders do not stall on inbound P-frames after blackouts, Restore, or screen-share exit.
-    if (consumer.kind === 'video') {
+    if (consumer.kind === 'video' && typeof consumer.requestKeyFrame === 'function') {
       consumer.requestKeyFrame().catch((kfErr: any) => {
         logger.warn(`[SFU] Non-fatal requestKeyFrame warning after resuming video consumer ${consumerId}:`, kfErr?.message || kfErr);
       });
