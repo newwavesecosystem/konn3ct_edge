@@ -218,6 +218,7 @@ export function StageView() {
 
 function ResilienceStageOverlay() {
   const {
+    currentUser,
     degradationStage,
     degradationReason,
     enterTranscriptOnlyMode,
@@ -323,7 +324,9 @@ function ResilienceStageOverlay() {
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
             <span className="truncate font-medium">
-              Audio-Only Mode • Video paused for voice clarity
+              {currentUser?.isCameraOn && currentUser?.videoTrack && !currentUser?.audioOnlyMode
+                ? "Audio-Only Mode • Incoming video paused for voice clarity"
+                : "Audio-Only Mode • Video paused for voice clarity"}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

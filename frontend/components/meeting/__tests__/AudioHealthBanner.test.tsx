@@ -1,10 +1,13 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, it, expect, vi } from 'vitest';
+import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { AudioHealthBanner } from '../AudioHealthBanner';
 import type { AudioFaultDiagnosis } from '@/lib/audio-fault-discriminator';
 
 describe('AudioHealthBanner', () => {
+  afterEach(() => {
+    cleanup();
+  });
   it('renders nothing when diagnosis is HEALTHY', () => {
     const healthy: AudioFaultDiagnosis = {
       domain: 'HEALTHY',

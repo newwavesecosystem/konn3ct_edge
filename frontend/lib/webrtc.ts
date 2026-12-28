@@ -820,12 +820,8 @@ export class WebRTCClient {
             }
             this.manualTranscriptSurvivalMode = false;
             this.criticalStrikeCount = 0;
-            if (this.degradationStage === 'disconnected' || this.degradationStage === 'transcript_only') {
-              this.adaptationController?.recoverFromTransientBlackout?.(performance.now());
-              this.resumePausedAudioConsumers();
-              this.restoreNetworkPausedVideo();
-              this.setDegradationStage('normal', 'Connection restored');
-            }
+            const shouldRestoreDegradationOnHealthyResume =
+              this.degradationStage === 'disconnected' || this.degradationStage === 'transcript_only';
             if (
               this.preferredCaptionLanguage &&
               this.preferredCaptionLanguage !== 'original' &&
@@ -870,6 +866,12 @@ export class WebRTCClient {
 
               if (msg.mediaState !== 'reset' && sendHealthy && recvHealthy && !requiresDeferredRepublish) {
                 console.log("[WebRTC] Session resumed with healthy existing transports. Reconciling remote producers without duplicate republish...");
+                if (shouldRestoreDegradationOnHealthyResume) {
+                  this.adaptationController?.recoverFromTransientBlackout?.(performance.now());
+                  this.resumePausedAudioConsumers();
+                  this.restoreNetworkPausedVideo();
+                  this.setDegradationStage('normal', 'Connection restored');
+                }
                 if (!this.isRecorderMode) {
                   if (this.localAudioProducer && !this.localAudioProducer.closed && this.rawAudioTrack?.readyState === 'live') {
                     if (this.audioConnectionTimeoutId) {
@@ -940,6 +942,9 @@ export class WebRTCClient {
             } else {
               // First time active or fresh device load
               this.initializeMediasoup().then(async () => {
+                if (shouldRestoreDegradationOnHealthyResume) {
+                  this.setDegradationStage('normal', 'Connection restored');
+                }
                 // Transition to 'connected' as soon as local Mediasoup device & transports are ready
                 // so the user enters the meeting stage immediately (matching Zoom / Meet / Teams)
                 // while existing remote streams attach progressively in parallel batches.
@@ -2268,11 +2273,13 @@ export class WebRTCClient {
           if (plan.uplinkPausedByNetwork && !this.cameraSuppressedByNetwork) {
             this.cameraSuppressedByNetwork = true;
             this.localVideoProducer.pause();
+            this.sendCameraState(false, false, 'network');
             console.log('[ADAPTATION] Camera publication paused by network due to uplink CRITICAL');
           } else if (!plan.uplinkPausedByNetwork && this.cameraSuppressedByNetwork) {
             this.cameraSuppressedByNetwork = false;
             if (this.desiredCameraOn && !this.hostCameraBlocked) {
               this.localVideoProducer.resume();
+              this.sendCameraState(true, false);
               console.log('[ADAPTATION] Camera publication resumed after uplink recovery');
             }
           }
@@ -2471,6 +2478,13 @@ export class WebRTCClient {
         this.resumePausedAudioConsumers();
         this.setDegradationStage('audio_only', 'Connection improving — audio is back');
       } else if (this.degradationStage === 'audio_only') {
+        const recvTransportBroken =
+          Boolean(this.recvTransport) &&
+          (this.recvTransport.connectionState === 'disconnected' || this.recvTransport.connectionState === 'failed');
+        if (this.isRepublishing || recvTransportBroken) {
+          this.recoveryStrikeCount = 0;
+          return;
+        }
         // Allow audio_only -> normal recovery after 4 consecutive non-CRITICAL ticks (~8s)
         // once NetworkAdaptationController has already satisfied its 18s CRITICAL -> POOR dwell,
         // so POOR background ABR or CPU-capped uplink never traps users in audio_only past 65s.
@@ -2493,6 +2507,13 @@ export class WebRTCClient {
     } else if (directionalStats.overall === 'GOOD') {
       this.criticalStrikeCount = 0;
       if (this.degradationStage !== 'normal' && this.degradationStage !== 'disconnected') {
+        const recvTransportBroken =
+          Boolean(this.recvTransport) &&
+          (this.recvTransport.connectionState === 'disconnected' || this.recvTransport.connectionState === 'failed');
+        if (this.isRepublishing || recvTransportBroken) {
+          this.recoveryStrikeCount = 0;
+          return;
+        }
         this.recoveryStrikeCount++;
         if (this.recoveryStrikeCount >= 2) {
           this.recoveryStrikeCount = 0;
@@ -3091,6 +3112,18 @@ export class WebRTCClient {
     if (isSend) this.sendIceReconnectAttempts++;
     if (isRecv) this.recvIceReconnectAttempts++;
 
+    // If a prior ICE restart on this exact transport already failed to reconnect, replace transports via republishMedia()
+    // instead of looping restart_ice every 15s forever (HF002.4 infinite ICE-restart fix).
+    const attemptsForDirection = isSend ? this.sendIceReconnectAttempts : isRecv ? this.recvIceReconnectAttempts : 0;
+    if (attemptsForDirection > 2) {
+      console.warn(
+        `[WebRTC] Transport ${transport.id} exceeded ${attemptsForDirection - 1} ICE restart attempts without connecting; falling back to republishMedia().`
+      );
+      this.clearIceRestartVerifyTimer(transport.id);
+      this.republishMedia().catch((e) => this.logRecoverableSignalingError('fallback republishMedia after repeated ICE restart', e));
+      return;
+    }
+
     this.iceRestartInFlight.add(transport.id);
     this.emitTelemetry?.('ice_restart_started', {
       transportId: transport.id,
@@ -3123,24 +3156,33 @@ export class WebRTCClient {
           direction: isSend ? 'send' : isRecv ? 'recv' : 'unknown',
         });
 
-        // Verify ICE actually reconnects; if still disconnected/failed after 2.5s, fall back to republishMedia()
+        // Verify ICE actually reconnects; if still disconnected/failed after 2.5s (or stuck connecting after 6.5s), fall back to republishMedia()
         this.clearIceRestartVerifyTimer(transport.id);
-        const verifyTimer = setTimeout(() => {
-          this.iceRestartVerifyTimers.delete(transport.id);
-          if (this.isIntentionalDisconnect || this.isRepublishing) return;
-          if (this.isSignalingOfflineOrReconnecting()) {
-            this.pendingMediaRepublishOnReconnect = true;
-            this.ensureSignalingReconnectScheduled();
-            return;
-          }
-          const stillActive = this.sendTransport === transport || this.recvTransport === transport;
-          const state = transport.connectionState;
-          if (stillActive && (state === 'disconnected' || state === 'failed')) {
-            console.warn(`[WebRTC] Transport ${transport.id} remained ${state} ${this.ICE_RESTART_VERIFY_MS}ms after ICE restart. Falling back to republishMedia()...`);
-            this.republishMedia().catch((e) => this.logRecoverableSignalingError('fallback republishMedia after verify timer', e));
-          }
-        }, this.ICE_RESTART_VERIFY_MS);
-        this.iceRestartVerifyTimers.set(transport.id, verifyTimer);
+        const scheduleVerify = (delayMs: number, allowConnectingGrace: boolean) => {
+          const verifyTimer = setTimeout(() => {
+            this.iceRestartVerifyTimers.delete(transport.id);
+            if (this.isIntentionalDisconnect || this.isRepublishing) return;
+            if (this.isSignalingOfflineOrReconnecting()) {
+              this.pendingMediaRepublishOnReconnect = true;
+              this.ensureSignalingReconnectScheduled();
+              return;
+            }
+            const stillActive = this.sendTransport === transport || this.recvTransport === transport;
+            const state = transport.connectionState;
+            if (!stillActive || state === 'connected' || state === 'closed') return;
+            if (state === 'disconnected' || state === 'failed') {
+              console.warn(`[WebRTC] Transport ${transport.id} remained ${state} after ICE restart. Falling back to republishMedia()...`);
+              this.republishMedia().catch((e) => this.logRecoverableSignalingError('fallback republishMedia after verify timer', e));
+            } else if (state === 'connecting' && allowConnectingGrace) {
+              scheduleVerify(4000, false);
+            } else if (state !== 'connected') {
+              console.warn(`[WebRTC] Transport ${transport.id} remained stuck in '${state}' after ICE restart grace. Falling back to republishMedia()...`);
+              this.republishMedia().catch((e) => this.logRecoverableSignalingError('fallback republishMedia after connecting grace', e));
+            }
+          }, delayMs);
+          this.iceRestartVerifyTimers.set(transport.id, verifyTimer);
+        };
+        scheduleVerify(this.ICE_RESTART_VERIFY_MS, true);
       }
     } catch (err: any) {
       this.clearIceRestartVerifyTimer(transport.id);
@@ -3236,7 +3278,28 @@ export class WebRTCClient {
     // Check screen share track
     const screenTrack = this.localScreenTrack;
 
-    // Clean up old transports
+    // Clean up old transports and old consumers BEFORE creating new transports so in-flight
+    // newProducer events can never be consumed on the new recvTransport and then wiped at the end.
+    // Preserve lastVideoKeyframeRequestAt & videoKeyframeRequestHistory across republishMedia()
+    // so transport/consumer replacement never resets the 5s cooldown or 3-PLI/60s cap (HF002.4 / GOV-006).
+    this.consumers?.forEach((consumer) => {
+      try { consumer.close(); } catch { /* ignore */ }
+    });
+    this.consumers?.clear();
+    this.producerToConsumer?.clear();
+    this.inFlightConsumes?.clear();
+    this.inFlightConsumerResumes?.clear();
+    this.consumerMetadata?.clear();
+    this.consumerPauseReasons?.clear();
+    this.prevRemoteInboundRttMeasurements?.clear();
+    this.prevInboundPacketsByStatId?.clear();
+    this.prevInboundLossByStatId?.clear();
+    this.prevInboundActiveByStatId?.clear();
+    this.cumulativeActiveInboundLoss = 0;
+    this.consumeQueue = [];
+    this.sendIceReconnectAttempts = 0;
+    this.recvIceReconnectAttempts = 0;
+
     if (this.sendTransport) this.sendTransport.close();
     if (this.recvTransport) this.recvTransport.close();
     
@@ -3375,9 +3438,22 @@ export class WebRTCClient {
             appData: { source: 'camera' },
             encodings,
             codec: videoCodec,
-            codecOptions: { videoGoogleStartBitrate: 1000 }
+            codecOptions: { videoGoogleStartBitrate: 1000 },
+            zeroRtpOnPause: true
           });
-          if (isVideoPaused) this.localVideoProducer.pause();
+          // Do not carry over transient network-induced pause into a freshly republished camera producer
+          const shouldStayPaused = Boolean(
+            !this.desiredCameraOn ||
+            this.hostCameraBlocked ||
+            this.isAudioOnlyMode ||
+            (isVideoPaused && !this.cameraSuppressedByNetwork)
+          );
+          if (shouldStayPaused) {
+            this.localVideoProducer.pause();
+          } else {
+            this.cameraSuppressedByNetwork = false;
+            this.sendCameraState(true, false);
+          }
           console.log('camera_reconnect_republish_completed');
         } catch (err) {
           console.log('camera_reconnect_republish_failed', err);
@@ -3543,45 +3619,32 @@ export class WebRTCClient {
     }
     
     this.emitTelemetry('media_recovery_completed');
-    
-    // Cleanup old ghosts before re-fetching
-    // Preserve lastVideoKeyframeRequestAt & videoKeyframeRequestHistory across republishMedia()
-    // so transport/consumer replacement never resets the 5s cooldown or 3-PLI/60s cap (HF002.4 / GOV-006).
-    this.consumers.forEach((consumer) => {
-      consumer.close();
-    });
-    this.consumers.clear();
-    this.producerToConsumer.clear();
-    this.inFlightConsumes.clear();
-    this.inFlightConsumerResumes?.clear();
-    this.consumerMetadata.clear();
-    this.consumerPauseReasons.clear();
-    this.prevRemoteInboundRttMeasurements?.clear();
-    this.prevInboundPacketsByStatId?.clear();
-    this.prevInboundLossByStatId?.clear();
-    this.prevInboundActiveByStatId?.clear();
-    this.cumulativeActiveInboundLoss = 0;
-    this.consumeQueue = [];
+
     this.cameraSuppressedByNetwork = false;
     this.criticalStrikeCount = 0;
     this.recoveryStrikeCount = 0;
     this.adaptationController?.resetForFreshTransports?.(performance.now());
-    if (this.degradationStage === 'audio_only' && !this.isAudioOnlyMode) {
+    if (
+      (this.degradationStage === 'audio_only' ||
+        this.degradationStage === 'disconnected' ||
+        this.degradationStage === 'transcript_only') &&
+      !this.isAudioOnlyMode
+    ) {
       this.setDegradationStage('normal', 'Connection restored');
     }
 
-    // Re-fetch consumers
+    // Re-fetch consumers on the fresh recvTransport (allowDuringRepublish=true so queued external newProducer events don't race)
     try {
       const res = await this.request('getProducers', 'producersList');
       for (const p of res.producers || []) {
         try {
-          await this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData);
+          await this.consumeRemoteStream(p.producerId, p.participantId, p.userId, p.name, p.kind, p.appData, 0, true);
         } catch (err) {
           console.error(`Failed to consume producer ${p.producerId}:`, err);
         }
       }
 
-      // Drain any newProducer events queued while recvTransport was null during republishMedia()
+      // Drain any newProducer events queued while republishMedia() was rebuilding transports
       if (this.pendingConsumes.length > 0) {
         const queued = this.pendingConsumes.splice(0, this.pendingConsumes.length);
         console.log(`[WebRTC] Draining ${queued.length} queued consume requests after republishMedia()...`);
@@ -3590,7 +3653,7 @@ export class WebRTCClient {
             continue;
           }
           try {
-            await this.consumeRemoteStream(req.producerId, req.producerParticipantId, req.producerUserId, req.userName, req.kind, req.appData);
+            await this.consumeRemoteStream(req.producerId, req.producerParticipantId, req.producerUserId, req.userName, req.kind, req.appData, 0, true);
           } catch (err) {
             console.error(`Failed to consume queued producer ${req.producerId}:`, err);
           }
@@ -3891,7 +3954,8 @@ export class WebRTCClient {
         encodings,
         ...(videoCodec ? { codec: videoCodec } : {}),
         codecOptions: { videoGoogleStartBitrate: 1000 },
-        appData: { source: 'camera' } 
+        appData: { source: 'camera' },
+        zeroRtpOnPause: true
       });
 
       this.localVideoProducer.on('trackended', () => {
@@ -4515,7 +4579,8 @@ export class WebRTCClient {
           appData: { source: 'camera' },
           encodings,
           codec: videoCodec,
-          codecOptions: { videoGoogleStartBitrate: this.isLowBandwidth ? 50 : 1000 }
+          codecOptions: { videoGoogleStartBitrate: this.isLowBandwidth ? 50 : 1000 },
+          zeroRtpOnPause: true
         });
         this.selectedVideoInputId = deviceId;
         this.cameraSwitchInProgress = false;
@@ -4574,7 +4639,7 @@ export class WebRTCClient {
     } else if (this.localAudioProducer.paused) {
       this.localAudioProducer.resume();
       this.setAudioConnectionStatus('connected');
-    } else if (this.audioConnectionStatus === 'failed') {
+    } else if (this.audioConnectionStatus === 'failed' || this.audioConnectionStatus === 'muted') {
       this.setAudioConnectionStatus('connected');
     }
     if (this.rawAudioTrack) {
@@ -4798,12 +4863,12 @@ export class WebRTCClient {
     this.consumeQueueProcessing = false;
   }
 
-  private async consumeRemoteStream(producerId: string, producerParticipantId: string | undefined, producerUserId: string, userName: string | undefined, kind: string, appData?: Record<string, any>, retryCount: number = 0) {
+  private async consumeRemoteStream(producerId: string, producerParticipantId: string | undefined, producerUserId: string, userName: string | undefined, kind: string, appData?: Record<string, any>, retryCount: number = 0, allowDuringRepublish: boolean = false) {
     if (this.participantId && producerParticipantId === this.participantId) {
       console.log(`[WebRTC] consume_request_skipped_self_producer for ${kind} (producer: ${producerId})`);
       return;
     }
-    if (!this.device || !this.recvTransport) {
+    if (!this.device || !this.recvTransport || (this.isRepublishing && !allowDuringRepublish)) {
       console.log(`[WebRTC] Queuing consume request for ${kind} (producer: ${producerId}) until transport is ready`);
       this.pendingConsumes.push({ producerId, producerParticipantId, producerUserId, userName, kind, appData });
       return;
@@ -4833,7 +4898,7 @@ export class WebRTCClient {
     const consumePromise = (async () => {
       let consumer: Consumer | null = null;
       try {
-        const { id, kind: consumerKind, rtpParameters } = await this.request('consume', 'consumed', {
+        const { id, kind: consumerKind, rtpParameters, producerPaused } = await this.request('consume', 'consumed', {
           transportId: this.recvTransport!.id,
           producerId,
           rtpCapabilities: this.device!.rtpCapabilities
@@ -4845,7 +4910,11 @@ export class WebRTCClient {
           producerId,
           kind: consumerKind,
           rtpParameters,
-          appData: { source } // Carry source tag forward to onNewConsumer callback
+          // Carry source tag and authoritative SFU producer pause state forward to onNewConsumer callback
+          appData: {
+            source,
+            ...(typeof producerPaused === 'boolean' ? { producerPaused } : {}),
+          }
         });
 
         this.consumers.set(consumer.id, consumer);
@@ -4974,6 +5043,7 @@ export class WebRTCClient {
       this.cameraSuppressedByNetwork = false;
       if (this.desiredCameraOn && !this.hostCameraBlocked) {
         this.localVideoProducer.resume();
+        this.sendCameraState(true, false);
         console.log('[ADAPTATION] Camera publication resumed after network recovery');
       }
     }
@@ -5005,6 +5075,7 @@ export class WebRTCClient {
       this.cameraSuppressedByNetwork = false;
       if (this.desiredCameraOn && !this.hostCameraBlocked) {
         this.localVideoProducer.resume();
+        this.sendCameraState(true, false);
         console.log('[ADAPTATION] Camera publication resumed via Restore Video');
       }
     } else if (this.cameraWasOnBeforeAudioOnly && !this.localVideoProducer && !this.hostCameraBlocked) {

@@ -98,8 +98,11 @@ export const generalLimiter = rateLimit({
   keyGenerator: verifiedIpKeyGenerator,
   validate: false,
   handler: rateLimitHandler,
-  // Skip rate limiting for health checks
-  skip: (req: Request) => req.path.startsWith('/health') || req.path.startsWith('/healthz'),
+  // Skip rate limiting for health and build-version probes
+  skip: (req: Request) =>
+    req.path.startsWith('/health') ||
+    req.path.startsWith('/healthz') ||
+    req.path === '/version',
 });
 
 /**

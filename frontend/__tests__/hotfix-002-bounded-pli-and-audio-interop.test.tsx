@@ -834,4 +834,182 @@ describe('HOTFIX-002 Bounded PLI Keyframe Recovery & Combined HOTFIX-001 Interop
     expect(videoResume).toHaveBeenCalledTimes(1);
     expect(sent.some((m) => m.type === 'request_video_keyframe' && m.consumerId === 'cons-vid-30s')).toBe(true);
   });
+
+  it('produces camera with zeroRtpOnPause:true, clears stale cameraSuppressedByNetwork during republishMedia, and broadcasts camera_state on resume (Zero-Black-Card regression)', async () => {
+    const sent: any[] = [];
+    const videoTrack = { id: 'cam-track-1', kind: 'video', readyState: 'live', enabled: true, stop: vi.fn() } as unknown as MediaStreamTrack;
+    const audioTrack = { id: 'mic-track-1', kind: 'audio', readyState: 'live', enabled: false, stop: vi.fn() } as unknown as MediaStreamTrack;
+    const producePause = vi.fn();
+    const produceResume = vi.fn();
+    const produceMock = vi.fn().mockImplementation(async (opts: any) => ({
+      id: opts?.track?.kind === 'audio' ? 'prod-aud-new' : 'prod-cam-new',
+      closed: false,
+      paused: false,
+      track: opts?.track,
+      pause: producePause,
+      resume: produceResume,
+      on: vi.fn(),
+    }));
+
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.device = {
+      loaded: true,
+      rtpCapabilities: { codecs: [{ mimeType: 'video/VP8' }, { mimeType: 'audio/opus' }] },
+      createSendTransport: vi.fn().mockReturnValue({
+        id: 'send-new-cam',
+        connectionState: 'connected',
+        on: vi.fn(),
+        produce: produceMock,
+        close: vi.fn(),
+      }),
+      createRecvTransport: vi.fn().mockReturnValue({
+        id: 'recv-new-cam',
+        connectionState: 'connected',
+        on: vi.fn(),
+        close: vi.fn(),
+      }),
+    };
+    client.isRepublishing = false;
+    client.isIntentionalDisconnect = false;
+    client.isRecorderMode = false;
+    client.desiredCameraOn = true;
+    client.cameraSuppressedByNetwork = true; // Must NOT trap new producer paused after republish
+    client.isAudioOnlyMode = false;
+    client.desiredMicMuted = true;
+    client.iceReconnectAttempts = 0;
+    client.maxIceReconnectAttempts = 5;
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn((m: string) => sent.push(JSON.parse(m))) };
+    client.sendTransport = { id: 'send-old', close: vi.fn() };
+    client.recvTransport = { id: 'recv-old', close: vi.fn() };
+    client.localAudioProducer = { id: 'prod-aud-old', track: audioTrack, closed: false };
+    client.rawAudioTrack = audioTrack;
+    client.localVideoProducer = { id: 'prod-cam-old', track: videoTrack, closed: false };
+    client.rawCameraTrack = videoTrack;
+    client.consumers = new Map();
+    client.producerToConsumer = new Map();
+    client.inFlightConsumes = new Map();
+    client.consumerMetadata = new Map();
+    client.consumerPauseReasons = new Map();
+    client.lastVideoKeyframeRequestAt = new Map();
+    client.videoKeyframeRequestHistory = new Map();
+    client.consumeQueue = [];
+    client.pendingConsumes = [];
+    client.iceRestartVerifyTimers = new Map();
+    client.iceRestartInFlight = new Set();
+    client.emitTelemetry = vi.fn();
+    client.extractAndScheduleTurnRefresh = vi.fn();
+    client.setAudioConnectionStatus = vi.fn();
+    client.sendMuteState = vi.fn();
+    client.request = vi.fn(async (type: string) => {
+      if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+      if (type === 'createWebRtcTransport') return { transportParams: { id: 't-cam' } };
+      if (type === 'getProducers') return { producers: [] };
+      return {};
+    });
+
+    await client.republishMedia();
+
+    expect(produceMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        track: videoTrack,
+        zeroRtpOnPause: true,
+        appData: expect.objectContaining({ source: 'camera' }),
+      })
+    );
+    expect(client.localVideoProducer?.paused).toBe(false);
+    expect(client.cameraSuppressedByNetwork).toBe(false);
+    expect(
+      sent.some((m) => m.type === 'camera_state' && m.isCameraOn === true && m.audioOnlyMode === false)
+    ).toBe(true);
+
+    // Also verify restoreNetworkPausedVideo broadcasts camera_state(true) when resuming network-paused camera
+    sent.length = 0;
+    client.cameraSuppressedByNetwork = true;
+    client.localVideoProducer = { id: 'prod-cam-new', closed: false, paused: true, resume: produceResume };
+    client.restoreNetworkPausedVideo();
+
+    expect(produceResume).toHaveBeenCalledTimes(1);
+    expect(client.cameraSuppressedByNetwork).toBe(false);
+    expect(
+      sent.some((m) => m.type === 'camera_state' && m.isCameraOn === true && m.audioOnlyMode === false)
+    ).toBe(true);
+  });
+
+  it('breaks out of stuck connecting/repeated restart_ice loop via republishMedia and queues external newProducer consumes during republish', async () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    const recvTransport: any = {
+      id: 'recv-stuck-1',
+      connectionState: 'connecting',
+      restartIce: vi.fn().mockResolvedValue(undefined),
+    };
+    client.isIntentionalDisconnect = false;
+    client.isRepublishing = false;
+    client.sendTransport = null;
+    client.recvTransport = recvTransport;
+    client.recvIceReconnectAttempts = 0;
+    client.sendIceReconnectAttempts = 0;
+    client.ICE_RESTART_VERIFY_MS = 2500;
+    client.iceRestartVerifyTimers = new Map();
+    client.iceRestartInFlight = new Set();
+    client.transportDisconnectedSince = new Map();
+    client.deferredIceRestartTransports = new Set();
+    client.staleWsIceFallbackTimers = new Map();
+    client.ws = { readyState: WebSocket.OPEN, send: vi.fn() };
+    client.isTurnCredentialExpired = () => false;
+    client.isTurnCredentialExpiringSoon = () => false;
+    client.emitTelemetry = vi.fn();
+    client.republishMedia = vi.fn().mockResolvedValue(undefined);
+    client.request = vi.fn().mockResolvedValue({ iceParameters: { usernameFragment: 'u', password: 'p' } });
+
+    await client.restartTransportIce(recvTransport);
+    // At 2.5s still connecting -> grace check scheduled, not yet republished
+    vi.advanceTimersByTime(2500);
+    expect(client.republishMedia).not.toHaveBeenCalled();
+
+    // After +4s connecting grace (6.5s total) still stuck in connecting -> falls back to republishMedia()
+    vi.advanceTimersByTime(4000);
+    expect(client.republishMedia).toHaveBeenCalledTimes(1);
+
+    // Also verify consumeRemoteStream queues external newProducer events while isRepublishing === true
+    client.device = { loaded: true };
+    client.isRepublishing = true;
+    client.pendingConsumes = [];
+    await client.consumeRemoteStream('prod-during-repub', 'part-remote', 'user-remote', 'Remote', 'video', { source: 'camera' });
+    expect(client.pendingConsumes).toHaveLength(1);
+    expect(client.pendingConsumes[0].producerId).toBe('prod-during-repub');
+  });
+
+  it('does not claim Connection restored (degradationStage=normal) while republishing or while recvTransport is disconnected/failed (HOTFIX-002 Item #4)', () => {
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.degradationStage = 'audio_only';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.isRepublishing = true;
+    client.recvTransport = { connectionState: 'connected' };
+    client.resumePausedAudioConsumers = vi.fn();
+    client.restoreNetworkPausedVideo = vi.fn();
+
+    // Even with GOOD stats ticks, isRepublishing blocks premature "Connection restored"
+    for (let i = 0; i < 4; i++) {
+      client.evaluateDegradationLadder({ overall: 'GOOD', downlinkLossPercent: 0 }, 'connected');
+    }
+    expect(client.degradationStage).toBe('audio_only');
+
+    // Similarly, if recvTransport is still failed/disconnected, do not claim restored
+    client.isRepublishing = false;
+    client.recvTransport = { connectionState: 'failed' };
+    for (let i = 0; i < 4; i++) {
+      client.evaluateDegradationLadder({ overall: 'GOOD', downlinkLossPercent: 0 }, 'connected');
+    }
+    expect(client.degradationStage).toBe('audio_only');
+
+    // Once recvTransport is connected and not republishing, 2 GOOD ticks restore cleanly
+    client.recvTransport = { connectionState: 'connected' };
+    client.evaluateDegradationLadder({ overall: 'GOOD', downlinkLossPercent: 0 }, 'connected');
+    client.evaluateDegradationLadder({ overall: 'GOOD', downlinkLossPercent: 0 }, 'connected');
+    expect(client.degradationStage).toBe('normal');
+  });
 });

@@ -202,6 +202,9 @@ export function useAudioHealthDiagnostics(enabled = true): AudioHealthDiagnostic
     const unmutedRemoteAudioSources = countUnmutedRemoteAudioSources(meeting.participants, [
       meeting.clientParticipantId,
       meeting.currentUser?.id,
+      meeting.currentUser?.userId,
+      client?.participantId,
+      client?.userId,
     ]);
     if (
       diag.recvTransportState === "connected" &&

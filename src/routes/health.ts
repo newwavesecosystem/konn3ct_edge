@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { db } from '../db';
 import { logger } from '../logger';
+import { applyBuildIdentityHeaders } from '../config/buildInfo';
 
 export const healthRouter = Router();
 
@@ -15,6 +16,13 @@ export function resetHealthCheckCacheForTests() {
 }
 
 healthRouter.get('/', async (req: Request, res: Response) => {
+  const build = applyBuildIdentityHeaders((k, v) => res.setHeader(k, v));
+  const buildPayload = {
+    version: build.version,
+    ...(build.commitSha ? { commitSha: build.commitSha, commit_sha: build.commitSha, shortSha: build.shortSha } : {}),
+    ...(build.buildId ? { buildId: build.buildId, build_id: build.buildId } : {}),
+  };
+
   const now = Date.now();
   // Serve cached readiness within 5s window so 15 pods don't stampede Postgres during 3,000-user join bursts
   if (now - lastHealthCheckOkAt < HEALTH_CACHE_TTL_MS) {
@@ -22,6 +30,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
       status: 'ok',
       message: 'conn3ct API is running smoothly',
       cached: true,
+      ...buildPayload,
       timestamp: new Date(now).toISOString()
     });
     return;
@@ -44,6 +53,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
     res.status(200).json({
       status: 'ok',
       message: 'conn3ct API is running smoothly',
+      ...buildPayload,
       timestamp: new Date().toISOString()
     });
   } catch (error) {
@@ -55,6 +65,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
         status: 'ok',
         degraded: true,
         message: 'conn3ct API running (DB pool busy)',
+        ...buildPayload,
         timestamp: new Date().toISOString()
       });
       return;
@@ -63,6 +74,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
     res.status(503).json({
       status: 'error',
       message: 'Database connection failed',
+      ...buildPayload,
       timestamp: new Date().toISOString()
     });
   }

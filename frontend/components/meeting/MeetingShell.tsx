@@ -68,6 +68,8 @@ export function MeetingShell() {
     endMeetingForAll,
     leaveMeeting,
     webrtcClientRef,
+    degradationStage = 'normal',
+    hasUnconfirmedRemoteVideo = false,
   } = useMeeting();
 
   const formatDuration = (s: number) => {
@@ -472,42 +474,60 @@ export function MeetingShell() {
             </span>
           )}
 
-          {/* WebRTC Connection Status Badge — never show green Connected if audio RTP is dead (STD-RTC v1.2) */}
-          <div
-            data-testid="webrtc-connection-badge"
-            className={cn(
-              "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0",
-              webrtcStatus === 'connected' && !audioHealth.diagnosis.isAudioRtpDead
-                ? "bg-brand-green/10 text-brand-green border-brand-green/20"
-                : (webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead) ||
-                  webrtcStatus === 'connecting' ||
-                  webrtcStatus === 'reconnecting'
-                ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20"
-                : "bg-red-400/10 text-red-400 border-red-400/20"
-            )}
-          >
-            <div
-              className={cn(
-                "w-1.5 h-1.5 rounded-full",
-                webrtcStatus === 'connected' && !audioHealth.diagnosis.isAudioRtpDead
-                  ? "bg-brand-green"
-                  : (webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead) ||
-                    webrtcStatus === 'connecting' ||
-                    webrtcStatus === 'reconnecting'
-                  ? "bg-yellow-400 animate-pulse"
-                  : "bg-red-400"
-              )}
-            />
-            {webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead
-              ? 'Audio problem'
-              : webrtcStatus === 'connected'
-              ? 'Connected'
-              : webrtcStatus === 'reconnecting'
-              ? 'Reconnecting...'
-              : webrtcStatus === 'connecting'
-              ? 'Connecting...'
-              : 'Disconnected'}
-          </div>
+          {/* WebRTC Connection Status Badge — never show green Connected if audio RTP is dead, signaling is degraded, or expected remote video is still recovering (STD-RTC v1.2 / HF002.5 E07) */}
+          {(() => {
+            const isVideoRecovering = webrtcStatus === 'connected' && !audioHealth.diagnosis.isAudioRtpDead && degradationStage !== 'disconnected' && hasUnconfirmedRemoteVideo;
+            const isDegradedDisconnected = webrtcStatus === 'connected' && degradationStage === 'disconnected';
+            const isHealthyConnected =
+              webrtcStatus === 'connected' &&
+              !audioHealth.diagnosis.isAudioRtpDead &&
+              !isDegradedDisconnected &&
+              !isVideoRecovering;
+            const isAmberWarning =
+              (webrtcStatus === 'connected' && (audioHealth.diagnosis.isAudioRtpDead || isDegradedDisconnected || isVideoRecovering)) ||
+              webrtcStatus === 'connecting' ||
+              webrtcStatus === 'reconnecting';
+            const badgeText =
+              webrtcStatus === 'connected' && audioHealth.diagnosis.isAudioRtpDead
+                ? 'Audio problem'
+                : isDegradedDisconnected
+                ? 'Reconnecting...'
+                : isVideoRecovering
+                ? 'Recovering video...'
+                : webrtcStatus === 'connected'
+                ? 'Connected'
+                : webrtcStatus === 'reconnecting'
+                ? 'Reconnecting...'
+                : webrtcStatus === 'connecting'
+                ? 'Connecting...'
+                : 'Disconnected';
+
+            return (
+              <div
+                data-testid="webrtc-connection-badge"
+                className={cn(
+                  "hidden sm:flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-semibold border shrink-0",
+                  isHealthyConnected
+                    ? "bg-brand-green/10 text-brand-green border-brand-green/20"
+                    : isAmberWarning
+                    ? "bg-yellow-400/10 text-yellow-400 border-yellow-400/20"
+                    : "bg-red-400/10 text-red-400 border-red-400/20"
+                )}
+              >
+                <div
+                  className={cn(
+                    "w-1.5 h-1.5 rounded-full",
+                    isHealthyConnected
+                      ? "bg-brand-green"
+                      : isAmberWarning
+                      ? "bg-yellow-400 animate-pulse"
+                      : "bg-red-400"
+                  )}
+                />
+                {badgeText}
+              </div>
+            );
+          })()}
 
           {/* Meeting duration timer badge beside Connected status (Desktop & Mobile) */}
           <span

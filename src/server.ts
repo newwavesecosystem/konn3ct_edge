@@ -22,6 +22,7 @@ import { config } from './media/config';
 import { logger } from './logger';
 import { generalLimiter, publicMeetingLimiter } from './middleware/rateLimiter';
 import { validateSecurityConfig } from './config/security';
+import { applyBuildIdentityHeaders } from './config/buildInfo';
 import { healthRouter } from './routes/health';
 import { authRouter } from './routes/auth';
 import { teamsRouter } from './routes/teams';
@@ -126,6 +127,19 @@ if (process.env.NODE_ENV !== 'production') {
 // Routes
 app.use('/health', healthRouter);
 app.use('/healthz', healthRouter);
+app.get('/version', (_req, res) => {
+  const build = applyBuildIdentityHeaders((k, v) => res.setHeader(k, v));
+  res.status(200).json({
+    status: 'ok',
+    service: build.service,
+    version: build.version,
+    ...(build.commitSha ? { commitSha: build.commitSha, commit_sha: build.commitSha, shortSha: build.shortSha } : {}),
+    ...(build.buildId ? { buildId: build.buildId, build_id: build.buildId } : {}),
+    ...(build.builtAt ? { builtAt: build.builtAt } : {}),
+    environment: build.environment,
+    timestamp: new Date().toISOString(),
+  });
+});
 app.use('/api/auth', authRouter);
 app.use('/api/teams', teamsRouter);
 app.use('/api/rooms', publicMeetingLimiter, roomsRouter);

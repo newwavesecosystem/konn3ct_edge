@@ -441,5 +441,55 @@ describe('HOTFIX-001 UAT Remediation — Muted Recovery, Mobile Lifecycle, Laten
 
       client.disconnect();
     });
+
+    it('forwards producerPaused onto consumer.appData in consumeRemoteStream so muted remote peers stay muted across republishMedia()', async () => {
+      const client = new WebRTCClient('room-hf001', 'token-hf001', 'part-local');
+      const onNewConsumerMock = vi.fn();
+      client.onNewConsumer = onNewConsumerMock;
+      (client as any).device = { loaded: true, rtpCapabilities: { codecs: [] } };
+      (client as any).recvTransport = {
+        id: 'recv-tr-1',
+        closed: false,
+        consume: vi.fn(async (opts: any) => ({
+          id: opts.id,
+          producerId: opts.producerId,
+          kind: opts.kind,
+          paused: false, // SFU audio consumers always start unpaused locally
+          closed: false,
+          rtpParameters: opts.rtpParameters,
+          appData: opts.appData,
+          track: { id: 'track-aud-muted', kind: 'audio', readyState: 'live' },
+          on: vi.fn(),
+          close: vi.fn(),
+        })),
+      };
+      (client as any).request = vi.fn(async (type: string) => {
+        if (type === 'consume') {
+          return {
+            id: 'cons-aud-1',
+            kind: 'audio',
+            rtpParameters: { codecs: [] },
+            producerPaused: true,
+          };
+        }
+        return { success: true };
+      });
+      (client as any).resumeConsumerOnServer = vi.fn().mockResolvedValue(undefined);
+
+      await (client as any).consumeRemoteStream(
+        'prod-aud-muted-1',
+        'part-remote-muted',
+        'user-remote-muted',
+        'Muted Remote Peer',
+        'audio',
+        { source: 'mic' }
+      );
+
+      expect(onNewConsumerMock).toHaveBeenCalledTimes(1);
+      const createdConsumer = onNewConsumerMock.mock.calls[0][0];
+      expect(createdConsumer.paused).toBe(false);
+      expect(createdConsumer.appData?.producerPaused).toBe(true);
+      expect(createdConsumer.appData?.source).toBe('mic');
+    });
   });
 });

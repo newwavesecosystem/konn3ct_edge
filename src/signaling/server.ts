@@ -4595,7 +4595,8 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
           isCameraOn: data.isCameraOn,
           audioOnlyMode: data.audioOnlyMode,
           videoSuspendedReason: data.videoSuspendedReason,
@@ -5177,12 +5178,18 @@ export function initializeSignaling(server: Server) {
         }
 
         const isAudioMic = data.kind === 'audio' && source !== 'screen-audio';
+        const isCameraVideo = data.kind === 'video' && source !== 'screen';
         // Always honor explicit client paused intent (e.g. muted mic recovery) over stale client.isMuted.
         const startPaused = isAudioMic
           ? (data.paused !== undefined ? !!data.paused : (client.isMuted ?? true))
           : !!data.paused;
         if (isAudioMic) {
           client.isMuted = startPaused;
+        } else if (isCameraVideo) {
+          client.isCameraOn = !startPaused;
+          if (!startPaused) {
+            delete client.videoSuspendedReason;
+          }
         }
 
         const producerRes = await mediaController.createProducer(
@@ -5433,7 +5440,13 @@ export function initializeSignaling(server: Server) {
             targetProducer?.participantId || targetProducer?.userId || data.producerId,
             targetProducer?.appData?.source || targetProducer?.kind || 'camera'
           );
-          client.ws.send(JSON.stringify({ type: 'consumed', requestId: data.requestId, ...consumerParams }));
+          const producerPaused = typeof targetProducer?.paused === 'boolean' ? targetProducer.paused : undefined;
+          client.ws.send(JSON.stringify({
+            type: 'consumed',
+            requestId: data.requestId,
+            ...consumerParams,
+            ...(typeof producerPaused === 'boolean' ? { producerPaused } : {}),
+          }));
         } catch (e: any) {
           logger.warn(`Consume failed for producer ${data.producerId}:`, e);
           client.ws.send(JSON.stringify({

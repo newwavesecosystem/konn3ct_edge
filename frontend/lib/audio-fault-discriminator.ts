@@ -1,3 +1,5 @@
+import { isSystemParticipant } from './participants';
+
 export type AudioFaultDomain =
   | 'HEALTHY'
   | 'HARDWARE_OS_PERMISSION'
@@ -54,10 +56,36 @@ const CAPTURE_SILENCE_TICKS_THRESHOLD = 5; // ~10s at 2s poll
 
 export interface RemoteAudioParticipantLike {
   id: string;
+  userId?: string;
+  name?: string;
+  role?: string;
   isMuted?: boolean;
+  audioConnectionStatus?: string;
   isBot?: boolean;
   isRecorder?: boolean;
+  isSystemParticipant?: boolean;
   screenAudioTrack?: MediaStreamTrack | null;
+}
+
+/**
+ * Resolve a remote participant's microphone mute state when attaching a new SFU audio consumer.
+ *
+ * SFU audio consumers always start unpaused (`consumer.paused === false`, see 688a34d) even when
+ * the remote sender's audio Producer is paused/muted. Therefore `consumer.paused` must NEVER
+ * overwrite a muted participant's `isMuted` state during join or `republishMedia()` reconnects.
+ */
+export function resolveRemoteAudioConsumerMuteState(
+  existingIsMuted: boolean | undefined,
+  existingAudioConnectionStatus: string | undefined,
+  producerPaused: boolean | undefined
+): boolean {
+  if (typeof producerPaused === 'boolean') {
+    return producerPaused;
+  }
+  if (existingAudioConnectionStatus === 'muted') {
+    return true;
+  }
+  return typeof existingIsMuted === 'boolean' ? existingIsMuted : true;
 }
 
 /**
@@ -71,8 +99,19 @@ export function countUnmutedRemoteAudioSources(
   const localIds = new Set(localParticipantIds.filter((id): id is string => Boolean(id)));
   let count = 0;
   for (const p of participants) {
-    if (!p || localIds.has(p.id) || p.isBot || p.isRecorder) continue;
-    if (p.isMuted === false || p.screenAudioTrack?.readyState === 'live') {
+    if (
+      !p ||
+      localIds.has(p.id) ||
+      (p.userId && localIds.has(p.userId)) ||
+      p.isBot ||
+      p.isRecorder ||
+      isSystemParticipant(p)
+    ) {
+      continue;
+    }
+    const hasLiveScreenAudio = p.screenAudioTrack?.readyState === 'live';
+    const isMicActivelyUnmuted = p.isMuted === false && p.audioConnectionStatus !== 'muted';
+    if (isMicActivelyUnmuted || hasLiveScreenAudio) {
       count += 1;
     }
   }
