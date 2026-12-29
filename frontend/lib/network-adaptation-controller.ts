@@ -114,6 +114,7 @@ export class NetworkAdaptationController {
   private lastFramesEncoded: number = 0;
   private lastFramesDropped: number = 0;
   private lastSampleTime: number = 0;
+  private postReconnectGraceUntilMs: number = 0;
 
   // Applied Consumer State for Differential Dispatch
   private appliedConsumerState = new Map<string, {
@@ -186,9 +187,9 @@ export class NetworkAdaptationController {
     const dt = Math.max(0.5, (rawStats.nowMs - this.lastSampleTime) / 1000);
     this.lastSampleTime = rawStats.nowMs;
 
-    // 1. Stage 1: Warm-up period (0 to 3 seconds)
-    // No adaptation state changes while ICE/DTLS handshakes stabilize
-    if (elapsedSinceJoin < 3000) {
+    // 1. Stage 1: Warm-up period (0 to 3 seconds) or post-reconnect RTCP catch-up grace window
+    // No adaptation state changes while ICE/DTLS handshakes stabilize or stale blackout RTCP drains
+    if (elapsedSinceJoin < 3000 || rawStats.nowMs < this.postReconnectGraceUntilMs) {
       this.lastBytesSent = rawStats.totalBytesSent;
       this.lastBytesRecv = rawStats.totalBytesRecv;
       this.lastPacketsSent = rawStats.totalPacketsSent;
@@ -422,6 +423,9 @@ export class NetworkAdaptationController {
 
     const changes: ConsumerAdaptationChange[] = [];
     let keptPrimaryCameraInPoor = false;
+    const visibleCameraCount = sortedConsumers.filter(
+      c => !(c.source === 'screen' || c.isScreenShare) && c.isVisibleOnScreen !== false
+    ).length;
 
     // 4. Allocate layers and priorities under Downlink Tier
     for (const c of sortedConsumers) {
@@ -494,7 +498,9 @@ export class NetworkAdaptationController {
           desiredPriority = 192;
           desiredPausedByNetwork = false;
         } else if (isVisible) {
-          desiredLayer = Math.min(1, maxLayers - 1); // Medium
+          // HF003.1: In GOOD tier for 2-3 party calls (<= 2 visible cameras), allocate full High layer
+          // instead of downscaling to Medium/Low.
+          desiredLayer = visibleCameraCount <= 2 ? (maxLayers - 1) : Math.min(1, maxLayers - 1);
           desiredPriority = 128;
           desiredPausedByNetwork = false;
         } else {
@@ -571,6 +577,7 @@ export class NetworkAdaptationController {
     this.lastFramesEncoded = 0;
     this.lastFramesDropped = 0;
     this.lastSampleTime = nowMs;
+    this.postReconnectGraceUntilMs = nowMs + 4500;
     this.appliedConsumerState.clear();
     this.lastTransitionReason = 'transport_republished_reset';
   }
@@ -640,6 +647,7 @@ export class NetworkAdaptationController {
     }
     this.lastDownlinkTransitionTime = nowMs;
     this.lastUplinkTransitionTime = nowMs;
+    this.postReconnectGraceUntilMs = nowMs + 4500;
     for (const applied of this.appliedConsumerState.values()) {
       delete applied.pausedByNetwork;
     }

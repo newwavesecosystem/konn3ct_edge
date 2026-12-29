@@ -2354,9 +2354,29 @@ export function MeetingProvider({
           setEcinemaAction({ action: msg.action, time: msg.time });
         };
 
+        const cameraStateVersions = new Map<string, { gen: number; rev: number }>();
+        const isStaleCameraRevision = (key: string, gen?: number, rev?: number): boolean => {
+          if (typeof gen !== 'number' && typeof rev !== 'number') return false;
+          const prevVer = cameraStateVersions.get(key);
+          const nextGen = typeof gen === 'number' ? gen : (prevVer?.gen ?? 0);
+          const nextRev = typeof rev === 'number' ? rev : 0;
+          if (!prevVer) {
+            cameraStateVersions.set(key, { gen: nextGen, rev: nextRev });
+            return false;
+          }
+          if (nextGen < prevVer.gen) return true;
+          if (nextGen === prevVer.gen && nextRev < prevVer.rev) return true;
+          cameraStateVersions.set(key, { gen: nextGen, rev: nextRev });
+          return false;
+        };
+
         client.onCameraState = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          const revKey = msg.participantId || targetId || msg.userId;
+          if (revKey && isStaleCameraRevision(revKey, (msg as any).sessionGeneration, (msg as any).cameraStateRev)) {
+            return;
+          }
           setParticipants((prev) => prev.map(p => {
             if (isLocal) {
               return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
@@ -3163,6 +3183,20 @@ export function MeetingProvider({
               const validName = p.name?.trim() ? p.name.trim() : (existing?.name?.trim() ? existing.name : `Participant ${p.participantId ? p.participantId.substring(0, 8) : ''}`);
 
               if (existing) {
+                const snapKey = p.participantId || p.userId;
+                const staleCamSnap = snapKey
+                  ? isStaleCameraRevision(snapKey, (p as any).sessionGeneration, (p as any).cameraStateRev)
+                  : false;
+                const hasLiveVideoTrack =
+                  !!existing.videoTrack &&
+                  existing.videoTrack.readyState === 'live' &&
+                  !p.audioOnlyMode;
+                // HF003.1 Amendment 1: Do not allow a stale cross-pod snapshot to flip a live camera back to off
+                const resolvedCameraOn = staleCamSnap
+                  ? existing.isCameraOn
+                  : (p.isCameraOn === false && hasLiveVideoTrack && typeof (p as any).cameraStateRev !== 'number')
+                    ? true
+                    : (p.isCameraOn ?? existing.isCameraOn);
                 remoteParticipants.push({
                   ...existing,
                   id: p.participantId,
@@ -3170,10 +3204,10 @@ export function MeetingProvider({
                   name: validName,
                   role: (p.role as any) || existing.role,
                   isMobile: p.isMobile ?? existing.isMobile,
-                  isCameraOn: p.isCameraOn ?? existing.isCameraOn,
+                  isCameraOn: resolvedCameraOn,
                   isMuted: (p as any).isMuted !== undefined ? (p as any).isMuted : existing.isMuted,
-                  audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode,
-                  videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
+                  audioOnlyMode: staleCamSnap ? existing.audioOnlyMode : (p.audioOnlyMode ?? existing.audioOnlyMode),
+                  videoSuspendedReason: staleCamSnap ? existing.videoSuspendedReason : (p.videoSuspendedReason ?? existing.videoSuspendedReason),
                   audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus,
                   isHandRaised: (p as any).isHandRaised !== undefined ? !!(p as any).isHandRaised : existing.isHandRaised,
                   handRaisedAt: (p as any).handRaisedAt !== undefined ? (p as any).handRaisedAt : existing.handRaisedAt,
@@ -3418,14 +3452,19 @@ export function MeetingProvider({
                         }
                       };
                     } else {
-                      // Restore isCameraOn=true when a live, unpaused camera producer arrives (including after
-                      // republishMedia() closed the prior producer and onConsumerClosed set isCameraOn=false),
-                      // while still respecting explicit audioOnlyMode, network suspension, or paused producers.
+                      // HF003.1 Amendment 1 + HF002.4: When a fresh, live, unpaused camera video consumer arrives
+                      // and the peer is not in audioOnlyMode or server-paused, treat camera as ON so reconnect/
+                      // republish clears any stale camera-off or network-suspended state.
                       const producerPaused = (consumer.appData as any)?.producerPaused;
+                      const isLiveUnpausedCameraConsumer =
+                        !consumer.paused &&
+                        producerPaused !== true &&
+                        consumer.track?.readyState === 'live' &&
+                        !p.audioOnlyMode;
                       const canonicalCameraOff = Boolean(
                         p.audioOnlyMode ||
-                        p.videoSuspendedReason === 'network' ||
-                        producerPaused === true
+                        producerPaused === true ||
+                        (!isLiveUnpausedCameraConsumer && (p.videoSuspendedReason === 'network' || p.isCameraOn === false))
                       );
                       const newCameraOn = !canonicalCameraOff;
                       return { 
@@ -3436,6 +3475,7 @@ export function MeetingProvider({
                         cameraConsumerId: consumer.id,
                         cameraTrackId: consumer.track.id,
                         isCameraOn: newCameraOn,
+                        videoSuspendedReason: newCameraOn ? undefined : p.videoSuspendedReason,
                         cameraStats: {
                           ...p.cameraStats,
                           consumerExists: true,

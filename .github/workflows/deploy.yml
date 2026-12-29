@@ -407,6 +407,7 @@ jobs:
           BUILD_ID="${VERIFIED_SHA:0:7}-${GITHUB_RUN_ID}"
           BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           docker build \
+            --build-arg BUILD_SHA=${VERIFIED_SHA} \
             --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
             --build-arg BUILD_ID="${BUILD_ID}" \
             --build-arg BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \
@@ -440,6 +441,7 @@ jobs:
             --build-arg NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
             --build-arg NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
             --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
+            --build-arg NEXT_PUBLIC_BUILD_SHA="${VERIFIED_SHA}" \
             --build-arg NEXT_PUBLIC_COMMIT_SHA="${VERIFIED_SHA}" \
             --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
             --build-arg NEXT_PUBLIC_BUILD_ID="${BUILD_ID}" \
@@ -459,7 +461,7 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-recorder"
-          docker build -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
+          docker build --build-arg BUILD_SHA=${VERIFIED_SHA} -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
           docker push $IMAGE_NAME:${VERIFIED_SHA}
           if [ "${TARGET_ENV}" = "staging" ]; then
             docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
@@ -687,6 +689,7 @@ jobs:
           BUILD_ID="${VERIFIED_SHA:0:7}-${GITHUB_RUN_ID}"
           BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           docker build \
+            --build-arg BUILD_SHA=${VERIFIED_SHA} \
             --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
             --build-arg BUILD_ID="${BUILD_ID}" \
             --build-arg BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \
@@ -719,6 +722,7 @@ jobs:
             --build-arg NEXT_PUBLIC_MAX_AUDIO_SLOTS="${{ vars.NEXT_PUBLIC_MAX_AUDIO_SLOTS }}" \
             --build-arg NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
             --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
+            --build-arg NEXT_PUBLIC_BUILD_SHA="${VERIFIED_SHA}" \
             --build-arg NEXT_PUBLIC_COMMIT_SHA="${VERIFIED_SHA}" \
             --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
             --build-arg NEXT_PUBLIC_BUILD_ID="${BUILD_ID}" \
@@ -733,7 +737,7 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-recorder"
-          docker build -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
+          docker build --build-arg BUILD_SHA=${VERIFIED_SHA} -t $IMAGE_NAME:${VERIFIED_SHA} ./recorder
           docker push $IMAGE_NAME:${VERIFIED_SHA}
           RECORDER_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
           echo "digest=${RECORDER_DIGEST}" >> "$GITHUB_OUTPUT"

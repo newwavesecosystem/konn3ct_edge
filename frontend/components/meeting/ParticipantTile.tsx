@@ -211,7 +211,7 @@ export function ParticipantTile({
   const isRemoteConnectionDropped =
     !isSelf && (webrtcStatus === 'reconnecting' || webrtcStatus === 'disconnected');
 
-  const shouldMountVideo =
+  const shouldMountVideoElement =
     effectiveVideoState === 'video-active' &&
     participant.networkQuality !== 'reconnecting' &&
     !isRemoteConnectionDropped &&
@@ -244,7 +244,7 @@ export function ParticipantTile({
     videoRef,
     track: participant.videoTrack,
     isVisible,
-    isActive: shouldMountVideo,
+    isActive: shouldMountVideoElement,
     onRecover: handleRecover
   });
 
@@ -420,7 +420,7 @@ export function ParticipantTile({
 
   // Video is only revealed over the green avatar card once real non-black frames are confirmed painting
   const isCameraEffectivelyOn =
-    shouldMountVideo && (isRecorderMode || isVideoVisiblyPainting);
+    shouldMountVideoElement && (isRecorderMode || isVideoVisiblyPainting);
 
   // Report truthful remote video painting state so MeetingShell never shows green "Connected"
   // while an expected remote camera tile is stalled, black, or still recovering.
@@ -629,7 +629,7 @@ export function ParticipantTile({
             )}
           </div>
         )}
-        {effectiveVideoState !== 'audio-only' && shouldMountVideo && !isCameraEffectivelyOn && (health === 'stalled' || health === 'recovering' || health === 'black') && (
+        {effectiveVideoState !== 'audio-only' && shouldMountVideoElement && !isCameraEffectivelyOn && (health === 'stalled' || health === 'recovering' || health === 'black') && (
           <div className="absolute bottom-6 flex flex-col items-center gap-1">
             <span
               data-testid="video-reconnecting-pill"
@@ -642,12 +642,13 @@ export function ParticipantTile({
         )}
       </div>
 
-      {/* ── Video layer: mounted when active so WebRTC decodes continuously, faded in ONLY once frames paint ── */}
-      {shouldMountVideo && (
+      {/* ── Video layer: mounted when active so WebRTC decodes continuously (HF003.1 deadlock guard), faded in ONLY once frames paint ── */}
+      {shouldMountVideoElement && (
         <div
           className={cn(
             "absolute inset-0 z-[1] flex items-center justify-center transition-opacity duration-200",
-            isCameraEffectivelyOn ? "opacity-100" : "opacity-0 pointer-events-none"
+            isCameraEffectivelyOn && "opacity-100",
+            !isCameraEffectivelyOn && "opacity-0 pointer-events-none"
           )}
           style={
             isCameraEffectivelyOn
