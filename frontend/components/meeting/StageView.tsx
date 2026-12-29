@@ -5,6 +5,7 @@ import { useMeeting } from "@/lib/meeting-context";
 import { ParticipantTile } from "./ParticipantTile";
 import { cn } from "@/lib/utils";
 import type { Participant } from "@/lib/types/meeting";
+import { reconcileMeetingMediaState } from "@/lib/meeting-media-state";
 import { computeDynamicGrid, type GridSolution } from "@/lib/grid-layout";
 import {
   MonitorOff,
@@ -221,6 +222,7 @@ function ResilienceStageOverlay() {
     currentUser,
     degradationStage,
     degradationReason,
+    hasUnconfirmedRemoteVideo,
     enterTranscriptOnlyMode,
     exitTranscriptOnlyMode,
     exitAudioOnlyMode,
@@ -234,11 +236,29 @@ function ResilienceStageOverlay() {
   const [catchUpExpanded, setCatchUpExpanded] = useState(false);
   const [weakBannerDismissed, setWeakBannerDismissed] = useState(false);
 
+  const localVideoSuspendedByNetwork = currentUser?.videoSuspendedReason === "network";
+  const screenShareActive = participants.some((p) => Boolean(p.isScreenSharing || p.screenTrack));
+  const hasRemoteCameraParticipants = participants.some(
+    (p) => p.id !== currentUser?.id && (Boolean(p.isCameraOn) || Boolean(p.videoTrack) || p.videoSuspendedReason === "network")
+  );
+
   React.useEffect(() => {
-    if (degradationStage === "normal") {
+    if (degradationStage === "normal" && !localVideoSuspendedByNetwork) {
       setWeakBannerDismissed(false);
     }
-  }, [degradationStage]);
+  }, [degradationStage, localVideoSuspendedByNetwork]);
+
+  const reconciledMediaState = reconcileMeetingMediaState({
+    degradationStage,
+    manualAudioOnlyMode: Boolean(currentUser?.audioOnlyMode),
+    localCameraOn: Boolean(currentUser?.isCameraOn),
+    localCameraHasTrack: Boolean(currentUser?.videoTrack),
+    localVideoSuspendedByNetwork,
+    hasRemoteCameraParticipants,
+    hasUnconfirmedRemoteVideo: Boolean(hasUnconfirmedRemoteVideo),
+    screenShareActive,
+    bannerDismissed: weakBannerDismissed,
+  });
 
   const activeSpeakers = participants.filter((p) => p.isSpeaking && !p.isMuted);
 
@@ -312,10 +332,13 @@ function ResilienceStageOverlay() {
         </div>
       )}
 
-      {/* Stage 1: Compact Dismissible Audio-Only Capability-Loss Notice (silent during FAIR/POOR ABR; shown only when CRITICAL pauses remote video) */}
-      {degradationStage === "audio_only" && !weakBannerDismissed && (
+      {/* Stage 1: Compact Dismissible Capability-Loss Notice derived from Reconciled MeetingMediaState (E03 / E07 / E09) */}
+      {reconciledMediaState.shouldShowNotice && reconciledMediaState.noticeText && (
         <div
           data-testid="weak-connection-banner"
+          data-incoming-video={reconciledMediaState.incomingVideo}
+          data-outgoing-video={reconciledMediaState.outgoingVideo}
+          data-screen-share-active={reconciledMediaState.screenShareActive ? "true" : "false"}
           role="status"
           aria-live="polite"
           className={cn(
@@ -326,9 +349,7 @@ function ResilienceStageOverlay() {
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
             <span className="font-medium leading-snug break-words">
-              {currentUser?.isCameraOn && currentUser?.videoTrack && !currentUser?.audioOnlyMode
-                ? "Audio-Only Mode • Incoming video paused for voice clarity"
-                : "Audio-Only Mode • Video paused for voice clarity"}
+              {reconciledMediaState.noticeText}
             </span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">

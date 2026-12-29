@@ -917,7 +917,9 @@ describe('Konn3ct Incidents 1-4 Regression Suite (R1-R7)', () => {
         'u-remote',
         'Remote Speaker',
         'audio',
-        { source: 'mic' }
+        { source: 'mic' },
+        0,
+        true
       );
     });
 

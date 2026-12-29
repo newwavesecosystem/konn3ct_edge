@@ -17,7 +17,11 @@ export function resetHealthCheckCacheForTests() {
 }
 
 healthRouter.get('/', async (req: Request, res: Response) => {
-  const build = applyBuildIdentityHeaders((k, v) => res.setHeader(k, v));
+  const build = applyBuildIdentityHeaders((k, v) => {
+    if (typeof res.setHeader === 'function') {
+      res.setHeader(k, v);
+    }
+  });
   const buildPayload = {
     version: build.version,
     ...(build.commitSha ? { commitSha: build.commitSha, commit_sha: build.commitSha, shortSha: build.shortSha } : {}),

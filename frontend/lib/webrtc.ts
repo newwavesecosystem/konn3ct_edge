@@ -2330,8 +2330,8 @@ export class WebRTCClient {
           }));
         }
 
-        // 4. Adapt local webcam uplink
-        if (this.localVideoProducer && !this.localVideoProducer.closed) {
+        // 4. Adapt local webcam uplink (skip while republishMedia is rebuilding transports so pre-reconnect CRITICAL cannot pause the freshly republished camera producer)
+        if (!this.isRepublishing && this.localVideoProducer && !this.localVideoProducer.closed) {
           if (plan.uplinkPausedByNetwork && !this.cameraSuppressedByNetwork) {
             this.cameraSuppressedByNetwork = true;
             this.localVideoProducer.pause();
@@ -3331,6 +3331,7 @@ export class WebRTCClient {
     this.deferredIceRestartTransports?.clear();
     this.iceRestartInFlight?.clear();
     this.resetAudioFlowWatchdog?.();
+    this.adaptationController?.resetForFreshTransports?.(performance.now());
     this.emitTelemetry('media_recovery_started');
     try {
     // Save current tracks
@@ -3703,6 +3704,22 @@ export class WebRTCClient {
     this.criticalStrikeCount = 0;
     this.recoveryStrikeCount = 0;
     this.adaptationController?.resetForFreshTransports?.(performance.now());
+    if (
+      this.localVideoProducer &&
+      !this.localVideoProducer.closed &&
+      this.localVideoProducer.paused &&
+      !isVideoPaused &&
+      this.desiredCameraOn &&
+      !this.hostCameraBlocked &&
+      !this.isAudioOnlyMode &&
+      !this.cameraPausedByMobileBackground
+    ) {
+      if (this.localVideoProducer.track && this.localVideoProducer.track.enabled === false) {
+        this.localVideoProducer.track.enabled = true;
+      }
+      this.localVideoProducer.resume();
+      this.sendCameraState(true, false);
+    }
     if (
       (this.degradationStage === 'audio_only' ||
         this.degradationStage === 'disconnected' ||
