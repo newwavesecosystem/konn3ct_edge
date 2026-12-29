@@ -38,4 +38,13 @@ describe('HF003.1 Dec 28 Remediation — Server Resume Keyframe, Deadlock Guard 
     expect(serverSrc).toContain('client.isCameraOn = true;');
     expect(serverSrc).toContain('isCameraOn: lc.isCameraOn,');
   });
+
+  it('persists cross-pod camera state immediately to Redis with participantId, sessionGeneration, cameraStateRev & scopes adaptation epochs by connectionId', () => {
+    const serverSrc = fs.readFileSync(path.resolve(__dirname, '../../src/signaling/server.ts'), 'utf8');
+    expect(serverSrc).toContain('async function persistParticipantCameraStateToRedis(roomId: string, client: Client)');
+    expect(serverSrc).toContain('participantId: client.participantId,');
+    expect(serverSrc).toContain('cameraStateRev: client.cameraStateRev,');
+    expect(serverSrc).toContain('const epochKey = client.connectionId');
+    expect(serverSrc).toContain('Ignoring delayed adaptation batch from preempted socket');
+  });
 });

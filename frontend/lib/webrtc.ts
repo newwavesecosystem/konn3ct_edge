@@ -89,18 +89,79 @@ export class WebRTCClient {
   private lastBroadcastedDegradationStage?: string;
   private lastBroadcastedNetworkAt = 0;
   private readonly NETWORK_QUALITY_HEARTBEAT_MS = 30000;
-  // Priority 2: Send & Receive Transport 'disconnected' ICE recovery timers (6s) + post-restartIce verification (2.5s)
+  // Priority 2: Send & Receive Transport 'disconnected' ICE recovery timers (independently configurable, Amendment 5)
+  private static parseClampedTimerMs(raw: string | undefined, fallbackMs: number, minMs = 1500, maxMs = 15000): number {
+    if (!raw) return fallbackMs;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return fallbackMs;
+    return Math.min(maxMs, Math.max(minMs, Math.round(parsed)));
+  }
+
+  public static buildCameraVideoEncodings(
+    track: MediaStreamTrack | null | undefined,
+    isLowBandwidth: boolean,
+    isSVC: boolean,
+    isHDVideo: boolean = false,
+    isMobileDevice: boolean = false
+  ): Array<Record<string, any>> {
+    if (isLowBandwidth) {
+      return [{ maxBitrate: 150000 }];
+    }
+    if (isMobileDevice) {
+      return [{ maxBitrate: 600000, maxFramerate: 30 }];
+    }
+    if (isSVC) {
+      return [{ scalabilityMode: 'L3T3_KEY', maxBitrate: isHDVideo ? 2500000 : 1200000 }];
+    }
+    const settings = typeof track?.getSettings === 'function' ? track.getSettings() : undefined;
+    const w = typeof settings?.width === 'number' && settings.width > 0 ? settings.width : 0;
+    const h = typeof settings?.height === 'number' && settings.height > 0 ? settings.height : 0;
+    const topBitrate = isHDVideo ? 2500000 : 1500000;
+
+    // Avoid emitting unusable <160x90 layers (e.g. 80x60 on 320x240) while preserving
+    // multi-layer simulcast on both portrait and landscape devices (HF003.1 Amendment 4).
+    if (w > 0 && h > 0) {
+      const longSide = Math.max(w, h);
+      const shortSide = Math.min(w, h);
+      const layers: Array<Record<string, any>> = [];
+      if (Math.floor(longSide / 4) >= 160 && Math.floor(shortSide / 4) >= 90) {
+        layers.push({ scaleResolutionDownBy: 4, maxBitrate: 150000, maxFramerate: 15 });
+      }
+      if (Math.floor(longSide / 2) >= 160 && Math.floor(shortSide / 2) >= 90) {
+        layers.push({ scaleResolutionDownBy: 2, maxBitrate: 500000, maxFramerate: 30 });
+      }
+      layers.push({ scaleResolutionDownBy: 1, maxBitrate: topBitrate, maxFramerate: 30 });
+      return layers;
+    }
+
+    return [
+      { scaleResolutionDownBy: 4, maxBitrate: 150000, maxFramerate: 15 },
+      { scaleResolutionDownBy: 2, maxBitrate: 500000, maxFramerate: 30 },
+      { scaleResolutionDownBy: 1, maxBitrate: topBitrate, maxFramerate: 30 }
+    ];
+  }
+
   private sendIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
-  private readonly SEND_ICE_DISCONNECTED_RECOVERY_MS = 6000;
+  private readonly SEND_ICE_DISCONNECTED_RECOVERY_MS = WebRTCClient.parseClampedTimerMs(
+    process.env.NEXT_PUBLIC_SEND_ICE_RECOVERY_MS,
+    6000
+  );
   private recvIceDisconnectedTimer?: ReturnType<typeof setTimeout>;
-  private readonly RECV_ICE_DISCONNECTED_RECOVERY_MS = 6000;
+  private readonly RECV_ICE_DISCONNECTED_RECOVERY_MS = WebRTCClient.parseClampedTimerMs(
+    process.env.NEXT_PUBLIC_RECV_ICE_RECOVERY_MS,
+    6000
+  );
   private readonly ICE_RESTART_VERIFY_MS = 2500;
   private iceRestartVerifyTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private iceRestartInFlight: Set<string> = new Set();
   private transportDisconnectedSince: Map<string, number> = new Map();
   private deferredIceRestartTransports: Set<string> = new Set();
   private staleWsIceFallbackTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
-  private readonly ICE_DISCONNECTED_STALE_WS_FALLBACK_MS = 8000;
+  private readonly ICE_DISCONNECTED_STALE_WS_FALLBACK_MS = WebRTCClient.parseClampedTimerMs(
+    process.env.NEXT_PUBLIC_ICE_STALE_WS_FALLBACK_MS,
+    8000
+  );
+  private prevVideoConsumerRtpState = new Map<string, { packets: number; frames: number; gapTicks: number }>();
   // Priority 2 & 3: Zombie-track (muted > 3s) & Unmuted-Only Outbound Audio Flow Watchdog
   private rawAudioMutedSince: number | null = null;
   private readonly RAW_AUDIO_MUTED_RECOVERY_MS = 3000;
@@ -2272,8 +2333,12 @@ export class WebRTCClient {
             console.log('[ADAPTATION] Camera publication paused by network due to uplink CRITICAL');
           } else if (!plan.uplinkPausedByNetwork && this.cameraSuppressedByNetwork) {
             this.cameraSuppressedByNetwork = false;
-            if (this.desiredCameraOn && !this.hostCameraBlocked) {
+            if (this.desiredCameraOn && !this.hostCameraBlocked && !this.isAudioOnlyMode && !this.cameraPausedByMobileBackground) {
+              if (this.localVideoProducer.track && this.localVideoProducer.track.enabled === false) {
+                this.localVideoProducer.track.enabled = true;
+              }
               this.localVideoProducer.resume();
+              this.sendCameraState(true, false);
               console.log('[ADAPTATION] Camera publication resumed after uplink recovery');
             }
           }
@@ -3362,15 +3427,13 @@ export class WebRTCClient {
         const firstVideoCodec = this.device.rtpCapabilities.codecs?.find(c => c.kind === 'video');
         const isSVC = firstVideoCodec?.mimeType.toLowerCase().includes('av1') || firstVideoCodec?.mimeType.toLowerCase().includes('vp9');
         
-        const encodings = this.isLowBandwidth 
-          ? [{ maxBitrate: 150000 }] 
-          : isSVC 
-            ? [{ scalabilityMode: 'L3T3_KEY', maxBitrate: 1500000 }]
-            : [
-                { scaleResolutionDownBy: 4, maxBitrate: 150000, maxFramerate: 15 },
-                { scaleResolutionDownBy: 2, maxBitrate: 500000, maxFramerate: 30 },
-                { scaleResolutionDownBy: 1, maxBitrate: 1500000, maxFramerate: 30 }
-              ];
+        const encodings = WebRTCClient.buildCameraVideoEncodings(
+          videoTrack,
+          this.isLowBandwidth,
+          Boolean(isSVC),
+          this.isHDVideo,
+          false
+        );
 
         try {
           const videoCodec = this.device?.rtpCapabilities?.codecs?.find(
@@ -3880,17 +3943,13 @@ export class WebRTCClient {
     
     if (isIOS) console.log('ios_safari_camera_safeguards_enabled');
 
-    const encodings = this.isLowBandwidth 
-      ? [{ maxBitrate: 150000 }] 
-      : isMobileDevice
-        ? [{ maxBitrate: 600000, maxFramerate: 30 }] // Single layer for mobile (Safari/iOS compatibility)
-        : isSVC 
-          ? [{ scalabilityMode: 'L3T3_KEY', maxBitrate: this.isHDVideo ? 2500000 : 1200000 }] // SVC for AV1/VP9
-          : [ // Simulcast for VP8/H264
-              { scaleResolutionDownBy: 4, maxBitrate: 150000, maxFramerate: 15 }, // 180p
-              { scaleResolutionDownBy: 2, maxBitrate: 500000, maxFramerate: 30 }, // 360p
-              { scaleResolutionDownBy: 1, maxBitrate: this.isHDVideo ? 2500000 : 1500000, maxFramerate: 30 } // 720p/1080p
-            ];
+    const encodings = WebRTCClient.buildCameraVideoEncodings(
+      videoTrack,
+      this.isLowBandwidth,
+      Boolean(isSVC),
+      this.isHDVideo,
+      isMobileDevice
+    );
 
     // If a live producer already exists, just swap the track — no second produce()
     if (this.localVideoProducer && !this.localVideoProducer.closed) {
@@ -5009,10 +5068,16 @@ export class WebRTCClient {
       }
     }
 
+    // Outgoing camera restoration (strictly separated from incoming video, Amendment 2):
+    // Only resume if camera was paused solely by network adaptation AND user/host/mobile policy allows it.
     if (this.cameraSuppressedByNetwork && this.localVideoProducer && !this.localVideoProducer.closed) {
       this.cameraSuppressedByNetwork = false;
-      if (this.desiredCameraOn && !this.hostCameraBlocked) {
+      if (this.desiredCameraOn && !this.hostCameraBlocked && !this.isAudioOnlyMode && !this.cameraPausedByMobileBackground) {
+        if (this.localVideoProducer.track && this.localVideoProducer.track.enabled === false) {
+          this.localVideoProducer.track.enabled = true;
+        }
         this.localVideoProducer.resume();
+        this.sendCameraState(true, false);
         console.log('[ADAPTATION] Camera publication resumed after network recovery');
       }
     }
@@ -5021,16 +5086,19 @@ export class WebRTCClient {
   public disableAudioOnlyMode() {
     this.isAudioOnlyMode = false;
     
-    // Resume all existing video consumers, EXCEPT screenshares (which never paused)
+    // 1. Incoming video restoration (BOT-08): resume all non-user-paused video consumers
+    // even if 'NETWORK' pause reason was already cleared by automatic recovery, and request a bounded keyframe.
     for (const [id, consumer] of this.consumers.entries()) {
       if (consumer.kind === 'video' && consumer.appData?.source !== 'screen') {
         const reasons = this.consumerPauseReasons?.get(id);
-        const hadNetworkPause = reasons?.delete('NETWORK') ?? false;
+        reasons?.delete('NETWORK');
         const remainingReasons = reasons?.size ?? 0;
-        if (remainingReasons === 0 && (consumer.paused || hadNetworkPause)) {
+        if (remainingReasons === 0) {
           this.resumeConsumerOnServer(id)
             .then(() => {
-              consumer.resume();
+              if (consumer.paused) {
+                consumer.resume();
+              }
               this.requestBoundedVideoKeyframe(id);
             })
             .catch((err) => {
@@ -5040,15 +5108,25 @@ export class WebRTCClient {
       }
     }
 
+    // 2. Outgoing camera restoration (Amendment 2): strictly preserve explicit user camera intent,
+    // host camera locks, and mobile background state — never unconditionally enable or broadcast camera ON.
     if (this.cameraSuppressedByNetwork && this.localVideoProducer && !this.localVideoProducer.closed) {
       this.cameraSuppressedByNetwork = false;
-      if (this.desiredCameraOn && !this.hostCameraBlocked) {
+      if (this.desiredCameraOn && !this.hostCameraBlocked && !this.cameraPausedByMobileBackground) {
+        if (this.localVideoProducer.track && this.localVideoProducer.track.enabled === false) {
+          this.localVideoProducer.track.enabled = true;
+        }
         this.localVideoProducer.resume();
+        this.sendCameraState(true, false);
         console.log('[ADAPTATION] Camera publication resumed via Restore Video');
       }
-    } else if (this.cameraWasOnBeforeAudioOnly && !this.localVideoProducer && !this.hostCameraBlocked) {
+    } else if (this.cameraWasOnBeforeAudioOnly && this.desiredCameraOn && !this.localVideoProducer && !this.hostCameraBlocked && !this.cameraPausedByMobileBackground) {
       this.cameraWasOnBeforeAudioOnly = false;
-      this.enableCamera().catch(() => {});
+      this.enableCamera().then(() => {
+        if (this.localVideoProducer && !this.localVideoProducer.closed && !this.localVideoProducer.paused) {
+          this.sendCameraState(true, false);
+        }
+      }).catch(() => {});
     } else {
       this.cameraWasOnBeforeAudioOnly = false;
     }
@@ -5331,6 +5409,7 @@ export class WebRTCClient {
       try {
         const stats = await consumer.getStats();
         let jitter = 0, packetsLost = 0, concealedSamples = 0, roundTripTime = 0, jitterBufferDelay = 0;
+        let packetsReceived = 0, framesDecoded = 0;
         
         stats.forEach((report: any) => {
           if (report.type === 'inbound-rtp') {
@@ -5338,6 +5417,8 @@ export class WebRTCClient {
             packetsLost = report.packetsLost || 0;
             concealedSamples = report.concealedSamples || 0;
             jitterBufferDelay = report.jitterBufferDelay || 0;
+            if (typeof report.packetsReceived === 'number') packetsReceived = report.packetsReceived;
+            if (typeof report.framesDecoded === 'number') framesDecoded = report.framesDecoded;
           }
           if (report.type === 'remote-inbound-rtp') {
             roundTripTime = report.roundTripTime || 0;
@@ -5346,6 +5427,29 @@ export class WebRTCClient {
             if (!roundTripTime) roundTripTime = report.currentRoundTripTime || 0;
           }
         });
+
+        // HF003.1 Amendment 5: Bounded keyframe recovery when a remote video consumer resumes
+        // receiving RTP packets after a short-outage gap while framesDecoded is still stalled.
+        if (consumer.kind === 'video' && !consumer.paused) {
+          const prev = this.prevVideoConsumerRtpState.get(consumerId);
+          if (prev) {
+            if (packetsReceived <= prev.packets) {
+              prev.gapTicks += 1;
+            } else {
+              if (prev.gapTicks >= 1 && framesDecoded <= prev.frames) {
+                this.requestBoundedVideoKeyframe(
+                  consumerId,
+                  consumer.appData?.source === 'screen' ? 'request_screen_keyframe' : 'request_video_keyframe'
+                );
+              }
+              prev.gapTicks = 0;
+            }
+            prev.packets = packetsReceived;
+            prev.frames = framesDecoded;
+          } else {
+            this.prevVideoConsumerRtpState.set(consumerId, { packets: packetsReceived, frames: framesDecoded, gapTicks: 0 });
+          }
+        }
         
         const payload = {
           type: 'webrtc_client_stats',
