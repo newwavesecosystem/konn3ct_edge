@@ -319,6 +319,7 @@ interface Client {
   audioOnlyMode?: boolean;
   videoSuspendedReason?: 'network';
   isCameraOn?: boolean;
+  cameraStateRev?: number;
   isMuted: boolean;
   isHandRaised?: boolean;
   handRaisedAt?: number | null;
@@ -416,6 +417,38 @@ const sfuConsumeMismatchLogged = new Set<string>();
 const clientAdaptationEpochs = new Map<string, number>();
 
 /**
+ * Immediately persist a participant's authoritative camera state + revision into Redis
+ * so remote signaling pods never read a stale isCameraOn=false snapshot after join/reconnect.
+ */
+async function persistParticipantCameraStateToRedis(roomId: string, client: Client) {
+  if (client.status !== 'active') return;
+  const pData = {
+    userId: client.userId,
+    name: client.name,
+    email: client.email,
+    role: client.role,
+    isMobile: client.isMobile,
+    participantId: client.participantId,
+    isMuted: client.isMuted,
+    isCameraOn: !!client.isCameraOn,
+    audioOnlyMode: client.audioOnlyMode,
+    videoSuspendedReason: client.videoSuspendedReason,
+    sessionGeneration: client.sessionGeneration ?? 0,
+    cameraStateRev: client.cameraStateRev ?? 0,
+    isHandRaised: !!client.isHandRaised,
+    handRaisedAt: client.handRaisedAt ?? null,
+    podId: POD_ID,
+    syncedAt: Date.now()
+  };
+  try {
+    await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pData));
+    invalidateActiveRoomParticipantsCache(roomId);
+  } catch (e) {
+    logger.warn(`[CAMERA_SYNC] Failed immediate Redis hset for participant ${client.participantId}:`, e);
+  }
+}
+
+/**
  * Clean up all media state for a participant (transports, producers, consumers).
  * Safe to call multiple times.
  */
@@ -439,6 +472,9 @@ async function cleanupParticipantMedia(client: Client, roomId: string) {
       consumerOwners.delete(consumerId);
       unregisterConsumerKeyframeStream(consumerId);
     }
+  }
+  if (client.connectionId) {
+    clientAdaptationEpochs.delete(`${client.participantId}:${client.connectionId}`);
   }
 
   logger.info(`[cleanupParticipantMedia] Cleaned up media state for user ${client.userId} (participant ${client.participantId}) in room ${roomId}`);
@@ -1254,6 +1290,8 @@ export async function getActiveRoomParticipants(roomId: string, options?: { thro
                   isCameraOn: lc.isCameraOn,
                   audioOnlyMode: lc.audioOnlyMode,
                   videoSuspendedReason: lc.videoSuspendedReason,
+                  sessionGeneration: lc.sessionGeneration ?? p.sessionGeneration ?? 0,
+                  cameraStateRev: lc.cameraStateRev ?? p.cameraStateRev ?? 0,
                 }
               : p
           );
@@ -1732,6 +1770,10 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
             participantId: client.participantId,
             isMuted: client.isMuted,
             isCameraOn: client.isCameraOn,
+            audioOnlyMode: client.audioOnlyMode,
+            videoSuspendedReason: client.videoSuspendedReason,
+            sessionGeneration: client.sessionGeneration ?? 0,
+            cameraStateRev: client.cameraStateRev ?? 0,
             isHandRaised: !!client.isHandRaised,
             handRaisedAt: client.handRaisedAt ?? null,
             podId: POD_ID,
@@ -2527,7 +2569,7 @@ export function initializeSignaling(server: Server) {
       status: initialStatus === 'denied' ? 'waiting' : initialStatus, 
       transports: [], isMobile, maxActiveCameras: clientData.maxActiveCameras, 
       maxParticipants: clientData.maxParticipants, roomCreatedDate: clientData.roomCreatedDate, 
-      isCameraOn: false, isMuted: true, isBot,
+      isCameraOn: false, cameraStateRev: 0, isMuted: true, isBot,
       connectionId: clientConnectionId,
       meetingInstanceId: meetingInstanceId || undefined,
       resumeToken: plainResumeToken,
@@ -4589,12 +4631,16 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'camera_state': {
-        // Update client's tracked state for late joiners
+        if (client.preempted) break;
+        // Update client's tracked state + monotonic revision for cross-pod late joiners
         client.isCameraOn = data.isCameraOn;
-        syncRoomStateToRedis(roomId, client.roomSlug);
         client.audioOnlyMode = data.audioOnlyMode;
         if (data.videoSuspendedReason) client.videoSuspendedReason = data.videoSuspendedReason;
         else delete client.videoSuspendedReason;
+        client.cameraStateRev = (client.cameraStateRev || 0) + 1;
+
+        await persistParticipantCameraStateToRedis(roomId, client);
+        syncRoomStateToRedis(roomId, client.roomSlug);
 
         const serverEventId = crypto.randomUUID();
         if (clientEventId) emitActionAck(client, clientEventId, 'camera_state', serverEventId, 'accepted');
@@ -4606,10 +4652,13 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
           isCameraOn: data.isCameraOn,
           audioOnlyMode: data.audioOnlyMode,
           videoSuspendedReason: data.videoSuspendedReason,
+          sessionGeneration: client.sessionGeneration ?? 0,
+          cameraStateRev: client.cameraStateRev,
           broadcastAt: new Date().toISOString()
         });
         break;
@@ -5265,11 +5314,13 @@ export function initializeSignaling(server: Server) {
         await redis.hset(`room:${roomId}:producers`, producerId, JSON.stringify(newProd));
 
         // HF003.1: Keep authoritative server camera state in sync with live unpaused camera video production
-        // so reconnect/republish room-state broadcasts never report isCameraOn=false while video is live.
+        // so reconnect/republish room-state broadcasts across all pods never report isCameraOn=false while video is live.
         if (data.kind === 'video' && source === 'camera' && !startPaused) {
           client.isCameraOn = true;
           client.audioOnlyMode = false;
           delete client.videoSuspendedReason;
+          client.cameraStateRev = (client.cameraStateRev || 0) + 1;
+          await persistParticipantCameraStateToRedis(roomId, client);
           syncRoomStateToRedis(roomId, client.roomSlug);
         }
 
@@ -5741,15 +5792,24 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'set_consumer_adaptation': {
+        if (client.preempted) {
+          logger.info(`[ADAPTATION] Ignoring delayed adaptation batch from preempted socket for participant ${client.participantId}`);
+          break;
+        }
         const { adaptationEpoch, changes } = data;
-        const lastEpoch = clientAdaptationEpochs.get(client.participantId) || 0;
+        // Scope adaptation epoch by active connectionId so reconnects start clean while still
+        // rejecting out-of-order/stale batches within the active connection (HF003.1 Amendment 3).
+        const epochKey = client.connectionId
+          ? `${client.participantId}:${client.connectionId}`
+          : client.participantId;
+        const lastEpoch = clientAdaptationEpochs.get(epochKey) || 0;
         
         if (typeof adaptationEpoch === 'number' && adaptationEpoch < lastEpoch) {
           logger.info(`[ADAPTATION] Discarding stale adaptation batch (epoch ${adaptationEpoch} < last ${lastEpoch}) for participant ${client.participantId}`);
           break;
         }
         if (typeof adaptationEpoch === 'number') {
-          clientAdaptationEpochs.set(client.participantId, adaptationEpoch);
+          clientAdaptationEpochs.set(epochKey, adaptationEpoch);
         }
 
         if (Array.isArray(changes)) {
