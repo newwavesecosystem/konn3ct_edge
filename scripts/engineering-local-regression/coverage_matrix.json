@@ -1,0 +1,103 @@
+{
+  "pack": "Konn3ct Edge Engineering Local Regression Pack",
+  "scope": ["HOTFIX-002", "HOTFIX-003", "HF003.5"],
+  "totalScenarios": 75,
+  "verdictTaxonomy": [
+    "PASS",
+    "APP_DEFECT",
+    "TEST_HARNESS_ERROR",
+    "INFRASTRUCTURE_ERROR",
+    "NETWORK_SIMULATION_ERROR",
+    "FLAKY",
+    "INCONCLUSIVE",
+    "BLOCKED_DEPENDENCY",
+    "BLOCKED_REQUIREMENT",
+    "PENDING_HUMAN"
+  ],
+  "suites": [
+    {
+      "suite": "Suite A — Video delivery & initial meeting stability",
+      "ids": ["ENG-RTC-001", "ENG-RTC-002", "ENG-RTC-003"],
+      "automatedTests": [
+        "frontend/__tests__/hf003-1-cross-pod-and-simulcast.test.tsx",
+        "frontend/__tests__/hf003-1-qa-uat-register.test.tsx",
+        "test/unit/hf003-1-sfu-resume-and-health-sha.test.ts"
+      ],
+      "dockerE2E": "2-container isolated sender/receiver baseline (320x240 & 640x360)"
+    },
+    {
+      "suite": "Suite B — Critical network & black-screen prevention (E03)",
+      "ids": ["ENG-RTC-004", "ENG-RTC-005", "ENG-RTC-006"],
+      "automatedTests": [
+        "frontend/__tests__/eng-rtc-uat-remediation.test.tsx",
+        "frontend/components/meeting/__tests__/ParticipantTile.test.tsx",
+        "frontend/components/meeting/__tests__/MeetingShellAdmission.test.tsx"
+      ],
+      "dockerE2E": "Zero-black-card fallback & bounded RTP-gap keyframe recovery"
+    },
+    {
+      "suite": "Suite C — Asymmetric network failures (E07)",
+      "ids": ["ENG-RTC-007", "ENG-RTC-008", "ENG-RTC-009", "ENG-RTC-010", "ENG-RTC-011", "ENG-RTC-012", "ENG-RTC-013", "ENG-RTC-014", "ENG-RTC-015"],
+      "automatedTests": [
+        "frontend/__tests__/hf003-1-qa-uat-register.test.tsx",
+        "frontend/__tests__/eng-rtc-uat-remediation.test.tsx"
+      ],
+      "note": "WSL2 kernel 5.15 lacks sch_netem; asymmetric bandwidth/loss/jitter verified via Vitest controller tests + CDP emulation locally and Linux tc netem on Staging."
+    },
+    {
+      "suite": "Suite D — Truthful Audio-Only notifications (E09)",
+      "ids": ["ENG-RTC-016", "ENG-RTC-017", "ENG-RTC-018", "ENG-RTC-019", "ENG-RTC-020", "ENG-RTC-021"],
+      "automatedTests": [
+        "frontend/__tests__/eng-rtc-uat-remediation.test.tsx",
+        "frontend/__tests__/hf003-1-cross-pod-and-simulcast.test.tsx"
+      ]
+    },
+    {
+      "suite": "Suite E — Network blackout & media recovery (3s..60s)",
+      "ids": ["ENG-RTC-022", "ENG-RTC-023", "ENG-RTC-024", "ENG-RTC-025", "ENG-RTC-026", "ENG-RTC-027", "ENG-RTC-028"],
+      "automatedTests": [
+        "frontend/__tests__/hf003-1-qa-uat-register.test.tsx",
+        "frontend/__tests__/hotfix-003-signaling-and-video-restore.test.ts"
+      ],
+      "dockerE2E": "2-container kernel iptables DROP (5s, 10s, 15s, 20s, 30s, 60s sender-only)"
+    },
+    {
+      "suite": "Suite F — Multi-participant recovery (2..10 peers)",
+      "ids": ["ENG-RTC-029", "ENG-RTC-030", "ENG-RTC-031", "ENG-RTC-032", "ENG-RTC-033", "ENG-RTC-034", "ENG-RTC-035", "ENG-RTC-036", "ENG-RTC-037", "ENG-RTC-038", "ENG-RTC-039", "ENG-RTC-040", "ENG-RTC-041", "ENG-RTC-042", "ENG-RTC-043", "ENG-RTC-044"],
+      "automatedTests": [
+        "frontend/__tests__/hf003-1-qa-uat-register.test.tsx",
+        "test/unit/large-room-multipod-stability.test.ts"
+      ],
+      "note": "5-peer baseline verified locally; 10-peer full Chromium video encoding requires dedicated multi-core capacity (classified INFRASTRUCTURE_ERROR/INCONCLUSIVE if single laptop CPU saturates)."
+    },
+    {
+      "suite": "Suite G — Audio integrity & repeated interruptions (E12 / RTC-FM-004)",
+      "ids": ["ENG-RTC-045", "ENG-RTC-046", "ENG-RTC-047", "ENG-RTC-048", "ENG-RTC-049", "ENG-RTC-050", "ENG-RTC-051", "ENG-RTC-052", "ENG-RTC-053", "ENG-RTC-054"],
+      "automatedTests": [
+        "frontend/lib/__tests__/AudioRenderer.test.tsx",
+        "frontend/lib/__tests__/audio-fault-discriminator.test.ts",
+        "test/unit/sfu-audio-consumer-unpaused.test.ts",
+        "test/unit/hotfix-001-signaling-mute-and-presence.test.ts",
+        "test/unit/incidents-regression.test.ts"
+      ],
+      "note": "ENG-RTC-054 (60-minute soak) and physical microphone speech delay (ENG-RTC-053) are PENDING_HUMAN / scheduled soak."
+    },
+    {
+      "suite": "Suite H — Notification & customer experience (E10 / E11)",
+      "ids": ["ENG-RTC-055", "ENG-RTC-056", "ENG-RTC-057", "ENG-RTC-058", "ENG-RTC-059", "ENG-RTC-060", "ENG-RTC-061", "ENG-RTC-062", "ENG-RTC-063", "ENG-RTC-064", "ENG-RTC-065", "ENG-RTC-066", "ENG-RTC-067", "ENG-RTC-068"],
+      "automatedTests": [
+        "frontend/__tests__/eng-rtc-uat-remediation.test.tsx",
+        "frontend/__tests__/hf003-1-qa-uat-register.test.tsx"
+      ]
+    },
+    {
+      "suite": "Suite I — Combined real customer journeys",
+      "ids": ["ENG-RTC-069", "ENG-RTC-070", "ENG-RTC-071", "ENG-RTC-072", "ENG-RTC-073", "ENG-RTC-074", "ENG-RTC-075"],
+      "automatedTests": [
+        "frontend/__tests__/hf003-1-qa-uat-register.test.tsx",
+        "frontend/__tests__/hf003-1-cross-pod-and-simulcast.test.tsx"
+      ],
+      "note": "ENG-RTC-075 (60-minute extended meeting soak) is PENDING_HUMAN / scheduled soak."
+    }
+  ]
+}

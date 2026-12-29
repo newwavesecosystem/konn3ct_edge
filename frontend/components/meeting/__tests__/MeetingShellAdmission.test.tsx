@@ -268,4 +268,38 @@ describe('MeetingShell Pre-Admission & Waiting Room Flow', () => {
       else process.env.NEXT_PUBLIC_APP_NAME = prevAppName;
     }
   });
+
+  it('never claims green Connected while remote video is recovering or degradationStage is disconnected (HOTFIX-002 Item #4)', () => {
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      degradationStage: 'normal',
+      hasUnconfirmedRemoteVideo: true,
+    });
+    const { rerender } = render(<MeetingShell />);
+
+    const badge = screen.getByTestId('webrtc-connection-badge');
+    expect(badge).toHaveTextContent('Recovering video...');
+    expect(badge).not.toHaveTextContent('Connected');
+
+    // Degraded disconnected -> shows Reconnecting..., never Connected
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      degradationStage: 'disconnected',
+      hasUnconfirmedRemoteVideo: false,
+    });
+    rerender(<MeetingShell />);
+    expect(screen.getByTestId('webrtc-connection-badge')).toHaveTextContent('Reconnecting...');
+
+    // Once video confirms painting and stage is normal -> green Connected
+    mockUseMeeting.mockReturnValue({
+      ...baseMeetingState,
+      webrtcStatus: 'connected',
+      degradationStage: 'normal',
+      hasUnconfirmedRemoteVideo: false,
+    });
+    rerender(<MeetingShell />);
+    expect(screen.getByTestId('webrtc-connection-badge')).toHaveTextContent('Connected');
+  });
 });

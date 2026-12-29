@@ -10,13 +10,19 @@ const geistSansVariable = GeistSans.variable;
 const geistMonoVariable = GeistMono.variable;
 
 const appName = process.env.NEXT_PUBLIC_APP_NAME || "konn3ct";
+const commitSha = (process.env.NEXT_PUBLIC_COMMIT_SHA || process.env.COMMIT_SHA || "").trim();
+const buildId = (process.env.NEXT_PUBLIC_BUILD_ID || process.env.BUILD_ID || "").trim();
 
 export const metadata: Metadata = {
   title: `${appName} - Connect on your terms.`,
   description: "Bring your people together for meetings, learning and collaboration.",
   icons: {
     icon: "/icon.png",
-  }
+  },
+  other: {
+    ...(commitSha ? { "commit-sha": commitSha } : {}),
+    ...(buildId ? { "build-id": buildId } : {}),
+  },
 };
 
 export default function RootLayout({

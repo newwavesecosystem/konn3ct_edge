@@ -156,7 +156,9 @@ vi.mock('../../src/media/sfu', () => ({
   closeProducer: vi.fn(),
   closeTransport: vi.fn(),
   closeRouter: vi.fn(),
-  getOrCreateRouter: vi.fn().mockResolvedValue({ id: 'router-1', rtpCapabilities: { codecs: [] } }),
+  getOrCreateRouter: vi.fn().mockResolvedValue({ id: 'router-1', rtpCapabilities: { codecs: [] }, canConsume: vi.fn(() => true) }),
+  getRouterForTransport: vi.fn().mockReturnValue({ id: 'router-1', rtpCapabilities: { codecs: [] }, canConsume: vi.fn(() => true) }),
+  canConsume: vi.fn().mockResolvedValue(true),
   createWebRtcTransport: vi.fn(async () => ({
     id: `t-${Math.random().toString(36).slice(2, 8)}`,
     iceParameters: {},
@@ -164,6 +166,18 @@ vi.mock('../../src/media/sfu', () => ({
     dtlsParameters: {},
   })),
   createProducer: createProducerMock,
+  createConsumer: vi.fn(async (_tId: string, producerId: string) => ({
+    id: `cons-${Math.random().toString(36).slice(2, 8)}`,
+    producerId,
+    kind: 'audio',
+    rtpParameters: { codecs: [] },
+  })),
+  createConsumerWithCallback: vi.fn(async (_tId: string, producerId: string) => ({
+    id: `cons-${Math.random().toString(36).slice(2, 8)}`,
+    producerId,
+    kind: 'audio',
+    rtpParameters: { codecs: [] },
+  })),
   pauseProducer: vi.fn().mockResolvedValue(undefined),
   resumeProducer: vi.fn().mockResolvedValue(undefined),
   handleTranscriptionMute: vi.fn(),
@@ -348,5 +362,67 @@ describe('HOTFIX-001 Signaling Regression — Muted Produce & Presence Roster In
 
     mobWs.terminate();
     hostWs.terminate();
+  });
+
+  it('includes authoritative producerPaused state in consumed response so muted remote peers are never marked unmuted on join/republish', async () => {
+    const roomId = 'hf001-consume-muted-room';
+    const mutedToken = jwt.sign({ userId: 'u-muted-peer', email: 'm@konn3ct.net', name: 'Muted Peer', role: 'attendee' }, secret);
+    const speakerToken = jwt.sign({ userId: 'u-speaker-peer', email: 's@konn3ct.net', name: 'Speaker Peer', role: 'host' }, secret);
+
+    const { ws: mutedWs } = await connectAndWaitActive(wsUrl, roomId, mutedToken, 'p-muted-peer');
+    const { ws: speakerWs } = await connectAndWaitActive(wsUrl, roomId, speakerToken, 'p-speaker-peer');
+
+    try {
+      // Muted peer creates send transport & produces paused audio
+      const sendTrPromise = waitForMessage(mutedWs, (m) => m.type === 'transportCreated');
+      mutedWs.send(JSON.stringify({ type: 'createWebRtcTransport', direction: 'send', requestId: 'req-send' }));
+      const sendTr = await sendTrPromise;
+
+      const producedPromise = waitForMessage(mutedWs, (m) => m.type === 'produced');
+      mutedWs.send(JSON.stringify({
+        type: 'produce',
+        requestId: 'req-prod-muted',
+        transportId: sendTr.transportParams.id,
+        kind: 'audio',
+        rtpParameters: { codecs: [{ mimeType: 'audio/opus' }] },
+        appData: { source: 'mic' },
+        paused: true,
+      }));
+      const producedMsg = await producedPromise;
+
+      // Speaker peer creates recv transport & consumes muted peer's audio producer (simulating republishMedia / join)
+      const recvTrPromise = waitForMessage(speakerWs, (m) => m.type === 'transportCreated');
+      speakerWs.send(JSON.stringify({ type: 'createWebRtcTransport', direction: 'recv', requestId: 'req-recv' }));
+      const recvTr = await recvTrPromise;
+
+      const consumedMutedPromise = waitForMessage(speakerWs, (m) => m.type === 'consumed' && m.requestId === 'req-cons-1');
+      speakerWs.send(JSON.stringify({
+        type: 'consume',
+        requestId: 'req-cons-1',
+        transportId: recvTr.transportParams.id,
+        producerId: producedMsg.id,
+        rtpCapabilities: { codecs: [{ mimeType: 'audio/opus' }] },
+      }));
+      const consumedMuted = await consumedMutedPromise;
+      expect(consumedMuted.producerPaused).toBe(true);
+
+      // Once muted peer explicitly unmutes, consuming again reports producerPaused=false
+      mutedWs.send(JSON.stringify({ type: 'mute_state', isMuted: false }));
+      await new Promise((r) => setTimeout(r, 40));
+
+      const consumedUnmutedPromise = waitForMessage(speakerWs, (m) => m.type === 'consumed' && m.requestId === 'req-cons-2');
+      speakerWs.send(JSON.stringify({
+        type: 'consume',
+        requestId: 'req-cons-2',
+        transportId: recvTr.transportParams.id,
+        producerId: producedMsg.id,
+        rtpCapabilities: { codecs: [{ mimeType: 'audio/opus' }] },
+      }));
+      const consumedUnmuted = await consumedUnmutedPromise;
+      expect(consumedUnmuted.producerPaused).toBe(false);
+    } finally {
+      mutedWs.terminate();
+      speakerWs.terminate();
+    }
   });
 });

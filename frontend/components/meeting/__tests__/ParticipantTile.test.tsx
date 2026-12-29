@@ -1,7 +1,7 @@
 import React from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import '@testing-library/jest-dom';
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ParticipantTile } from '../ParticipantTile';
 import * as meetingContext from '@/lib/meeting-context';
 
@@ -229,6 +229,337 @@ describe('ParticipantTile Network Detection', () => {
     } finally {
       (global as any).MediaStream = prevMediaStream;
       HTMLMediaElement.prototype.play = origPlay;
+    }
+  });
+});
+
+describe('ParticipantTile Zero-Black-Card & Green Avatar Fallback Regression Checker', () => {
+  const baseParticipant = {
+    id: 'remote-zero-black',
+    userId: 'remote-zero-black-db',
+    name: 'Olamide',
+    role: 'attendee' as const,
+    isMuted: false,
+    isCameraOn: true,
+    isScreenSharing: false,
+    isHandRaised: false,
+    isSpeaking: false,
+    audioLevel: 0,
+    cameraStream: null,
+    screenStream: null,
+    audioOnlyMode: false,
+    networkQuality: 'good' as const,
+    joinedAt: new Date().toISOString(),
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  function installMediaMocks(initialRgba: [number, number, number, number]) {
+    let rgba = [...initialRgba];
+    const prevMediaStream = (global as any).MediaStream;
+    (global as any).MediaStream = class MockMediaStream {
+      tracks: any[];
+      constructor(tracks: any[] = []) {
+        this.tracks = tracks;
+      }
+      getVideoTracks() {
+        return this.tracks;
+      }
+    };
+    const origPlay = HTMLMediaElement.prototype.play;
+    const playMock = vi.fn().mockResolvedValue(undefined);
+    HTMLMediaElement.prototype.play = playMock;
+
+    const getContextSpy = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => {
+      return {
+        drawImage: vi.fn(),
+        getImageData: (_x: number, _y: number, w: number, h: number) => {
+          const data = new Uint8ClampedArray(w * h * 4);
+          for (let i = 0; i < data.length; i += 4) {
+            data[i] = rgba[0];
+            data[i + 1] = rgba[1];
+            data[i + 2] = rgba[2];
+            data[i + 3] = rgba[3];
+          }
+          return { data } as ImageData;
+        },
+      } as unknown as CanvasRenderingContext2D;
+    });
+
+    return {
+      setRgba: (next: [number, number, number, number]) => {
+        rgba = [...next];
+      },
+      playMock,
+      restore: () => {
+        getContextSpy.mockRestore();
+        (global as any).MediaStream = prevMediaStream;
+        HTMLMediaElement.prototype.play = origPlay;
+      },
+    };
+  }
+
+  function makeTrack(id = 'track-zbc-1'): MediaStreamTrack {
+    return {
+      id,
+      readyState: 'live',
+      muted: false,
+      enabled: true,
+      kind: 'video',
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as MediaStreamTrack;
+  }
+
+  function setVideoMetrics(
+    video: HTMLVideoElement,
+    metrics: { videoWidth: number; videoHeight: number; readyState: number; currentTime: number; paused?: boolean }
+  ) {
+    Object.defineProperty(video, 'videoWidth', { value: metrics.videoWidth, configurable: true });
+    Object.defineProperty(video, 'videoHeight', { value: metrics.videoHeight, configurable: true });
+    Object.defineProperty(video, 'readyState', { value: metrics.readyState, configurable: true });
+    Object.defineProperty(video, 'currentTime', { value: metrics.currentTime, configurable: true });
+    Object.defineProperty(video, 'paused', { value: Boolean(metrics.paused), configurable: true });
+  }
+
+  it('keeps <video> hidden behind the green avatar card until a real non-black frame paints', () => {
+    const mocks = installMediaMocks([0, 0, 0, 255]); // solid black initially
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'local-viewer' },
+      selectedDevices: {},
+      isMirrorVideoEnabled: false,
+      pauseRemoteVideo: vi.fn(),
+      resumeRemoteVideo: vi.fn(),
+      syncRemoteVideoVisibility: vi.fn(),
+      isRecorderMode: false,
+      isOriginalRatioEnabled: false,
+      roomSettings: { networkDetectionEnabled: true },
+    });
+
+    try {
+      const track = makeTrack('track-initial-black');
+      const { container } = render(
+        <ParticipantTile participant={{ ...baseParticipant, videoTrack: track }} />
+      );
+
+      const tile = container.firstElementChild as HTMLElement;
+      const avatar = screen.getByTestId('participant-avatar-fallback');
+      const video = container.querySelector('video') as HTMLVideoElement;
+      const videoWrapper = video.parentElement as HTMLElement;
+
+      // 1. Before any frames decode: green avatar card visible, <video> hidden at opacity-0
+      expect(avatar).toBeInTheDocument();
+      expect(avatar).toHaveAttribute('aria-hidden', 'false');
+      expect(tile).toHaveAttribute('data-tile-mode', 'avatar');
+      expect(tile).toHaveAttribute('data-participant-name', 'Olamide');
+      expect(tile).toHaveAttribute('data-is-local', 'false');
+      expect(video).toHaveAttribute('data-video-painting', 'false');
+      expect(videoWrapper.className).toContain('opacity-0');
+
+      // 2. Dimensions arrive, but decoded pixels are pure black -> MUST STAY on green avatar card
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 1.0, paused: false });
+      act(() => {
+        fireEvent(video, new Event('playing'));
+      });
+      expect(tile).toHaveAttribute('data-tile-mode', 'avatar');
+      expect(video).toHaveAttribute('data-video-painting', 'false');
+      expect(videoWrapper.className).toContain('opacity-0');
+      expect(screen.getByTestId('video-reconnecting-pill')).toBeInTheDocument();
+
+      // 3. Real non-black frame paints -> reveals <video> smoothly over green card
+      mocks.setRgba([20, 40, 210, 255]);
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 2.0, paused: false });
+      act(() => {
+        fireEvent(video, new Event('playing'));
+      });
+      expect(tile).toHaveAttribute('data-tile-mode', 'video');
+      expect(video).toHaveAttribute('data-video-painting', 'true');
+      expect(videoWrapper.className).toContain('opacity-100');
+      expect(avatar).toHaveAttribute('aria-hidden', 'true');
+    } finally {
+      mocks.restore();
+    }
+  });
+
+  it('falls back to the green avatar card within 1.5s if a painting video turns black or stalls/pauses', () => {
+    vi.useFakeTimers();
+    const mocks = installMediaMocks([20, 190, 50, 255]); // bright green video initially
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'local-viewer' },
+      selectedDevices: {},
+      isMirrorVideoEnabled: false,
+      pauseRemoteVideo: vi.fn(),
+      resumeRemoteVideo: vi.fn(),
+      syncRemoteVideoVisibility: vi.fn(),
+      isRecorderMode: false,
+      isOriginalRatioEnabled: false,
+      roomSettings: { networkDetectionEnabled: true },
+    });
+
+    try {
+      const track = makeTrack('track-stall-fallback');
+      const { container } = render(
+        <ParticipantTile participant={{ ...baseParticipant, videoTrack: track }} />
+      );
+      const tile = container.firstElementChild as HTMLElement;
+      const video = container.querySelector('video') as HTMLVideoElement;
+
+      // Confirm initial healthy video painting
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 1.0, paused: false });
+      act(() => {
+        fireEvent(video, new Event('playing'));
+      });
+      expect(tile).toHaveAttribute('data-tile-mode', 'video');
+      expect(video).toHaveAttribute('data-video-painting', 'true');
+
+      // Case A: Mid-call frame turns solid black -> hidden behind green card within 1s
+      mocks.setRgba([0, 0, 0, 255]);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(tile).toHaveAttribute('data-tile-mode', 'avatar');
+      expect(video).toHaveAttribute('data-video-painting', 'false');
+      expect(video.parentElement?.className).toContain('opacity-0');
+
+      // Recovers when real pixels return
+      mocks.setRgba([20, 190, 50, 255]);
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 2.5, paused: false });
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(tile).toHaveAttribute('data-tile-mode', 'video');
+      expect(video).toHaveAttribute('data-video-painting', 'true');
+
+      // Case B: Frame stalls/pauses (tab switch / network jitter) -> green card within 1.5s
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 2.5, paused: true });
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(tile).toHaveAttribute('data-tile-mode', 'avatar');
+      expect(video).toHaveAttribute('data-video-painting', 'false');
+      expect(video.parentElement?.className).toContain('opacity-0');
+    } finally {
+      mocks.restore();
+    }
+  });
+
+  it('does NOT wipe video.srcObject on tab visibilitychange return, syncing visibility and requesting PLI only when unready', () => {
+    const mocks = installMediaMocks([20, 40, 210, 255]);
+    const resumeRemoteVideo = vi.fn();
+    const syncRemoteVideoVisibility = vi.fn();
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'local-viewer' },
+      selectedDevices: {},
+      isMirrorVideoEnabled: false,
+      pauseRemoteVideo: vi.fn(),
+      resumeRemoteVideo,
+      syncRemoteVideoVisibility,
+      isRecorderMode: false,
+      isOriginalRatioEnabled: false,
+      roomSettings: { networkDetectionEnabled: true },
+    });
+
+    const origVisDesc = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    try {
+      const track = makeTrack('track-tab-return');
+      const { container } = render(
+        <ParticipantTile participant={{ ...baseParticipant, videoTrack: track }} />
+      );
+      const video = container.querySelector('video') as HTMLVideoElement;
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 1.0, paused: false });
+      act(() => {
+        fireEvent(video, new Event('playing'));
+      });
+
+      const originalStream = video.srcObject;
+      expect(originalStream).toBeTruthy();
+
+      // Return to foreground while healthy -> MUST NOT replace srcObject or spam PLI
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(video.srcObject).toBe(originalStream);
+      expect(syncRemoteVideoVisibility).toHaveBeenCalledWith('track-tab-return', true);
+      expect(resumeRemoteVideo).not.toHaveBeenCalled();
+
+      // Return to foreground when decoder became unready -> keeps srcObject AND triggers bounded resumeRemoteVideo
+      setVideoMetrics(video, { videoWidth: 0, videoHeight: 0, readyState: 0, currentTime: 1.0, paused: true });
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(video.srcObject).toBe(originalStream);
+      expect(resumeRemoteVideo).toHaveBeenCalledWith('track-tab-return');
+    } finally {
+      if (origVisDesc) {
+        Object.defineProperty(document, 'visibilityState', origVisDesc);
+      }
+      mocks.restore();
+    }
+  });
+
+  it('switches remote tiles to green Audio-Only avatar when automatic degradationStage is audio_only and reports truthful video paint state (HOTFIX-002 Item #4)', () => {
+    const mocks = installMediaMocks([0, 0, 0, 255]);
+    const reportRemoteVideoPaintState = vi.fn();
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'local-viewer', audioOnlyMode: false },
+      selectedDevices: {},
+      isMirrorVideoEnabled: false,
+      pauseRemoteVideo: vi.fn(),
+      resumeRemoteVideo: vi.fn(),
+      syncRemoteVideoVisibility: vi.fn(),
+      isRecorderMode: false,
+      isOriginalRatioEnabled: false,
+      degradationStage: 'normal',
+      reportRemoteVideoPaintState,
+      roomSettings: { networkDetectionEnabled: true },
+    });
+
+    try {
+      const track = makeTrack('track-audio-only-sync');
+      const { container, rerender } = render(
+        <ParticipantTile participant={{ ...baseParticipant, videoTrack: track }} />
+      );
+      const video = container.querySelector('video') as HTMLVideoElement;
+
+      // Solid black decoded frame -> reports stalled so MeetingShell shows Recovering video... instead of Connected
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 1.0, paused: false });
+      act(() => {
+        fireEvent(video, new Event('playing'));
+      });
+      expect(reportRemoteVideoPaintState).toHaveBeenCalledWith(baseParticipant.id, 'stalled');
+
+      // Real non-black frame paints -> reports painting so MeetingShell can show Connected
+      mocks.setRgba([20, 40, 210, 255]);
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 2.0, paused: false });
+      act(() => {
+        fireEvent(video, new Event('playing'));
+      });
+      expect(reportRemoteVideoPaintState).toHaveBeenCalledWith(baseParticipant.id, 'painting');
+
+      // Entering automatic degradationStage='audio_only' hides remote <video> behind green Audio-Only avatar card
+      mockUseMeeting.mockReturnValue({
+        currentUser: { id: 'local-viewer', audioOnlyMode: false },
+        selectedDevices: {},
+        isMirrorVideoEnabled: false,
+        pauseRemoteVideo: vi.fn(),
+        resumeRemoteVideo: vi.fn(),
+        syncRemoteVideoVisibility: vi.fn(),
+        isRecorderMode: false,
+        isOriginalRatioEnabled: false,
+        degradationStage: 'audio_only',
+        reportRemoteVideoPaintState,
+        roomSettings: { networkDetectionEnabled: true },
+      });
+      rerender(<ParticipantTile participant={{ ...baseParticipant, videoTrack: track }} />);
+      expect(container.querySelector('video')).not.toBeInTheDocument();
+      expect(screen.getByText('Audio Only')).toBeInTheDocument();
+      expect(reportRemoteVideoPaintState).toHaveBeenCalledWith(baseParticipant.id, 'inactive');
+    } finally {
+      mocks.restore();
     }
   });
 });

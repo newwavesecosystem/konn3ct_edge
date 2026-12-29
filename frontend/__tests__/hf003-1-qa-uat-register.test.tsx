@@ -373,8 +373,8 @@ describe('HOTFIX-003 Complete QA & UAT Failure Register Suite', () => {
       expect(stageSrc).toContain('break-words');
       // Must NOT truncate the status wording on mobile (E09 / E11)
       expect(stageSrc).not.toContain('<span className="truncate font-medium">\n              Audio-Only Mode');
-      // Automatically resets dismissal when degradationStage returns to normal (J3 / BOT-08)
-      expect(stageSrc).toContain('if (degradationStage === "normal")');
+      // Automatically resets dismissal when degradationStage returns to normal & local video not suspended (J3 / BOT-08 / E03)
+      expect(stageSrc).toContain('if (degradationStage === "normal" && !localVideoSuspendedByNetwork)');
       expect(stageSrc).toContain('setWeakBannerDismissed(false)');
     });
   });

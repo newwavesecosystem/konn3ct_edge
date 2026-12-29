@@ -404,7 +404,14 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-backend"
-          docker build --build-arg BUILD_SHA=${VERIFIED_SHA} -t $IMAGE_NAME:${VERIFIED_SHA} .
+          BUILD_ID="${VERIFIED_SHA:0:7}-${GITHUB_RUN_ID}"
+          BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker build \
+            --build-arg BUILD_SHA=${VERIFIED_SHA} \
+            --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
+            --build-arg BUILD_ID="${BUILD_ID}" \
+            --build-arg BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \
+            -t $IMAGE_NAME:${VERIFIED_SHA} .
           docker push $IMAGE_NAME:${VERIFIED_SHA}
           if [ "${TARGET_ENV}" = "staging" ]; then
             docker tag $IMAGE_NAME:${VERIFIED_SHA} $IMAGE_NAME:staging-latest
@@ -415,6 +422,7 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-frontend"
+          BUILD_ID="${VERIFIED_SHA:0:7}-${GITHUB_RUN_ID}"
           docker build \
             --build-arg NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY=${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }} \
             --build-arg NEXT_PUBLIC_BACKEND_DOMAIN=${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }} \
@@ -434,6 +442,10 @@ jobs:
             --build-arg NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
             --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
             --build-arg NEXT_PUBLIC_BUILD_SHA="${VERIFIED_SHA}" \
+            --build-arg NEXT_PUBLIC_COMMIT_SHA="${VERIFIED_SHA}" \
+            --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
+            --build-arg NEXT_PUBLIC_BUILD_ID="${BUILD_ID}" \
+            --build-arg BUILD_ID="${BUILD_ID}" \
             -t $IMAGE_NAME:${VERIFIED_SHA} ./frontend
           docker push $IMAGE_NAME:${VERIFIED_SHA}
           if [ "${TARGET_ENV}" = "staging" ]; then
@@ -674,7 +686,14 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-backend"
-          docker build --build-arg BUILD_SHA=${VERIFIED_SHA} -t $IMAGE_NAME:${VERIFIED_SHA} .
+          BUILD_ID="${VERIFIED_SHA:0:7}-${GITHUB_RUN_ID}"
+          BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker build \
+            --build-arg BUILD_SHA=${VERIFIED_SHA} \
+            --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
+            --build-arg BUILD_ID="${BUILD_ID}" \
+            --build-arg BUILD_TIMESTAMP="${BUILD_TIMESTAMP}" \
+            -t $IMAGE_NAME:${VERIFIED_SHA} .
           docker push $IMAGE_NAME:${VERIFIED_SHA}
           BACKEND_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
           echo "digest=${BACKEND_DIGEST}" >> "$GITHUB_OUTPUT"
@@ -684,6 +703,7 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_NAME="registry.digitalocean.com/konn3ct-registry/conn3ct-frontend"
+          BUILD_ID="${VERIFIED_SHA:0:7}-${GITHUB_RUN_ID}"
           docker build \
             --build-arg NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY=${{ secrets.NEXT_PUBLIC_PAYSTACK_PUBLIC_KEY }} \
             --build-arg NEXT_PUBLIC_BACKEND_DOMAIN=${{ secrets.NEXT_PUBLIC_BACKEND_DOMAIN }} \
@@ -703,6 +723,10 @@ jobs:
             --build-arg NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL="${{ vars.NEXT_PUBLIC_KONN3CT_EXTERNAL_API_URL }}" \
             --build-arg NEXT_PUBLIC_SIGNIN_URL="${{ vars.NEXT_PUBLIC_SIGNIN_URL }}" \
             --build-arg NEXT_PUBLIC_BUILD_SHA="${VERIFIED_SHA}" \
+            --build-arg NEXT_PUBLIC_COMMIT_SHA="${VERIFIED_SHA}" \
+            --build-arg COMMIT_SHA="${VERIFIED_SHA}" \
+            --build-arg NEXT_PUBLIC_BUILD_ID="${BUILD_ID}" \
+            --build-arg BUILD_ID="${BUILD_ID}" \
             -t $IMAGE_NAME:${VERIFIED_SHA} ./frontend
           docker push $IMAGE_NAME:${VERIFIED_SHA}
           FRONTEND_DIGEST=$(docker image inspect "$IMAGE_NAME:${VERIFIED_SHA}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^${IMAGE_NAME}@sha256:" | head -n1 | cut -d'@' -f2)
