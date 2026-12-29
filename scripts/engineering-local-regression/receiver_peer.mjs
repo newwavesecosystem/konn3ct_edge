@@ -1,3 +1,4 @@
+/* global process, console, setTimeout, document, getComputedStyle */
 import { chromium } from 'playwright';
 import fs from 'fs';
 
@@ -197,7 +198,7 @@ async function main() {
 }
 
 main().catch((e) => {
-  try { fs.writeFileSync(SIGNAL_FILE, 'EXIT'); } catch {}
+  try { writeSignal('EXIT'); } catch { /* ignore */ }
   console.error(e);
   process.exit(1);
 });

@@ -1,3 +1,4 @@
+/* global process, console */
 import { chromium } from 'playwright';
 import { execSync } from 'child_process';
 import fs from 'fs';
@@ -27,8 +28,8 @@ async function main() {
   fs.mkdirSync(`${WORK_DIR}/sender_telemetry`, { recursive: true });
   fs.mkdirSync(`${WORK_DIR}/screenshots`, { recursive: true });
   setBlackout(false);
-  try { fs.unlinkSync(SIGNAL_FILE); } catch {}
-  try { fs.unlinkSync(ACK_FILE); } catch {}
+  try { fs.unlinkSync(SIGNAL_FILE); } catch { /* ignore */ }
+  try { fs.unlinkSync(ACK_FILE); } catch { /* ignore */ }
 
   const events = [];
   const browser = await chromium.launch({
