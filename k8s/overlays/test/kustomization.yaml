@@ -3,6 +3,8 @@ kind: Kustomization
 
 resources:
   - ../../base
+  - webrtc-sysctl-daemonset.yaml
+  - media-hpa.yaml
 
 patchesStrategicMerge:
   - patch-test-resources.yaml
