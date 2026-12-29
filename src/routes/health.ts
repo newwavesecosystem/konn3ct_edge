@@ -8,6 +8,7 @@ let lastHealthCheckOkAt = 0;
 let healthCheckInFlight: Promise<boolean> | null = null;
 const HEALTH_CACHE_TTL_MS = 5000;
 const HEALTH_QUERY_TIMEOUT_MS = 1500;
+const BUILD_COMMIT_SHA = process.env.BUILD_SHA || process.env.GIT_SHA || 'unknown';
 
 export function resetHealthCheckCacheForTests() {
   lastHealthCheckOkAt = 0;
@@ -21,6 +22,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
     res.status(200).json({
       status: 'ok',
       message: 'conn3ct API is running smoothly',
+      commitSha: BUILD_COMMIT_SHA,
       cached: true,
       timestamp: new Date(now).toISOString()
     });
@@ -44,6 +46,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
     res.status(200).json({
       status: 'ok',
       message: 'conn3ct API is running smoothly',
+      commitSha: BUILD_COMMIT_SHA,
       timestamp: new Date().toISOString()
     });
   } catch (error) {
@@ -55,6 +58,7 @@ healthRouter.get('/', async (req: Request, res: Response) => {
         status: 'ok',
         degraded: true,
         message: 'conn3ct API running (DB pool busy)',
+        commitSha: BUILD_COMMIT_SHA,
         timestamp: new Date().toISOString()
       });
       return;

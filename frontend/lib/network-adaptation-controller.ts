@@ -422,6 +422,9 @@ export class NetworkAdaptationController {
 
     const changes: ConsumerAdaptationChange[] = [];
     let keptPrimaryCameraInPoor = false;
+    const visibleCameraCount = sortedConsumers.filter(
+      c => !(c.source === 'screen' || c.isScreenShare) && c.isVisibleOnScreen !== false
+    ).length;
 
     // 4. Allocate layers and priorities under Downlink Tier
     for (const c of sortedConsumers) {
@@ -494,7 +497,9 @@ export class NetworkAdaptationController {
           desiredPriority = 192;
           desiredPausedByNetwork = false;
         } else if (isVisible) {
-          desiredLayer = Math.min(1, maxLayers - 1); // Medium
+          // HF003.1: In GOOD tier for 2-3 party calls (<= 2 visible cameras), allocate full High layer
+          // instead of downscaling to Medium/Low.
+          desiredLayer = visibleCameraCount <= 2 ? (maxLayers - 1) : Math.min(1, maxLayers - 1);
           desiredPriority = 128;
           desiredPausedByNetwork = false;
         } else {

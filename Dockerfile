@@ -47,6 +47,8 @@ COPY --from=builder /app/package*.json ./
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/swagger.yaml ./swagger.yaml
 
+ARG BUILD_SHA=unknown
+ENV BUILD_SHA=$BUILD_SHA
 ENV NODE_ENV=production
 ENV PORT=3000
 
