@@ -562,4 +562,75 @@ describe('ParticipantTile Zero-Black-Card & Green Avatar Fallback Regression Che
       mocks.restore();
     }
   });
+
+  it('falls back to green avatar card within 1.5s when rVFC stops during a remote outage even if MediaStream video.currentTime keeps advancing', () => {
+    vi.useFakeTimers();
+    const mocks = installMediaMocks([30, 80, 210, 255]);
+    const resumeRemoteVideo = vi.fn();
+    mockUseMeeting.mockReturnValue({
+      currentUser: { id: 'local-viewer', audioOnlyMode: false },
+      selectedDevices: {},
+      isMirrorVideoEnabled: false,
+      pauseRemoteVideo: vi.fn(),
+      resumeRemoteVideo,
+      syncRemoteVideoVisibility: vi.fn(),
+      isRecorderMode: false,
+      isOriginalRatioEnabled: false,
+      degradationStage: 'normal',
+      roomSettings: { networkDetectionEnabled: true },
+    });
+
+    let pendingRvfcCb: ((now: number, meta?: { presentedFrames?: number }) => void) | null = null;
+    const origRvfc = (HTMLVideoElement.prototype as any).requestVideoFrameCallback;
+    const origCancelRvfc = (HTMLVideoElement.prototype as any).cancelVideoFrameCallback;
+    (HTMLVideoElement.prototype as any).requestVideoFrameCallback = vi.fn((cb: any) => {
+      pendingRvfcCb = cb;
+      return 1;
+    });
+    (HTMLVideoElement.prototype as any).cancelVideoFrameCallback = vi.fn();
+
+    try {
+      const track = makeTrack('track-rvfc-stall');
+      const { container } = render(
+        <ParticipantTile participant={{ ...baseParticipant, videoTrack: track }} />
+      );
+      const video = container.querySelector('video') as HTMLVideoElement;
+      const tileRoot = container.firstElementChild as HTMLElement;
+
+      // 1. Live non-black frame arrives via rVFC -> tile reveals video
+      setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 1.0, paused: false });
+      act(() => {
+        pendingRvfcCb?.(1000, { presentedFrames: 1 });
+      });
+      expect(tileRoot).toHaveAttribute('data-tile-mode', 'video');
+      expect(video).toHaveAttribute('data-video-painting', 'true');
+
+      // 2. Remote peer loses internet: rVFC stops firing, even though Chrome keeps advancing MediaStream video.currentTime
+      for (let i = 1; i <= 4; i++) {
+        setVideoMetrics(video, { videoWidth: 640, videoHeight: 480, readyState: 4, currentTime: 1.0 + i * 0.5, paused: false });
+        act(() => {
+          vi.advanceTimersByTime(500);
+        });
+      }
+      // After 2.0s with no rVFC frames, <video> stays mounted (opacity-0) and green avatar card is shown
+      expect(container.querySelector('video')).toBeInTheDocument();
+      expect(tileRoot).toHaveAttribute('data-tile-mode', 'avatar');
+      expect(video).toHaveAttribute('data-video-painting', 'false');
+      expect(video.parentElement?.className).toContain('opacity-0');
+
+      // 3. Remote peer reconnects and a real non-black rVFC frame arrives -> immediately reveals video again
+      act(() => {
+        pendingRvfcCb?.(3500, { presentedFrames: 2 });
+      });
+      expect(tileRoot).toHaveAttribute('data-tile-mode', 'video');
+      expect(video).toHaveAttribute('data-video-painting', 'true');
+    } finally {
+      if (origRvfc === undefined) delete (HTMLVideoElement.prototype as any).requestVideoFrameCallback;
+      else (HTMLVideoElement.prototype as any).requestVideoFrameCallback = origRvfc;
+      if (origCancelRvfc === undefined) delete (HTMLVideoElement.prototype as any).cancelVideoFrameCallback;
+      else (HTMLVideoElement.prototype as any).cancelVideoFrameCallback = origCancelRvfc;
+      vi.useRealTimers();
+      mocks.restore();
+    }
+  });
 });

@@ -495,7 +495,7 @@ jobs:
             exit 1
           fi
 
-          echo "Applying Test/Staging Overlay (staging-latest)..."
+          echo "Applying Test/Staging Overlay (${VERIFIED_SHA})..."
           kubectl apply -k k8s/overlays/test
           if kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
             echo "Applying Test/Staging Gateway Overlay (k8s/gateway/overlays/test)..."
@@ -504,10 +504,28 @@ jobs:
             echo "Skipping Gateway overlay: cert-manager CRDs not yet installed in cluster."
           fi
 
+          # Pin staging workloads to exact immutable VERIFIED_SHA tags so Kubernetes can never keep
+          # serving a stale cached staging-latest image, and verify every rollout completes cleanly.
+          kubectl set image deployment/conn3ct-signaling backend="registry.digitalocean.com/konn3ct-registry/conn3ct-backend:${VERIFIED_SHA}"
+          kubectl set image deployment/conn3ct-media backend="registry.digitalocean.com/konn3ct-registry/conn3ct-backend:${VERIFIED_SHA}"
+          kubectl set image deployment/conn3ct-frontend frontend="registry.digitalocean.com/konn3ct-registry/conn3ct-frontend:${VERIFIED_SHA}"
+          kubectl set image deployment/conn3ct-recorder recorder="registry.digitalocean.com/konn3ct-registry/conn3ct-recorder:${VERIFIED_SHA}"
+
           kubectl rollout restart deployment conn3ct-signaling
           kubectl rollout restart deployment conn3ct-media
           kubectl rollout restart deployment conn3ct-frontend
           kubectl rollout restart deployment conn3ct-recorder
+
+          for deploy in conn3ct-signaling conn3ct-media conn3ct-frontend conn3ct-recorder; do
+            echo "Waiting for rollout of deployment/${deploy} (${VERIFIED_SHA})..."
+            if ! kubectl rollout status "deployment/${deploy}" --timeout=300s; then
+              echo "::error::Staging rollout failed or timed out for deployment/${deploy}"
+              kubectl get pods -l "app=${deploy}" -o wide || true
+              kubectl describe pods -l "app=${deploy}" | tail -n 80 || true
+              exit 1
+            fi
+          done
+          kubectl get pods -o custom-columns="NAME:.metadata.name,STATUS:.status.phase,IMAGE:.spec.containers[*].image"
 
       - name: Setup Node.js for Odoo Integration
         if: always()

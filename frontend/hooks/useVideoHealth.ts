@@ -17,7 +17,7 @@ const RECOVERY_COOLDOWN_MS = 10_000; // 10 seconds minimum between recovery atte
 const POLL_INTERVAL_MS = 500; // Fast 500ms polling so stalled/black video falls back to green card within ~1.5s
 const STALL_FALLBACK_MS = 1500; // Hide video behind green avatar card after 1.5s without a confirmed frame
 const RECOVERY_TRIGGER_TICKS = 4; // 2.0s of stall before triggering recovery (after warm-up)
-const BLACK_CHECK_INTERVAL_TICKS = 2; // Check canvas pixels every 1.0s while healthy
+const BLACK_CHECK_INTERVAL_TICKS = 1; // Check canvas pixels every 500ms while healthy so black frames fall back to green card immediately
 
 export function useVideoHealth({
   videoRef,
@@ -33,6 +33,7 @@ export function useVideoHealth({
 
   const lastTimeRef = useRef<number>(0);
   const lastFrameAtRef = useRef<number>(0);
+  const lastPresentedFramesRef = useRef<number>(-1);
   const hasConfirmedFrameRef = useRef<boolean>(false);
   const healthRef = useRef<VideoHealthStatus>('healthy');
   const stallCountRef = useRef<number>(0);
@@ -62,6 +63,7 @@ export function useVideoHealth({
     stallCountRef.current = 0;
     lastTimeRef.current = 0;
     lastFrameAtRef.current = 0;
+    lastPresentedFramesRef.current = -1;
     lastBlackCheckAtRef.current = 0;
     recoveryTimestampsRef.current = [];
     lastRecoveryTimeRef.current = 0;
@@ -162,8 +164,10 @@ export function useVideoHealth({
     let rvfcId: number | null = null;
     let tickCounter = 0;
 
-    const markConfirmedPainting = (now: number) => {
-      lastFrameAtRef.current = now;
+    const markConfirmedPainting = (now: number, fromFreshFrame = true) => {
+      if (fromFreshFrame) {
+        lastFrameAtRef.current = now;
+      }
       stallCountRef.current = 0;
       if (!hasConfirmedFrameRef.current || healthRef.current !== 'healthy') {
         if (healthRef.current !== 'healthy') {
@@ -218,16 +222,24 @@ export function useVideoHealth({
       }
     };
 
-    // 1. Primary path: requestVideoFrameCallback confirms real painted frames immediately
+    // 1. Primary path: requestVideoFrameCallback confirms real newly-presented frames immediately
     const anyVideo = video as HTMLVideoElement & {
-      requestVideoFrameCallback?: (cb: () => void) => number;
+      requestVideoFrameCallback?: (cb: (now: number, metadata?: { presentedFrames?: number }) => void) => number;
       cancelVideoFrameCallback?: (id: number) => void;
     };
     const hasRvfc = typeof anyVideo.requestVideoFrameCallback === 'function';
     if (hasRvfc) {
-      const onVideoFrame = () => {
+      const onVideoFrame = (_now: number, metadata?: { presentedFrames?: number }) => {
         if (cancelled) return;
-        verifyFrameNow(!hasConfirmedFrameRef.current);
+        const presented = metadata?.presentedFrames;
+        const isFreshFrame =
+          typeof presented !== 'number' || presented !== lastPresentedFramesRef.current;
+        if (typeof presented === 'number') {
+          lastPresentedFramesRef.current = presented;
+        }
+        if (isFreshFrame) {
+          verifyFrameNow(!hasConfirmedFrameRef.current);
+        }
         try {
           rvfcId = anyVideo.requestVideoFrameCallback!(onVideoFrame);
         } catch {
@@ -311,9 +323,18 @@ export function useVideoHealth({
           (currentTime !== lastTimeRef.current && currentTime > 0);
         const isSafariQuirk = !hasRvfc && currentTime === 0 && !video.paused && !checkBlackFrame(video);
 
-        if (recentRvfcFrame || (!video.paused && currentTimeAdvanced)) {
+        // When requestVideoFrameCallback is supported (Chrome/Edge/Safari/Firefox), treat rVFC as the
+        // authoritative liveness signal — MediaStream video.currentTime keeps advancing with wall clock
+        // even after RTP stops, so currentTime must NOT mask a stalled remote video stream.
+        const frameProgressing = hasRvfc
+          ? (!video.paused && recentRvfcFrame)
+          : (!video.paused && currentTimeAdvanced);
+
+        if (frameProgressing) {
           lastTimeRef.current = currentTime;
-          markConfirmedPainting(now);
+          // In rVFC mode, NEVER refresh lastFrameAtRef from the 500ms timer — only real rVFC
+          // frame callbacks may advance lastFrameAtRef, otherwise recentRvfcFrame self-refreshes forever.
+          markConfirmedPainting(now, !hasRvfc);
         } else if (isSafariQuirk) {
           markConfirmedPainting(now);
         } else {
