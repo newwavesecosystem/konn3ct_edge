@@ -43,7 +43,8 @@ export async function getAttendeeToken(
   name?: string,
   email?: string,
   cam: boolean = false,
-  mic: boolean = false
+  mic: boolean = false,
+  autoCreateAccount: boolean = false
 ): Promise<AttendeeTokenResult> {
   const authUser = useAuthStore.getState().user;
   const finalName = (name && name.trim()) ? name.trim() : (authUser?.name || 'Mobile User');
@@ -56,7 +57,7 @@ export async function getAttendeeToken(
   // Primary endpoint returning sessionToken & signalUrl
   console.log('[edgeApi] Joining room via main API /kv4/join-room...');
   try {
-    const joinData = await joinRoomKv4(roomId, finalName, finalEmail, cam, mic);
+    const joinData = await joinRoomKv4(roomId, finalName, finalEmail, cam, mic, autoCreateAccount);
     console.log('[edgeApi] /kv4/join-room response:', JSON.stringify(joinData, null, 2));
 
     if (joinData?.success === false && joinData?.message) {
