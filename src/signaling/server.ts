@@ -736,6 +736,12 @@ async function processAdminCommand(data: any) {
           await redis.hdel(`room:${roomId}:participants`, ...toDelWait);
           if (targetClient.roomSlug) await executeSyncRoomStateToRedis(roomId, targetClient.roomSlug);
           broadcastToRoom(roomId, { type: 'user_left', userId, participantId: targetClient.participantId }, targetClient.participantId);
+          broadcastToHosts(roomId, {
+            type: 'waiting_room_request',
+            userId: targetClient.userId,
+            participantId: targetClient.participantId,
+            name: targetClient.name,
+          });
           broadcastRoomState(roomId);
         }
       }
@@ -848,6 +854,8 @@ async function processAdminCommand(data: any) {
             await executeSyncRoomStateToRedis(roomId, data.slug);
           }
           broadcastRoomState(roomId);
+          // KV1-PLS-116: Immediately sync queued waiting-room participants to newly promoted hosts/co-hosts
+          sendQueuedWaitingUsersToClient(roomId, targetClient);
         }
       }
       break;
@@ -1561,6 +1569,25 @@ export function internalBroadcastToHosts(roomId: string, message: any) {
   }
   
   processChunk();
+}
+
+export function sendQueuedWaitingUsersToClient(roomId: string, client: Client) {
+  if (client.role !== 'host' && client.role !== 'co-host') return;
+  if (client.ws.readyState !== WebSocket.OPEN) return;
+
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+
+  for (const c of roomClients.values()) {
+    if (c.status === 'waiting') {
+      client.ws.send(JSON.stringify({
+        type: 'waiting_room_request',
+        userId: c.userId,
+        participantId: c.participantId,
+        name: c.name,
+      }));
+    }
+  }
 }
 
 export function findClientInRoom(roomId: string, targetIdentifier: string): Client | undefined {
@@ -2755,6 +2782,9 @@ export function initializeSignaling(server: Server) {
       invalidateActiveRoomParticipantsCache(roomId);
       syncRoomStateToRedis(roomId, roomSlug);
       broadcastRoomState(roomId);
+      if (client.status === 'active') {
+        sendQueuedWaitingUsersToClient(roomId, client);
+      }
     } else {
       logger.info(`User ${userId} (${role}) joined room ${roomId} with status ${client.status}`);
       if (existingClient) {
@@ -2837,21 +2867,8 @@ export function initializeSignaling(server: Server) {
         });
         broadcastRoomState(roomId);
 
-        // Send existing waiting users to the host that just joined
-        if (client.role === 'host') {
-          const roomClients = rooms.get(roomId);
-          if (roomClients) {
-            for (const [id, c] of roomClients.entries()) {
-              if (c.status === 'waiting') {
-                client.ws.send(JSON.stringify({
-                  type: 'waiting_room_request',
-                  userId: c.userId,
-                  name: c.name,
-                }));
-              }
-            }
-          }
-        }
+        // KV1-PLS-116: Send existing waiting users to any host or co-host who just joined
+        sendQueuedWaitingUsersToClient(roomId, client);
       } else if (client.status === 'waiting' && admission?.status !== 'ACTIVE') {
         // Send a request to hosts for admission only if genuinely waiting (not resolving resume)
         broadcastToHosts(roomId, {
