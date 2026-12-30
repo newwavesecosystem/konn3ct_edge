@@ -393,20 +393,34 @@ export function MeetingProvider({
   const queryEmail = storedJoinInfo?.email || "guest@conn3ct.com";
   const queryRole = storedJoinInfo?.role || (searchParams.get("role") as ParticipantRole) || "attendee";
   let storedMediaState: { isMuted?: boolean; isCameraOn?: boolean } | null = null;
+  let isPageRefreshReentry = false;
   if (typeof window !== "undefined") {
     try {
       const rawMediaState = sessionStorage.getItem(`konn3ct:media_state:${roomSlug}`);
       if (rawMediaState) {
         storedMediaState = JSON.parse(rawMediaState);
       }
+      const hasPrejoinHandoff = sessionStorage.getItem(`konn3ct:prejoin_handoff:${roomSlug}`) === "1";
+      const hasPriorRoomSession = Boolean(rawMediaState || sessionStorage.getItem(`konn3ct:participant:${roomSlug}`));
+      const navEntries = typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+        ? (performance.getEntriesByType("navigation") as PerformanceNavigationTiming[])
+        : [];
+      const isBrowserReload = navEntries.length > 0 && navEntries[0]?.type === "reload";
+      // KV1-PLS-082: Default camera and microphone to OFF after a page refresh/re-entry
+      // while preserving first-time pre-join lobby selections (flagged via prejoin_handoff).
+      isPageRefreshReentry = isBrowserReload || (hasPriorRoomSession && !hasPrejoinHandoff);
     } catch (e) {}
   }
-  const initialCameraOn = typeof storedMediaState?.isCameraOn === "boolean"
-    ? storedMediaState.isCameraOn
-    : (storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false");
-  const initialMuted = typeof storedMediaState?.isMuted === "boolean"
-    ? storedMediaState.isMuted
-    : (storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false");
+  const initialCameraOn = isPageRefreshReentry
+    ? false
+    : (typeof storedMediaState?.isCameraOn === "boolean"
+      ? storedMediaState.isCameraOn
+      : (storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false"));
+  const initialMuted = isPageRefreshReentry
+    ? true
+    : (typeof storedMediaState?.isMuted === "boolean"
+      ? storedMediaState.isMuted
+      : (storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false"));
   const [logoutUrl, setLogoutUrl] = useState<string | null>(storedJoinInfo?.logoutUrl || null);
 
   // ── State ────────────────────────────────────────────
@@ -778,6 +792,12 @@ export function MeetingProvider({
     isMutedRef.current = isMuted;
   }, [isMuted]);
   const [isCameraOn, setIsCameraOn] = useState(initialCameraOn);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      sessionStorage.removeItem(`konn3ct:prejoin_handoff:${roomSlug}`);
+    } catch (e) {}
+  }, [roomSlug]);
   useEffect(() => {
     if (typeof window === "undefined" || effectiveIsRecorderMode) return;
     try {
