@@ -147,4 +147,188 @@ describe('HF003.5 CTO UAT Remediation — Reconciled MeetingMediaState (E03, E07
     // 3. After resetting cameraSuppressedByNetwork = false, any orphaned paused video producer must be resumed when user wants camera ON
     expect(webrtcSrc).toMatch(/this\.localVideoProducer\.paused\s*&&\s*!isVideoPaused\s*&&\s*this\.desiredCameraOn/);
   });
+
+  it('Manual Staging Fix #2: suppresses false Restore Video notice during screen share when sharer camera is OFF and no camera is network-suspended', () => {
+    // Viewer has camera OFF, remote screen sharer has camera OFF -> zero camera video to restore
+    const bothCamsOff = reconcileMeetingMediaState(
+      makeBaseInput({
+        degradationStage: 'audio_only',
+        localCameraOn: false,
+        localCameraHasTrack: false,
+        localVideoSuspendedByNetwork: false,
+        hasRemoteCameraParticipants: false,
+        screenShareActive: true,
+      })
+    );
+    expect(bothCamsOff.shouldShowNotice).toBe(false);
+    expect(bothCamsOff.noticeText).toBeNull();
+    expect(bothCamsOff.incomingVideo).toBe('active');
+
+    // Viewer has own camera ON (not network-suspended), remote screen sharer has camera OFF -> still zero paused camera video
+    const viewerCamOnOnly = reconcileMeetingMediaState(
+      makeBaseInput({
+        degradationStage: 'audio_only',
+        localCameraOn: true,
+        localCameraHasTrack: true,
+        localVideoSuspendedByNetwork: false,
+        hasRemoteCameraParticipants: false,
+        screenShareActive: true,
+      })
+    );
+    expect(viewerCamOnOnly.shouldShowNotice).toBe(false);
+    expect(viewerCamOnOnly.noticeText).toBeNull();
+  });
+
+  it('Case 2 (HF002-02 & HF002-14): recovers degradationStage from audio_only to normal in ~4s across 5 repeated 2-3s receiver drops even with high post-drop RTT/jitter spikes', async () => {
+    const { NetworkAdaptationController } = await import('../lib/network-adaptation-controller');
+    const { WebRTCClient } = await import('../lib/webrtc');
+    const ctrl = new NetworkAdaptationController(0);
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.resumePausedAudioConsumers = () => {};
+    let restoreCalls = 0;
+    client.restoreNetworkPausedVideo = () => {
+      restoreCalls += 1;
+    };
+    client.ws = { readyState: 1, send: () => {} };
+
+    let nowMs = 4000;
+    let recv = 100;
+    let sent = 100;
+    let inLost = 0;
+
+    // Healthy baseline
+    const baseStats = ctrl.processStatsSnapshot({
+      nowMs,
+      rttMs: 25,
+      jitterMs: 3,
+      totalBytesSent: sent * 1000,
+      totalBytesRecv: recv * 1000,
+      totalPacketsSent: sent,
+      totalPacketsRecv: recv,
+      inboundPacketsLost: inLost,
+      outboundPacketsLost: 0,
+      framesEncoded: 30,
+      framesDropped: 0,
+      iceState: 'connected',
+    });
+    client.evaluateDegradationLadder(baseStats, 'connected');
+    expect(client.degradationStage).toBe('normal');
+
+    // Run 5 consecutive repeated short-drop cycles (HF002-14)
+    for (let cycle = 1; cycle <= 5; cycle++) {
+      // Single post-blackout catch-up tick with high RTT/jitter spike (>=450ms RTT, >=70ms jitter)
+      nowMs += 2000;
+      recv += 30;
+      inLost += 90;
+      sent += 100;
+      const dropTick = ctrl.processStatsSnapshot({
+        nowMs,
+        rttMs: 520,
+        jitterMs: 95,
+        totalBytesSent: sent * 1000,
+        totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent,
+        totalPacketsRecv: recv,
+        inboundPacketsLost: inLost,
+        outboundPacketsLost: 0,
+        framesEncoded: 30 * cycle,
+        framesDropped: 0,
+        iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(dropTick, 'connected');
+      expect(client.degradationStage).toBe('audio_only');
+
+      // 2 clean ticks (~4s) MUST immediately trigger transient_blackout_recover -> degradationStage='normal'
+      for (let clean = 0; clean < 2; clean++) {
+        nowMs += 2000;
+        recv += 120;
+        sent += 120;
+        const cleanStats = ctrl.processStatsSnapshot({
+          nowMs,
+          rttMs: 25,
+          jitterMs: 3,
+          totalBytesSent: sent * 1000,
+          totalBytesRecv: recv * 1000,
+          totalPacketsSent: sent,
+          totalPacketsRecv: recv,
+          inboundPacketsLost: inLost,
+          outboundPacketsLost: 0,
+          framesEncoded: 30 * cycle + (clean + 1) * 30,
+          framesDropped: 0,
+          iceState: 'connected',
+        });
+        client.evaluateDegradationLadder(cleanStats, 'connected');
+      }
+      expect(ctrl.getCurrentQuality().downlink).toBe('POOR');
+      expect(client.degradationStage).toBe('normal');
+      expect(restoreCalls).toBe(cycle);
+    }
+  });
+
+  it('Manual Staging Fix #1: publishes raw hardware camera track directly when virtual background is none so background/occluded Chrome during screen share never stalls on canvas/JS', async () => {
+    const { WebRTCClient } = await import('../lib/webrtc');
+    const rawTrack = {
+      id: 'raw-hw-cam-track',
+      kind: 'video',
+      readyState: 'live',
+      enabled: true,
+      getSettings: () => ({ width: 1280, height: 720 }),
+    } as unknown as MediaStreamTrack;
+
+    const producedTracks: MediaStreamTrack[] = [];
+    const replacedTracks: MediaStreamTrack[] = [];
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.isRecorderMode = false;
+    client.isVirtualBackgroundEnabled = true;
+    client.videoProcessor = null;
+    client.isLowBandwidth = false;
+    client.isHDVideo = true;
+    client.selectedVideoInputId = undefined;
+    client.acquireCameraStream = async () => ({
+      getVideoTracks: () => [rawTrack],
+      getAudioTracks: () => [],
+      getTracks: () => [rawTrack],
+    });
+    client.attachMobileCameraTrackListeners = () => {};
+    client.emitTelemetry = () => {};
+    client.device = {
+      rtpCapabilities: { codecs: [{ kind: 'video', mimeType: 'video/VP8' }] },
+    };
+    client.sendTransport = {
+      produce: async ({ track }: { track: MediaStreamTrack }) => {
+        producedTracks.push(track);
+        return {
+          id: 'prod-hw-cam',
+          track,
+          closed: false,
+          paused: false,
+          on: () => {},
+          replaceTrack: async ({ track: next }: { track: MediaStreamTrack }) => {
+            replacedTracks.push(next);
+          },
+        };
+      },
+    };
+    client.ws = { readyState: 1, send: () => {} };
+
+    const returned = await client.enableCamera();
+    expect(returned).toBe(rawTrack);
+    expect(producedTracks[0]).toBe(rawTrack);
+    expect(client.videoProcessor).toBeNull();
+
+    // Resetting virtual background to 'none' keeps raw hardware track attached
+    const afterNone = await client.setVirtualBackground('none');
+    expect(afterNone).toBe(rawTrack);
+    expect(replacedTracks[replacedTracks.length - 1]).toBe(rawTrack);
+  });
 });

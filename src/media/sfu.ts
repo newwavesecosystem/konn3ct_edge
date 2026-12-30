@@ -31,6 +31,7 @@ export const routers = new Map<string, Router>();
 export const transports = new Map<string, Transport>();
 export const producers = new Map<string, Producer>();
 export const consumers = new Map<string, Consumer>();
+const consumerToTransportId = new Map<string, string>();
 const audioObservers = new Map<string, AudioLevelObserver>();
 
 // Multi-Worker Router and Pipe Routing Maps
@@ -112,7 +113,7 @@ setInterval(async () => {
     
     logger.info(`[Telemetry] Consumer Latency (${latencies.length} samples): Fastest=${fastest}ms, P50=${p50}ms, P95=${p95}ms, P99=${p99}ms, Slowest=${slowest}ms. Sub-stages Avg: canConsume=${avgCanConsume}ms, consume=${avgConsume}ms`);
   }
-}, 5000);
+}, 5000).unref?.();
 
 // --- Phase 0 Deep WebRTC Stats Polling ---
 setInterval(async () => {
@@ -152,7 +153,7 @@ setInterval(async () => {
   if (process.env.SFU_QA_TELEMETRY_ENABLED === 'true') {
     await emitSfuQaTelemetrySnapshot();
   }
-}, 15000);
+}, 15000).unref?.();
 
 export interface SfuQaMediaEntry {
   id: string;
@@ -730,15 +731,18 @@ export async function createConsumer(
   }
 
   consumers.set(consumer.id, consumer);
+  consumerToTransportId.set(consumer.id, transportId);
 
   consumer.on('transportclose', () => {
     consumer.close();
     consumers.delete(consumer.id);
+    consumerToTransportId.delete(consumer.id);
   });
 
   consumer.on('producerclose', () => {
     consumer.close();
     consumers.delete(consumer.id);
+    consumerToTransportId.delete(consumer.id);
     if (onProducerClose) {
       onProducerClose(consumer.id);
     }
@@ -750,6 +754,33 @@ export async function createConsumer(
     kind: consumer.kind,
     rtpParameters: consumer.rtpParameters
   };
+}
+
+function scheduleSiblingCameraKeyframesForLayoutSwitch(screenConsumerId: string) {
+  const recvTransportId = consumerToTransportId.get(screenConsumerId);
+  if (!recvTransportId) return;
+  for (const delayMs of [150, 500, 1100]) {
+    const layoutKfTimer = setTimeout(() => {
+      for (const [sibId, sib] of consumers.entries()) {
+        if (
+          sibId !== screenConsumerId &&
+          consumerToTransportId.get(sibId) === recvTransportId &&
+          sib.kind === 'video' &&
+          !sib.closed &&
+          !sib.paused &&
+          typeof sib.requestKeyFrame === 'function'
+        ) {
+          const sibProd = producers.get(sib.producerId);
+          if (!sibProd || (!sibProd.closed && !sibProd.paused && sibProd.appData?.source !== 'screen')) {
+            sib.requestKeyFrame().catch(() => {});
+          }
+        }
+      }
+    }, delayMs);
+    if (typeof (layoutKfTimer as any)?.unref === 'function') {
+      (layoutKfTimer as any).unref();
+    }
+  }
 }
 
 /**
@@ -773,16 +804,54 @@ export async function resumeConsumer(consumerId: string, clientCleanupStarted?: 
     }
 
     if (!consumer.paused) {
+      if (consumer.kind === 'video' && typeof consumer.requestKeyFrame === 'function') {
+        consumer.requestKeyFrame().catch((kfErr: any) => {
+          logger.warn(`[SFU] Non-fatal requestKeyFrame warning on already-unpaused video consumer ${consumerId}:`, kfErr?.message || kfErr);
+        });
+      }
+      if (producer.appData?.source === 'screen') {
+        const screenFollowUpTimer = setTimeout(() => {
+          if (!consumer.closed && !consumer.paused && !producer.closed && !producer.paused) {
+            consumer.requestKeyFrame().catch(() => {});
+          }
+        }, 650);
+        if (typeof (screenFollowUpTimer as any)?.unref === 'function') {
+          (screenFollowUpTimer as any).unref();
+        }
+        scheduleSiblingCameraKeyframesForLayoutSwitch(consumerId);
+      }
       return { success: true };
     }
 
     await consumer.resume();
-    // HF003.1: Request 1 server-side IDR keyframe on paused -> resumed video transitions
-    // so decoders do not stall on inbound P-frames after blackouts, Restore, or screen-share exit.
+    // HF003.1 + HF002.4: Request immediate + 250ms post-mount server-side IDR keyframe on paused -> resumed video
+    // transitions so newly remounted <video> decoders never stall on P-frames across 5+ repeated outage cycles.
     if (consumer.kind === 'video' && typeof consumer.requestKeyFrame === 'function') {
       consumer.requestKeyFrame().catch((kfErr: any) => {
         logger.warn(`[SFU] Non-fatal requestKeyFrame warning after resuming video consumer ${consumerId}:`, kfErr?.message || kfErr);
       });
+      const followUpTimer = setTimeout(() => {
+        if (!consumer.closed && !consumer.paused && !producer.closed && !producer.paused) {
+          consumer.requestKeyFrame().catch(() => {});
+        }
+      }, 250);
+      if (typeof (followUpTimer as any)?.unref === 'function') {
+        (followUpTimer as any).unref();
+      }
+      // When a viewer resumes a screen-share consumer, StageView switches GridLayout -> ScreenShareLayout
+      // and remounts sidebar ParticipantTile <video> decoders on that same recvTransport. Emit server-side
+      // keyframes on sibling unpaused camera consumers so sidebar tiles paint immediately without client PLI.
+      if (producer.appData?.source === 'screen') {
+        const screenFollowUpTimer = setTimeout(() => {
+          if (!consumer.closed && !consumer.paused && !producer.closed && !producer.paused) {
+            consumer.requestKeyFrame().catch(() => {});
+          }
+        }, 650);
+        if (typeof (screenFollowUpTimer as any)?.unref === 'function') {
+          (screenFollowUpTimer as any).unref();
+        }
+        scheduleSiblingCameraKeyframesForLayoutSwitch(consumerId);
+      }
     }
     return { success: true };
   } catch (err: any) {
@@ -818,10 +887,12 @@ export function closeConsumer(consumerId: string): void {
     consumer.close();
     consumers.delete(consumerId);
   }
+  consumerToTransportId.delete(consumerId);
 }
 
 export function closeProducer(producerId: string, roomId?: string) {
   const producer = producers.get(producerId);
+  const wasScreenProducer = Boolean(producer && producer.appData?.source === 'screen');
   if (producer && !producer.closed) {
     producer.close();
     producers.delete(producerId);
@@ -831,6 +902,36 @@ export function closeProducer(producerId: string, roomId?: string) {
     for (const p of set) {
       if (p.id === producerId) {
         set.delete(p);
+      }
+    }
+    // When a screen share stops, viewers switch ScreenShareLayout -> GridLayout and remount
+    // ParticipantTile <video> elements. Push server-side keyframes to remaining active camera consumers.
+    if (wasScreenProducer) {
+      const remainingCameraProducerIds = new Set<string>();
+      for (const p of set) {
+        if (!p.closed && !p.paused && p.kind === 'video' && p.appData?.source !== 'screen') {
+          remainingCameraProducerIds.add(p.id);
+        }
+      }
+      if (remainingCameraProducerIds.size > 0) {
+        for (const delayMs of [150, 450]) {
+          const stopShareKfTimer = setTimeout(() => {
+            for (const c of consumers.values()) {
+              if (
+                c.kind === 'video' &&
+                !c.closed &&
+                !c.paused &&
+                remainingCameraProducerIds.has(c.producerId) &&
+                typeof c.requestKeyFrame === 'function'
+              ) {
+                c.requestKeyFrame().catch(() => {});
+              }
+            }
+          }, delayMs);
+          if (typeof (stopShareKfTimer as any)?.unref === 'function') {
+            (stopShareKfTimer as any).unref();
+          }
+        }
       }
     }
   }
@@ -881,15 +982,18 @@ export async function createConsumerWithCallback(
   });
 
   consumers.set(consumer.id, consumer);
+  consumerToTransportId.set(consumer.id, transportId);
 
   consumer.on('transportclose', () => {
     consumer.close();
     consumers.delete(consumer.id);
+    consumerToTransportId.delete(consumer.id);
   });
 
   consumer.on('producerclose', () => {
     consumer.close();
     consumers.delete(consumer.id);
+    consumerToTransportId.delete(consumer.id);
     onProducerClose(consumer.id); // Notify signaling server to forward event to client
   });
 
@@ -985,11 +1089,25 @@ export async function setConsumerPreferredLayersAndPriority(
   const consumer = consumers.get(consumerId);
   if (consumer && !consumer.closed && consumer.kind === 'video') {
     try {
-      if (typeof spatialLayer === 'number') {
+      const producer = producers.get(consumer.producerId);
+      const isNonScalableScreenOrSimple =
+        consumer.type === 'simple' || producer?.appData?.source === 'screen';
+      if (typeof spatialLayer === 'number' && consumer.type !== 'simple') {
         await consumer.setPreferredLayers({ spatialLayer, temporalLayer });
       }
       if (typeof priority === 'number') {
-        await consumer.setPriority(priority);
+        // Mediasoup C++ Transport::DistributeAvailableOutgoingBitrate() visits consumers in descending
+        // priority order during Pass 1 (baseAllocation) AND uses a uint8_t loop `for (uint8_t i=1; i<=priority; ++i)`
+        // that wraps around if priority == 255. Furthermore, SimpleConsumer (single-layer screen share)
+        // always forwards 100% of RTP packets regardless of priority, whereas giving SimpleConsumer a higher
+        // priority than SimulcastConsumer cameras consumes 100% of availableBitrate in Pass 1 whenever
+        // screen-share motion exceeds BWE, starving SimulcastConsumer cameras to targetSpatialLayer = -1 ("Reconnecting video...").
+        // Keep SimpleConsumer/screen at priority 1 so SimulcastConsumer cameras always secure base layer r0:t0 (~50kbps)
+        // in Pass 1, while SimpleConsumer still claims all remaining Pass-1 bitrate before Pass-2 HD camera upgrades.
+        const safePriority = isNonScalableScreenOrSimple
+          ? 1
+          : Math.max(2, Math.min(254, Math.floor(priority)));
+        await consumer.setPriority(safePriority);
       }
     } catch (err) {
       logger.warn(`Failed to set layers/priority on consumer ${consumerId}:`, err);

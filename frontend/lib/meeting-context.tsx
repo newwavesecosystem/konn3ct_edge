@@ -4022,47 +4022,55 @@ export function MeetingProvider({
   }, [isCameraOn, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId, vbMode, vbImageUrl]);
 
   const toggleScreenShare = useCallback(async () => {
+    const isLocalParticipant = (p: Participant) =>
+      p.id === clientParticipantId ||
+      p.id === initialCurrentUser.id ||
+      (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) ||
+      (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId);
+
+    const clearLocalScreenShareState = () => {
+      localScreenTrackRef.current = null;
+      localScreenAudioTrackRef.current = null;
+      setIsScreenSharing(false);
+      setParticipants(prev => prev.map(p =>
+        isLocalParticipant(p) ? { ...p, isScreenSharing: false, screenTrack: null } : p
+      ));
+    };
+
     try {
       if (isScreenSharing) {
         await webrtcClient.current?.disableScreenShare();
-        setIsScreenSharing(false);
-        setParticipants(prev => prev.map(p =>
-          (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-            ? { ...p, isScreenSharing: false, screenTrack: null }
-            : p
-        ));
+        clearLocalScreenShareState();
       } else {
-        const screenTrack = await webrtcClient.current?.enableScreenShare();
-        if (screenTrack) {
-          localScreenTrackRef.current = screenTrack;
-          registerLocalTrack(screenTrack);
+        const applyAcquiredScreenTrack = (acquiredTrack: MediaStreamTrack) => {
+          localScreenTrackRef.current = acquiredTrack;
+          registerLocalTrack(acquiredTrack);
           if (webrtcClient.current?.localScreenAudioTrack) {
             localScreenAudioTrackRef.current = webrtcClient.current.localScreenAudioTrack;
             registerLocalTrack(webrtcClient.current.localScreenAudioTrack);
           }
           setIsScreenSharing(true);
           setParticipants(prev => prev.map(p =>
-            (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-              ? { ...p, isScreenSharing: true, screenTrack }
-              : p
+            isLocalParticipant(p) ? { ...p, isScreenSharing: true, screenTrack: acquiredTrack } : p
           ));
-          screenTrack.onended = async () => {
-            localScreenTrackRef.current = null;
-            localScreenAudioTrackRef.current = null;
+          acquiredTrack.onended = async () => {
             await webrtcClient.current?.disableScreenShare();
-            setIsScreenSharing(false);
-            setParticipants(prev => prev.map(p =>
-              (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-                ? { ...p, isScreenSharing: false, screenTrack: null }
-                : p
-            ));
+            clearLocalScreenShareState();
           };
+        };
+
+        const screenTrack = await webrtcClient.current?.enableScreenShare('detail', applyAcquiredScreenTrack);
+        if (screenTrack && localScreenTrackRef.current !== screenTrack) {
+          applyAcquiredScreenTrack(screenTrack);
         }
       }
-    } catch (e) {
-      console.error("Screen share error:", e);
+    } catch (e: any) {
+      clearLocalScreenShareState();
+      if (e?.message !== 'SCREEN_SHARE_CANCELLED') {
+        console.error("Screen share error:", e);
+      }
     }
-  }, [isScreenSharing, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
+  }, [isScreenSharing, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId, registerLocalTrack]);
   const toggleRecording = useCallback(async () => {
     if (recordingStatus === 'recording') {
       webrtcClient.current?.sendStopRecording();

@@ -64,7 +64,7 @@ export function reconcileMeetingMediaState(input: MeetingMediaReconcileInput): R
 
   const incomingSuspendedByAudioOnly =
     (degradationStage === 'audio_only' || degradationStage === 'transcript_only' || manualAudioOnlyMode) &&
-    (hasRemoteCameraParticipants || !localVideoSuspendedByNetwork);
+    (hasRemoteCameraParticipants || (!screenShareActive && !localVideoSuspendedByNetwork));
 
   const incomingVideo: IncomingVideoState = incomingSuspendedByAudioOnly
     ? 'suspended'
@@ -80,9 +80,12 @@ export function reconcileMeetingMediaState(input: MeetingMediaReconcileInput): R
 
   const recoveryInProgress = incomingVideo === 'recovering' && degradationStage === 'normal';
 
+  const hasPausedCameraWhileScreenSharing =
+    !screenShareActive || hasRemoteCameraParticipants || localVideoSuspendedByNetwork;
+
   const isCameraSuspended =
-    degradationStage === 'audio_only' ||
-    localVideoSuspendedByNetwork;
+    (degradationStage === 'audio_only' || localVideoSuspendedByNetwork) &&
+    hasPausedCameraWhileScreenSharing;
 
   if (!isCameraSuspended || bannerDismissed || degradationStage === 'transcript_only' || degradationStage === 'disconnected') {
     return {

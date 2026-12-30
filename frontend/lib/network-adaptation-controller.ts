@@ -84,6 +84,8 @@ export class NetworkAdaptationController {
   private uplinkRecoverStreak: number = 0;
   private downlinkDegradeStreak: number = 0;
   private downlinkRecoverStreak: number = 0;
+  private downlinkCriticalTargetStreak: number = 0;
+  private uplinkCriticalTargetStreak: number = 0;
   private downlinkSustainedLossCriticalTicks: number = 0;
   private uplinkSustainedLossCriticalTicks: number = 0;
   private downlinkCleanRecoveryTicks: number = 0;
@@ -334,7 +336,8 @@ export class NetworkAdaptationController {
       rttInflationMs,
       hasActiveDownlinkPackets,
       rawStats.rttMs,
-      rawStats.jitterMs
+      rawStats.jitterMs,
+      dt
     );
     this.updateUplinkHysteresis(
       targetUplinkTier,
@@ -344,7 +347,8 @@ export class NetworkAdaptationController {
       rttInflationMs,
       hasActiveUplinkPackets,
       rawStats.rttMs,
-      rawStats.jitterMs
+      rawStats.jitterMs,
+      dt
     );
     this.overallTier = this.computeOverallTier(this.uplinkTier, this.downlinkTier, frameDropRate);
 
@@ -548,6 +552,17 @@ export class NetworkAdaptationController {
   }
 
   /**
+   * Keeps cached pausedByNetwork=true when WebRTCClient defers camera consumer unpausing
+   * while degradationStage is still 'audio_only' / 'transcript_only'.
+   */
+  public deferConsumerResume(consumerId: string) {
+    const existing = this.appliedConsumerState.get(consumerId);
+    if (existing) {
+      existing.pausedByNetwork = true;
+    }
+  }
+
+  /**
    * Resets stale pre-blackout packet baselines and CRITICAL/POOR hysteresis after
    * transports are freshly recreated in republishMedia() (HF002.4 / HF003.4).
    */
@@ -559,6 +574,8 @@ export class NetworkAdaptationController {
     this.uplinkRecoverStreak = 0;
     this.downlinkDegradeStreak = 0;
     this.downlinkRecoverStreak = 0;
+    this.downlinkCriticalTargetStreak = 0;
+    this.uplinkCriticalTargetStreak = 0;
     this.downlinkSustainedLossCriticalTicks = 0;
     this.uplinkSustainedLossCriticalTicks = 0;
     this.downlinkCleanRecoveryTicks = 0;
@@ -593,6 +610,7 @@ export class NetworkAdaptationController {
       this.downlinkTier = 'GOOD';
       this.downlinkDegradeStreak = 0;
       this.downlinkRecoverStreak = 0;
+      this.downlinkCriticalTargetStreak = 0;
       this.downlinkSustainedLossCriticalTicks = 0;
       this.downlinkCleanRecoveryTicks = 0;
       this.smoothedDownlinkLoss = 0;
@@ -606,6 +624,7 @@ export class NetworkAdaptationController {
       this.uplinkTier = 'GOOD';
       this.uplinkDegradeStreak = 0;
       this.uplinkRecoverStreak = 0;
+      this.uplinkCriticalTargetStreak = 0;
       this.uplinkSustainedLossCriticalTicks = 0;
       this.uplinkCleanRecoveryTicks = 0;
       this.smoothedUplinkLoss = 0;
@@ -633,6 +652,8 @@ export class NetworkAdaptationController {
     this.uplinkRecoverStreak = 0;
     this.downlinkDegradeStreak = 0;
     this.downlinkRecoverStreak = 0;
+    this.downlinkCriticalTargetStreak = 0;
+    this.uplinkCriticalTargetStreak = 0;
     this.downlinkSustainedLossCriticalTicks = 0;
     this.uplinkSustainedLossCriticalTicks = 0;
     this.downlinkCleanRecoveryTicks = 0;
@@ -770,7 +791,8 @@ export class NetworkAdaptationController {
     rttInflationMs: number = 0,
     hasActivePackets: boolean = true,
     rawRttMs: number = 0,
-    rawJitterMs: number = 0
+    rawJitterMs: number = 0,
+    intervalSeconds: number = 2.0
   ) {
     const tierRank: Record<QualityTier, number> = { 'GOOD': 0, 'FAIR': 1, 'POOR': 2, 'CRITICAL': 3 };
     const currentRank = tierRank[this.downlinkTier];
@@ -779,25 +801,24 @@ export class NetworkAdaptationController {
     const isCurrentIntervalCriticalLoss =
       isConnectedAndLive &&
       (instantLossPercent >= 15 || (rttInflationMs >= 450 && instantLossPercent >= 8.0));
-    const isSevereHighLatencyCongestion =
-      isConnectedAndLive &&
-      instantLossPercent >= 15 &&
-      rawRttMs >= 450 &&
-      rawJitterMs >= 70;
     const isCleanTick =
       isConnectedAndLive &&
       hasActivePackets &&
       instantLossPercent < 5.0 &&
       (rawRttMs === 0 || rawRttMs < 200);
 
+    this.downlinkCriticalTargetStreak = target === 'CRITICAL' ? this.downlinkCriticalTargetStreak + 1 : 0;
+
     if (isCurrentIntervalCriticalLoss) {
-      this.downlinkSustainedLossCriticalTicks = isSevereHighLatencyCongestion
-        ? Math.max(this.downlinkSustainedLossCriticalTicks + 1, 2)
-        : this.downlinkSustainedLossCriticalTicks + 1;
+      // A multi-tick aggregated window (>= 3.5s = 2+ 2s monitor intervals) with severe RTT & jitter
+      // counts as 2 ticks of sustained congestion, while a single 2s post-blackout catch-up tick counts as 1.
+      const criticalTicksForSample =
+        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 2 : 1;
+      this.downlinkSustainedLossCriticalTicks += criticalTicksForSample;
       this.downlinkCleanRecoveryTicks = 0;
     } else if (isCleanTick) {
       this.downlinkCleanRecoveryTicks++;
-    } else if (!isConnectedAndLive) {
+    } else {
       this.downlinkCleanRecoveryTicks = 0;
     }
 
@@ -817,6 +838,7 @@ export class NetworkAdaptationController {
       this.downlinkTier = 'POOR';
       this.downlinkDegradeStreak = 0;
       this.downlinkRecoverStreak = 0;
+      this.downlinkCriticalTargetStreak = 0;
       this.downlinkSustainedLossCriticalTicks = 0;
       this.downlinkCleanRecoveryTicks = 0;
       this.lastDownlinkTransitionTime = nowMs;
@@ -889,7 +911,8 @@ export class NetworkAdaptationController {
     rttInflationMs: number = 0,
     hasActivePackets: boolean = true,
     rawRttMs: number = 0,
-    rawJitterMs: number = 0
+    rawJitterMs: number = 0,
+    intervalSeconds: number = 2.0
   ) {
     const tierRank: Record<QualityTier, number> = { 'GOOD': 0, 'FAIR': 1, 'POOR': 2, 'CRITICAL': 3 };
     const currentRank = tierRank[this.uplinkTier];
@@ -898,25 +921,22 @@ export class NetworkAdaptationController {
     const isCurrentIntervalCriticalLoss =
       isConnectedAndLive &&
       (instantLossPercent >= 15 || (rttInflationMs >= 450 && instantLossPercent >= 8.0));
-    const isSevereHighLatencyCongestion =
-      isConnectedAndLive &&
-      instantLossPercent >= 15 &&
-      rawRttMs >= 450 &&
-      rawJitterMs >= 70;
     const isCleanTick =
       isConnectedAndLive &&
       hasActivePackets &&
       instantLossPercent < 5.0 &&
       (rawRttMs === 0 || rawRttMs < 200);
 
+    this.uplinkCriticalTargetStreak = target === 'CRITICAL' ? this.uplinkCriticalTargetStreak + 1 : 0;
+
     if (isCurrentIntervalCriticalLoss) {
-      this.uplinkSustainedLossCriticalTicks = isSevereHighLatencyCongestion
-        ? Math.max(this.uplinkSustainedLossCriticalTicks + 1, 2)
-        : this.uplinkSustainedLossCriticalTicks + 1;
+      const criticalTicksForSample =
+        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 2 : 1;
+      this.uplinkSustainedLossCriticalTicks += criticalTicksForSample;
       this.uplinkCleanRecoveryTicks = 0;
     } else if (isCleanTick) {
       this.uplinkCleanRecoveryTicks++;
-    } else if (!isConnectedAndLive) {
+    } else {
       this.uplinkCleanRecoveryTicks = 0;
     }
 
@@ -933,6 +953,7 @@ export class NetworkAdaptationController {
       this.uplinkTier = 'POOR';
       this.uplinkDegradeStreak = 0;
       this.uplinkRecoverStreak = 0;
+      this.uplinkCriticalTargetStreak = 0;
       this.uplinkSustainedLossCriticalTicks = 0;
       this.uplinkCleanRecoveryTicks = 0;
       this.lastUplinkTransitionTime = nowMs;
