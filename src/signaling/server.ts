@@ -16,6 +16,7 @@ import os from 'os';
 import { redis, duplicateRedis } from '../redis';
 import crypto from 'crypto';
 import { generateMeetingSummaryData, generateCatchUpSummary } from '../ai/summarizer';
+import { dispatchMeetingSummaryReadyWebhook } from '../services/meetingInsightWebhook';
 import { translateToMultipleLanguages } from '../services/translationService';
 import { transcriberEvents } from '../media/transcriber';
 import { launchRecorderBot } from '../services/recorderLauncher';
@@ -1951,7 +1952,7 @@ export async function generateMeetingSummary(
 
     const room = await db.room.findUnique({
       where: { id: roomId },
-      select: { name: true }
+      select: { name: true, slug: true }
     }).catch(() => null);
 
     const resolvedStartedAtMs = startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
@@ -1972,7 +1973,16 @@ export async function generateMeetingSummary(
       }
     });
 
-    const { summary: summaryText, actionItems, minutes, highlights } = await generateMeetingSummaryData(fullText);
+    const {
+      summary: summaryText,
+      actionItems,
+      minutes,
+      highlights,
+      coverageStatus = 'complete',
+      truncated = false,
+      missingIntervalCount = 0,
+      disclaimer = null,
+    } = await generateMeetingSummaryData(fullText);
 
     if (summaryText !== "Summary could not be generated.") {
       const summaryData = {
@@ -1988,8 +1998,9 @@ export async function generateMeetingSummary(
         highlights,
       };
 
+      let savedSummary: { id?: string } | null = null;
       if (resolvedInstanceId) {
-        await db.meetingSummary.upsert({
+        savedSummary = await db.meetingSummary.upsert({
           where: { meetingInstanceId: resolvedInstanceId },
           update: {
             summary: summaryText,
@@ -2003,11 +2014,42 @@ export async function generateMeetingSummary(
           create: summaryData,
         });
       } else {
-        await db.meetingSummary.create({
+        savedSummary = await db.meetingSummary.create({
           data: summaryData,
         });
       }
       logger.info(`AI Summary, minutes, and highlights auto-generated for room ${roomId}${resolvedInstanceId ? ` (instance ${resolvedInstanceId})` : ''}`);
+
+      let parsedActionPoints: string[] = [];
+      try {
+        const parsed = JSON.parse(actionItems);
+        if (Array.isArray(parsed)) parsedActionPoints = parsed.map((item) => String(item).trim()).filter(Boolean);
+      } catch {
+        parsedActionPoints = [];
+      }
+
+      // Notify downstream konn3ct-backend automatically when MoM & Summary are ready (KV1-PLS-048 / KV12-10)
+      await dispatchMeetingSummaryReadyWebhook({
+        event: 'meeting.summary_ready',
+        insightId: savedSummary?.id ?? null,
+        roomId,
+        roomSlug: room?.slug ?? null,
+        roomName: room?.name ?? null,
+        meetingInstanceId: resolvedInstanceId || null,
+        externalMeetingId: externalMeetingId || null,
+        startedAt: startedAt ? startedAt.toISOString() : null,
+        endedAt: endedAt.toISOString(),
+        generatedAt: new Date().toISOString(),
+        minutes: minutes || null,
+        highlights,
+        summary: summaryText,
+        actionPoints: parsedActionPoints,
+        coverageStatus,
+        truncated,
+        incompleteTranscript: coverageStatus !== 'complete' || truncated || missingIntervalCount > 0,
+        missingIntervalCount,
+        disclaimer,
+      }).catch(() => {});
     }
 
     if (externalMeetingId) {
