@@ -67,6 +67,10 @@ import {
   acquireKeyframeSlot,
   finalizeKeyframeSlot,
 } from '../helpers/keyframeRateLimiter';
+import {
+  markConsumerRecentlyClosed,
+  isRecentlyClosedConsumer,
+} from './consumer-close-tracker';
 
 // --- Event Loop & GC Telemetry ---
 if (process.env.NODE_ENV !== 'test') {
@@ -471,6 +475,7 @@ async function cleanupParticipantMedia(client: Client, roomId: string) {
   for (const [consumerId, owner] of consumerOwners.entries()) {
     if (owner === client) {
       consumerOwners.delete(consumerId);
+      markConsumerRecentlyClosed(consumerId);
       unregisterConsumerKeyframeStream(consumerId);
     }
   }
@@ -2123,6 +2128,7 @@ export function initializeSignaling(server: Server) {
       }));
     }
     consumerOwners.delete(consumerId);
+    markConsumerRecentlyClosed(consumerId);
     unregisterConsumerKeyframeStream(consumerId);
   });
 
@@ -2968,6 +2974,7 @@ export function initializeSignaling(server: Server) {
       for (const [consumerId, owner] of consumerOwners.entries()) {
         if (owner === client) {
           consumerOwners.delete(consumerId);
+          markConsumerRecentlyClosed(consumerId);
           unregisterConsumerKeyframeStream(consumerId);
         }
       }
@@ -5611,6 +5618,7 @@ export function initializeSignaling(server: Server) {
         for (const [consumerId, owner] of consumerOwners.entries()) {
           if (owner === client) {
             consumerOwners.delete(consumerId);
+            markConsumerRecentlyClosed(consumerId);
             unregisterConsumerKeyframeStream(consumerId);
           }
         }
@@ -5818,7 +5826,11 @@ export function initializeSignaling(server: Server) {
           return;
         }
         if (consumerOwners.get(data.consumerId) !== client) {
-          logger.warn(`User ${userId} tried to resume a consumer they don't own`);
+          if (isRecentlyClosedConsumer(data.consumerId)) {
+            logger.debug(`[OWNERSHIP] Ignoring resume for recently closed consumer ${data.consumerId} (user ${userId})`);
+          } else {
+            logger.warn(`User ${userId} tried to resume a consumer they don't own`);
+          }
           client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
           return;
         }
@@ -5853,7 +5865,11 @@ export function initializeSignaling(server: Server) {
           return;
         }
         if (consumerOwners.get(data.consumerId) !== client) {
-          logger.warn(`User ${userId} tried to pause a consumer they don't own (${data.consumerId})`);
+          if (isRecentlyClosedConsumer(data.consumerId)) {
+            logger.debug(`[OWNERSHIP] Ignoring pause_consumer for recently closed consumer ${data.consumerId} (user ${userId})`);
+          } else {
+            logger.warn(`User ${userId} tried to pause a consumer they don't own (${data.consumerId})`);
+          }
           client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
           return;
         }
@@ -5887,7 +5903,11 @@ export function initializeSignaling(server: Server) {
           for (const change of changes) {
             const { consumerId, spatialLayer, temporalLayer, priority, pausedByNetwork } = change;
             if (!consumerId || consumerOwners.get(consumerId) !== client) {
-              logger.warn(`[ADAPTATION] Participant ${client.participantId} tried to adapt unowned consumer ${consumerId}`);
+              if (isRecentlyClosedConsumer(consumerId)) {
+                logger.debug(`[ADAPTATION] Ignoring adaptation for recently closed consumer ${consumerId} (participant ${client.participantId})`);
+              } else {
+                logger.warn(`[ADAPTATION] Participant ${client.participantId} tried to adapt unowned consumer ${consumerId}`);
+              }
               continue;
             }
 
@@ -5927,7 +5947,11 @@ export function initializeSignaling(server: Server) {
         if (data.consumerId) {
           const cid = String(data.consumerId);
           if (consumerOwners.get(cid) !== client) {
-            logger.warn(`[PLI] User ${userId} ignored ${data.type} for unowned or stale consumer ${cid}`);
+            if (isRecentlyClosedConsumer(cid)) {
+              logger.debug(`[PLI] Ignoring ${data.type} for recently closed consumer ${cid} (user ${userId})`);
+            } else {
+              logger.warn(`[PLI] User ${userId} ignored ${data.type} for unowned or stale consumer ${cid}`);
+            }
             break;
           }
           const requesterKey = getParticipantIdentityKey(client.userId) || client.participantId;
