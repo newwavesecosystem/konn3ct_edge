@@ -604,13 +604,13 @@ export class NetworkAdaptationController {
   }
 
   /**
-   * Clears transient blackout/disconnect impairment state (sustainedLossCriticalTicks < 2)
+   * Clears transient blackout/disconnect impairment state (sustainedLossCriticalTicks < 3, i.e. <= 2 monitor ticks for a 3s straddling stall)
    * on clean signaling reconnect or explicit camera re-enable, while preserving STD-RTC v1.2
-   * 18s anti-oscillation dwell for sustained network congestion (e.g. ANP-06 Extreme / BOT-08).
+   * 18s anti-oscillation dwell for sustained network congestion (>= 3 ticks / >= 6s, e.g. ANP-06 Extreme / BOT-08).
    */
   public recoverFromTransientBlackout(nowMs: number = Date.now()): boolean {
     let recovered = false;
-    if (this.downlinkTier !== 'GOOD' && this.downlinkSustainedLossCriticalTicks < 2) {
+    if (this.downlinkTier !== 'GOOD' && this.downlinkSustainedLossCriticalTicks < 3) {
       this.downlinkTier = 'GOOD';
       this.downlinkDegradeStreak = 0;
       this.downlinkRecoverStreak = 0;
@@ -624,7 +624,7 @@ export class NetworkAdaptationController {
       }
       recovered = true;
     }
-    if (this.uplinkTier !== 'GOOD' && this.uplinkSustainedLossCriticalTicks < 2) {
+    if (this.uplinkTier !== 'GOOD' && this.uplinkSustainedLossCriticalTicks < 3) {
       this.uplinkTier = 'GOOD';
       this.uplinkDegradeStreak = 0;
       this.uplinkRecoverStreak = 0;
@@ -826,7 +826,7 @@ export class NetworkAdaptationController {
       // A multi-tick aggregated window (>= 3.5s = 2+ 2s monitor intervals) with severe RTT & jitter
       // counts as 2 ticks of sustained congestion, while a single 2s post-blackout catch-up tick counts as 1.
       const criticalTicksForSample =
-        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 2 : 1;
+        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 3 : 1;
       this.downlinkSustainedLossCriticalTicks += criticalTicksForSample;
       this.downlinkCleanRecoveryTicks = 0;
     } else if (isCleanTick) {
@@ -840,7 +840,7 @@ export class NetworkAdaptationController {
     // exit CRITICAL to POOR after 2 consecutive verified low-loss/low-RTT ticks (~4s) so remote video resumes quickly.
     if (
       this.downlinkTier === 'CRITICAL' &&
-      this.downlinkSustainedLossCriticalTicks < 2 &&
+      this.downlinkSustainedLossCriticalTicks < 3 &&
       this.downlinkCleanRecoveryTicks >= 2
     ) {
       this.smoothedDownlinkLoss = Math.min(this.smoothedDownlinkLoss, instantLossPercent);
@@ -944,7 +944,7 @@ export class NetworkAdaptationController {
 
     if (isCurrentIntervalCriticalLoss) {
       const criticalTicksForSample =
-        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 2 : 1;
+        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 3 : 1;
       this.uplinkSustainedLossCriticalTicks += criticalTicksForSample;
       this.uplinkCleanRecoveryTicks = 0;
     } else if (isCleanTick) {
@@ -955,7 +955,7 @@ export class NetworkAdaptationController {
 
     if (
       this.uplinkTier === 'CRITICAL' &&
-      this.uplinkSustainedLossCriticalTicks < 2 &&
+      this.uplinkSustainedLossCriticalTicks < 3 &&
       this.uplinkCleanRecoveryTicks >= 2
     ) {
       this.smoothedUplinkLoss = Math.min(this.smoothedUplinkLoss, instantLossPercent);
