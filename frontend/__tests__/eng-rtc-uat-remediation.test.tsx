@@ -606,4 +606,73 @@ describe('HF003.5 CTO UAT Remediation — Reconciled MeetingMediaState (E03, E07
       expect(restoreCalls).toBe(cycle);
     }
   });
+
+  it('HF002-02 2-Tick Boundary Straddle Fix: 3.0s mid-call stall straddling two 2.0s monitor ticks recovers in ~4s instead of locking into 26s sustained dwell', async () => {
+    const { NetworkAdaptationController } = await import('../lib/network-adaptation-controller');
+    const { WebRTCClient } = await import('../lib/webrtc');
+    const ctrl = new NetworkAdaptationController(0);
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.resumePausedAudioConsumers = () => {};
+    let restoreCalls = 0;
+    client.restoreNetworkPausedVideo = () => {
+      restoreCalls += 1;
+    };
+    client.ws = { readyState: 1, send: () => {} };
+
+    let nowMs = 4000;
+    let recv = 100;
+    let sent = 100;
+    let inLost = 0;
+
+    // Healthy 175ms WAN baseline
+    client.evaluateDegradationLadder(
+      ctrl.processStatsSnapshot({
+        nowMs, rttMs: 175, jitterMs: 6, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: inLost, outboundPacketsLost: 0,
+        framesEncoded: 30, framesDropped: 0, iceState: 'connected',
+      }),
+      'connected'
+    );
+
+    // 3.0s stall straddles TWO 2.0s monitor ticks (1.5s in Tick A + 1.5s in Tick B -> both see >15% loss)
+    for (let straddleTick = 0; straddleTick < 2; straddleTick++) {
+      nowMs += 2000;
+      recv += 25;
+      inLost += 75;
+      sent += 100;
+      const badStats = ctrl.processStatsSnapshot({
+        nowMs, rttMs: 420, jitterMs: 80, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: inLost, outboundPacketsLost: 0,
+        framesEncoded: 60 + straddleTick * 30, framesDropped: 0, iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(badStats, 'connected');
+    }
+    expect(client.degradationStage).toBe('audio_only');
+
+    // Immediately after the 3.0s stall ends, 2 clean 2.0s ticks (4.0s) MUST recover to 'normal'
+    for (let clean = 0; clean < 2; clean++) {
+      nowMs += 2000;
+      recv += 120;
+      sent += 120;
+      const cleanStats = ctrl.processStatsSnapshot({
+        nowMs, rttMs: 175, jitterMs: 6, totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv, inboundPacketsLost: inLost, outboundPacketsLost: 0,
+        framesEncoded: 150 + clean * 30, framesDropped: 0, iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(cleanStats, 'connected');
+    }
+    expect(ctrl.getCurrentQuality().downlink).toBe('POOR');
+    expect(client.degradationStage).toBe('normal');
+    expect(restoreCalls).toBe(1);
+  });
 });
