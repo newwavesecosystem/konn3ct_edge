@@ -201,12 +201,15 @@ export function ParticipantTile({
     degradationStage === 'transcript_only'
   );
 
-  const effectiveVideoState = 
-    (isLocalAudioOnly && !isSelf) 
-      ? 'audio-only' 
-      : (isRecorderMode && participant.videoTrack)
-          ? 'video-active'
-          : getEffectiveVideoState(participant);
+  const baseVideoState =
+    isRecorderMode && participant.videoTrack
+      ? 'video-active'
+      : getEffectiveVideoState(participant);
+
+  const effectiveVideoState =
+    isLocalAudioOnly && !isSelf && (baseVideoState !== 'camera-off' || participant.videoSuspendedReason === 'network')
+      ? 'audio-only'
+      : baseVideoState;
 
   const isRemoteConnectionDropped =
     !isSelf && (webrtcStatus === 'reconnecting' || webrtcStatus === 'disconnected');

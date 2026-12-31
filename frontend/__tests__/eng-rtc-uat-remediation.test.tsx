@@ -331,4 +331,185 @@ describe('HF003.5 CTO UAT Remediation — Reconciled MeetingMediaState (E03, E07
     expect(afterNone).toBe(rawTrack);
     expect(replacedTracks[replacedTracks.length - 1]).toBe(rawTrack);
   });
+
+  it('Manual Staging WAN Fix (Chromium 159 SSRC + 229ms WAN RTT): ignores screen-share burst loss & BWE probator loss when audio and RTT inflation are healthy', async () => {
+    const { vi } = await import('vitest');
+    const { NetworkAdaptationController } = await import('../lib/network-adaptation-controller');
+    const { WebRTCClient } = await import('../lib/webrtc');
+
+    vi.useFakeTimers();
+    try {
+      let fakeNow = 0;
+      const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow);
+
+      const client = Object.create(WebRTCClient.prototype) as any;
+      client.networkConfig = { networkDetectionEnabled: true };
+      client.adaptationController = new NetworkAdaptationController(0);
+      client.degradationStage = 'normal';
+      client.isAudioOnlyMode = false;
+      client.manualTranscriptSurvivalMode = false;
+      client.manualDegradationCooldownUntil = 0;
+      client.criticalStrikeCount = 0;
+      client.recoveryStrikeCount = 0;
+      client.degradedSinceTimestamp = null;
+      client.audioUnavailableSinceTimestamp = null;
+      client.isRepublishing = false;
+      client.isRecorderMode = false;
+      client.desiredMicMuted = true;
+      client.lastMonitorPacketsRecv = null;
+      client.consumerPauseReasons = new Map();
+      client.setConsumerPauseReason = () => {};
+      client.resumePausedAudioConsumers = () => {};
+      client.restoreNetworkPausedVideo = () => {};
+      client.evaluateOutboundAudioHealth = () => {};
+      client.broadcastNetworkLabelChange = () => {};
+      client.metricsReporter = { recordSample: () => {} };
+      client.emitTelemetry = () => {};
+      const wsMessages: any[] = [];
+      client.ws = {
+        readyState: 1,
+        send: (msg: string) => wsMessages.push(JSON.parse(msg)),
+      };
+
+      // Chromium 159 consumers: inbound-rtp stats will ONLY carry `ssrc` / `mid` (NO `trackIdentifier`!)
+      client.consumers = new Map([
+        [
+          'cons-screen',
+          {
+            id: 'cons-screen',
+            closed: false,
+            localId: '1',
+            track: { id: 'screen-track-1' },
+            appData: { source: 'screen' },
+            rtpParameters: {
+              mid: '1',
+              encodings: [{ ssrc: 88001122, rtx: { ssrc: 88001123 } }],
+            },
+          },
+        ],
+        [
+          'cons-cam',
+          {
+            id: 'cons-cam',
+            closed: false,
+            localId: '2',
+            track: { id: 'cam-track-2' },
+            appData: { source: 'camera' },
+            rtpParameters: {
+              mid: '2',
+              encodings: [{ ssrc: 77002233, rtx: { ssrc: 77002234 } }],
+            },
+          },
+        ],
+        [
+          'cons-audio',
+          {
+            id: 'cons-audio',
+            closed: false,
+            localId: '0',
+            track: { id: 'aud-track-0' },
+            appData: { source: 'mic' },
+            rtpParameters: {
+              mid: '0',
+              encodings: [{ ssrc: 66003344 }],
+            },
+          },
+        ],
+      ]);
+      client.consumerMetadata = new Map([
+        [
+          'cons-screen',
+          {
+            consumerId: 'cons-screen',
+            producerId: 'prod-screen',
+            userId: 'kays',
+            kind: 'video',
+            source: 'screen',
+            isScreenShare: true,
+            isVisibleOnScreen: true,
+            maxSpatialLayers: 1,
+          },
+        ],
+        [
+          'cons-cam',
+          {
+            consumerId: 'cons-cam',
+            producerId: 'prod-cam',
+            userId: 'sender',
+            kind: 'video',
+            source: 'camera',
+            isVisibleOnScreen: true,
+            maxSpatialLayers: 3,
+          },
+        ],
+        [
+          'cons-audio',
+          {
+            consumerId: 'cons-audio',
+            producerId: 'prod-aud',
+            userId: 'sender',
+            kind: 'audio',
+            source: 'mic',
+          },
+        ],
+      ]);
+
+      let currentRecvStats: any[] = [];
+      client.sendTransport = null;
+      client.recvTransport = {
+        connectionState: 'connected',
+        getStats: async () => currentRecvStats,
+      };
+
+      client.startNetworkMonitor();
+
+      // Tick 1 (t = 4000ms): initial active baseline on 229ms Nigeria -> London WAN link (no trackIdentifier!)
+      fakeNow = 4000;
+      currentRecvStats = [
+        { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.229 },
+        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 76, packetsLost: 0, bytesReceived: 9000, jitter: 0.008 },
+        { id: 'in-cam', type: 'inbound-rtp', kind: 'video', ssrc: 77002233, mid: '2', packetsReceived: 30, packetsLost: 0, bytesReceived: 32000, jitter: 0.014 },
+        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 40, packetsLost: 0, bytesReceived: 48000, jitter: 0.045 },
+        { id: 'in-prob', type: 'inbound-rtp', kind: 'video', ssrc: 1234, mid: 'probator', packetsReceived: 25, packetsLost: 0, bytesReceived: 25000, jitter: 0.12 },
+      ];
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // Tick 2 (t = 6000ms): window-switch 1366x768 screen-share keyframe burst over 265ms (>250ms!) WAN RTT:
+      // 16 screen packets tail-dropped + 336ms screen jitter + 12 BWE probator packets lost, while audio lost 1/77 (1.3%) & camera lost 0/28!
+      fakeNow = 6000;
+      currentRecvStats = [
+        { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.265 },
+        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 152, packetsLost: 1, bytesReceived: 18000, jitter: 0.009 },
+        { id: 'in-cam', type: 'inbound-rtp', kind: 'video', ssrc: 77002233, mid: '2', packetsReceived: 58, packetsLost: 0, bytesReceived: 64000, jitter: 0.016 },
+        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 98, packetsLost: 16, bytesReceived: 132000, jitter: 0.336 },
+        { id: 'in-prob', type: 'inbound-rtp', kind: 'video', ssrc: 1234, mid: 'probator', packetsReceived: 50, packetsLost: 12, bytesReceived: 50000, jitter: 0.25 },
+      ];
+      await vi.advanceTimersByTimeAsync(2000);
+
+      expect(client.adaptationController.getEpoch()).toBe(2);
+      expect(client.adaptationController.getCurrentQuality().downlink).toBe('GOOD');
+      expect(client.degradationStage).toBe('normal');
+      const pausedCamChange = wsMessages
+        .flatMap((m) => m.changes ?? [])
+        .find((c: any) => c.consumerId === 'cons-cam' && c.pausedByNetwork === true);
+      expect(pausedCamChange).toBeUndefined();
+
+      // Tick 3 (t = 8000ms): negative control — when audio ALSO suffers severe 20% link loss, link degradation MUST trigger audio_only
+      fakeNow = 8000;
+      currentRecvStats = [
+        { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.295 },
+        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 212, packetsLost: 19, bytesReceived: 26000, jitter: 0.045 },
+        { id: 'in-cam', type: 'inbound-rtp', kind: 'video', ssrc: 77002233, mid: '2', packetsReceived: 80, packetsLost: 10, bytesReceived: 88000, jitter: 0.055 },
+        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 140, packetsLost: 34, bytesReceived: 190000, jitter: 0.35 },
+      ];
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(client.adaptationController.getCurrentQuality().downlink).toBe('CRITICAL');
+      expect(client.degradationStage).toBe('audio_only');
+
+      if (client.networkInterval) clearInterval(client.networkInterval);
+      perfSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

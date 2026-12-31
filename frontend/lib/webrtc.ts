@@ -2217,11 +2217,31 @@ export class WebRTCClient {
         }
 
         const screenShareTrackIds = new Set<string>();
+        const screenShareSsrcs = new Set<number>();
+        const screenShareMids = new Set<string>();
         for (const [cid, consumer] of this.consumers.entries()) {
           if (!consumer || consumer.closed) continue;
           const meta = this.consumerMetadata.get(cid);
-          if ((meta?.source === 'screen' || consumer.appData?.source === 'screen') && consumer.track?.id) {
-            screenShareTrackIds.add(String(consumer.track.id));
+          if (meta?.source === 'screen' || meta?.isScreenShare || consumer.appData?.source === 'screen') {
+            if (consumer.track?.id) {
+              screenShareTrackIds.add(String(consumer.track.id));
+            }
+            const mid = consumer.rtpParameters?.mid;
+            if (mid !== undefined && mid !== null) {
+              screenShareMids.add(String(mid));
+            }
+            const localId = (consumer as any).localId;
+            if (localId !== undefined && localId !== null) {
+              screenShareMids.add(String(localId));
+            }
+            for (const enc of consumer.rtpParameters?.encodings ?? []) {
+              if (typeof enc?.ssrc === 'number') {
+                screenShareSsrcs.add(enc.ssrc);
+              }
+              if (typeof enc?.rtx?.ssrc === 'number') {
+                screenShareSsrcs.add(enc.rtx.ssrc);
+              }
+            }
           }
         }
         let activeInboundAudioPacketsDelta = 0;
@@ -2238,13 +2258,23 @@ export class WebRTCClient {
               }
             }
             if (stat.type === 'inbound-rtp') {
+              const isAudioStat = stat.kind === 'audio' || stat.mediaType === 'audio';
+              // Ignore mediasoup-client synthetic BWE probator receiver (RTP_PROBATOR_MID='probator', RTP_PROBATOR_SSRC=1234),
+              // which intentionally sends oversize bursts above bottleneck bandwidth to probe Transport-CC ceiling.
+              if (!isAudioStat && (stat.mid === 'probator' || Number(stat.ssrc) === 1234)) {
+                return;
+              }
               const pkts = Number(stat.packetsReceived || 0);
               const rawLost = Math.max(0, Number(stat.packetsLost || 0));
               const statKey = String(stat.id || stat.ssrc || '');
-              const isAudioStat = stat.kind === 'audio' || stat.mediaType === 'audio';
+              // Match screen-share inbound-rtp across Chromium 159+ (ssrc / mid) and legacy WebRTC stats (trackIdentifier).
               const isScreenStat =
                 !isAudioStat &&
-                Boolean(stat.trackIdentifier && screenShareTrackIds.has(String(stat.trackIdentifier)));
+                Boolean(
+                  (typeof stat.ssrc === 'number' && screenShareSsrcs.has(stat.ssrc)) ||
+                  (stat.mid !== undefined && stat.mid !== null && screenShareMids.has(String(stat.mid))) ||
+                  (stat.trackIdentifier && screenShareTrackIds.has(String(stat.trackIdentifier)))
+                );
               const prevPkts = statKey ? this.prevInboundPacketsByStatId.get(statKey) : undefined;
               const prevLost = statKey ? this.prevInboundLossByStatId.get(statKey) : undefined;
               const wasActive = statKey ? (this.prevInboundActiveByStatId.get(statKey) ?? false) : false;
@@ -2292,9 +2322,18 @@ export class WebRTCClient {
           const audioTotalSample = activeInboundAudioPacketsDelta + activeInboundAudioLossDelta;
           const audioHealthy =
             audioTotalSample >= 20
-              ? (activeInboundAudioLossDelta / audioTotalSample) < 0.02
-              : activeInboundAudioLossDelta === 0;
-          const rttHealthy = candidatePairRtt === 0 || candidatePairRtt < 250;
+              ? (activeInboundAudioLossDelta / audioTotalSample) < 0.03
+              : (audioTotalSample >= 5 ? activeInboundAudioLossDelta <= 1 : activeInboundAudioLossDelta === 0);
+          const baselineRtt = this.adaptationController?.getBaselineRttMs?.() ?? null;
+          const rttInflation =
+            baselineRtt !== null && candidatePairRtt > 0
+              ? Math.max(0, candidatePairRtt - baselineRtt)
+              : 0;
+          const rttHealthy =
+            candidatePairRtt === 0 ||
+            (baselineRtt !== null
+              ? rttInflation < 250 && candidatePairRtt < 700
+              : candidatePairRtt < 550);
           if (!(audioHealthy && rttHealthy)) {
             this.cumulativeActiveInboundLoss += pendingScreenBurstLossDelta;
           }
