@@ -16,6 +16,7 @@ import os from 'os';
 import { redis, duplicateRedis } from '../redis';
 import crypto from 'crypto';
 import { generateMeetingSummaryData, generateCatchUpSummary } from '../ai/summarizer';
+import { dispatchMeetingSummaryReadyWebhook } from '../services/meetingInsightWebhook';
 import { translateToMultipleLanguages } from '../services/translationService';
 import { transcriberEvents } from '../media/transcriber';
 import { launchRecorderBot } from '../services/recorderLauncher';
@@ -59,6 +60,17 @@ import {
   setMeetingInstanceWaitingRoom,
 } from '../helpers/sessionResumption';
 import { setRecordingControlState } from '../helpers/recordingControl';
+import {
+  registerConsumerKeyframeStream,
+  unregisterConsumerKeyframeStream,
+  clearRoomKeyframeRateLimits,
+  acquireKeyframeSlot,
+  finalizeKeyframeSlot,
+} from '../helpers/keyframeRateLimiter';
+import {
+  markConsumerRecentlyClosed,
+  isRecentlyClosedConsumer,
+} from './consumer-close-tracker';
 
 // --- Event Loop & GC Telemetry ---
 if (process.env.NODE_ENV !== 'test') {
@@ -312,6 +324,7 @@ interface Client {
   audioOnlyMode?: boolean;
   videoSuspendedReason?: 'network';
   isCameraOn?: boolean;
+  cameraStateRev?: number;
   isMuted: boolean;
   isHandRaised?: boolean;
   handRaisedAt?: number | null;
@@ -409,6 +422,38 @@ const sfuConsumeMismatchLogged = new Set<string>();
 const clientAdaptationEpochs = new Map<string, number>();
 
 /**
+ * Immediately persist a participant's authoritative camera state + revision into Redis
+ * so remote signaling pods never read a stale isCameraOn=false snapshot after join/reconnect.
+ */
+async function persistParticipantCameraStateToRedis(roomId: string, client: Client) {
+  if (client.status !== 'active') return;
+  const pData = {
+    userId: client.userId,
+    name: client.name,
+    email: client.email,
+    role: client.role,
+    isMobile: client.isMobile,
+    participantId: client.participantId,
+    isMuted: client.isMuted,
+    isCameraOn: !!client.isCameraOn,
+    audioOnlyMode: client.audioOnlyMode,
+    videoSuspendedReason: client.videoSuspendedReason,
+    sessionGeneration: client.sessionGeneration ?? 0,
+    cameraStateRev: client.cameraStateRev ?? 0,
+    isHandRaised: !!client.isHandRaised,
+    handRaisedAt: client.handRaisedAt ?? null,
+    podId: POD_ID,
+    syncedAt: Date.now()
+  };
+  try {
+    await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(pData));
+    invalidateActiveRoomParticipantsCache(roomId);
+  } catch (e) {
+    logger.warn(`[CAMERA_SYNC] Failed immediate Redis hset for participant ${client.participantId}:`, e);
+  }
+}
+
+/**
  * Clean up all media state for a participant (transports, producers, consumers).
  * Safe to call multiple times.
  */
@@ -430,7 +475,12 @@ async function cleanupParticipantMedia(client: Client, roomId: string) {
   for (const [consumerId, owner] of consumerOwners.entries()) {
     if (owner === client) {
       consumerOwners.delete(consumerId);
+      markConsumerRecentlyClosed(consumerId);
+      unregisterConsumerKeyframeStream(consumerId);
     }
+  }
+  if (client.connectionId) {
+    clientAdaptationEpochs.delete(`${client.participantId}:${client.connectionId}`);
   }
 
   logger.info(`[cleanupParticipantMedia] Cleaned up media state for user ${client.userId} (participant ${client.participantId}) in room ${roomId}`);
@@ -691,6 +741,12 @@ async function processAdminCommand(data: any) {
           await redis.hdel(`room:${roomId}:participants`, ...toDelWait);
           if (targetClient.roomSlug) await executeSyncRoomStateToRedis(roomId, targetClient.roomSlug);
           broadcastToRoom(roomId, { type: 'user_left', userId, participantId: targetClient.participantId }, targetClient.participantId);
+          broadcastToHosts(roomId, {
+            type: 'waiting_room_request',
+            userId: targetClient.userId,
+            participantId: targetClient.participantId,
+            name: targetClient.name,
+          });
           broadcastRoomState(roomId);
         }
       }
@@ -803,6 +859,8 @@ async function processAdminCommand(data: any) {
             await executeSyncRoomStateToRedis(roomId, data.slug);
           }
           broadcastRoomState(roomId);
+          // KV1-PLS-116: Immediately sync queued waiting-room participants to newly promoted hosts/co-hosts
+          sendQueuedWaitingUsersToClient(roomId, targetClient);
         }
       }
       break;
@@ -1084,9 +1142,10 @@ async function cleanupRoomData(roomId: string) {
     await redis.del(`room:${roomId}:permissions`);
     await redis.del(`room:${roomId}:participantPermissions`);
 
-    // 4. Clear memory state for eCinema
+    // 4. Clear memory state for eCinema & bounded PLI rate limiter
     roomECinema.delete(roomId);
     roomECinemaState.delete(roomId);
+    clearRoomKeyframeRateLimits(roomId);
   } catch (error) {
     logger.error(`Error during cleanupRoomData for room ${roomId}:`, error);
   }
@@ -1236,7 +1295,20 @@ export async function getActiveRoomParticipants(roomId: string, options?: { thro
         if ((activeIdentityKeys.has(idKey) || isLocalActive || isRecentlySynced) && !seenUserIds.has(p.userId) && !seenParticipantIds.has(p.participantId)) {
           seenUserIds.add(p.userId);
           seenParticipantIds.add(p.participantId);
-          activeParticipants.push(p);
+          // HF003.1: Overlay live in-memory camera state for locally active clients so a debounced
+          // Redis snapshot (e.g. isCameraOn=false written on reconnect) never overwrites live video state.
+          activeParticipants.push(
+            isLocalActive && lc
+              ? {
+                  ...p,
+                  isCameraOn: lc.isCameraOn,
+                  audioOnlyMode: lc.audioOnlyMode,
+                  videoSuspendedReason: lc.videoSuspendedReason,
+                  sessionGeneration: lc.sessionGeneration ?? p.sessionGeneration ?? 0,
+                  cameraStateRev: lc.cameraStateRev ?? p.cameraStateRev ?? 0,
+                }
+              : p
+          );
         } else {
           // Stale ghost participant from previous connection / ungraceful disconnect
           toDelete.push(pId);
@@ -1504,6 +1576,25 @@ export function internalBroadcastToHosts(roomId: string, message: any) {
   processChunk();
 }
 
+export function sendQueuedWaitingUsersToClient(roomId: string, client: Client) {
+  if (client.role !== 'host' && client.role !== 'co-host') return;
+  if (client.ws.readyState !== WebSocket.OPEN) return;
+
+  const roomClients = rooms.get(roomId);
+  if (!roomClients) return;
+
+  for (const c of roomClients.values()) {
+    if (c.status === 'waiting') {
+      client.ws.send(JSON.stringify({
+        type: 'waiting_room_request',
+        userId: c.userId,
+        participantId: c.participantId,
+        name: c.name,
+      }));
+    }
+  }
+}
+
 export function findClientInRoom(roomId: string, targetIdentifier: string): Client | undefined {
   const roomClients = rooms.get(roomId);
   if (!roomClients) return undefined;
@@ -1712,6 +1803,10 @@ async function executeSyncRoomStateToRedis(roomId: string, roomSlug: string) {
             participantId: client.participantId,
             isMuted: client.isMuted,
             isCameraOn: client.isCameraOn,
+            audioOnlyMode: client.audioOnlyMode,
+            videoSuspendedReason: client.videoSuspendedReason,
+            sessionGeneration: client.sessionGeneration ?? 0,
+            cameraStateRev: client.cameraStateRev ?? 0,
             isHandRaised: !!client.isHandRaised,
             handRaisedAt: client.handRaisedAt ?? null,
             podId: POD_ID,
@@ -1889,7 +1984,7 @@ export async function generateMeetingSummary(
 
     const room = await db.room.findUnique({
       where: { id: roomId },
-      select: { name: true }
+      select: { name: true, slug: true }
     }).catch(() => null);
 
     const resolvedStartedAtMs = startedAtMs ?? await getOrCreateMeetingStartedAt(roomId, false).catch(() => null);
@@ -1910,7 +2005,16 @@ export async function generateMeetingSummary(
       }
     });
 
-    const { summary: summaryText, actionItems, minutes, highlights } = await generateMeetingSummaryData(fullText);
+    const {
+      summary: summaryText,
+      actionItems,
+      minutes,
+      highlights,
+      coverageStatus = 'complete',
+      truncated = false,
+      missingIntervalCount = 0,
+      disclaimer = null,
+    } = await generateMeetingSummaryData(fullText);
 
     if (summaryText !== "Summary could not be generated.") {
       const summaryData = {
@@ -1926,8 +2030,9 @@ export async function generateMeetingSummary(
         highlights,
       };
 
+      let savedSummary: { id?: string } | null = null;
       if (resolvedInstanceId) {
-        await db.meetingSummary.upsert({
+        savedSummary = await db.meetingSummary.upsert({
           where: { meetingInstanceId: resolvedInstanceId },
           update: {
             summary: summaryText,
@@ -1941,11 +2046,42 @@ export async function generateMeetingSummary(
           create: summaryData,
         });
       } else {
-        await db.meetingSummary.create({
+        savedSummary = await db.meetingSummary.create({
           data: summaryData,
         });
       }
       logger.info(`AI Summary, minutes, and highlights auto-generated for room ${roomId}${resolvedInstanceId ? ` (instance ${resolvedInstanceId})` : ''}`);
+
+      let parsedActionPoints: string[] = [];
+      try {
+        const parsed = JSON.parse(actionItems);
+        if (Array.isArray(parsed)) parsedActionPoints = parsed.map((item) => String(item).trim()).filter(Boolean);
+      } catch {
+        parsedActionPoints = [];
+      }
+
+      // Notify downstream konn3ct-backend automatically when MoM & Summary are ready (KV1-PLS-048 / KV12-10)
+      await dispatchMeetingSummaryReadyWebhook({
+        event: 'meeting.summary_ready',
+        insightId: savedSummary?.id ?? null,
+        roomId,
+        roomSlug: room?.slug ?? null,
+        roomName: room?.name ?? null,
+        meetingInstanceId: resolvedInstanceId || null,
+        externalMeetingId: externalMeetingId || null,
+        startedAt: startedAt ? startedAt.toISOString() : null,
+        endedAt: endedAt.toISOString(),
+        generatedAt: new Date().toISOString(),
+        minutes: minutes || null,
+        highlights,
+        summary: summaryText,
+        actionPoints: parsedActionPoints,
+        coverageStatus,
+        truncated,
+        incompleteTranscript: coverageStatus !== 'complete' || truncated || missingIntervalCount > 0,
+        missingIntervalCount,
+        disclaimer,
+      }).catch(() => {});
     }
 
     if (externalMeetingId) {
@@ -1992,6 +2128,8 @@ export function initializeSignaling(server: Server) {
       }));
     }
     consumerOwners.delete(consumerId);
+    markConsumerRecentlyClosed(consumerId);
+    unregisterConsumerKeyframeStream(consumerId);
   });
 
   mediaController.on('activeSpeaker', async (data) => {
@@ -2506,7 +2644,7 @@ export function initializeSignaling(server: Server) {
       status: initialStatus === 'denied' ? 'waiting' : initialStatus, 
       transports: [], isMobile, maxActiveCameras: clientData.maxActiveCameras, 
       maxParticipants: clientData.maxParticipants, roomCreatedDate: clientData.roomCreatedDate, 
-      isCameraOn: false, isMuted: true, isBot,
+      isCameraOn: false, cameraStateRev: 0, isMuted: true, isBot,
       connectionId: clientConnectionId,
       meetingInstanceId: meetingInstanceId || undefined,
       resumeToken: plainResumeToken,
@@ -2650,6 +2788,9 @@ export function initializeSignaling(server: Server) {
       invalidateActiveRoomParticipantsCache(roomId);
       syncRoomStateToRedis(roomId, roomSlug);
       broadcastRoomState(roomId);
+      if (client.status === 'active') {
+        sendQueuedWaitingUsersToClient(roomId, client);
+      }
     } else {
       logger.info(`User ${userId} (${role}) joined room ${roomId} with status ${client.status}`);
       if (existingClient) {
@@ -2732,21 +2873,8 @@ export function initializeSignaling(server: Server) {
         });
         broadcastRoomState(roomId);
 
-        // Send existing waiting users to the host that just joined
-        if (client.role === 'host') {
-          const roomClients = rooms.get(roomId);
-          if (roomClients) {
-            for (const [id, c] of roomClients.entries()) {
-              if (c.status === 'waiting') {
-                client.ws.send(JSON.stringify({
-                  type: 'waiting_room_request',
-                  userId: c.userId,
-                  name: c.name,
-                }));
-              }
-            }
-          }
-        }
+        // KV1-PLS-116: Send existing waiting users to any host or co-host who just joined
+        sendQueuedWaitingUsersToClient(roomId, client);
       } else if (client.status === 'waiting' && admission?.status !== 'ACTIVE') {
         // Send a request to hosts for admission only if genuinely waiting (not resolving resume)
         broadcastToHosts(roomId, {
@@ -2816,18 +2944,28 @@ export function initializeSignaling(server: Server) {
       const closingMeetingInstanceId = client.meetingInstanceId;
       const identityKey = getParticipantIdentityKey(userId);
 
-      // Record disconnectedAt on admission record for 60s resumption tracking ONLY if this is the current active session
+      // Record disconnectedAt on admission record for 60s resumption tracking ONLY if this is still the current active session
       if (closingMeetingInstanceId) {
         getSessionLease(closingMeetingInstanceId, identityKey).then(currentLease => {
-          if (!currentLease || (currentLease.connectionId === closingConnId && currentLease.sessionGeneration === closingSessionGen)) {
-            getMeetingAdmission(closingMeetingInstanceId, identityKey).then(adm => {
-              if (adm && adm.status === 'ACTIVE') {
+          const localActiveConn = rooms.get(roomId)?.get(closingParticipantId)?.connectionId;
+          const isStillClosingSession =
+            (!currentLease || (currentLease.connectionId === closingConnId && currentLease.sessionGeneration === closingSessionGen)) &&
+            (!localActiveConn || localActiveConn === closingConnId);
+          if (isStillClosingSession) {
+            getMeetingAdmission(closingMeetingInstanceId, identityKey).then(async adm => {
+              // Re-verify lease after async read so a reconnecting socket's cleared disconnectedAt is never overwritten
+              const latestLease = await getSessionLease(closingMeetingInstanceId, identityKey).catch(() => null);
+              const latestLocalConn = rooms.get(roomId)?.get(closingParticipantId)?.connectionId;
+              const stillStale =
+                (!latestLease || (latestLease.connectionId === closingConnId && latestLease.sessionGeneration === closingSessionGen)) &&
+                (!latestLocalConn || latestLocalConn === closingConnId);
+              if (stillStale && adm && adm.status === 'ACTIVE') {
                 adm.disconnectedAt = Date.now();
                 setMeetingAdmission(closingMeetingInstanceId, identityKey, adm).catch(e => logger.warn('Failed to update disconnectedAt', e));
               }
             }).catch(e => logger.warn('Failed to get admission on close', e));
           } else {
-            logger.info(`[CLEANUP] Stale disconnect close: user ${userId} has already resumed with newer session generation ${currentLease.sessionGeneration} (closing: ${closingSessionGen})`);
+            logger.info(`[CLEANUP] Stale disconnect close: user ${userId} has already resumed with newer session generation ${currentLease?.sessionGeneration} (closing: ${closingSessionGen})`);
           }
         }).catch(() => {});
       }
@@ -2836,6 +2974,8 @@ export function initializeSignaling(server: Server) {
       for (const [consumerId, owner] of consumerOwners.entries()) {
         if (owner === client) {
           consumerOwners.delete(consumerId);
+          markConsumerRecentlyClosed(consumerId);
+          unregisterConsumerKeyframeStream(consumerId);
         }
       }
 
@@ -2855,15 +2995,15 @@ export function initializeSignaling(server: Server) {
             logger.info(`[CLEANUP] Disconnect cleanup for ${userId} ignored: session generation ${closingSessionGen} superseded by newer session.`);
             const rcSuperseded = rooms.get(roomId);
             const currentForPid = rcSuperseded?.get(closingParticipantId);
-            if (!currentForPid || currentForPid.connectionId === closingConnId || currentForPid.ws.readyState === WebSocket.CLOSED || currentForPid.ws.readyState === WebSocket.CLOSING) {
+            if (currentForPid && currentForPid.connectionId === closingConnId) {
               rcSuperseded?.delete(closingParticipantId);
-              client.transports.forEach(tId => {
-                try { mediaController.closeTransport(tId, roomId); } catch (e) {}
-              });
-              client.transports = [];
-              await removeRoomProducersByPredicate(roomId, (p: any) => p.participantId === closingParticipantId);
-              await redis.hdel(`room:${roomId}:participants`, closingParticipantId);
             }
+            // Close only the superseded socket's transports; NEVER delete Redis participant/producer records
+            // because the newer live lease (potentially on another pod) owns this participant's presence.
+            client.transports.forEach(tId => {
+              try { mediaController.closeTransport(tId, roomId); } catch (e) {}
+            });
+            client.transports = [];
             disconnectTimeouts.delete(`${closingParticipantId}:${roomId}`);
             return;
           }
@@ -3206,6 +3346,40 @@ export function initializeSignaling(server: Server) {
         client.sessionStateVersion = leaseResult.session!.sessionStateVersion;
         client.resumeToken = newResumeToken;
 
+        // Ensure room membership and Redis presence roster are restored on session resume
+        if (!rooms.has(roomId)) {
+          rooms.set(roomId, new Map());
+        }
+        rooms.get(roomId)!.set(client.participantId, client);
+        const resumedParticipantData = {
+          userId: client.userId,
+          name: client.name,
+          email: client.email,
+          role: client.role,
+          isMobile: client.isMobile,
+          participantId: client.participantId,
+          isMuted: client.isMuted,
+          isCameraOn: client.isCameraOn,
+          isHandRaised: !!client.isHandRaised,
+          handRaisedAt: client.handRaisedAt ?? null,
+          podId: POD_ID,
+          syncedAt: Date.now()
+        };
+        await redis.hset(`room:${roomId}:participants`, client.participantId, JSON.stringify(resumedParticipantData)).catch((e: any) => logger.warn('Failed to restore resumed participant in Redis', e));
+        invalidateActiveRoomParticipantsCache(roomId);
+        syncRoomStateToRedis(roomId, client.roomSlug);
+        broadcastToRoom(roomId, {
+          type: 'user_joined',
+          userId: client.userId,
+          participantId: client.participantId,
+          name: client.name,
+          role: client.role,
+          isMobile: client.isMobile,
+          isMuted: client.isMuted,
+          isCameraOn: client.isCameraOn
+        }, client.participantId);
+        broadcastRoomState(roomId);
+
         const [roomPerms, userPerm, meetingStartedAt] = await Promise.all([
           getRoomPermissions(roomId),
           getParticipantScreenSharePermission(roomId, identityKey),
@@ -3236,6 +3410,9 @@ export function initializeSignaling(server: Server) {
             localScreenSharePermission: userPerm
           }
         }));
+        setImmediate(() => {
+          sendRoomHistoryAndState(client);
+        });
         break;
       }
 
@@ -4520,12 +4697,16 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'camera_state': {
-        // Update client's tracked state for late joiners
+        if (client.preempted) break;
+        // Update client's tracked state + monotonic revision for cross-pod late joiners
         client.isCameraOn = data.isCameraOn;
-        syncRoomStateToRedis(roomId, client.roomSlug);
         client.audioOnlyMode = data.audioOnlyMode;
         if (data.videoSuspendedReason) client.videoSuspendedReason = data.videoSuspendedReason;
         else delete client.videoSuspendedReason;
+        client.cameraStateRev = (client.cameraStateRev || 0) + 1;
+
+        await persistParticipantCameraStateToRedis(roomId, client);
+        syncRoomStateToRedis(roomId, client.roomSlug);
 
         const serverEventId = crypto.randomUUID();
         if (clientEventId) emitActionAck(client, clientEventId, 'camera_state', serverEventId, 'accepted');
@@ -4537,10 +4718,13 @@ export function initializeSignaling(server: Server) {
           serverEventId,
           roomId,
           userId,
-          senderParticipantId: userId,
+          participantId: client.participantId,
+          senderParticipantId: client.participantId,
           isCameraOn: data.isCameraOn,
           audioOnlyMode: data.audioOnlyMode,
           videoSuspendedReason: data.videoSuspendedReason,
+          sessionGeneration: client.sessionGeneration ?? 0,
+          cameraStateRev: client.cameraStateRev,
           broadcastAt: new Date().toISOString()
         });
         break;
@@ -5119,12 +5303,18 @@ export function initializeSignaling(server: Server) {
         }
 
         const isAudioMic = data.kind === 'audio' && source !== 'screen-audio';
-        // If the client already sent mute_state: false before produce arrived, honor client.isMuted === false
+        const isCameraVideo = data.kind === 'video' && source !== 'screen';
+        // Always honor explicit client paused intent (e.g. muted mic recovery) over stale client.isMuted.
         const startPaused = isAudioMic
-          ? (client.isMuted === false ? false : (data.paused !== undefined ? !!data.paused : (client.isMuted ?? false)))
+          ? (data.paused !== undefined ? !!data.paused : (client.isMuted ?? true))
           : !!data.paused;
         if (isAudioMic) {
           client.isMuted = startPaused;
+        } else if (isCameraVideo) {
+          client.isCameraOn = !startPaused;
+          if (!startPaused) {
+            delete client.videoSuspendedReason;
+          }
         }
 
         const producerRes = await mediaController.createProducer(
@@ -5194,6 +5384,17 @@ export function initializeSignaling(server: Server) {
         // Track for late joiners — store appData and paused state so late joiners know source type and mute state
         const newProd = { producerId, userId, participantId: client.participantId, name: client.name, role: client.role, kind: data.kind, appData, paused: startPaused };
         await redis.hset(`room:${roomId}:producers`, producerId, JSON.stringify(newProd));
+
+        // HF003.1: Keep authoritative server camera state in sync with live unpaused camera video production
+        // so reconnect/republish room-state broadcasts across all pods never report isCameraOn=false while video is live.
+        if (data.kind === 'video' && source === 'camera' && !startPaused) {
+          client.isCameraOn = true;
+          client.audioOnlyMode = false;
+          delete client.videoSuspendedReason;
+          client.cameraStateRev = (client.cameraStateRev || 0) + 1;
+          await persistParticipantCameraStateToRedis(roomId, client);
+          syncRoomStateToRedis(roomId, client.roomSlug);
+        }
 
         client.ws.send(JSON.stringify({ type: 'produced', id: producerId, kind: data.kind, requestId: data.requestId, paused: startPaused }));
         if (clientEventId) emitActionAck(client, clientEventId, 'produce', producerId, 'accepted');
@@ -5368,9 +5569,20 @@ export function initializeSignaling(server: Server) {
             data.rtpCapabilities,
             roomId
           );
-          // Track which client owns this consumer for cleanup
+          // Track which client owns this consumer and its logical stream key for bounded PLI enforcement
           consumerOwners.set(consumerParams.id, client);
-          client.ws.send(JSON.stringify({ type: 'consumed', requestId: data.requestId, ...consumerParams }));
+          registerConsumerKeyframeStream(
+            consumerParams.id,
+            targetProducer?.participantId || targetProducer?.userId || data.producerId,
+            targetProducer?.appData?.source || targetProducer?.kind || 'camera'
+          );
+          const producerPaused = typeof targetProducer?.paused === 'boolean' ? targetProducer.paused : undefined;
+          client.ws.send(JSON.stringify({
+            type: 'consumed',
+            requestId: data.requestId,
+            ...consumerParams,
+            ...(typeof producerPaused === 'boolean' ? { producerPaused } : {}),
+          }));
         } catch (e: any) {
           logger.warn(`Consume failed for producer ${data.producerId}:`, e);
           client.ws.send(JSON.stringify({
@@ -5401,15 +5613,13 @@ export function initializeSignaling(server: Server) {
         for (const tid of transportsToClose) {
           try { await mediaController.closeTransport(tid, roomId); } catch (_) {}
         }
-        for (const tid of client.transports) {
-          mediaController.closeTransport(tid, roomId);
-        }
-        client.transports = [];
         
         // Clean up consumer owners to prevent invalid ownership spam on reconnect
         for (const [consumerId, owner] of consumerOwners.entries()) {
           if (owner === client) {
             consumerOwners.delete(consumerId);
+            markConsumerRecentlyClosed(consumerId);
+            unregisterConsumerKeyframeStream(consumerId);
           }
         }
         
@@ -5616,7 +5826,11 @@ export function initializeSignaling(server: Server) {
           return;
         }
         if (consumerOwners.get(data.consumerId) !== client) {
-          logger.warn(`User ${userId} tried to resume a consumer they don't own`);
+          if (isRecentlyClosedConsumer(data.consumerId)) {
+            logger.debug(`[OWNERSHIP] Ignoring resume for recently closed consumer ${data.consumerId} (user ${userId})`);
+          } else {
+            logger.warn(`User ${userId} tried to resume a consumer they don't own`);
+          }
           client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
           return;
         }
@@ -5651,7 +5865,11 @@ export function initializeSignaling(server: Server) {
           return;
         }
         if (consumerOwners.get(data.consumerId) !== client) {
-          logger.warn(`User ${userId} tried to pause a consumer they don't own (${data.consumerId})`);
+          if (isRecentlyClosedConsumer(data.consumerId)) {
+            logger.debug(`[OWNERSHIP] Ignoring pause_consumer for recently closed consumer ${data.consumerId} (user ${userId})`);
+          } else {
+            logger.warn(`User ${userId} tried to pause a consumer they don't own (${data.consumerId})`);
+          }
           client.ws.send(JSON.stringify({ type: 'error', requestId: data.requestId, errorCode: 'INVALID_OWNERSHIP', message: 'Not consumer owner' }));
           return;
         }
@@ -5661,22 +5879,35 @@ export function initializeSignaling(server: Server) {
       }
 
       case 'set_consumer_adaptation': {
+        if (client.preempted) {
+          logger.info(`[ADAPTATION] Ignoring delayed adaptation batch from preempted socket for participant ${client.participantId}`);
+          break;
+        }
         const { adaptationEpoch, changes } = data;
-        const lastEpoch = clientAdaptationEpochs.get(client.participantId) || 0;
+        // Scope adaptation epoch by active connectionId so reconnects start clean while still
+        // rejecting out-of-order/stale batches within the active connection (HF003.1 Amendment 3).
+        const epochKey = client.connectionId
+          ? `${client.participantId}:${client.connectionId}`
+          : client.participantId;
+        const lastEpoch = clientAdaptationEpochs.get(epochKey) || 0;
         
         if (typeof adaptationEpoch === 'number' && adaptationEpoch < lastEpoch) {
           logger.info(`[ADAPTATION] Discarding stale adaptation batch (epoch ${adaptationEpoch} < last ${lastEpoch}) for participant ${client.participantId}`);
           break;
         }
         if (typeof adaptationEpoch === 'number') {
-          clientAdaptationEpochs.set(client.participantId, adaptationEpoch);
+          clientAdaptationEpochs.set(epochKey, adaptationEpoch);
         }
 
         if (Array.isArray(changes)) {
           for (const change of changes) {
             const { consumerId, spatialLayer, temporalLayer, priority, pausedByNetwork } = change;
             if (!consumerId || consumerOwners.get(consumerId) !== client) {
-              logger.warn(`[ADAPTATION] Participant ${client.participantId} tried to adapt unowned consumer ${consumerId}`);
+              if (isRecentlyClosedConsumer(consumerId)) {
+                logger.debug(`[ADAPTATION] Ignoring adaptation for recently closed consumer ${consumerId} (participant ${client.participantId})`);
+              } else {
+                logger.warn(`[ADAPTATION] Participant ${client.participantId} tried to adapt unowned consumer ${consumerId}`);
+              }
               continue;
             }
 
@@ -5711,10 +5942,46 @@ export function initializeSignaling(server: Server) {
         break;
       }
 
+      case 'request_video_keyframe':
       case 'request_screen_keyframe': {
         if (data.consumerId) {
-          logger.info(`Requesting keyframe for screen share consumer ${data.consumerId} by user ${userId}`);
-          await mediaController.requestConsumerKeyFrame(data.consumerId, roomId);
+          const cid = String(data.consumerId);
+          if (consumerOwners.get(cid) !== client) {
+            if (isRecentlyClosedConsumer(cid)) {
+              logger.debug(`[PLI] Ignoring ${data.type} for recently closed consumer ${cid} (user ${userId})`);
+            } else {
+              logger.warn(`[PLI] User ${userId} ignored ${data.type} for unowned or stale consumer ${cid}`);
+            }
+            break;
+          }
+          const requesterKey = getParticipantIdentityKey(client.userId) || client.participantId;
+          const fallbackSource = data.type === 'request_screen_keyframe' ? 'screen' : 'camera';
+          const slot = acquireKeyframeSlot({
+            roomId,
+            requesterKey,
+            consumerId: cid,
+            fallbackSource,
+          });
+          if (slot.allowed && typeof slot.recordedTimestamp === 'number') {
+            let transmitted = false;
+            try {
+              const res = await mediaController.requestConsumerKeyFrame(cid, roomId);
+              transmitted = res !== false;
+              if (transmitted) {
+                logger.info(`Requesting keyframe (${data.type}) for consumer ${cid} (stream=${slot.streamKey}) by user ${userId}`);
+              }
+            } catch (err) {
+              logger.warn(`[PLI] Failed keyframe request (${data.type}) for consumer ${cid}:`, err);
+              transmitted = false;
+            } finally {
+              finalizeKeyframeSlot({
+                roomId,
+                rateLimitKey: slot.rateLimitKey,
+                recordedTimestamp: slot.recordedTimestamp,
+                transmitted,
+              });
+            }
+          }
         }
         break;
       }
@@ -5730,18 +5997,32 @@ export function initializeSignaling(server: Server) {
         const myProducerIds = producers
           .filter((p: any) => p.participantId === client.participantId || (!!client.userId && p.userId === client.userId))
           .map((p: any) => p.producerId);
-        client.ws.send(JSON.stringify({ type: 'producersList', producers: othersProducers, myProducerIds }));
+        const inRoom = client.status === 'active'
+          ? (activePidSet.has(client.participantId) || (!!client.userId && activeUidSet.has(client.userId)))
+          : false;
+        client.ws.send(JSON.stringify({ type: 'producersList', producers: othersProducers, myProducerIds, inRoom }));
         break;
       }
 
-      case 'ping':
-        client.ws.send(JSON.stringify({ type: 'pong', timestamp: data.timestamp ?? Date.now() }));
-        break;
-
-      case 'reset_webrtc_state': {
-        logger.info(`[ResetWebRTC] Room ${roomId} | User ${client.userId}: Cleaning up old media state`);
-        await cleanupParticipantMedia(client, roomId);
-        client.ws.send(JSON.stringify({ type: 'webrtc_state_reset', timestamp: Date.now() }));
+      case 'ping': {
+        const roomClients = rooms.get(roomId);
+        const isInLocalRoom = Boolean(roomClients && roomClients.get(client.participantId) === client);
+        let inRoom = client.status === 'active' && isInLocalRoom;
+        if (inRoom) {
+          try {
+            inRoom = typeof (redis as any).hexists === 'function'
+              ? Boolean(await (redis as any).hexists(`room:${roomId}:participants`, client.participantId))
+              : Boolean(await redis.hget(`room:${roomId}:participants`, client.participantId));
+          } catch {
+            inRoom = isInLocalRoom;
+          }
+        }
+        client.ws.send(JSON.stringify({
+          type: 'pong',
+          timestamp: data.timestamp ?? Date.now(),
+          inRoom,
+          status: client.status
+        }));
         break;
       }
 

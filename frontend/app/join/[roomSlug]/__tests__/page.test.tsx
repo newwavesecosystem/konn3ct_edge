@@ -21,9 +21,10 @@ vi.mock('@/lib/video-processor', () => ({
   },
 }));
 
-describe('JoinPage (/join/[roomSlug]) - auto_create_account consent', () => {
+describe('JoinPage (/join/[roomSlug]) - auto_create_account explicit opt-in consent (KV1-PLS-124)', () => {
   const fetchMock = vi.fn();
   const originalHideSignup = process.env.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON;
+  const checkboxLabelRegex = /Create a .* account for me automatically using my name and email/i;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -88,47 +89,12 @@ describe('JoinPage (/join/[roomSlug]) - auto_create_account consent', () => {
     });
   }
 
-  it('renders the auto-create account checkbox checked by default and sends auto_create_account: true', async () => {
+  it('renders the auto-create account checkbox unchecked by default and sends auto_create_account: false unless opted in', async () => {
     await renderValidatedJoinPage();
 
     const checkbox = screen.getByRole('checkbox', {
-      name: /Automatically create a .* account for me using these details/i,
+      name: checkboxLabelRegex,
     }) as HTMLInputElement;
-    expect(checkbox).toBeChecked();
-
-    fireEvent.change(screen.getByPlaceholderText('Enter your name'), {
-      target: { value: 'Samji' },
-    });
-    fireEvent.change(screen.getByPlaceholderText('Enter your email'), {
-      target: { value: 'samji@example.com' },
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /Join Meeting/i }));
-
-    await waitFor(() => {
-      const joinCall = fetchMock.mock.calls.find(([url]) => url === '/api/kv4/join-room');
-      expect(joinCall).toBeDefined();
-      const body = JSON.parse(joinCall![1].body);
-      expect(body).toMatchObject({
-        room: 'meetsamuel',
-        name: 'Samji',
-        email: 'samji@example.com',
-        auto_create_account: true,
-      });
-    });
-
-    expect(pushMock).toHaveBeenCalledWith('/meeting/meetsamuel');
-  });
-
-  it('sends auto_create_account: false when the user unchecks the consent box', async () => {
-    await renderValidatedJoinPage();
-
-    const checkbox = screen.getByRole('checkbox', {
-      name: /Automatically create a .* account for me using these details/i,
-    }) as HTMLInputElement;
-    expect(checkbox).toBeChecked();
-
-    fireEvent.click(checkbox);
     expect(checkbox).not.toBeChecked();
 
     fireEvent.change(screen.getByPlaceholderText('Enter your name'), {
@@ -155,13 +121,48 @@ describe('JoinPage (/join/[roomSlug]) - auto_create_account consent', () => {
     expect(pushMock).toHaveBeenCalledWith('/meeting/meetsamuel');
   });
 
+  it('sends auto_create_account: true only when the user explicitly checks the consent box', async () => {
+    await renderValidatedJoinPage();
+
+    const checkbox = screen.getByRole('checkbox', {
+      name: checkboxLabelRegex,
+    }) as HTMLInputElement;
+    expect(checkbox).not.toBeChecked();
+
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+
+    fireEvent.change(screen.getByPlaceholderText('Enter your name'), {
+      target: { value: 'Samji' },
+    });
+    fireEvent.change(screen.getByPlaceholderText('Enter your email'), {
+      target: { value: 'samji@example.com' },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Join Meeting/i }));
+
+    await waitFor(() => {
+      const joinCall = fetchMock.mock.calls.find(([url]) => url === '/api/kv4/join-room');
+      expect(joinCall).toBeDefined();
+      const body = JSON.parse(joinCall![1].body);
+      expect(body).toMatchObject({
+        room: 'meetsamuel',
+        name: 'Samji',
+        email: 'samji@example.com',
+        auto_create_account: true,
+      });
+    });
+
+    expect(pushMock).toHaveBeenCalledWith('/meeting/meetsamuel');
+  });
+
   it('hides the consent checkbox and sends auto_create_account: false when NEXT_PUBLIC_HIDE_SIGNUP_BUTTON is true', async () => {
     process.env.NEXT_PUBLIC_HIDE_SIGNUP_BUTTON = 'true';
     await renderValidatedJoinPage();
 
     expect(
       screen.queryByRole('checkbox', {
-        name: /Automatically create a .* account for me using these details/i,
+        name: checkboxLabelRegex,
       })
     ).not.toBeInTheDocument();
 

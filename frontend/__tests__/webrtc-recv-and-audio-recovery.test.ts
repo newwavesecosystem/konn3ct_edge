@@ -201,4 +201,193 @@ describe('Batch B — Receive Transport Recovery, Degradation Ladder & AudioRend
     expect(meetingContextSrc).toContain('MAX_ABORT_RETRIES');
     expect(meetingContextSrc).toContain('Retry play() on THIS blocked element');
   });
+
+  it('[RTC-FM-004] defers ICE restart / republish during a 15s network drop and recovers local audio automatically when WebSocket reconnects', async () => {
+    const GlobalWS = (globalThis as any).WebSocket;
+    let capturedWs: any = null;
+    let networkCut = false;
+    (globalThis as any).WebSocket = Object.assign(
+      function () {
+        capturedWs = {
+          readyState: networkCut ? 0 : 1,
+          send: vi.fn(),
+          close: vi.fn(),
+        };
+        if (networkCut) {
+          setTimeout(() => {
+            if (capturedWs && typeof capturedWs.onclose === 'function' && capturedWs.readyState !== 1) {
+              capturedWs.readyState = 3;
+              capturedWs.onclose({ code: 1006, reason: 'network_cut' } as any);
+            }
+          }, 50);
+        }
+        return capturedWs;
+      },
+      { OPEN: 1, CLOSED: 3, CONNECTING: 0, CLOSING: 2 }
+    ) as any;
+
+    const client = new WebRTCClient('room-15s-drop', 'token-15s', 'part-15s');
+    const stateChanges: string[] = [];
+    client.onConnectionStateChange = (s) => stateChanges.push(s);
+
+    try {
+      await client.connect();
+      const liveMicTrack: any = { id: 'mic-track-15s', kind: 'audio', readyState: 'live', enabled: true, stop: vi.fn() };
+      const recreatedSendTransport: any = {
+        id: 'send-recreated',
+        connectionState: 'connected',
+        on: vi.fn(),
+        produce: vi.fn().mockResolvedValue({
+          id: 'prod-audio-recreated',
+          track: liveMicTrack,
+          closed: false,
+          paused: false,
+          pause: vi.fn(),
+          resume: vi.fn(),
+          close: vi.fn(),
+        }),
+        close: vi.fn(),
+      };
+      const recreatedRecvTransport: any = {
+        id: 'recv-recreated',
+        connectionState: 'connected',
+        on: vi.fn(),
+        consume: vi.fn(),
+        close: vi.fn(),
+      };
+      const initialSendTransport: any = { id: 'send-initial', connectionState: 'disconnected', close: vi.fn() };
+      const initialRecvTransport: any = { id: 'recv-initial', connectionState: 'disconnected', close: vi.fn() };
+
+      (client as any).device = {
+        loaded: true,
+        rtpCapabilities: { codecs: [{ kind: 'audio', mimeType: 'audio/opus' }] },
+        createSendTransport: vi.fn().mockReturnValue(recreatedSendTransport),
+        createRecvTransport: vi.fn().mockReturnValue(recreatedRecvTransport),
+      };
+      (client as any).sendTransport = initialSendTransport;
+      (client as any).recvTransport = initialRecvTransport;
+      client.rawAudioTrack = liveMicTrack;
+      client.audioConnectionStatus = 'connected';
+      client.setDesiredMicMuted(false, 'USER_UNMUTE');
+      client.localAudioProducer = {
+        id: 'prod-audio-initial',
+        track: liveMicTrack,
+        closed: false,
+        paused: false,
+        pause: vi.fn(),
+        resume: vi.fn(),
+        close: vi.fn(),
+      } as any;
+
+      // Simulate 15s network drop: WebSocket closes while both transports enter disconnected
+      networkCut = true;
+      capturedWs.readyState = 3;
+      capturedWs.onclose({ code: 1006, reason: 'network_cut' } as any);
+      expect(stateChanges).toContain('reconnecting');
+
+      // Advance 6s so both 6s ICE-disconnected timers fire while network is still offline
+      (client as any).scheduleSendTransportDisconnectedRecovery(initialSendTransport);
+      (client as any).scheduleRecvTransportDisconnectedRecovery(initialRecvTransport);
+      vi.advanceTimersByTime(6000);
+
+      // Flush any microtasks
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Must NOT destroy transports or emit fatal 'failed' while signaling is reconnecting
+      expect(stateChanges).not.toContain('failed');
+      expect(initialSendTransport.close).not.toHaveBeenCalled();
+      expect(initialRecvTransport.close).not.toHaveBeenCalled();
+      expect((client as any).pendingMediaRepublishOnReconnect).toBe(true);
+      expect((client as any).iceReconnectAttempts).toBe(0);
+
+      // Restore network: next backoff timer (at t=6050ms) fires connect(), WebSocket opens and server sends session_status 'active'
+      networkCut = false;
+      vi.advanceTimersByTime(500);
+      capturedWs.readyState = 1;
+      await capturedWs.onopen();
+
+      vi.spyOn(client as any, 'request').mockImplementation(async (type: any, _expect: any, payload: any) => {
+        if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+        if (type === 'createWebRtcTransport') {
+          return {
+            transportParams: {
+              id: payload.direction === 'send' ? 'send-recreated' : 'recv-recreated',
+              iceParameters: {},
+              iceCandidates: [],
+              dtlsParameters: {},
+            },
+          };
+        }
+        if (type === 'getProducers') return { producers: [] };
+        return {};
+      });
+
+      await capturedWs.onmessage({
+        data: JSON.stringify({ type: 'session_status', status: 'active', recovered: true }),
+      });
+
+      // Flush async republishMedia microtasks
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve();
+      }
+
+      expect(recreatedSendTransport.produce).toHaveBeenCalledTimes(1);
+      expect(client.localAudioProducer?.id).toBe('prod-audio-recreated');
+      expect(stateChanges[stateChanges.length - 1]).toBe('connected');
+      expect(stateChanges).not.toContain('failed');
+    } finally {
+      client.disconnect();
+      (globalThis as any).WebSocket = GlobalWS;
+    }
+  });
+
+  it('[RTC-FM-004] defers instead of failing when signaling drops mid-republishMedia()', async () => {
+    const GlobalWS = (globalThis as any).WebSocket;
+    (globalThis as any).WebSocket = Object.assign(function () {}, GlobalWS, { OPEN: 1, CLOSED: 3 });
+
+    const client = new WebRTCClient('room-mid-drop', 'token-mid');
+    const stateChanges: string[] = [];
+    client.onConnectionStateChange = (s) => stateChanges.push(s);
+
+    try {
+      (client as any).device = { loaded: true, rtpCapabilities: { codecs: [] } };
+      (client as any).ws = { readyState: 1, send: vi.fn(), close: vi.fn() };
+      (client as any).reconnectAttempts = 1;
+
+      vi.spyOn(client as any, 'request').mockImplementation(async (type: any) => {
+        if (type === 'reset_webrtc_state') return { type: 'webrtc_state_reset' };
+        if (type === 'createWebRtcTransport') {
+          (client as any).ws.readyState = 3;
+          (client as any).disconnectedSince = Date.now();
+          throw new Error('Signaling socket closed before receiving transportCreated');
+        }
+        return {};
+      });
+      vi.spyOn(client as any, 'attemptReconnect').mockImplementation(() => {});
+
+      await (client as any).republishMedia();
+
+      expect(stateChanges).not.toContain('failed');
+      expect((client as any).pendingMediaRepublishOnReconnect).toBe(true);
+    } finally {
+      client.disconnect();
+      (globalThis as any).WebSocket = GlobalWS;
+    }
+  });
+
+  it('[RTC-FM-004] clears device loaded state on disconnect() and resets hasInitializedMediaRef on manual retry', () => {
+    const client = new WebRTCClient('room-manual-retry', 'token-retry');
+    (client as any).device = { loaded: true };
+    expect(client.isMediasoupDeviceLoaded()).toBe(true);
+    client.disconnect();
+    expect(client.isMediasoupDeviceLoaded()).toBe(false);
+
+    const normalizedSrc = fs.readFileSync(
+      path.resolve(__dirname, '../lib/meeting-context.tsx'),
+      'utf8'
+    ).replace(/\r\n/g, '\n');
+    expect(normalizedSrc).toContain('!webrtcClient.current.isMediasoupDeviceLoaded()');
+    expect(normalizedSrc).toContain("if (state === 'failed') {\n                hasInitializedMediaRef.current = false;\n              }\n              client?.disconnect();");
+  });
 });

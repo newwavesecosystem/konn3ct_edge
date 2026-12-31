@@ -67,17 +67,17 @@ export interface AdaptationConfig {
 
 export const DEFAULT_ADAPTATION_CONFIG: AdaptationConfig = {
   ewmaAlpha: 0.35,
-  downgradeConfirmWindowMs: 4000,
+  downgradeConfirmWindowMs: 4000,   // Cellular-safe confirm window; 2000ms fast-downgrade pending Decision 16
   upgradeHoldWindowMs: 18000,       // STD-RTC v1.2: 15-30s upgrade dwell to prevent oscillation
   cameraReenableHoldWindowMs: 20000,
   perSpeakerAudioBitrateBps: 42000, // ~32kbps Opus + RTP/SRTP/UDP/IP overhead
   baseControlReserveBps: 35000,     // Signaling + RTCP + safety reserve
-  fairRttMs: 380,
+  fairRttMs: 380,                   // Preserves 4G cellular 0%-loss RTT tolerance (320-450ms stays non-POOR)
   poorRttMs: 750,
   criticalRttMs: 1200,
-  fairLossPercent: 4,
-  poorLossPercent: 10,
-  criticalLossPercent: 18,
+  fairLossPercent: 4,               // Preserves routine 2.5% 4G cellular loss tolerance while catching ANP-04 (8% >= 6%)
+  poorLossPercent: 6,
+  criticalLossPercent: 10,
 };
 
 const TIER_SEVERITY: Record<NetworkQualityTier, number> = {

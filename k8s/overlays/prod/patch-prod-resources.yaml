@@ -59,7 +59,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
         - name: redis
-          args: ["--maxmemory", "1800mb", "--maxmemory-policy", "allkeys-lru", "--save", "", "--appendonly", "no"]
+          args: ["--maxmemory", "1800mb", "--maxmemory-policy", "volatile-lru", "--save", "", "--appendonly", "no"]
           resources:
             requests:
               cpu: "500m"
@@ -130,9 +130,9 @@ spec:
         - name: recorder
           env:
             - name: MAX_CONCURRENT_BROWSERS
-              value: "2"
+              value: "1"
             - name: MAX_CONCURRENT_TRANSCODES
-              value: "2"
+              value: "1"
             - name: RECORDER_MAX_MEMORY_PCT
               value: "80"
           resources:

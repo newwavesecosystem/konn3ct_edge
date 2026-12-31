@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   classifyAudioFault,
   countUnmutedRemoteAudioSources,
+  resolveRemoteAudioConsumerMuteState,
   AudioHealthSnapshot,
 } from '../audio-fault-discriminator';
 
@@ -184,5 +185,79 @@ describe('countUnmutedRemoteAudioSources', () => {
       ['local-1']
     );
     expect(count).toBe(2);
+  });
+
+  it('excludes participants matched by userId, system/recorder roles, or audioConnectionStatus=muted (matching ParticipantTile)', () => {
+    const count = countUnmutedRemoteAudioSources(
+      [
+        // Local user where participantId changed on reconnect but userId matches
+        { id: 'new-session-pid', userId: 'u-samuel', isMuted: false },
+        // Headless recorder / bot matched via role or name (isSystemParticipant)
+        { id: 'p-rec', userId: 'u-rec', name: 'Recording Bot', role: 'recorder', isMuted: false },
+        { id: 'bot_qa_1', name: 'Bot', role: 'bot', isMuted: false },
+        // Muted remote peers whose audioConnectionStatus is 'muted' even if isMuted drifted false
+        { id: 'p-peer-1', userId: 'u-peer-1', isMuted: false, audioConnectionStatus: 'muted' },
+        { id: 'p-peer-2', userId: 'u-peer-2', isMuted: true, audioConnectionStatus: 'muted' },
+      ],
+      ['old-session-pid', 'u-samuel']
+    );
+    expect(count).toBe(0);
+  });
+
+  it('never fires INBOUND_RTP_STALL when 7 muted remote peers are re-consumed with consumer.paused=false after republishMedia()', () => {
+    // Reproduces the 8-participant live meeting regression where 7 remote peers are muted
+    // (paused SFU audio producers, unpaused local SFU consumers per 688a34d) and only the
+    // local speaker is unmuted.
+    const mutedPeersAfterRepublish = Array.from({ length: 7 }, (_, i) => {
+      const priorPeer = {
+        id: `remote-${i + 1}`,
+        userId: `u-remote-${i + 1}`,
+        isMuted: true,
+        audioConnectionStatus: 'muted',
+      };
+      // Simulate onNewConsumer attaching an unpaused SFU audio consumer (`consumer.paused === false`)
+      // both with server `producerPaused: true` and with `producerPaused: undefined` fallback
+      const producerPaused = i % 2 === 0 ? true : undefined;
+      const nextIsMuted = resolveRemoteAudioConsumerMuteState(
+        priorPeer.isMuted,
+        priorPeer.audioConnectionStatus,
+        producerPaused
+      );
+      return {
+        ...priorPeer,
+        isMuted: nextIsMuted,
+      };
+    });
+
+    for (const peer of mutedPeersAfterRepublish) {
+      expect(peer.isMuted).toBe(true);
+    }
+
+    const participants = [
+      { id: 'p-local-speaker', userId: 'u-local-speaker', isMuted: false, audioConnectionStatus: 'connected' },
+      ...mutedPeersAfterRepublish,
+    ];
+
+    const unmutedRemoteCount = countUnmutedRemoteAudioSources(participants, [
+      'p-local-speaker',
+      'u-local-speaker',
+    ]);
+    expect(unmutedRemoteCount).toBe(0);
+
+    const diagnosis = classifyAudioFault(
+      baseSnapshot({
+        activeRemoteAudioConsumerCount: 7,
+        unmutedRemoteAudioSourceCount: unmutedRemoteCount,
+        inboundZeroPacketTicks: 12,
+      })
+    );
+    expect(diagnosis.domain).toBe('HEALTHY');
+    expect(diagnosis.isAudioRtpDead).toBe(false);
+  });
+
+  it('marks remote peer unmuted when server explicitly reports producerPaused=false on consume', () => {
+    expect(resolveRemoteAudioConsumerMuteState(true, 'muted', false)).toBe(false);
+    expect(resolveRemoteAudioConsumerMuteState(false, 'connected', true)).toBe(true);
+    expect(resolveRemoteAudioConsumerMuteState(undefined, undefined, undefined)).toBe(true);
   });
 });

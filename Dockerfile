@@ -47,8 +47,17 @@ COPY --from=builder /app/package*.json ./
 COPY --from=builder /app/prisma ./prisma
 COPY --from=builder /app/swagger.yaml ./swagger.yaml
 
+ARG BUILD_SHA=unknown
+ENV BUILD_SHA=$BUILD_SHA
 ENV NODE_ENV=production
 ENV PORT=3000
+
+ARG COMMIT_SHA=""
+ARG BUILD_ID=""
+ARG BUILD_TIMESTAMP=""
+ENV COMMIT_SHA=$COMMIT_SHA
+ENV BUILD_ID=$BUILD_ID
+ENV BUILD_TIMESTAMP=$BUILD_TIMESTAMP
 
 # Expose HTTP/WS port
 EXPOSE 3000

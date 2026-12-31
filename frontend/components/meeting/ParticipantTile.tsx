@@ -44,6 +44,33 @@ const roleIcon: Record<string, React.ReactNode> = {
 };
 
 /**
+ * Returns true when a MediaStreamTrack belongs to a rear/back ("environment") camera.
+ * Rear cameras must never be horizontally mirrored so printed text and scenes render naturally (KV1-PLS-115).
+ */
+export function isRearCameraTrack(
+  track?: MediaStreamTrack | null,
+  fallbackDeviceLabel?: string | null
+): boolean {
+  if (track) {
+    try {
+      const facing = track.getSettings?.()?.facingMode;
+      if (typeof facing === "string") {
+        if (facing.toLowerCase() === "environment") return true;
+        if (facing.toLowerCase() === "user") return false;
+      }
+    } catch {
+      // Ignore getSettings errors on synthetic or unsupported tracks
+    }
+    const label = typeof track.label === "string" ? track.label : "";
+    if (/\b(back|rear|environment)\b/i.test(label)) return true;
+  }
+  if (typeof fallbackDeviceLabel === "string" && fallbackDeviceLabel) {
+    return /\b(back|rear|environment)\b/i.test(fallbackDeviceLabel);
+  }
+  return false;
+}
+
+/**
  * A single participant tile.
  *
  * The tile is *fluid* by default — it fills 100% of its parent on both axes.
@@ -76,10 +103,10 @@ export function ParticipantTile({
   className,
 }: ParticipantTileProps) {
   const {
-    roomSettings, currentUser, selectedDevices, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo,
+    roomSettings, currentUser, selectedDevices, devices, webrtcClientRef, isMirrorVideoEnabled, pauseRemoteVideo, resumeRemoteVideo, syncRemoteVideoVisibility,
     isRecorderMode, isOriginalRatioEnabled, stopParticipantScreenShare, pingParticipant, clientParticipantId,
     pinnedParticipants = [], maxPinnedParticipants = 6, pinParticipantForEveryone, unpinParticipantForEveryone,
-    participants = [], webrtcStatus,
+    participants = [], webrtcStatus, degradationStage = 'normal', reportRemoteVideoPaintState,
   } = useMeeting();
   const isTightTile = compact || fixedAspect;
   const handOrder = React.useMemo(() => {
@@ -168,11 +195,43 @@ export function ParticipantTile({
     (!!participant.userId && !!currentUser.userId && participant.userId === currentUser.userId) ||
     (!!clientParticipantId && (participant.id === clientParticipantId || participant.userId === clientParticipantId));
 
+  const isLocalAudioOnly = Boolean(
+    currentUser.audioOnlyMode ||
+    degradationStage === 'audio_only' ||
+    degradationStage === 'transcript_only'
+  );
+
+  const baseVideoState =
+    isRecorderMode && participant.videoTrack
+      ? 'video-active'
+      : getEffectiveVideoState(participant);
+
+  const effectiveVideoState =
+    isLocalAudioOnly && !isSelf && (baseVideoState !== 'camera-off' || participant.videoSuspendedReason === 'network')
+      ? 'audio-only'
+      : baseVideoState;
+
+  const isRemoteConnectionDropped =
+    !isSelf && (webrtcStatus === 'reconnecting' || webrtcStatus === 'disconnected');
+
+  const shouldMountVideoElement =
+    effectiveVideoState === 'video-active' &&
+    participant.networkQuality !== 'reconnecting' &&
+    !isRemoteConnectionDropped &&
+    (isVisible || isSelf);
+
   const handleRecover = React.useCallback(() => {
-    // If recovery is triggered, we can try to re-attach the track to the srcObject
+    // Non-destructive recovery: keep <video> mounted & decoder intact; ensure track attached, play(), and request bounded PLI
     if (videoRef.current && participant.videoTrack) {
+      if (!isSelf) {
+        resumeRemoteVideo(participant.videoTrack.id);
+      }
       console.log('participant_tile_video_recovered');
-      videoRef.current.srcObject = new MediaStream([participant.videoTrack]);
+      const existingStream = videoRef.current.srcObject as MediaStream | null;
+      const existingTrack = existingStream?.getVideoTracks?.()[0];
+      if (existingTrack !== participant.videoTrack) {
+        videoRef.current.srcObject = new MediaStream([participant.videoTrack]);
+      }
       videoRef.current.play().catch(e => {
         const isAbort = e.name === 'AbortError' || (e.message && e.message.includes('interrupted by a new load request'));
         if (!isAbort) {
@@ -182,24 +241,54 @@ export function ParticipantTile({
         }
       });
     }
-  }, [participant.videoTrack]);
+  }, [participant.videoTrack, isSelf, resumeRemoteVideo]);
 
-  const { health, remountKey } = useVideoHealth({
+  const { health, remountKey, hasConfirmedFrame, isVideoVisiblyPainting } = useVideoHealth({
     videoRef,
     track: participant.videoTrack,
     isVisible,
+    isActive: shouldMountVideoElement,
     onRecover: handleRecover
   });
 
+  const wasHiddenByViewportRef = React.useRef(false);
+  React.useEffect(() => {
+    wasHiddenByViewportRef.current = false;
+  }, [participant.videoTrack?.id]);
+
   React.useEffect(() => {
     if (!isSelf && participant.videoTrack) {
+      const trackId = participant.videoTrack.id;
       if (!isVisible) {
-        pauseRemoteVideo(participant.videoTrack.id);
-      } else {
-        resumeRemoteVideo(participant.videoTrack.id);
+        wasHiddenByViewportRef.current = true;
+        if (syncRemoteVideoVisibility) {
+          syncRemoteVideoVisibility(trackId, false);
+        } else {
+          pauseRemoteVideo(trackId);
+        }
+      } else if (wasHiddenByViewportRef.current) {
+        wasHiddenByViewportRef.current = false;
+        if (syncRemoteVideoVisibility) {
+          syncRemoteVideoVisibility(trackId, true);
+        } else {
+          resumeRemoteVideo(trackId);
+        }
       }
     }
-  }, [isVisible, isSelf, participant.videoTrack, pauseRemoteVideo, resumeRemoteVideo]);
+  }, [isVisible, isSelf, participant.videoTrack, pauseRemoteVideo, resumeRemoteVideo, syncRemoteVideoVisibility]);
+
+  React.useEffect(() => {
+    if (isSelf || !participant.videoTrack) return;
+    const trackId = participant.videoTrack.id;
+    return () => {
+      if (wasHiddenByViewportRef.current) {
+        wasHiddenByViewportRef.current = false;
+        if (syncRemoteVideoVisibility) {
+          syncRemoteVideoVisibility(trackId, true);
+        }
+      }
+    };
+  }, [isSelf, participant.videoTrack, syncRemoteVideoVisibility]);
 
   const initials = (participant.name || "")
     .trim()
@@ -298,15 +387,30 @@ export function ParticipantTile({
     [participant.videoTrack]
   );
 
-  // Handle Safari backgrounding/foregrounding
+  // Handle tab/app foreground return without wiping the active decoder pipeline
   React.useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && videoRef.current && participant.videoTrack) {
-        // Re-bind to wake up Safari hardware pipeline
-        videoRef.current.srcObject = new MediaStream([participant.videoTrack]);
-        videoRef.current.play().catch(e => {
+        const el = videoRef.current;
+        const track = participant.videoTrack;
+        const existingStream = el.srcObject as MediaStream | null;
+        const existingTrack = existingStream?.getVideoTracks?.()[0];
+        if (existingTrack !== track) {
+          el.srcObject = new MediaStream([track]);
+        }
+        if (el.paused && !track.muted && track.readyState === 'live') {
+          el.play().catch(e => {
             if (e.name !== 'AbortError') console.warn("Visibility video play failed:", e);
-        });
+          });
+        }
+        if (!isSelf && track.readyState === 'live' && !track.muted) {
+          if (syncRemoteVideoVisibility) {
+            syncRemoteVideoVisibility(track.id, true);
+          }
+          if (el.readyState < 2 || el.videoWidth === 0 || !hasConfirmedFrame || health !== 'healthy') {
+            resumeRemoteVideo(track.id);
+          }
+        }
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -315,24 +419,56 @@ export function ParticipantTile({
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('pageshow', handleVisibility);
     };
-  }, [participant.videoTrack]);
+  }, [participant.videoTrack, isSelf, syncRemoteVideoVisibility, resumeRemoteVideo, hasConfirmedFrame, health]);
 
-  const effectiveVideoState = 
-    (currentUser.audioOnlyMode && !isSelf) 
-      ? 'audio-only' 
-      : (isRecorderMode && participant.videoTrack)
-          ? 'video-active'
-          : getEffectiveVideoState(participant);
-
-  const isRemoteConnectionDropped =
-    !isSelf && (webrtcStatus === 'reconnecting' || webrtcStatus === 'disconnected');
-
+  // Video is only revealed over the green avatar card once real non-black frames are confirmed painting
   const isCameraEffectivelyOn =
-    effectiveVideoState === 'video-active' &&
-    health !== 'black' &&
-    participant.networkQuality !== 'reconnecting' &&
-    !isRemoteConnectionDropped &&
-    (isVisible || isSelf);
+    shouldMountVideoElement && (isRecorderMode || isVideoVisiblyPainting);
+
+  // Report truthful remote video painting state so MeetingShell never shows green "Connected"
+  // while an expected remote camera tile is stalled, black, or still recovering.
+  React.useEffect(() => {
+    if (isSelf || !reportRemoteVideoPaintState) return;
+    if (!participant.isCameraOn || participant.audioOnlyMode || isLocalAudioOnly) {
+      reportRemoteVideoPaintState(participant.id, 'inactive');
+      return;
+    }
+    if (isCameraEffectivelyOn) {
+      reportRemoteVideoPaintState(participant.id, 'painting');
+      return;
+    }
+    if (
+      health === 'black' ||
+      health === 'stalled' ||
+      health === 'recovering' ||
+      effectiveVideoState === 'reconnecting'
+    ) {
+      reportRemoteVideoPaintState(participant.id, health === 'stalled' || health === 'black' ? 'stalled' : 'recovering');
+      return;
+    }
+    // Brief 1.5s startup grace when a peer first toggles camera ON before flagging as recovering
+    const timer = setTimeout(() => {
+      reportRemoteVideoPaintState(participant.id, 'recovering');
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [
+    isSelf,
+    participant.id,
+    participant.isCameraOn,
+    participant.audioOnlyMode,
+    isLocalAudioOnly,
+    isCameraEffectivelyOn,
+    health,
+    effectiveVideoState,
+    reportRemoteVideoPaintState,
+  ]);
+
+  React.useEffect(() => {
+    if (isSelf || !reportRemoteVideoPaintState) return;
+    return () => {
+      reportRemoteVideoPaintState(participant.id, 'inactive');
+    };
+  }, [isSelf, participant.id, reportRemoteVideoPaintState]);
 
   // Determine diagnosis hint
   let diagnosisHint = 'video-healthy';
@@ -437,6 +573,10 @@ export function ParticipantTile({
   return (
     <div
       ref={containerRef}
+      data-participant-id={participant.id}
+      data-participant-name={participant.name || 'Guest'}
+      data-is-local={isSelf ? "true" : "false"}
+      data-tile-mode={isCameraEffectivelyOn ? "video" : "avatar"}
       className={cn(
         "relative w-full h-full rounded-2xl overflow-hidden group",
         "transition-shadow duration-300",
@@ -452,22 +592,84 @@ export function ParticipantTile({
         <div className="absolute inset-0 z-20 pointer-events-none rounded-2xl border-[3px] border-brand-green shadow-[inset_0_0_12px_rgba(34,197,94,0.4)]" />
       )}
 
-      {/* ── Video / avatar area ── */}
-      {isCameraEffectivelyOn ? (
+      {/* ── Green avatar card (always rendered underneath so a black/unconfirmed <video> is never shown) ── */}
+      <div
+        data-testid="participant-avatar-fallback"
+        aria-hidden={isCameraEffectivelyOn}
+        className="absolute inset-0 z-0 flex items-center justify-center"
+        style={{
+          background:
+            "linear-gradient(135deg, var(--mt-bg-tile-alt), var(--mt-bg-tile), var(--mt-bg-tile-alt2))",
+        }}
+      >
+        <div className="relative flex flex-col items-center gap-2">
+          <div
+            className={cn(
+              "rounded-full flex items-center justify-center font-bold shadow-lg",
+              isLarge ? "w-32 h-32 text-5xl" : compact ? "w-10 h-10 text-sm" : "w-28 h-28 text-3xl",
+            )}
+            style={{
+              backgroundColor: "var(--mt-avatar-bg, var(--mt-bg-tile-alt))",
+              color: "var(--mt-avatar-text, var(--mt-text))",
+              border: compact ? "2px solid rgba(255,255,255,0.18)" : "3px solid rgba(255,255,255,0.18)",
+            }}
+          >
+            {initials}
+          </div>
+          {participant.isSpeaking && !participant.isMuted && (
+            <div className="absolute inset-0 rounded-full border-4 border-brand-green/30 animate-pulse-fast scale-110 pointer-events-none" />
+          )}
+        </div>
+        {effectiveVideoState === 'audio-only' && (
+          <div className="absolute bottom-6 flex flex-col items-center gap-1">
+            <span className="text-white/80 text-xs flex items-center gap-1 bg-black/60 backdrop-blur-sm px-3 py-1 rounded-full shadow-lg">
+              <SignalLow className="w-3 h-3 text-red-400" /> Audio Only
+            </span>
+            {participant.videoSuspendedReason === 'network' && (
+              <span className="text-yellow-300 text-[10px] font-medium px-2 py-0.5 rounded-full bg-black/40">
+                Poor Network
+              </span>
+            )}
+          </div>
+        )}
+        {effectiveVideoState !== 'audio-only' && shouldMountVideoElement && !isCameraEffectivelyOn && (health === 'stalled' || health === 'recovering' || health === 'black') && (
+          <div className="absolute bottom-6 flex flex-col items-center gap-1">
+            <span
+              data-testid="video-reconnecting-pill"
+              className="text-white/85 text-[11px] flex items-center gap-1.5 bg-black/55 backdrop-blur-sm px-2.5 py-1 rounded-full shadow-md"
+            >
+              <Loader2 className="w-3 h-3 animate-spin text-brand-green" />
+              Reconnecting video...
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* ── Video layer: mounted when active so WebRTC decodes continuously (HF003.1 deadlock guard), faded in ONLY once frames paint ── */}
+      {shouldMountVideoElement && (
         <div
-          className="absolute inset-0 flex items-center justify-center"
+          className={cn(
+            "absolute inset-0 z-[1] flex items-center justify-center transition-opacity duration-200",
+            isCameraEffectivelyOn && "opacity-100",
+            !isCameraEffectivelyOn && "opacity-0 pointer-events-none"
+          )}
           style={
-            isLarge || effectiveFitMode === "contain"
-              ? { backgroundColor: "#14171a" }
-              : {
-                  background:
-                    "linear-gradient(135deg, var(--mt-bg-tile-camera), var(--mt-bg-tile), var(--mt-bg-tile-alt2))",
-                }
+            isCameraEffectivelyOn
+              ? (isLarge || effectiveFitMode === "contain"
+                  ? { backgroundColor: "#14171a" }
+                  : {
+                      background:
+                        "linear-gradient(135deg, var(--mt-bg-tile-camera), var(--mt-bg-tile), var(--mt-bg-tile-alt2))",
+                    })
+              : undefined
           }
         >
           <video
             key={`main-video-${remountKey}`}
             data-participant-id={participant.id}
+            data-participant-name={participant.name || 'Guest'}
+            data-is-local={isSelf ? "true" : "false"}
+            data-video-painting={isCameraEffectivelyOn ? "true" : "false"}
             ref={setVideoRef}
             autoPlay
             playsInline
@@ -476,53 +678,21 @@ export function ParticipantTile({
             onResize={(e) => syncVideoDimensions(e.currentTarget)}
             className={cn(
               "w-full h-full",
-              effectiveFitMode === "contain" ? "object-contain" : "object-cover",
-              health === 'recovering' && "opacity-50"
+              effectiveFitMode === "contain" ? "object-contain" : "object-cover"
             )}
             style={{
-              transform:
-                isSelf && isMirrorVideoEnabled ? "scaleX(-1)" : "none",
+              transform: (() => {
+                if (!isSelf || !isMirrorVideoEnabled) return "none";
+                const rawCameraTrack = webrtcClientRef?.current?.getRawCameraTrack?.() ?? null;
+                const selectedVideoLabel =
+                  devices?.videoInputs?.find((d) => d.deviceId === selectedDevices?.videoInput)?.label ?? null;
+                const isRear =
+                  isRearCameraTrack(rawCameraTrack) ||
+                  isRearCameraTrack(participant.videoTrack, selectedVideoLabel);
+                return isRear ? "none" : "scaleX(-1)";
+              })(),
             }}
           />
-        </div>
-      ) : (
-        <div
-          className="absolute inset-0 flex items-center justify-center"
-          style={{
-            background:
-              "linear-gradient(135deg, var(--mt-bg-tile-alt), var(--mt-bg-tile), var(--mt-bg-tile-alt2))",
-          }}
-        >
-          <div className="relative flex flex-col items-center gap-2">
-            <div
-              className={cn(
-                "rounded-full flex items-center justify-center font-bold shadow-lg",
-                isLarge ? "w-32 h-32 text-5xl" : compact ? "w-10 h-10 text-sm" : "w-28 h-28 text-3xl",
-              )}
-              style={{
-                backgroundColor: "var(--mt-avatar-bg, var(--mt-bg-tile-alt))",
-                color: "var(--mt-avatar-text, var(--mt-text))",
-                border: compact ? "2px solid rgba(255,255,255,0.18)" : "3px solid rgba(255,255,255,0.18)",
-              }}
-            >
-              {initials}
-            </div>
-            {participant.isSpeaking && !participant.isMuted && (
-              <div className="absolute inset-0 rounded-full border-4 border-brand-green/30 animate-pulse-fast scale-110 pointer-events-none" />
-            )}
-          </div>
-          {effectiveVideoState === 'audio-only' && (
-            <div className="absolute bottom-6 flex flex-col items-center gap-1">
-              <span className="text-white/80 text-xs flex items-center gap-1 bg-black/60 backdrop-blur-sm px-3 py-1 rounded-full shadow-lg">
-                <SignalLow className="w-3 h-3 text-red-400" /> Audio Only
-              </span>
-              {participant.videoSuspendedReason === 'network' && (
-                <span className="text-yellow-300 text-[10px] font-medium px-2 py-0.5 rounded-full bg-black/40">
-                  Poor Network
-                </span>
-              )}
-            </div>
-          )}
         </div>
       )}
 
@@ -744,7 +914,7 @@ export function ParticipantTile({
         </div>
         {/* Network quality + camera off indicators */}
         <div className="flex items-center gap-1 shrink-0">
-          {!isCameraEffectivelyOn && (
+          {(!participant.isCameraOn || effectiveVideoState === 'audio-only') && (
             <VideoOff className={cn("text-red-400 drop-shadow-md", compact ? "w-3 h-3" : "w-3.5 h-3.5")} />
           )}
           {isCameraEffectivelyOn && !isSelf && health === 'stalled' && (

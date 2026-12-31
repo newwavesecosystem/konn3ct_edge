@@ -1492,14 +1492,18 @@ export class MediasoupService {
             if (this.onUserLeft) this.onUserLeft(msg.userId);
             break;
 
-          case 'role_changed':
-            useMeetingStore.getState().updateParticipantRole(msg.userId, msg.newRole);
-            if (msg.userId === this.currentUserId) {
-              this.currentUserRole = msg.newRole;
-              useMeetingStore.getState().setCurrentUser(this.currentUserId!, msg.newRole);
+          case 'role_changed': {
+            const nextRole = msg.role || msg.newRole;
+            if (nextRole) {
+              useMeetingStore.getState().updateParticipantRole(msg.userId, nextRole);
+              if (msg.userId === this.currentUserId) {
+                this.currentUserRole = nextRole;
+                useMeetingStore.getState().setCurrentUser(this.currentUserId!, nextRole);
+              }
+              if (this.onRoleChanged) this.onRoleChanged(msg.userId, nextRole);
             }
-            if (this.onRoleChanged) this.onRoleChanged(msg.userId, msg.newRole);
             break;
+          }
 
           case 'chat_history':
             if (this.onChatHistory) {
@@ -1539,6 +1543,13 @@ export class MediasoupService {
             break;
 
           case 'waiting_room_request':
+            if (msg.userId) {
+              useMeetingStore.getState().addWaitingRoomUser({
+                userId: msg.userId,
+                participantId: msg.participantId || msg.userId,
+                name: msg.name || 'Guest',
+              });
+            }
             if (this.onWaitingRoomRequest) this.onWaitingRoomRequest(msg);
             break;
           case 'waiting_room_denied':
@@ -3283,10 +3294,18 @@ export class MediasoupService {
       const track = localStream
         ? localStream.getVideoTracks()[0]
         : (this._lastVideoTrack || this.localVideoProducer?.track);
-      if (track && typeof (track as any)._switchCamera === 'function') {
+      if (track && track.readyState !== 'ended' && typeof (track as any)._switchCamera === 'function') {
+        const prevFacing = track.getSettings?.()?.facingMode?.toLowerCase?.();
         (track as any)._switchCamera();
-        const nextIsFront = !useMeetingStore.getState().isFrontCamera;
-        useMeetingStore.getState().setIsFrontCamera(nextIsFront);
+        const postFacing = track.getSettings?.()?.facingMode?.toLowerCase?.();
+        if (postFacing === 'environment' && postFacing !== prevFacing) {
+          useMeetingStore.getState().setIsFrontCamera(false);
+        } else if (postFacing === 'user' && postFacing !== prevFacing) {
+          useMeetingStore.getState().setIsFrontCamera(true);
+        } else {
+          const nextIsFront = !useMeetingStore.getState().isFrontCamera;
+          useMeetingStore.getState().setIsFrontCamera(nextIsFront);
+        }
       }
     } catch (e) {
       console.warn('switchCamera failed:', e);

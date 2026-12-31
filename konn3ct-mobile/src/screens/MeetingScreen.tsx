@@ -1211,7 +1211,20 @@ export default function MeetingScreen({ route, navigation }: Props) {
           useMeetingStore
             .getState()
             .setParticipantsWithGuard(inMeeting, meta);
-          useMeetingStore.getState().setWaitingRoom(waiting);
+          // KV1-PLS-116: participants_list only carries active members from the SFU,
+          // so only replace waitingRoom if waiting entries are explicitly present;
+          // otherwise prune newly admitted users without wiping waiting participants.
+          if (waiting.length > 0) {
+            useMeetingStore.getState().setWaitingRoom(waiting);
+          } else {
+            const activeIds = new Set(inMeeting.map((p: any) => p.userId));
+            const currentWaiting = useMeetingStore.getState().waitingRoom;
+            if (currentWaiting.some((w) => activeIds.has(w.userId))) {
+              useMeetingStore
+                .getState()
+                .setWaitingRoom(currentWaiting.filter((w) => !activeIds.has(w.userId)));
+            }
+          }
         };
         service.onUserJoined = (user) => {
           useMeetingStore.getState().addParticipant({
@@ -1920,10 +1933,18 @@ export default function MeetingScreen({ route, navigation }: Props) {
     };
     
     setTimeout(() => {
+      const targetRoute = isGuest ? "GuestJoin" : "MainTabs";
+      const buttons: Array<{ text: string; onPress?: () => void }> = [
+        {
+          text: "Join Another Meeting",
+          onPress: () => navigation.reset({ index: 0, routes: [{ name: targetRoute as any }] }),
+        },
+        { text: "OK" },
+      ];
       Alert.alert(
         reason === 'ended' ? "Meeting Ended" : reason === 'kicked' ? "Removed from Meeting" : "Entry Denied",
         messages[reason] || messages.ended,
-        [{ text: "OK" }]
+        buttons
       );
     }, 500);
   }, [navigation]);

@@ -3851,6 +3851,52 @@ describe('Mobile Meeting Parity — Native Bridges, Plugins, Branding & Security
     expect(meetingSrc).toContain('mirror={fullScreenCameraParticipant.isLocal && isFrontCamera}');
     expect(meetingSrc).toContain('mirror={isPipShowingLocalCam && isFrontCamera}');
     expect(meetingSrc).not.toContain('mirror={true}');
+
+    // KV1-PLS-115: Pre-join GuestJoinScreen must also bind mirror to isFrontCamera (never hardcoded mirror={true})
+    const guestJoinSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../konn3ct-mobile/src/screens/GuestJoinScreen.tsx'),
+      'utf8'
+    );
+    expect(guestJoinSrc).toContain('mirror={isFrontCamera}');
+    expect(guestJoinSrc).not.toContain('mirror={true}');
+    expect(guestJoinSrc).toContain('testID="guest-camera-flip"');
+    expect(guestJoinSrc).toContain('resolveFlippedCameraIsFront');
+    expect(guestJoinSrc).toContain('const prevFacing = track.getSettings?.()?.facingMode');
+
+    // KV1-PLS-115 Negative: Rapid 5x Front -> Back -> Front toggle stays in sync and ignores ended tracks
+    let activeFacing: 'user' | 'environment' = 'user';
+    const dynamicTrack = {
+      readyState: 'live',
+      getSettings: () => ({ facingMode: activeFacing }),
+      _switchCamera: () => {
+        activeFacing = activeFacing === 'user' ? 'environment' : 'user';
+      },
+    };
+    const dynamicStream = { getVideoTracks: () => [dynamicTrack] };
+    useMeetingStore.getState().setIsFrontCamera(true);
+    for (let i = 0; i < 5; i++) {
+      svc.switchCamera(dynamicStream);
+      expect(useMeetingStore.getState().isFrontCamera).toBe(activeFacing === 'user');
+    }
+    expect(useMeetingStore.getState().isFrontCamera).toBe(false);
+
+    // Stale getSettings().facingMode (postFacing === prevFacing) must still toggle cleanly
+    const staleFacingTrack = {
+      readyState: 'live',
+      getSettings: () => ({ facingMode: 'user' }),
+      _switchCamera: () => {},
+    };
+    useMeetingStore.getState().setIsFrontCamera(true);
+    svc.switchCamera({ getVideoTracks: () => [staleFacingTrack] });
+    expect(useMeetingStore.getState().isFrontCamera).toBe(false);
+    svc.switchCamera({ getVideoTracks: () => [staleFacingTrack] });
+    expect(useMeetingStore.getState().isFrontCamera).toBe(true);
+
+    // Ended track must not flip mirror state out of sync
+    const endedTrack = { readyState: 'ended', _switchCamera: () => {} };
+    useMeetingStore.getState().setIsFrontCamera(false);
+    svc.switchCamera({ getVideoTracks: () => [endedTrack] });
+    expect(useMeetingStore.getState().isFrontCamera).toBe(false);
   });
 
   it('hides all donation UI and disables donation signaling when EXPO_PUBLIC_SHOW_DONATIONS=false', async () => {

@@ -10,6 +10,7 @@ import bcrypt from 'bcryptjs';
 import { redis } from '../redis';
 import { getActiveMeetingInstanceId, setMeetingInstanceWaitingRoom } from '../helpers/sessionResumption';
 import { generateMeetingSummaryData } from '../ai/summarizer';
+import { extractAiCoverageMetadata } from '../services/meetingInsightWebhook';
 import { MeetingMetricsService } from '../services/MeetingMetricsService';
 
 const router = Router();
@@ -24,6 +25,17 @@ function requireApiKey(req: Request, res: Response, next: Function) {
     return res.status(401).json({ error: 'Invalid API key' });
   }
   next();
+}
+
+// Resolve a room by slug (exact match first, then case-insensitive fallback)
+async function findRoomBySlug(slug: string) {
+  let room = await db.room.findUnique({ where: { slug } });
+  if (!room && typeof (db.room as any).findFirst === 'function') {
+    room = await db.room.findFirst({
+      where: { slug: { equals: slug, mode: 'insensitive' } },
+    });
+  }
+  return room;
 }
 
 // Generate a random slug
@@ -194,6 +206,7 @@ function parseHighlights(raw: unknown): string[] {
 }
 
 export function formatMeetingInsight(record: any) {
+  const coverage = extractAiCoverageMetadata(record.summary, record.minutes);
   return {
     id: record.id,
     roomId: record.room?.slug ?? null,
@@ -210,6 +223,10 @@ export function formatMeetingInsight(record: any) {
     highlights: parseHighlights(record.highlights),
     summary: record.summary,
     actionPoints: parseActionPoints(record.actionItems),
+    coverageStatus: coverage.coverageStatus,
+    truncated: coverage.truncated,
+    incompleteTranscript: coverage.incompleteTranscript,
+    disclaimer: coverage.disclaimer,
   };
 }
 
@@ -365,8 +382,8 @@ router.post('/meetings/join', publicMeetingLimiter, async (req, res) => {
       return res.status(400).json({ error: "Missing name" });
     }
 
-    // Verify room exists in DB
-    let room = await db.room.findUnique({ where: { slug: roomId } });
+    // Verify room exists in DB (case-insensitive fallback)
+    let room = await findRoomBySlug(roomId);
     if (!room) {
       return res.status(404).json({ error: "Room not found" });
     }
@@ -512,7 +529,7 @@ router.post('/meetings/create-and-join', async (req, res) => {
     let finalSlug = meetingSlug;
 
     if (finalSlug) {
-      room = await db.room.findUnique({ where: { slug: finalSlug } });
+      room = await findRoomBySlug(finalSlug);
     } else {
       finalSlug = generateRoomSlug();
     }
@@ -666,7 +683,7 @@ router.get('/meetings/:roomId/recordings', async (req, res) => {
       return res.status(400).json({ error: "Missing roomId parameter" });
     }
 
-    const room = await db.room.findUnique({ where: { slug: roomId } });
+    const room = await findRoomBySlug(roomId);
     if (!room) {
       return res.status(404).json({ error: "Room not found" });
     }
@@ -733,7 +750,7 @@ router.get('/recordings', async (req, res) => {
     }
 
     if (roomSlug) {
-      const room = await db.room.findUnique({ where: { slug: String(roomSlug) } });
+      const room = await findRoomBySlug(String(roomSlug));
       if (!room) {
         return res.status(404).json({ error: "Room not found" });
       }
@@ -823,7 +840,7 @@ router.get('/insights', async (req, res) => {
     }
 
     if (roomSlug) {
-      const room = await db.room.findUnique({ where: { slug: String(roomSlug) } });
+      const room = await findRoomBySlug(String(roomSlug));
       if (!room) {
         return res.status(404).json({ error: 'Room not found' });
       }

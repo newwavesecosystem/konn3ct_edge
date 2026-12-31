@@ -84,6 +84,12 @@ export class NetworkAdaptationController {
   private uplinkRecoverStreak: number = 0;
   private downlinkDegradeStreak: number = 0;
   private downlinkRecoverStreak: number = 0;
+  private downlinkCriticalTargetStreak: number = 0;
+  private uplinkCriticalTargetStreak: number = 0;
+  private downlinkSustainedLossCriticalTicks: number = 0;
+  private uplinkSustainedLossCriticalTicks: number = 0;
+  private downlinkCleanRecoveryTicks: number = 0;
+  private uplinkCleanRecoveryTicks: number = 0;
   private lastDownlinkTransitionTime: number = 0;
   private lastUplinkTransitionTime: number = 0;
   private readonly DOWNGRADE_DWELL_MS = 3000; // Fast downgrade protection (3s; bypassed on critical spike)
@@ -110,6 +116,7 @@ export class NetworkAdaptationController {
   private lastFramesEncoded: number = 0;
   private lastFramesDropped: number = 0;
   private lastSampleTime: number = 0;
+  private postReconnectGraceUntilMs: number = 0;
 
   // Applied Consumer State for Differential Dispatch
   private appliedConsumerState = new Map<string, {
@@ -130,6 +137,10 @@ export class NetworkAdaptationController {
 
   public getEpoch(): number {
     return this.epoch;
+  }
+
+  public getBaselineRttMs(): number | null {
+    return this.baselineRttMs;
   }
 
   public getCurrentQuality(): DirectionalNetworkStats {
@@ -182,9 +193,9 @@ export class NetworkAdaptationController {
     const dt = Math.max(0.5, (rawStats.nowMs - this.lastSampleTime) / 1000);
     this.lastSampleTime = rawStats.nowMs;
 
-    // 1. Stage 1: Warm-up period (0 to 3 seconds)
-    // No adaptation state changes while ICE/DTLS handshakes stabilize
-    if (elapsedSinceJoin < 3000) {
+    // 1. Stage 1: Warm-up period (0 to 3 seconds) or post-reconnect RTCP catch-up grace window
+    // No adaptation state changes while ICE/DTLS handshakes stabilize or stale blackout RTCP drains
+    if (elapsedSinceJoin < 3000 || rawStats.nowMs < this.postReconnectGraceUntilMs) {
       this.lastBytesSent = rawStats.totalBytesSent;
       this.lastBytesRecv = rawStats.totalBytesRecv;
       this.lastPacketsSent = rawStats.totalPacketsSent;
@@ -314,9 +325,35 @@ export class NetworkAdaptationController {
       this.lastTransitionReason = devicePressure.reason;
     }
 
-    // 5. Update State Machines with Asymmetric Hysteresis (fast downgrade, 18s upgrade dwell)
-    this.updateDownlinkHysteresis(targetDownlinkTier, rawStats.nowMs, instantDownlinkLoss);
-    this.updateUplinkHysteresis(targetUplinkTier, rawStats.nowMs, instantUplinkLoss);
+    // 5. Update State Machines with Asymmetric Hysteresis (fast downgrade, 18s upgrade dwell for sustained congestion, fast transient-blackout recovery)
+    const isConnectedAndLive =
+      rawStats.iceState !== 'disconnected' &&
+      rawStats.iceState !== 'failed' &&
+      !rawStats.isRepublishing;
+    const hasActiveDownlinkPackets = (dPacketsRecv + dInboundLoss) >= MIN_PACKETS_SAMPLE_THRESHOLD;
+    const hasActiveUplinkPackets = (dPacketsSent + dOutboundLoss) >= MIN_PACKETS_SAMPLE_THRESHOLD;
+    this.updateDownlinkHysteresis(
+      targetDownlinkTier,
+      rawStats.nowMs,
+      instantDownlinkLoss,
+      isConnectedAndLive,
+      rttInflationMs,
+      hasActiveDownlinkPackets,
+      rawStats.rttMs,
+      rawStats.jitterMs,
+      dt
+    );
+    this.updateUplinkHysteresis(
+      targetUplinkTier,
+      rawStats.nowMs,
+      instantUplinkLoss,
+      isConnectedAndLive,
+      rttInflationMs,
+      hasActiveUplinkPackets,
+      rawStats.rttMs,
+      rawStats.jitterMs,
+      dt
+    );
     this.overallTier = this.computeOverallTier(this.uplinkTier, this.downlinkTier, frameDropRate);
 
     return {
@@ -393,6 +430,10 @@ export class NetworkAdaptationController {
     });
 
     const changes: ConsumerAdaptationChange[] = [];
+    let keptPrimaryCameraInPoor = false;
+    const visibleCameraCount = sortedConsumers.filter(
+      c => !(c.source === 'screen' || c.isScreenShare) && c.isVisibleOnScreen !== false
+    ).length;
 
     // 4. Allocate layers and priorities under Downlink Tier
     for (const c of sortedConsumers) {
@@ -424,8 +465,16 @@ export class NetworkAdaptationController {
           desiredLayer = 0; // Low thumbnail layer
           desiredPriority = 192;
           desiredPausedByNetwork = false;
+          keptPrimaryCameraInPoor = true;
+        } else if (isVisible && !keptPrimaryCameraInPoor) {
+          // Always preserve at least the primary visible remote camera at low 180p layer in POOR (ANP-04)
+          // so 2-party calls and silent background ABR never black-screen remote video.
+          desiredLayer = 0;
+          desiredPriority = 160;
+          desiredPausedByNetwork = false;
+          keptPrimaryCameraInPoor = true;
         } else {
-          // Off-screen and regular thumbnails paused to protect audio
+          // Off-screen and secondary background thumbnails paused to protect audio
           desiredPausedByNetwork = true;
           desiredPriority = 64;
         }
@@ -457,7 +506,9 @@ export class NetworkAdaptationController {
           desiredPriority = 192;
           desiredPausedByNetwork = false;
         } else if (isVisible) {
-          desiredLayer = Math.min(1, maxLayers - 1); // Medium
+          // HF003.1: In GOOD tier for 2-3 party calls (<= 2 visible cameras), allocate full High layer
+          // instead of downscaling to Medium/Low.
+          desiredLayer = visibleCameraCount <= 2 ? (maxLayers - 1) : Math.min(1, maxLayers - 1);
           desiredPriority = 128;
           desiredPausedByNetwork = false;
         } else {
@@ -504,6 +555,130 @@ export class NetworkAdaptationController {
     this.appliedConsumerState.delete(consumerId);
   }
 
+  /**
+   * Keeps cached pausedByNetwork=true when WebRTCClient defers camera consumer unpausing
+   * while degradationStage is still 'audio_only' / 'transcript_only'.
+   */
+  public deferConsumerResume(consumerId: string) {
+    const existing = this.appliedConsumerState.get(consumerId);
+    if (existing) {
+      existing.pausedByNetwork = true;
+    }
+  }
+
+  /**
+   * Resets stale pre-blackout packet baselines and CRITICAL/POOR hysteresis after
+   * transports are freshly recreated in republishMedia() (HF002.4 / HF003.4).
+   */
+  public resetForFreshTransports(nowMs: number = Date.now()) {
+    this.uplinkTier = 'GOOD';
+    this.downlinkTier = 'GOOD';
+    this.overallTier = 'GOOD';
+    this.uplinkDegradeStreak = 0;
+    this.uplinkRecoverStreak = 0;
+    this.downlinkDegradeStreak = 0;
+    this.downlinkRecoverStreak = 0;
+    this.downlinkCriticalTargetStreak = 0;
+    this.uplinkCriticalTargetStreak = 0;
+    this.downlinkSustainedLossCriticalTicks = 0;
+    this.uplinkSustainedLossCriticalTicks = 0;
+    this.downlinkCleanRecoveryTicks = 0;
+    this.uplinkCleanRecoveryTicks = 0;
+    this.lastDownlinkTransitionTime = nowMs;
+    this.lastUplinkTransitionTime = nowMs;
+    this.smoothedDownlinkLoss = 0;
+    this.smoothedUplinkLoss = 0;
+    this.smoothedJitter = 5;
+    this.lastBytesSent = 0;
+    this.lastBytesRecv = 0;
+    this.lastPacketsSent = 0;
+    this.lastPacketsRecv = 0;
+    this.lastInboundPacketsLost = 0;
+    this.lastOutboundPacketsLost = 0;
+    this.lastFramesEncoded = 0;
+    this.lastFramesDropped = 0;
+    this.lastSampleTime = nowMs;
+    this.postReconnectGraceUntilMs = nowMs + 4500;
+    this.appliedConsumerState.clear();
+    this.lastTransitionReason = 'transport_republished_reset';
+  }
+
+  /**
+   * Clears transient blackout/disconnect impairment state (sustainedLossCriticalTicks < 3, i.e. <= 2 monitor ticks for a 3s straddling stall)
+   * on clean signaling reconnect or explicit camera re-enable, while preserving STD-RTC v1.2
+   * 18s anti-oscillation dwell for sustained network congestion (>= 3 ticks / >= 6s, e.g. ANP-06 Extreme / BOT-08).
+   */
+  public recoverFromTransientBlackout(nowMs: number = Date.now()): boolean {
+    let recovered = false;
+    if (this.downlinkTier !== 'GOOD' && this.downlinkSustainedLossCriticalTicks < 3) {
+      this.downlinkTier = 'GOOD';
+      this.downlinkDegradeStreak = 0;
+      this.downlinkRecoverStreak = 0;
+      this.downlinkCriticalTargetStreak = 0;
+      this.downlinkSustainedLossCriticalTicks = 0;
+      this.downlinkCleanRecoveryTicks = 0;
+      this.smoothedDownlinkLoss = 0;
+      this.lastDownlinkTransitionTime = nowMs;
+      for (const applied of this.appliedConsumerState.values()) {
+        delete applied.pausedByNetwork;
+      }
+      recovered = true;
+    }
+    if (this.uplinkTier !== 'GOOD' && this.uplinkSustainedLossCriticalTicks < 3) {
+      this.uplinkTier = 'GOOD';
+      this.uplinkDegradeStreak = 0;
+      this.uplinkRecoverStreak = 0;
+      this.uplinkCriticalTargetStreak = 0;
+      this.uplinkSustainedLossCriticalTicks = 0;
+      this.uplinkCleanRecoveryTicks = 0;
+      this.smoothedUplinkLoss = 0;
+      this.lastUplinkTransitionTime = nowMs;
+      recovered = true;
+    }
+    if (recovered) {
+      this.overallTier = this.computeOverallTier(this.uplinkTier, this.downlinkTier, 0);
+      this.lastTransitionReason = 'transient_blackout_cleared';
+    }
+    return recovered;
+  }
+
+  /**
+   * Clears blackout-induced CRITICAL/POOR hysteresis and stale RTT/loss EWMA when an ICE
+   * transport recovers from 'disconnected' -> 'connected' (5s/15s/30s blackout self-heal).
+   * Only called when a transport was actually tracked as ICE-disconnected, so steady-state
+   * ANP-06 congestion (where ICE remains connected) keeps its full 18s STD-RTC v1.2 dwell.
+   */
+  public recoverFromIceReconnect(nowMs: number = Date.now()): void {
+    this.uplinkTier = 'GOOD';
+    this.downlinkTier = 'GOOD';
+    this.overallTier = 'GOOD';
+    this.uplinkDegradeStreak = 0;
+    this.uplinkRecoverStreak = 0;
+    this.downlinkDegradeStreak = 0;
+    this.downlinkRecoverStreak = 0;
+    this.downlinkCriticalTargetStreak = 0;
+    this.uplinkCriticalTargetStreak = 0;
+    this.downlinkSustainedLossCriticalTicks = 0;
+    this.uplinkSustainedLossCriticalTicks = 0;
+    this.downlinkCleanRecoveryTicks = 0;
+    this.uplinkCleanRecoveryTicks = 0;
+    this.smoothedDownlinkLoss = 0;
+    this.smoothedUplinkLoss = 0;
+    this.smoothedJitter = 5;
+    if (this.baselineRttMs !== null) {
+      this.smoothedRtt = this.baselineRttMs;
+    } else {
+      this.smoothedRtt = Math.min(this.smoothedRtt, 50);
+    }
+    this.lastDownlinkTransitionTime = nowMs;
+    this.lastUplinkTransitionTime = nowMs;
+    this.postReconnectGraceUntilMs = nowMs + 4500;
+    for (const applied of this.appliedConsumerState.values()) {
+      delete applied.pausedByNetwork;
+    }
+    this.lastTransitionReason = 'ice_reconnected_recovery';
+  }
+
   private classifyDownlinkTier(
     smoothedRttMs: number, 
     smoothedLossPercent: number, 
@@ -521,24 +696,27 @@ export class NetworkAdaptationController {
 
     const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
 
-    // Critical fast-path: severe packet loss (>= 6% smoothed / >= 8.5% instant),
-    // extreme queueing delay (RTT inflation >= 450ms), or extreme RTT (>= 700ms) with loss
+    // Critical fast-path (ANP-06 Extreme: 96kbps / 650ms RTT / 140ms jitter / 18% loss; Lossy 10%):
+    // Keep brief ANP-04 Poor (350kbps / 340ms RTT / 70ms jitter / 9% loss) in POOR (low 180p video),
+    // enter CRITICAL on sustained >= 6.5% smoothed / >= 9.05% instant loss (Profile 5 Lossy 10%),
+    // and never trigger CRITICAL on zero-loss GC/event-loop RTT spikes.
     if (
-      smoothedLossPercent >= 6.0 ||
-      instantLossPercent >= 8.5 ||
-      rttInflationMs >= 450 ||
+      smoothedLossPercent >= 6.5 ||
+      instantLossPercent >= 9.05 ||
+      (rttInflationMs >= 450 && hasLoss) ||
       ((smoothedRttMs >= 700 || instantRttMs >= 750) && hasLoss) ||
-      (smoothedJitterMs >= 70 && smoothedLossPercent >= 3.0)
+      (smoothedJitterMs >= 90 && smoothedLossPercent >= 6.0) ||
+      (availableDownlinkBps < 150000 && smoothedLossPercent >= 5.0)
     ) {
       return 'CRITICAL';
     }
 
-    // Poor thresholds: >= 4.5% smoothed / >= 4.6% instant loss, severe RTT inflation (>= 250ms),
+    // Poor thresholds: >= 4.5% smoothed / >= 4.6% instant loss, severe RTT inflation (>= 250ms) with loss or sustained high RTT,
     // or constrained bitrate with >= 2% loss (silent background ABR — zero UI banner)
     if (
       smoothedLossPercent >= 4.5 ||
       instantLossPercent >= 4.6 ||
-      rttInflationMs >= 250 ||
+      (rttInflationMs >= 250 && (hasLoss || smoothedRttMs >= 300)) ||
       (availableDownlinkBps < 400000 && smoothedLossPercent >= 2.0) ||
       (smoothedJitterMs >= 50 && smoothedLossPercent >= 2.0)
     ) {
@@ -576,10 +754,10 @@ export class NetworkAdaptationController {
     const hasLoss = smoothedLossPercent >= 1.0 || instantLossPercent >= 1.5;
 
     if (
-      smoothedLossPercent >= 6.0 ||
-      instantLossPercent >= 8.5 ||
-      (availableUplinkBps < 100000 && hasLoss) ||
-      rttInflationMs >= 450 ||
+      smoothedLossPercent >= 6.5 ||
+      instantLossPercent >= 9.05 ||
+      (availableUplinkBps < 100000 && smoothedLossPercent >= 5.0) ||
+      (rttInflationMs >= 450 && hasLoss) ||
       (smoothedRttMs >= 800 && hasLoss)
     ) {
       return 'CRITICAL';
@@ -591,7 +769,7 @@ export class NetworkAdaptationController {
       smoothedLossPercent >= 4.5 ||
       instantLossPercent >= 4.6 ||
       (availableUplinkBps < 400000 && smoothedLossPercent >= 2.0) ||
-      rttInflationMs >= 250 ||
+      (rttInflationMs >= 250 && (hasLoss || smoothedRttMs >= 300)) ||
       (smoothedRttMs >= 450 && smoothedLossPercent >= 2.0)
     ) {
       return 'POOR';
@@ -609,10 +787,76 @@ export class NetworkAdaptationController {
     return 'GOOD';
   }
 
-  private updateDownlinkHysteresis(target: QualityTier, nowMs: number, instantLossPercent: number = 0) {
+  private isCleanRecoveryRtt(rawRttMs: number): boolean {
+    if (rawRttMs <= 0 || rawRttMs < 200) return true;
+    if (this.baselineRttMs !== null) {
+      const rawRttInflationMs = Math.max(0, rawRttMs - this.baselineRttMs);
+      return rawRttInflationMs < 150 && rawRttMs < 450;
+    }
+    return rawRttMs < 380;
+  }
+
+  private updateDownlinkHysteresis(
+    target: QualityTier,
+    nowMs: number,
+    instantLossPercent: number = 0,
+    isConnectedAndLive: boolean = true,
+    rttInflationMs: number = 0,
+    hasActivePackets: boolean = true,
+    rawRttMs: number = 0,
+    rawJitterMs: number = 0,
+    intervalSeconds: number = 2.0
+  ) {
     const tierRank: Record<QualityTier, number> = { 'GOOD': 0, 'FAIR': 1, 'POOR': 2, 'CRITICAL': 3 };
     const currentRank = tierRank[this.downlinkTier];
     const targetRank = tierRank[target];
+
+    const isCurrentIntervalCriticalLoss =
+      isConnectedAndLive &&
+      (instantLossPercent >= 15 || (rttInflationMs >= 450 && instantLossPercent >= 8.0));
+    const isCleanTick =
+      isConnectedAndLive &&
+      hasActivePackets &&
+      instantLossPercent < 5.0 &&
+      this.isCleanRecoveryRtt(rawRttMs);
+
+    this.downlinkCriticalTargetStreak = target === 'CRITICAL' ? this.downlinkCriticalTargetStreak + 1 : 0;
+
+    if (isCurrentIntervalCriticalLoss) {
+      // A multi-tick aggregated window (>= 3.5s = 2+ 2s monitor intervals) with severe RTT & jitter
+      // counts as 2 ticks of sustained congestion, while a single 2s post-blackout catch-up tick counts as 1.
+      const criticalTicksForSample =
+        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 3 : 1;
+      this.downlinkSustainedLossCriticalTicks += criticalTicksForSample;
+      this.downlinkCleanRecoveryTicks = 0;
+    } else if (isCleanTick) {
+      this.downlinkCleanRecoveryTicks++;
+    } else {
+      this.downlinkCleanRecoveryTicks = 0;
+    }
+
+    // Fast transient-blackout recovery: if CRITICAL was triggered solely by a brief 2-5s blackout
+    // (<= 1 RTCP catch-up loss interval, never sustained >= 2 ticks of active congestion like ANP-06),
+    // exit CRITICAL to POOR after 2 consecutive verified low-loss/low-RTT ticks (~4s) so remote video resumes quickly.
+    if (
+      this.downlinkTier === 'CRITICAL' &&
+      this.downlinkSustainedLossCriticalTicks < 3 &&
+      this.downlinkCleanRecoveryTicks >= 2
+    ) {
+      this.smoothedDownlinkLoss = Math.min(this.smoothedDownlinkLoss, instantLossPercent);
+      if (rawRttMs > 0) {
+        this.smoothedRtt = Math.min(this.smoothedRtt, rawRttMs);
+      }
+      this.lastTransitionReason = 'downlink_transient_blackout_recover:CRITICAL->POOR';
+      this.downlinkTier = 'POOR';
+      this.downlinkDegradeStreak = 0;
+      this.downlinkRecoverStreak = 0;
+      this.downlinkCriticalTargetStreak = 0;
+      this.downlinkSustainedLossCriticalTicks = 0;
+      this.downlinkCleanRecoveryTicks = 0;
+      this.lastDownlinkTransitionTime = nowMs;
+      return;
+    }
 
     if (targetRank > currentRank) {
       // Degrading: requires 2 consecutive bad windows (or instant if critical catastrophic spike)
@@ -620,10 +864,10 @@ export class NetworkAdaptationController {
       this.downlinkDegradeStreak++;
 
       const isCriticalSpike = target === 'CRITICAL' && (
-        instantLossPercent >= 12 ||
-        this.smoothedDownlinkLoss >= 8 || 
-        (this.smoothedDownlinkLoss >= 5 && this.smoothedJitter >= 35) || 
-        this.smoothedRtt >= 600
+        instantLossPercent >= 15 ||
+        this.smoothedDownlinkLoss >= 12 ||
+        (this.smoothedDownlinkLoss >= 8 && this.smoothedJitter >= 70) ||
+        (this.smoothedRtt >= 600 && (instantLossPercent >= 8.0 || this.smoothedDownlinkLoss >= 6.0))
       );
       const isDowngradeDwellPassed = (nowMs - this.lastDownlinkTransitionTime) >= this.DOWNGRADE_DWELL_MS;
 
@@ -631,11 +875,25 @@ export class NetworkAdaptationController {
         this.lastTransitionReason = isCriticalSpike ? `downlink_critical_spike:${target}` : `downlink_degrade:${this.downlinkTier}->${target}`;
         this.downlinkTier = target;
         this.downlinkDegradeStreak = 0;
+        this.downlinkCleanRecoveryTicks = 0;
         this.lastDownlinkTransitionTime = nowMs;
+        if (target === 'CRITICAL') {
+          // Invalidate cached pausedByNetwork so a second-wave POOR -> CRITICAL drop re-pauses
+          // video consumers that were resumed by automatic degradation-stage recovery.
+          for (const applied of this.appliedConsumerState.values()) {
+            delete applied.pausedByNetwork;
+          }
+        }
       }
     } else if (targetRank < currentRank) {
-      // Recovering: requires 5 consecutive clean windows AND 18s upgrade dwell (STD-RTC v1.2)
+      // Recovering: requires 5 consecutive clean windows AND 18s upgrade dwell (STD-RTC v1.2).
+      // Schmitt-trigger exit hysteresis from sustained CRITICAL: wait until smoothed loss decays < 6%
+      // before counting sustained recovery ticks.
       this.downlinkDegradeStreak = 0;
+      if (this.downlinkTier === 'CRITICAL' && this.smoothedDownlinkLoss >= 6.0) {
+        this.downlinkRecoverStreak = 0;
+        return;
+      }
       this.downlinkRecoverStreak++;
 
       const isUpgradeDwellPassed = (nowMs - this.lastDownlinkTransitionTime) >= this.UPGRADE_DWELL_MS;
@@ -647,6 +905,9 @@ export class NetworkAdaptationController {
         this.lastTransitionReason = `downlink_recover:${this.downlinkTier}->${nextTier}`;
         this.downlinkTier = nextTier;
         this.downlinkRecoverStreak = 0;
+        if (nextTier !== 'CRITICAL') {
+          this.downlinkSustainedLossCriticalTicks = 0;
+        }
         this.lastDownlinkTransitionTime = nowMs;
       }
     } else {
@@ -655,30 +916,95 @@ export class NetworkAdaptationController {
     }
   }
 
-  private updateUplinkHysteresis(target: QualityTier, nowMs: number, instantLossPercent: number = 0) {
+  private updateUplinkHysteresis(
+    target: QualityTier,
+    nowMs: number,
+    instantLossPercent: number = 0,
+    isConnectedAndLive: boolean = true,
+    rttInflationMs: number = 0,
+    hasActivePackets: boolean = true,
+    rawRttMs: number = 0,
+    rawJitterMs: number = 0,
+    intervalSeconds: number = 2.0
+  ) {
     const tierRank: Record<QualityTier, number> = { 'GOOD': 0, 'FAIR': 1, 'POOR': 2, 'CRITICAL': 3 };
     const currentRank = tierRank[this.uplinkTier];
-    const targetRank = tierRank[target];
+    // A clean interval (no fresh loss, no queueing RTT inflation, transport live) must never ENTER uplink CRITICAL just because
+    // EWMA loss from an earlier single micro-burst is still decaying; cap it at POOR (lowest layer) instead.
+    const currentIntervalDistressed = !isConnectedAndLive || instantLossPercent >= 4.6 || rttInflationMs >= 250;
+    const effectiveTarget: QualityTier =
+      target === 'CRITICAL' && this.uplinkTier !== 'CRITICAL' && !currentIntervalDistressed ? 'POOR' : target;
+    const targetRank = tierRank[effectiveTarget];
+
+    const isCurrentIntervalCriticalLoss =
+      isConnectedAndLive &&
+      (instantLossPercent >= 15 || (rttInflationMs >= 450 && instantLossPercent >= 8.0));
+    const isCleanTick =
+      isConnectedAndLive &&
+      hasActivePackets &&
+      instantLossPercent < 5.0 &&
+      this.isCleanRecoveryRtt(rawRttMs);
+
+    this.uplinkCriticalTargetStreak = target === 'CRITICAL' ? this.uplinkCriticalTargetStreak + 1 : 0;
+
+    if (isCurrentIntervalCriticalLoss) {
+      const criticalTicksForSample =
+        intervalSeconds >= 3.5 && rawRttMs >= 450 && rawJitterMs >= 70 ? 3 : 1;
+      this.uplinkSustainedLossCriticalTicks += criticalTicksForSample;
+      this.uplinkCleanRecoveryTicks = 0;
+    } else if (isCleanTick) {
+      this.uplinkCleanRecoveryTicks++;
+    } else {
+      this.uplinkCleanRecoveryTicks = 0;
+    }
+
+    if (
+      this.uplinkTier === 'CRITICAL' &&
+      this.uplinkSustainedLossCriticalTicks < 3 &&
+      this.uplinkCleanRecoveryTicks >= 2
+    ) {
+      this.smoothedUplinkLoss = Math.min(this.smoothedUplinkLoss, instantLossPercent);
+      if (rawRttMs > 0) {
+        this.smoothedRtt = Math.min(this.smoothedRtt, rawRttMs);
+      }
+      this.lastTransitionReason = 'uplink_transient_blackout_recover:CRITICAL->POOR';
+      this.uplinkTier = 'POOR';
+      this.uplinkDegradeStreak = 0;
+      this.uplinkRecoverStreak = 0;
+      this.uplinkCriticalTargetStreak = 0;
+      this.uplinkSustainedLossCriticalTicks = 0;
+      this.uplinkCleanRecoveryTicks = 0;
+      this.lastUplinkTransitionTime = nowMs;
+      return;
+    }
 
     if (targetRank > currentRank) {
       this.uplinkRecoverStreak = 0;
       this.uplinkDegradeStreak++;
 
-      const isCriticalSpike = target === 'CRITICAL' && (
-        instantLossPercent >= 12 ||
-        this.smoothedUplinkLoss >= 8 || 
-        this.smoothedRtt >= 600
+      // Uplink single-tick CRITICAL is reserved for catastrophic loss (>= 40%, e.g. blackout RTCP catch-up).
+      // Brief 200-700ms WAN micro-bursts (15-35% in one 2s tick) must go through the 2-tick degrade streak,
+      // so local camera publication is not paused (and overall is not forced to CRITICAL) by a single blip.
+      const isCriticalSpike = effectiveTarget === 'CRITICAL' && (
+        instantLossPercent >= 40 ||
+        this.smoothedUplinkLoss >= 15 ||
+        (this.smoothedRtt >= 600 && this.smoothedUplinkLoss >= 6.0)
       );
       const isDowngradeDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.DOWNGRADE_DWELL_MS;
 
       if (isCriticalSpike || (this.uplinkDegradeStreak >= 2 && isDowngradeDwellPassed)) {
-        this.lastTransitionReason = isCriticalSpike ? `uplink_critical_spike:${target}` : `uplink_degrade:${this.uplinkTier}->${target}`;
-        this.uplinkTier = target;
+        this.lastTransitionReason = isCriticalSpike ? `uplink_critical_spike:${effectiveTarget}` : `uplink_degrade:${this.uplinkTier}->${effectiveTarget}`;
+        this.uplinkTier = effectiveTarget;
         this.uplinkDegradeStreak = 0;
+        this.uplinkCleanRecoveryTicks = 0;
         this.lastUplinkTransitionTime = nowMs;
       }
     } else if (targetRank < currentRank) {
       this.uplinkDegradeStreak = 0;
+      if (this.uplinkTier === 'CRITICAL' && this.smoothedUplinkLoss >= 6.0) {
+        this.uplinkRecoverStreak = 0;
+        return;
+      }
       this.uplinkRecoverStreak++;
 
       const isUpgradeDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.UPGRADE_DWELL_MS;
@@ -689,6 +1015,9 @@ export class NetworkAdaptationController {
         this.lastTransitionReason = `uplink_recover:${this.uplinkTier}->${nextTier}`;
         this.uplinkTier = nextTier;
         this.uplinkRecoverStreak = 0;
+        if (nextTier !== 'CRITICAL') {
+          this.uplinkSustainedLossCriticalTicks = 0;
+        }
         this.lastUplinkTransitionTime = nowMs;
       }
     } else {

@@ -45,7 +45,7 @@ export interface MediaControllerInterface {
   }>;
   resumeConsumer(consumerId: string, roomId?: string): Promise<{ success: boolean; reason?: string }>;
   pauseConsumer(consumerId: string, roomId?: string): Promise<void>;
-  requestConsumerKeyFrame(consumerId: string, roomId?: string): Promise<void>;
+  requestConsumerKeyFrame(consumerId: string, roomId?: string): Promise<boolean | void>;
   setConsumerPreferredLayersAndPriority(consumerId: string, spatialLayer?: number, temporalLayer?: number, priority?: number, roomId?: string): Promise<void>;
 
   // --- Features ---

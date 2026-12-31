@@ -95,4 +95,38 @@ describe('AudioRenderer', () => {
     const audio = container.querySelector('audio');
     expect(audio?.getAttribute('data-participant-audio')).toBe('true');
   });
+
+  test('does not re-attach srcObject or re-invoke play() when parent re-renders with new callback closures (HF001.1)', () => {
+    const track = { id: 'remote-audio-1', kind: 'audio', readyState: 'live', enabled: true } as unknown as MediaStreamTrack;
+    global.MediaStream = class {
+      getAudioTracks = () => [track];
+      addTrack = vi.fn();
+      removeTrack = vi.fn();
+    } as any;
+
+    const { rerender } = render(
+      <AudioRenderer
+        track={track}
+        isLocal={false}
+        audioOutput="default"
+        outputVolume={80}
+        setAudioPlaybackError={() => {}}
+        onPlaybackErrorChange={() => {}}
+      />
+    );
+    expect(playMock).toHaveBeenCalledTimes(1);
+
+    // Simulate speaking/roster re-renders passing fresh inline arrow closures
+    rerender(
+      <AudioRenderer
+        track={track}
+        isLocal={false}
+        audioOutput="default"
+        outputVolume={80}
+        setAudioPlaybackError={() => {}}
+        onPlaybackErrorChange={() => {}}
+      />
+    );
+    expect(playMock).toHaveBeenCalledTimes(1);
+  });
 });

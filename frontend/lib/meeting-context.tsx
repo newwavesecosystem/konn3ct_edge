@@ -30,6 +30,7 @@ import {
   mockMeetingInfo,
 } from "@/lib/mock/meeting";
 import { WebRTCClient } from "./webrtc";
+import { resolveRemoteAudioConsumerMuteState } from "./audio-fault-discriminator";
 import { useMeetingTheme } from "./meeting-theme-context";
 import { useMeetingDevicePreferences } from "./meeting-device-preferences";
 
@@ -202,6 +203,7 @@ interface MeetingContextValue {
 
   pauseRemoteVideo: (trackId: string) => void;
   resumeRemoteVideo: (trackId: string) => void;
+  syncRemoteVideoVisibility?: (trackId: string, isVisible: boolean) => void;
 
   roomSettings: RoomSettings;
   updateRoomSettings: (settings: Partial<RoomSettings>) => void;
@@ -234,6 +236,8 @@ interface MeetingContextValue {
   pingParticipant: (targetUserId: string) => void;
   degradationStage: 'normal' | 'audio_only' | 'transcript_only' | 'disconnected';
   degradationReason: string | null;
+  hasUnconfirmedRemoteVideo: boolean;
+  reportRemoteVideoPaintState: (participantId: string, state: 'painting' | 'recovering' | 'stalled' | 'inactive') => void;
   enterTranscriptOnlyMode: () => void;
   exitTranscriptOnlyMode: () => void;
   exitAudioOnlyMode: () => void;
@@ -389,20 +393,34 @@ export function MeetingProvider({
   const queryEmail = storedJoinInfo?.email || "guest@conn3ct.com";
   const queryRole = storedJoinInfo?.role || (searchParams.get("role") as ParticipantRole) || "attendee";
   let storedMediaState: { isMuted?: boolean; isCameraOn?: boolean } | null = null;
+  let isPageRefreshReentry = false;
   if (typeof window !== "undefined") {
     try {
       const rawMediaState = sessionStorage.getItem(`konn3ct:media_state:${roomSlug}`);
       if (rawMediaState) {
         storedMediaState = JSON.parse(rawMediaState);
       }
+      const hasPrejoinHandoff = sessionStorage.getItem(`konn3ct:prejoin_handoff:${roomSlug}`) === "1";
+      const hasPriorRoomSession = Boolean(rawMediaState || sessionStorage.getItem(`konn3ct:participant:${roomSlug}`));
+      const navEntries = typeof performance !== "undefined" && typeof performance.getEntriesByType === "function"
+        ? (performance.getEntriesByType("navigation") as PerformanceNavigationTiming[])
+        : [];
+      const isBrowserReload = navEntries.length > 0 && navEntries[0]?.type === "reload";
+      // KV1-PLS-082: Default camera and microphone to OFF after a page refresh/re-entry
+      // while preserving first-time pre-join lobby selections (flagged via prejoin_handoff).
+      isPageRefreshReentry = isBrowserReload || (hasPriorRoomSession && !hasPrejoinHandoff);
     } catch (e) {}
   }
-  const initialCameraOn = typeof storedMediaState?.isCameraOn === "boolean"
-    ? storedMediaState.isCameraOn
-    : (storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false");
-  const initialMuted = typeof storedMediaState?.isMuted === "boolean"
-    ? storedMediaState.isMuted
-    : (storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false");
+  const initialCameraOn = isPageRefreshReentry
+    ? false
+    : (typeof storedMediaState?.isCameraOn === "boolean"
+      ? storedMediaState.isCameraOn
+      : (storedJoinInfo && storedJoinInfo.camera !== undefined ? storedJoinInfo.camera : searchParams.get("camera") !== "false"));
+  const initialMuted = isPageRefreshReentry
+    ? true
+    : (typeof storedMediaState?.isMuted === "boolean"
+      ? storedMediaState.isMuted
+      : (storedJoinInfo && storedJoinInfo.mic !== undefined ? !storedJoinInfo.mic : searchParams.get("mic") === "false"));
   const [logoutUrl, setLogoutUrl] = useState<string | null>(storedJoinInfo?.logoutUrl || null);
 
   // ── State ────────────────────────────────────────────
@@ -648,6 +666,24 @@ export function MeetingProvider({
   const [audioPlaybackError, setAudioPlaybackError] = useState(false);
   const [degradationStage, setDegradationStage] = useState<'normal' | 'audio_only' | 'transcript_only' | 'disconnected'>('normal');
   const [degradationReason, setDegradationReason] = useState<string | null>(null);
+  const [remoteVideoPaintStates, setRemoteVideoPaintStates] = useState<Record<string, 'painting' | 'recovering' | 'stalled' | 'inactive'>>({});
+
+  const reportRemoteVideoPaintState = useCallback(
+    (participantId: string, state: 'painting' | 'recovering' | 'stalled' | 'inactive') => {
+      if (!participantId) return;
+      setRemoteVideoPaintStates((prev) => {
+        if (prev[participantId] === state) return prev;
+        if (state === 'inactive') {
+          if (!(participantId in prev)) return prev;
+          const next = { ...prev };
+          delete next[participantId];
+          return next;
+        }
+        return { ...prev, [participantId]: state };
+      });
+    },
+    []
+  );
   const [catchUpSummary, setCatchUpSummary] = useState<{
     bullets: string[];
     mentionedYou: boolean;
@@ -751,7 +787,17 @@ export function MeetingProvider({
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("grid");
   const [gridOverflowMode, setGridOverflowMode] = useState<GridOverflowMode>("paginate");
   const [isMuted, setIsMuted] = useState(initialMuted);
+  const isMutedRef = useRef(initialMuted);
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
   const [isCameraOn, setIsCameraOn] = useState(initialCameraOn);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      sessionStorage.removeItem(`konn3ct:prejoin_handoff:${roomSlug}`);
+    } catch (e) {}
+  }, [roomSlug]);
   useEffect(() => {
     if (typeof window === "undefined" || effectiveIsRecorderMode) return;
     try {
@@ -1369,6 +1415,9 @@ export function MeetingProvider({
   const retryConnection = useCallback(async () => {
     if (webrtcClient.current) {
       try {
+        if (!webrtcClient.current.isMediasoupDeviceLoaded()) {
+          hasInitializedMediaRef.current = false;
+        }
         setWebrtcStatus("connecting");
         await webrtcClient.current.manualReconnect();
         return;
@@ -1376,6 +1425,7 @@ export function MeetingProvider({
         console.warn("manualReconnect failed, falling back to full token fetch & connect:", e);
       }
     }
+    hasInitializedMediaRef.current = false;
     setConnectionRetryCount(prev => prev + 1);
   }, []);
 
@@ -1595,8 +1645,9 @@ export function MeetingProvider({
           }
           if (client) {
             client.pauseCamera();
+            client.sendCameraState(false, false, 'network');
             setIsCameraOn(false);
-            setParticipants(prev => prev.map(p => p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isCameraOn: false } : p));
+            setParticipants(prev => prev.map(p => p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isCameraOn: false, videoSuspendedReason: 'network' } : p));
           }
         };
 
@@ -1604,8 +1655,9 @@ export function MeetingProvider({
           toast.error(msg);
           if (client) {
             client.pauseCamera();
+            client.sendCameraState(false, false, 'network');
             setIsCameraOn(false);
-            setParticipants(prev => prev.map(p => p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isCameraOn: false } : p));
+            setParticipants(prev => prev.map(p => p.id === (clientParticipantId || initialCurrentUser.id) ? { ...p, isCameraOn: false, videoSuspendedReason: 'network' } : p));
           }
         };
 
@@ -1615,6 +1667,7 @@ export function MeetingProvider({
             localAudioTrackRef.current = updatedTrack;
             registerLocalTrack(updatedTrack);
             const currentDesiredMuted = client ? client.getDesiredMicMuted() : true;
+            isMutedRef.current = currentDesiredMuted;
             setIsMuted(currentDesiredMuted);
             setParticipants(prev => prev.map(p =>
               (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!client?.participantId && p.id === client.participantId))
@@ -1627,7 +1680,17 @@ export function MeetingProvider({
         client.onNetworkQualityChange = (quality) => {
           // Silent background adaptation: never play alarming beeps, show noisy weak-network toasts,
           // or override the user's manual Low Bandwidth setting.
-          setParticipants(prev => prev.map(p => p.id === currentUser.id ? { ...p, networkQuality: quality } : p));
+          setParticipants(prev => {
+            const targetId = clientParticipantId || client?.participantId || initialCurrentUser.id;
+            let changed = false;
+            const next = prev.map(p => {
+              if (p.id !== targetId) return p;
+              if (p.networkQuality === quality) return p;
+              changed = true;
+              return { ...p, networkQuality: quality };
+            });
+            return changed ? next : prev;
+          });
         };
 
         client.onDirectionalNetworkQualityChange = () => {
@@ -1687,11 +1750,15 @@ export function MeetingProvider({
                 }
               }
             }
-            return prev.map(p =>
-              ((participantId && p.id === participantId) || p.userId === userId || p.id === userId)
-                ? { ...p, networkQuality: quality, degradationMode: (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode) }
-                : p
-            );
+            let changed = false;
+            const next = prev.map(p => {
+              if (!((participantId && p.id === participantId) || p.userId === userId || p.id === userId)) return p;
+              const nextDegradationMode = (degradationMode as any) ?? (quality === 'reconnecting' ? 'reconnecting' : quality === 'good' ? 'normal' : p.degradationMode);
+              if (p.networkQuality === quality && p.degradationMode === nextDegradationMode) return p;
+              changed = true;
+              return { ...p, networkQuality: quality, degradationMode: nextDegradationMode };
+            });
+            return changed ? next : prev;
           });
         };
 
@@ -2282,17 +2349,22 @@ export function MeetingProvider({
         client.onMuteState = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          const syncAudioStatus = (prevStatus: Participant['audioConnectionStatus']) => {
+            if (msg.isMuted && prevStatus === 'connected') return 'muted';
+            if (!msg.isMuted && prevStatus === 'muted') return 'connected';
+            return prevStatus;
+          };
           // World-class standard (Zoom / Google Meet / Teams): never fire a toast or audio beep
           // when remote participants mute/unmute; update their tile & roster mic indicator silently.
           setParticipants((prev) => {
             return prev.map(p => {
               if (isLocal) {
                 return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
-                  ? { ...p, isMuted: msg.isMuted }
+                  ? { ...p, isMuted: msg.isMuted, audioConnectionStatus: syncAudioStatus(p.audioConnectionStatus) }
                   : p;
               }
               return (p.id === targetId || p.id === msg.participantId || (msg.userId && p.userId === msg.userId))
-                ? { ...p, isMuted: msg.isMuted }
+                ? { ...p, isMuted: msg.isMuted, audioConnectionStatus: syncAudioStatus(p.audioConnectionStatus) }
                 : p;
             });
           });
@@ -2302,9 +2374,29 @@ export function MeetingProvider({
           setEcinemaAction({ action: msg.action, time: msg.time });
         };
 
+        const cameraStateVersions = new Map<string, { gen: number; rev: number }>();
+        const isStaleCameraRevision = (key: string, gen?: number, rev?: number): boolean => {
+          if (typeof gen !== 'number' && typeof rev !== 'number') return false;
+          const prevVer = cameraStateVersions.get(key);
+          const nextGen = typeof gen === 'number' ? gen : (prevVer?.gen ?? 0);
+          const nextRev = typeof rev === 'number' ? rev : 0;
+          if (!prevVer) {
+            cameraStateVersions.set(key, { gen: nextGen, rev: nextRev });
+            return false;
+          }
+          if (nextGen < prevVer.gen) return true;
+          if (nextGen === prevVer.gen && nextRev < prevVer.rev) return true;
+          cameraStateVersions.set(key, { gen: nextGen, rev: nextRev });
+          return false;
+        };
+
         client.onCameraState = (msg) => {
           const isLocal = isLocalIdentifier(msg.userId) || isLocalIdentifier(msg.participantId);
           const targetId = resolveUserId(msg.participantId || msg.userId);
+          const revKey = msg.participantId || targetId || msg.userId;
+          if (revKey && isStaleCameraRevision(revKey, (msg as any).sessionGeneration, (msg as any).cameraStateRev)) {
+            return;
+          }
           setParticipants((prev) => prev.map(p => {
             if (isLocal) {
               return (isLocalIdentifier(p.id) || (p.userId && isLocalIdentifier(p.userId)))
@@ -2574,6 +2666,9 @@ export function MeetingProvider({
             const effectiveState = ((state === 'reconnecting' || state === 'connecting') && client?.sessionStatus === 'waiting') ? 'waiting' : state;
             setWebrtcStatus(effectiveState);
             if (['failed', 'kicked', 'denied'].includes(state)) {
+              if (state === 'failed') {
+                hasInitializedMediaRef.current = false;
+              }
               client?.disconnect();
             }
             if (state === 'reconnecting') {
@@ -2635,6 +2730,7 @@ export function MeetingProvider({
 
         client.onForceMute = (reason) => {
           if (currentUser.role === 'host' || currentUser.role === 'co-host') return;
+          isMutedRef.current = true;
           setIsMuted(true);
           webrtcClient.current?.setDesiredMicMuted(true, 'HOST_MUTE');
           webrtcClient.current?.pauseMic();
@@ -3065,6 +3161,16 @@ export function MeetingProvider({
                 id: backendLocal.participantId || currentLocalUser.id,
                 userId: backendLocal.userId || currentLocalUser.userId,
               };
+            } else if (
+              webrtcStatusRef.current === 'connected' &&
+              !hasLeftMeetingRef.current &&
+              !meta?.isLargeRoomRosterTruncated &&
+              backendParticipants.length > 0
+            ) {
+              // Server authoritative roster omitted this client: verify membership so evicted clients auto-rejoin
+              queueMicrotask(() => {
+                webrtcClient.current?.verifyRoomMembership();
+              });
             }
 
             // 2. Process remote participants with dedicated deduplication sets (A02, A15)
@@ -3097,6 +3203,20 @@ export function MeetingProvider({
               const validName = p.name?.trim() ? p.name.trim() : (existing?.name?.trim() ? existing.name : `Participant ${p.participantId ? p.participantId.substring(0, 8) : ''}`);
 
               if (existing) {
+                const snapKey = p.participantId || p.userId;
+                const staleCamSnap = snapKey
+                  ? isStaleCameraRevision(snapKey, (p as any).sessionGeneration, (p as any).cameraStateRev)
+                  : false;
+                const hasLiveVideoTrack =
+                  !!existing.videoTrack &&
+                  existing.videoTrack.readyState === 'live' &&
+                  !p.audioOnlyMode;
+                // HF003.1 Amendment 1: Do not allow a stale cross-pod snapshot to flip a live camera back to off
+                const resolvedCameraOn = staleCamSnap
+                  ? existing.isCameraOn
+                  : (p.isCameraOn === false && hasLiveVideoTrack && typeof (p as any).cameraStateRev !== 'number')
+                    ? true
+                    : (p.isCameraOn ?? existing.isCameraOn);
                 remoteParticipants.push({
                   ...existing,
                   id: p.participantId,
@@ -3104,10 +3224,10 @@ export function MeetingProvider({
                   name: validName,
                   role: (p.role as any) || existing.role,
                   isMobile: p.isMobile ?? existing.isMobile,
-                  isCameraOn: p.isCameraOn ?? existing.isCameraOn,
+                  isCameraOn: resolvedCameraOn,
                   isMuted: (p as any).isMuted !== undefined ? (p as any).isMuted : existing.isMuted,
-                  audioOnlyMode: p.audioOnlyMode ?? existing.audioOnlyMode,
-                  videoSuspendedReason: p.videoSuspendedReason ?? existing.videoSuspendedReason,
+                  audioOnlyMode: staleCamSnap ? existing.audioOnlyMode : (p.audioOnlyMode ?? existing.audioOnlyMode),
+                  videoSuspendedReason: staleCamSnap ? existing.videoSuspendedReason : (p.videoSuspendedReason ?? existing.videoSuspendedReason),
                   audioConnectionStatus: (p as any).audioConnectionStatus ?? existing.audioConnectionStatus,
                   isHandRaised: (p as any).isHandRaised !== undefined ? !!(p as any).isHandRaised : existing.isHandRaised,
                   handRaisedAt: (p as any).handRaisedAt !== undefined ? (p as any).handRaisedAt : existing.handRaisedAt,
@@ -3310,6 +3430,17 @@ export function MeetingProvider({
                         screenAudioTrackId: consumer.track.id
                       };
                     } else {
+                      const producerPaused = (consumer.appData as any)?.producerPaused;
+                      const nextIsMuted = resolveRemoteAudioConsumerMuteState(
+                        p.isMuted,
+                        p.audioConnectionStatus,
+                        producerPaused
+                      );
+                      const nextAudioStatus =
+                        typeof producerPaused === 'boolean' &&
+                        (p.audioConnectionStatus === 'muted' || p.audioConnectionStatus === 'connected')
+                          ? (producerPaused ? 'muted' : 'connected')
+                          : p.audioConnectionStatus;
                       return { 
                         ...p, 
                         name: updatedName, 
@@ -3317,7 +3448,8 @@ export function MeetingProvider({
                         audioProducerId: consumer.producerId,
                         audioConsumerId: consumer.id,
                         audioTrackId: consumer.track.id,
-                        isMuted: consumer.paused ? true : false
+                        isMuted: nextIsMuted,
+                        audioConnectionStatus: nextAudioStatus,
                       };
                     }
                   }
@@ -3340,9 +3472,21 @@ export function MeetingProvider({
                         }
                       };
                     } else {
-                      // Do not override isCameraOn to true if audioOnlyMode is active or explicit camera-off
-                      const canonicalCameraOff = p.audioOnlyMode || p.videoSuspendedReason === 'network' || p.isCameraOn === false;
-                      const newCameraOn = canonicalCameraOff ? false : true;
+                      // HF003.1 Amendment 1 + HF002.4: When a fresh, live, unpaused camera video consumer arrives
+                      // and the peer is not in audioOnlyMode or server-paused, treat camera as ON so reconnect/
+                      // republish clears any stale camera-off or network-suspended state.
+                      const producerPaused = (consumer.appData as any)?.producerPaused;
+                      const isLiveUnpausedCameraConsumer =
+                        !consumer.paused &&
+                        producerPaused !== true &&
+                        consumer.track?.readyState === 'live' &&
+                        !p.audioOnlyMode;
+                      const canonicalCameraOff = Boolean(
+                        p.audioOnlyMode ||
+                        producerPaused === true ||
+                        (!isLiveUnpausedCameraConsumer && (p.videoSuspendedReason === 'network' || p.isCameraOn === false))
+                      );
+                      const newCameraOn = !canonicalCameraOff;
                       return { 
                         ...p, 
                         name: updatedName, 
@@ -3351,6 +3495,7 @@ export function MeetingProvider({
                         cameraConsumerId: consumer.id,
                         cameraTrackId: consumer.track.id,
                         isCameraOn: newCameraOn,
+                        videoSuspendedReason: newCameraOn ? undefined : p.videoSuspendedReason,
                         cameraStats: {
                           ...p.cameraStats,
                           consumerExists: true,
@@ -3368,8 +3513,13 @@ export function MeetingProvider({
               client?.emitTelemetry('participant_missing_but_media_active');
               const resolvedName = userName?.trim() ? userName.trim() : `Participant ${participantId.substring(5, 9)}`;
               const existingRef = prev.find(p => p.id === participantId || p.userId === participantId);
+              const producerPaused = (consumer.appData as any)?.producerPaused;
               const isMutedIntent = consumer.kind === 'audio' && source !== 'screen-audio' 
-                ? (consumer.paused ? true : false) 
+                ? resolveRemoteAudioConsumerMuteState(
+                    existingRef?.isMuted,
+                    existingRef?.audioConnectionStatus,
+                    producerPaused
+                  )
                 : (existingRef ? existingRef.isMuted : true);
 
               const newParticipant: Participant = {
@@ -3453,9 +3603,10 @@ export function MeetingProvider({
           client.emitTelemetry('join_started');
 
           // Audio pipeline (synchronous within the init flow, decoupled from video)
+          const effectiveMuted = isMutedRef.current;
           try {
-            client.setDesiredMicMuted(isMuted, 'INIT_MEDIA');
-            audioTrack = await client.enableMic(false, isMuted);
+            client.setDesiredMicMuted(effectiveMuted, 'INIT_MEDIA');
+            audioTrack = await client.enableMic(false, effectiveMuted);
             localAudioTrackRef.current = audioTrack;
             registerLocalTrack(audioTrack);
             const currentDesiredMuted = client.getDesiredMicMuted();
@@ -3470,7 +3621,7 @@ export function MeetingProvider({
           setParticipants((prev) =>
             prev.map((p) => {
               if (p.id === (clientParticipantId || initialCurrentUser.id)) {
-                return { ...p, audioTrack: audioTrack || undefined, isMuted };
+                return { ...p, audioTrack: audioTrack || undefined, isMuted: client.getDesiredMicMuted() };
               }
               return p;
             })
@@ -3633,10 +3784,17 @@ export function MeetingProvider({
     };
   }, [meetingStartedAt]);
 
-  // Handle browser close or page hide to immediately notify server of departure
+  // Handle browser close to immediately notify server of departure.
+  // Skip persisted bfcache suspensions and mobile pagehide (which fires on lock/app-switch/calls on iOS Safari).
   useEffect(() => {
-    const handlePageDeparture = () => {
+    const handlePageDeparture = (event?: Event) => {
       try {
+        if (event?.type === 'pagehide') {
+          const isPersisted = Boolean((event as PageTransitionEvent).persisted);
+          if (isPersisted || isMobileClient) {
+            return;
+          }
+        }
         if (!hasLeftMeetingRef.current && webrtcClient.current) {
           hasLeftMeetingRef.current = true;
           webrtcClient.current.sendLeaveMeeting();
@@ -3644,13 +3802,23 @@ export function MeetingProvider({
         }
       } catch (e) {}
     };
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event?.persisted && hasLeftMeetingRef.current) {
+        hasLeftMeetingRef.current = false;
+        void retryConnection();
+      } else if (event?.persisted && webrtcClient.current) {
+        webrtcClient.current.verifyRoomMembership();
+      }
+    };
     window.addEventListener('pagehide', handlePageDeparture);
     window.addEventListener('beforeunload', handlePageDeparture);
+    window.addEventListener('pageshow', handlePageShow);
     return () => {
       window.removeEventListener('pagehide', handlePageDeparture);
       window.removeEventListener('beforeunload', handlePageDeparture);
+      window.removeEventListener('pageshow', handlePageShow);
     };
-  }, []);
+  }, [isMobileClient, retryConnection]);
 
   // ── Mic Monitoring (Muted Talking & System Mute) ────────────────────────────
   const [audioTrackVersion, setAudioTrackVersion] = useState(0);
@@ -3669,10 +3837,11 @@ export function MeetingProvider({
     let silentFrames = 0;
     let hasWarnedSystemMute = false;
 
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AudioContextClass) return;
-
-    const audioContext = new AudioContextClass();
+    const audioContext = getSharedAudioContext();
+    if (!audioContext) return;
+    if (audioContext.state === 'suspended') {
+      audioContext.resume().catch(() => {});
+    }
     const analyser = audioContext.createAnalyser();
     const microphone = audioContext.createMediaStreamSource(new MediaStream([trackToMonitor]));
     microphone.connect(analyser);
@@ -3681,7 +3850,7 @@ export function MeetingProvider({
     const bufferLength = analyser.frequencyBinCount;
     const dataArray = new Uint8Array(bufferLength);
 
-    let animationFrameId: number;
+    let vadIntervalId: ReturnType<typeof setInterval>;
 
     const checkVolume = () => {
       analyser.getByteFrequencyData(dataArray);
@@ -3731,8 +3900,8 @@ export function MeetingProvider({
 
         if (average === 0) {
           silentFrames++;
-          // Approx 60 frames per second. 60 * 15 = 900 frames for 15 seconds of absolute silence
-          if (silentFrames > 900 && !hasWarnedSystemMute) {
+          // At 100ms per tick, 150 ticks = 15 seconds of absolute silence
+          if (silentFrames > 150 && !hasWarnedSystemMute) {
             toast.error("We aren't receiving any audio. Your system mic might be muted or blocked.", { duration: 6000 });
             hasWarnedSystemMute = true;
           }
@@ -3742,10 +3911,9 @@ export function MeetingProvider({
           hasWarnedSystemMute = false;
         }
       }
-
-      animationFrameId = requestAnimationFrame(checkVolume);
     };
     checkVolume();
+    vadIntervalId = setInterval(checkVolume, 100);
     webrtcClient.current?.emitTelemetry('local_vad_bound_to_track');
 
     const handleHardwareMute = () => {
@@ -3757,8 +3925,9 @@ export function MeetingProvider({
 
     return () => {
       webrtcClient.current?.emitTelemetry('local_vad_old_track_cleanup');
-      cancelAnimationFrame(animationFrameId);
-      audioContext.close().catch(() => { });
+      clearInterval(vadIntervalId);
+      try { microphone.disconnect(); } catch {}
+      try { analyser.disconnect(); } catch {}
       trackToMonitor.removeEventListener("mute", handleHardwareMute);
     };
   }, [isMuted, audioTrackVersion, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
@@ -3767,6 +3936,7 @@ export function MeetingProvider({
   const toggleMute = useCallback(() => {
     if (isRecorderMode) return;
     const newState = !isMuted;
+    isMutedRef.current = newState;
     webrtcClient.current?.setDesiredMicMuted(newState, newState ? 'USER_MUTE' : 'USER_UNMUTE');
     if (newState) {
       webrtcClient.current?.pauseMic();
@@ -3852,47 +4022,55 @@ export function MeetingProvider({
   }, [isCameraOn, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId, vbMode, vbImageUrl]);
 
   const toggleScreenShare = useCallback(async () => {
+    const isLocalParticipant = (p: Participant) =>
+      p.id === clientParticipantId ||
+      p.id === initialCurrentUser.id ||
+      (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) ||
+      (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId);
+
+    const clearLocalScreenShareState = () => {
+      localScreenTrackRef.current = null;
+      localScreenAudioTrackRef.current = null;
+      setIsScreenSharing(false);
+      setParticipants(prev => prev.map(p =>
+        isLocalParticipant(p) ? { ...p, isScreenSharing: false, screenTrack: null } : p
+      ));
+    };
+
     try {
       if (isScreenSharing) {
         await webrtcClient.current?.disableScreenShare();
-        setIsScreenSharing(false);
-        setParticipants(prev => prev.map(p =>
-          (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-            ? { ...p, isScreenSharing: false, screenTrack: null }
-            : p
-        ));
+        clearLocalScreenShareState();
       } else {
-        const screenTrack = await webrtcClient.current?.enableScreenShare();
-        if (screenTrack) {
-          localScreenTrackRef.current = screenTrack;
-          registerLocalTrack(screenTrack);
+        const applyAcquiredScreenTrack = (acquiredTrack: MediaStreamTrack) => {
+          localScreenTrackRef.current = acquiredTrack;
+          registerLocalTrack(acquiredTrack);
           if (webrtcClient.current?.localScreenAudioTrack) {
             localScreenAudioTrackRef.current = webrtcClient.current.localScreenAudioTrack;
             registerLocalTrack(webrtcClient.current.localScreenAudioTrack);
           }
           setIsScreenSharing(true);
           setParticipants(prev => prev.map(p =>
-            (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-              ? { ...p, isScreenSharing: true, screenTrack }
-              : p
+            isLocalParticipant(p) ? { ...p, isScreenSharing: true, screenTrack: acquiredTrack } : p
           ));
-          screenTrack.onended = async () => {
-            localScreenTrackRef.current = null;
-            localScreenAudioTrackRef.current = null;
+          acquiredTrack.onended = async () => {
             await webrtcClient.current?.disableScreenShare();
-            setIsScreenSharing(false);
-            setParticipants(prev => prev.map(p =>
-              (p.id === clientParticipantId || p.id === initialCurrentUser.id || (!!initialCurrentUser.userId && p.userId === initialCurrentUser.userId) || (!!webrtcClient.current?.participantId && p.id === webrtcClient.current.participantId))
-                ? { ...p, isScreenSharing: false, screenTrack: null }
-                : p
-            ));
+            clearLocalScreenShareState();
           };
+        };
+
+        const screenTrack = await webrtcClient.current?.enableScreenShare('detail', applyAcquiredScreenTrack);
+        if (screenTrack && localScreenTrackRef.current !== screenTrack) {
+          applyAcquiredScreenTrack(screenTrack);
         }
       }
-    } catch (e) {
-      console.error("Screen share error:", e);
+    } catch (e: any) {
+      clearLocalScreenShareState();
+      if (e?.message !== 'SCREEN_SHARE_CANCELLED') {
+        console.error("Screen share error:", e);
+      }
     }
-  }, [isScreenSharing, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId]);
+  }, [isScreenSharing, clientParticipantId, initialCurrentUser.id, initialCurrentUser.userId, registerLocalTrack]);
   const toggleRecording = useCallback(async () => {
     if (recordingStatus === 'recording') {
       webrtcClient.current?.sendStopRecording();
@@ -4322,13 +4500,21 @@ export function MeetingProvider({
     webrtcClient.current?.sendECinemaAction(action, time);
   }, []);
 
-  const pauseRemoteVideo = (trackId: string) => {
+  const pauseRemoteVideo = useCallback((trackId: string) => {
     webrtcClient.current?.pauseRemoteVideoByTrack(trackId);
-  };
+  }, []);
 
-  const resumeRemoteVideo = (trackId: string) => {
+  const resumeRemoteVideo = useCallback((trackId: string) => {
     webrtcClient.current?.resumeRemoteVideoByTrack(trackId);
-  };
+  }, []);
+
+  const syncRemoteVideoVisibility = useCallback((trackId: string, isVisible: boolean) => {
+    if (isVisible) {
+      webrtcClient.current?.resumeRemoteVideoByTrack(trackId, { requestKeyframe: false });
+    } else {
+      webrtcClient.current?.pauseRemoteVideoByTrack(trackId);
+    }
+  }, []);
 
   // Alone-in-Room & Idle User Timeout Detector (Zoom/Google Meet standard)
   useEffect(() => {
@@ -4689,6 +4875,7 @@ export function MeetingProvider({
         logoutUrl,
         pauseRemoteVideo,
         resumeRemoteVideo,
+        syncRemoteVideoVisibility,
         micError,
         setMicError,
         camError,
@@ -4699,6 +4886,20 @@ export function MeetingProvider({
         pingParticipant,
         degradationStage,
         degradationReason,
+        hasUnconfirmedRemoteVideo:
+          webrtcStatus === 'connected' &&
+          degradationStage === 'normal' &&
+          !currentUser.audioOnlyMode &&
+          participants.some((p) => {
+            const isSelfTile =
+              p.id === currentUser.id ||
+              (!!p.userId && !!currentUser.userId && p.userId === currentUser.userId) ||
+              (!!clientParticipantId && (p.id === clientParticipantId || p.userId === clientParticipantId));
+            if (isSelfTile || !p.isCameraOn || p.audioOnlyMode) return false;
+            const paintState = remoteVideoPaintStates[p.id];
+            return paintState === 'recovering' || paintState === 'stalled' || p.networkQuality === 'reconnecting';
+          }),
+        reportRemoteVideoPaintState,
         enterTranscriptOnlyMode,
         exitTranscriptOnlyMode,
         exitAudioOnlyMode,
@@ -5016,6 +5217,10 @@ export function AudioRenderer({
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const assignmentGenRef = useRef<number>(0);
+  const setAudioPlaybackErrorRef = useRef(setAudioPlaybackError);
+  const onPlaybackErrorChangeRef = useRef(onPlaybackErrorChange);
+  setAudioPlaybackErrorRef.current = setAudioPlaybackError;
+  onPlaybackErrorChangeRef.current = onPlaybackErrorChange;
 
   const applyAudioSink = async (el: HTMLAudioElement, sinkId: string) => {
     if (sinkId && typeof (el as any).setSinkId === "function") {
@@ -5059,7 +5264,7 @@ export function AudioRenderer({
         audioRef.current.srcObject = null;
         audioRef.current.muted = true;
       }
-      onPlaybackErrorChange?.(errorKey, false);
+      onPlaybackErrorChangeRef.current?.(errorKey, false);
       return;
     }
 
@@ -5088,8 +5293,8 @@ export function AudioRenderer({
         audioRef.current.play().then(() => {
           abortRetryCount = 0;
           if (assignmentGenRef.current === currentGen) {
-            setAudioPlaybackError(false);
-            onPlaybackErrorChange?.(errorKey, false);
+            setAudioPlaybackErrorRef.current(false);
+            onPlaybackErrorChangeRef.current?.(errorKey, false);
           }
         }).catch((e) => {
           if (assignmentGenRef.current !== currentGen) return;
@@ -5111,19 +5316,19 @@ export function AudioRenderer({
               // Retry play() on THIS blocked element rather than assuming another playing element means this one succeeded
               audioRef.current.play().then(() => {
                 if (assignmentGenRef.current === currentGen) {
-                  setAudioPlaybackError(false);
-                  onPlaybackErrorChange?.(errorKey, false);
+                  setAudioPlaybackErrorRef.current(false);
+                  onPlaybackErrorChangeRef.current?.(errorKey, false);
                 }
               }).catch(() => {
                 if (assignmentGenRef.current !== currentGen) return;
                 const anyPlaying = Array.from(document.querySelectorAll('audio[data-participant-audio="true"]'))
                   .some(a => !(a as HTMLAudioElement).paused);
                 if (!anyPlaying) {
-                  setAudioPlaybackError(true);
-                  onPlaybackErrorChange?.(errorKey, true);
+                  setAudioPlaybackErrorRef.current(true);
+                  onPlaybackErrorChangeRef.current?.(errorKey, true);
                 } else {
-                  setAudioPlaybackError(false);
-                  onPlaybackErrorChange?.(errorKey, false);
+                  setAudioPlaybackErrorRef.current(false);
+                  onPlaybackErrorChangeRef.current?.(errorKey, false);
                 }
               });
             }, 300);
@@ -5159,10 +5364,10 @@ export function AudioRenderer({
         if (audioEl) audioEl.removeEventListener('pause', onPause);
         document.removeEventListener('visibilitychange', handleVisibility);
         window.removeEventListener('pageshow', handleVisibility);
-        onPlaybackErrorChange?.(errorKey, false);
+        onPlaybackErrorChangeRef.current?.(errorKey, false);
       };
     }
-  }, [track, isLocalTrack, audioOutput, isLocalCapture, onPlaybackErrorChange, setAudioPlaybackError, slotId]);
+  }, [track, isLocalTrack, slotId]);
 
   return <audio data-participant-audio="true" ref={audioRef} autoPlay playsInline muted={isLocalTrack || outputVolume === 0} style={{ display: 'none' }} />;
 }

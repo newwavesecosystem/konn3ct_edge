@@ -312,11 +312,20 @@ jobs:
             --quiet
           npx tsc --noEmit
           npx vitest run \
+            __tests__/black-screen-camera-on-off-lock.test.tsx \
             __tests__/meeting-shell-hooks-order.test.ts \
             __tests__/webrtc-recv-and-audio-recovery.test.ts \
             __tests__/video-aspect.test.ts \
             __tests__/caption-language-detection.test.ts \
             __tests__/parse-meeting-destination.test.ts \
+            __tests__/hf003-1-cross-pod-and-simulcast.test.tsx \
+            __tests__/hf003-1-video-recovery-and-build-identity.test.tsx \
+            __tests__/hotfix-002-bounded-pli-and-audio-interop.test.tsx \
+            __tests__/hotfix-003-signaling-and-video-restore.test.ts \
+            __tests__/eng-rtc-uat-remediation.test.tsx \
+            components/meeting/__tests__/StageView.test.tsx \
+            components/meeting/__tests__/MeetingShellAdmission.test.tsx \
+            lib/__tests__/meeting-media-persistence.test.tsx \
             lib/__tests__/webrtc.test.ts \
             lib/__tests__/webrtc-mic-recovery.test.ts \
             lib/__tests__/audio-fault-discriminator.test.ts

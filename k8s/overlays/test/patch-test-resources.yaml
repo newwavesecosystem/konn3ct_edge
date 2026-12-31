@@ -4,17 +4,25 @@ metadata:
   name: conn3ct-signaling
 spec:
   replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
   template:
     spec:
       containers:
         - name: backend
+          env:
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=1536"
           resources:
             requests:
               cpu: "250m"
               memory: "512Mi"
             limits:
               cpu: "1000m"
-              memory: "1.5Gi"
+              memory: "2Gi"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -26,13 +34,20 @@ spec:
     spec:
       containers:
         - name: backend
+          env:
+            - name: SFU_QA_TELEMETRY_ENABLED
+              value: "true"
+            - name: INITIAL_OUTGOING_BITRATE
+              value: "1000000"
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=2048"
           resources:
             requests:
-              cpu: "500m"
-              memory: "1Gi"
+              cpu: "1000m"
+              memory: "2Gi"
             limits:
-              cpu: "2000m"
-              memory: "2.5Gi"
+              cpu: "4000m"
+              memory: "4Gi"
 ---
 apiVersion: apps/v1
 kind: Deployment

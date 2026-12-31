@@ -5,6 +5,7 @@ import { useMeeting } from "@/lib/meeting-context";
 import { ParticipantTile } from "./ParticipantTile";
 import { cn } from "@/lib/utils";
 import type { Participant } from "@/lib/types/meeting";
+import { reconcileMeetingMediaState } from "@/lib/meeting-media-state";
 import { computeDynamicGrid, type GridSolution } from "@/lib/grid-layout";
 import {
   MonitorOff,
@@ -218,8 +219,11 @@ export function StageView() {
 
 function ResilienceStageOverlay() {
   const {
+    currentUser,
+    clientParticipantId,
     degradationStage,
     degradationReason,
+    hasUnconfirmedRemoteVideo,
     enterTranscriptOnlyMode,
     exitTranscriptOnlyMode,
     exitAudioOnlyMode,
@@ -231,6 +235,36 @@ function ResilienceStageOverlay() {
   } = useMeeting();
   const [quickReply, setQuickReply] = useState("");
   const [catchUpExpanded, setCatchUpExpanded] = useState(false);
+  const [weakBannerDismissed, setWeakBannerDismissed] = useState(false);
+
+  const localVideoSuspendedByNetwork = currentUser?.videoSuspendedReason === "network";
+  const screenShareActive = participants.some((p) => Boolean(p.isScreenSharing || p.screenTrack));
+  const hasRemoteCameraParticipants = participants.some((p) => {
+    const isSelfTile =
+      p.id === currentUser?.id ||
+      (!!p.userId && !!currentUser?.userId && p.userId === currentUser.userId) ||
+      (!!clientParticipantId && (p.id === clientParticipantId || p.userId === clientParticipantId));
+    if (isSelfTile || p.audioOnlyMode) return false;
+    return Boolean(p.isCameraOn) || p.videoSuspendedReason === "network";
+  });
+
+  React.useEffect(() => {
+    if (degradationStage === "normal" && !localVideoSuspendedByNetwork) {
+      setWeakBannerDismissed(false);
+    }
+  }, [degradationStage, localVideoSuspendedByNetwork]);
+
+  const reconciledMediaState = reconcileMeetingMediaState({
+    degradationStage,
+    manualAudioOnlyMode: Boolean(currentUser?.audioOnlyMode),
+    localCameraOn: Boolean(currentUser?.isCameraOn),
+    localCameraHasTrack: Boolean(currentUser?.videoTrack),
+    localVideoSuspendedByNetwork,
+    hasRemoteCameraParticipants,
+    hasUnconfirmedRemoteVideo: Boolean(hasUnconfirmedRemoteVideo),
+    screenShareActive,
+    bannerDismissed: weakBannerDismissed,
+  });
 
   const activeSpeakers = participants.filter((p) => p.isSpeaking && !p.isMuted);
 
@@ -304,7 +338,53 @@ function ResilienceStageOverlay() {
         </div>
       )}
 
-      {/* Stage 1 weak-internet / video-paused notification banner removed per product UX decision — adaptation runs silently */}
+      {/* Stage 1: Compact Dismissible Capability-Loss Notice derived from Reconciled MeetingMediaState (E03 / E07 / E09) */}
+      {reconciledMediaState.shouldShowNotice && reconciledMediaState.noticeText && (
+        <div
+          data-testid="weak-connection-banner"
+          data-incoming-video={reconciledMediaState.incomingVideo}
+          data-outgoing-video={reconciledMediaState.outgoingVideo}
+          data-screen-share-active={reconciledMediaState.screenShareActive ? "true" : "false"}
+          role="status"
+          aria-live="polite"
+          className={cn(
+            "fixed left-1/2 -translate-x-1/2 z-40 w-[calc(100vw-24px)] max-w-md flex items-center justify-between gap-2 flex-wrap rounded-2xl border border-white/15 bg-zinc-900/92 backdrop-blur-md px-3.5 py-2 text-xs text-zinc-100 shadow-lg",
+            catchUpSummary ? "top-28" : "top-14"
+          )}
+        >
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            <span className="w-2 h-2 rounded-full bg-amber-400 shrink-0" />
+            <span className="font-medium leading-snug break-words">
+              {reconciledMediaState.noticeText}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={exitAudioOnlyMode}
+              className="px-2.5 py-0.5 rounded-full bg-brand-green hover:bg-brand-green/90 text-white text-[11px] font-semibold transition-colors"
+            >
+              Restore Video
+            </button>
+            <button
+              type="button"
+              onClick={enterTranscriptOnlyMode}
+              className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 text-[11px] font-medium transition-colors"
+            >
+              Captions
+            </button>
+            <button
+              type="button"
+              onClick={() => setWeakBannerDismissed(true)}
+              aria-label="Dismiss audio-only notice"
+              title="Dismiss"
+              className="px-1.5 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 text-[11px] transition-colors"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Stage 2: Dignified Transcript-Only Survival Mode ("Text Radio") */}
       {degradationStage === "transcript_only" && (

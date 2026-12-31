@@ -226,7 +226,7 @@ export function ParticipantsPanel() {
             Showing key speakers &amp; active participants ({totalVisibleParticipants} of {Math.max(totalParticipantCount, totalVisibleParticipants)}). Use the search bar above to find any audience member instantly.
           </div>
         )}
-        {currentUser.role === 'host' && waitingUsers.length > 0 && (
+        {(currentUser.role === 'host' || currentUser.role === 'co-host') && waitingUsers.length > 0 && (
           <div className="px-3 py-2">
             <div className="flex items-center justify-between px-1 mb-1">
               <p

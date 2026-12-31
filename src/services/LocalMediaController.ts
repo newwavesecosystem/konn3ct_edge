@@ -105,7 +105,7 @@ export class LocalMediaController extends EventEmitter {
     return sfu.resumeConsumer(consumerId);
   }
 
-  async requestConsumerKeyFrame(consumerId: string) {
+  async requestConsumerKeyFrame(consumerId: string): Promise<boolean> {
     return sfu.requestConsumerKeyFrame(consumerId);
   }
 
