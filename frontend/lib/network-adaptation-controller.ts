@@ -756,7 +756,7 @@ export class NetworkAdaptationController {
     if (
       smoothedLossPercent >= 6.5 ||
       instantLossPercent >= 9.05 ||
-      (availableUplinkBps < 100000 && hasLoss) ||
+      (availableUplinkBps < 100000 && smoothedLossPercent >= 5.0) ||
       (rttInflationMs >= 450 && hasLoss) ||
       (smoothedRttMs >= 800 && hasLoss)
     ) {
@@ -929,7 +929,12 @@ export class NetworkAdaptationController {
   ) {
     const tierRank: Record<QualityTier, number> = { 'GOOD': 0, 'FAIR': 1, 'POOR': 2, 'CRITICAL': 3 };
     const currentRank = tierRank[this.uplinkTier];
-    const targetRank = tierRank[target];
+    // A clean interval (no fresh loss, no queueing RTT inflation, transport live) must never ENTER uplink CRITICAL just because
+    // EWMA loss from an earlier single micro-burst is still decaying; cap it at POOR (lowest layer) instead.
+    const currentIntervalDistressed = !isConnectedAndLive || instantLossPercent >= 4.6 || rttInflationMs >= 250;
+    const effectiveTarget: QualityTier =
+      target === 'CRITICAL' && this.uplinkTier !== 'CRITICAL' && !currentIntervalDistressed ? 'POOR' : target;
+    const targetRank = tierRank[effectiveTarget];
 
     const isCurrentIntervalCriticalLoss =
       isConnectedAndLive &&
@@ -977,16 +982,19 @@ export class NetworkAdaptationController {
       this.uplinkRecoverStreak = 0;
       this.uplinkDegradeStreak++;
 
-      const isCriticalSpike = target === 'CRITICAL' && (
-        instantLossPercent >= 15 ||
-        this.smoothedUplinkLoss >= 12 ||
-        (this.smoothedRtt >= 600 && (instantLossPercent >= 8.0 || this.smoothedUplinkLoss >= 6.0))
+      // Uplink single-tick CRITICAL is reserved for catastrophic loss (>= 40%, e.g. blackout RTCP catch-up).
+      // Brief 200-700ms WAN micro-bursts (15-35% in one 2s tick) must go through the 2-tick degrade streak,
+      // so local camera publication is not paused (and overall is not forced to CRITICAL) by a single blip.
+      const isCriticalSpike = effectiveTarget === 'CRITICAL' && (
+        instantLossPercent >= 40 ||
+        this.smoothedUplinkLoss >= 15 ||
+        (this.smoothedRtt >= 600 && this.smoothedUplinkLoss >= 6.0)
       );
       const isDowngradeDwellPassed = (nowMs - this.lastUplinkTransitionTime) >= this.DOWNGRADE_DWELL_MS;
 
       if (isCriticalSpike || (this.uplinkDegradeStreak >= 2 && isDowngradeDwellPassed)) {
-        this.lastTransitionReason = isCriticalSpike ? `uplink_critical_spike:${target}` : `uplink_degrade:${this.uplinkTier}->${target}`;
-        this.uplinkTier = target;
+        this.lastTransitionReason = isCriticalSpike ? `uplink_critical_spike:${effectiveTarget}` : `uplink_degrade:${this.uplinkTier}->${effectiveTarget}`;
+        this.uplinkTier = effectiveTarget;
         this.uplinkDegradeStreak = 0;
         this.uplinkCleanRecoveryTicks = 0;
         this.lastUplinkTransitionTime = nowMs;

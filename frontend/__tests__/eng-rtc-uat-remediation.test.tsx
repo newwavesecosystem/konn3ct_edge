@@ -675,4 +675,137 @@ describe('HF003.5 CTO UAT Remediation — Reconciled MeetingMediaState (E03, E07
     expect(client.degradationStage).toBe('normal');
     expect(restoreCalls).toBe(1);
   });
+
+  it('Staging uplink micro-burst: single 25% uplink burst + brief AOB dip does not pause local camera or force audio_only', async () => {
+    const { NetworkAdaptationController } = await import('../lib/network-adaptation-controller');
+    const { WebRTCClient } = await import('../lib/webrtc');
+    const ctrl = new NetworkAdaptationController(0);
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.resumePausedAudioConsumers = () => {};
+    client.restoreNetworkPausedVideo = () => {};
+    client.ws = { readyState: 1, send: () => {} };
+
+    let nowMs = 4000;
+    let sent = 0;
+    let recv = 0;
+    let outLost = 0;
+    let frames = 0;
+
+    // 3 clean ticks (baseline 170ms WAN RTT, 300 kbps AOB)
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      sent += 130;
+      recv += 130;
+      frames += 30;
+      const stats = ctrl.processStatsSnapshot({
+        nowMs, rttMs: 170, jitterMs: 6,
+        totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv,
+        inboundPacketsLost: 0, outboundPacketsLost: outLost,
+        framesEncoded: frames, framesDropped: 0,
+        availableOutgoingBitrate: 300_000, iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(stats, 'connected');
+      expect(ctrl.getCurrentQuality().uplink).not.toBe('CRITICAL');
+      expect(ctrl.generateAdaptationPlan([], 2_000_000).uplinkPausedByNetwork).toBe(false);
+      expect(client.degradationStage).toBe('normal');
+    }
+
+    // 1 WAN micro-burst tick: +100 sent, +33 outbound lost (~24.8%), inbound clean, AOB dips to 90 kbps
+    nowMs += 2000;
+    sent += 100;
+    outLost += 33;
+    recv += 130;
+    frames += 30;
+    const burstStats = ctrl.processStatsSnapshot({
+      nowMs, rttMs: 214, jitterMs: 10,
+      totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+      totalPacketsSent: sent, totalPacketsRecv: recv,
+      inboundPacketsLost: 0, outboundPacketsLost: outLost,
+      framesEncoded: frames, framesDropped: 0,
+      availableOutgoingBitrate: 90_000, iceState: 'connected',
+    });
+    client.evaluateDegradationLadder(burstStats, 'connected');
+    expect(ctrl.getCurrentQuality().uplink).not.toBe('CRITICAL');
+    expect(ctrl.generateAdaptationPlan([], 2_000_000).uplinkPausedByNetwork).toBe(false);
+    expect(client.degradationStage).toBe('normal');
+
+    // 6 clean ticks alternating AOB 90_000 / 300_000 and RTT 150-250ms
+    const rtts = [150, 185, 220, 165, 245, 175];
+    for (let i = 0; i < 6; i++) {
+      nowMs += 2000;
+      sent += 130;
+      recv += 130;
+      frames += 30;
+      const stats = ctrl.processStatsSnapshot({
+        nowMs, rttMs: rtts[i], jitterMs: 6,
+        totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv,
+        inboundPacketsLost: 0, outboundPacketsLost: outLost,
+        framesEncoded: frames, framesDropped: 0,
+        availableOutgoingBitrate: i % 2 === 0 ? 90_000 : 300_000, iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(stats, 'connected');
+      expect(ctrl.getCurrentQuality().uplink).not.toBe('CRITICAL');
+      expect(ctrl.generateAdaptationPlan([], 2_000_000).uplinkPausedByNetwork).toBe(false);
+      expect(client.degradationStage).toBe('normal');
+    }
+  });
+
+  it('Sustained uplink loss (3 x 25% ticks) still reaches CRITICAL and pauses camera', async () => {
+    const { NetworkAdaptationController } = await import('../lib/network-adaptation-controller');
+    const ctrl = new NetworkAdaptationController(0);
+
+    let nowMs = 4000;
+    let sent = 0;
+    let recv = 0;
+    let outLost = 0;
+    let frames = 0;
+
+    // 3 clean ticks
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      sent += 130;
+      recv += 130;
+      frames += 30;
+      ctrl.processStatsSnapshot({
+        nowMs, rttMs: 170, jitterMs: 6,
+        totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv,
+        inboundPacketsLost: 0, outboundPacketsLost: outLost,
+        framesEncoded: frames, framesDropped: 0,
+        availableOutgoingBitrate: 300_000, iceState: 'connected',
+      });
+    }
+
+    // 3 consecutive ticks of +100 sent / +33 outbound lost (~24.8%), AOB 80 kbps
+    for (let i = 0; i < 3; i++) {
+      nowMs += 2000;
+      sent += 100;
+      outLost += 33;
+      recv += 130;
+      frames += 30;
+      ctrl.processStatsSnapshot({
+        nowMs, rttMs: 260, jitterMs: 20,
+        totalBytesSent: sent * 1000, totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent, totalPacketsRecv: recv,
+        inboundPacketsLost: 0, outboundPacketsLost: outLost,
+        framesEncoded: frames, framesDropped: 0,
+        availableOutgoingBitrate: 80_000, iceState: 'connected',
+      });
+    }
+
+    expect(ctrl.getCurrentQuality().uplink).toBe('CRITICAL');
+    expect(ctrl.generateAdaptationPlan([], 2_000_000).uplinkPausedByNetwork).toBe(true);
+  });
 });
