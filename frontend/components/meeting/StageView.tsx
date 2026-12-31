@@ -220,6 +220,7 @@ export function StageView() {
 function ResilienceStageOverlay() {
   const {
     currentUser,
+    clientParticipantId,
     degradationStage,
     degradationReason,
     hasUnconfirmedRemoteVideo,
@@ -238,9 +239,14 @@ function ResilienceStageOverlay() {
 
   const localVideoSuspendedByNetwork = currentUser?.videoSuspendedReason === "network";
   const screenShareActive = participants.some((p) => Boolean(p.isScreenSharing || p.screenTrack));
-  const hasRemoteCameraParticipants = participants.some(
-    (p) => p.id !== currentUser?.id && (Boolean(p.isCameraOn) || Boolean(p.videoTrack) || p.videoSuspendedReason === "network")
-  );
+  const hasRemoteCameraParticipants = participants.some((p) => {
+    const isSelfTile =
+      p.id === currentUser?.id ||
+      (!!p.userId && !!currentUser?.userId && p.userId === currentUser.userId) ||
+      (!!clientParticipantId && (p.id === clientParticipantId || p.userId === clientParticipantId));
+    if (isSelfTile || p.audioOnlyMode) return false;
+    return Boolean(p.isCameraOn) || p.videoSuspendedReason === "network";
+  });
 
   React.useEffect(() => {
     if (degradationStage === "normal" && !localVideoSuspendedByNetwork) {

@@ -2216,6 +2216,18 @@ export class WebRTCClient {
           });
         }
 
+        const screenShareTrackIds = new Set<string>();
+        for (const [cid, consumer] of this.consumers.entries()) {
+          if (!consumer || consumer.closed) continue;
+          const meta = this.consumerMetadata.get(cid);
+          if ((meta?.source === 'screen' || consumer.appData?.source === 'screen') && consumer.track?.id) {
+            screenShareTrackIds.add(String(consumer.track.id));
+          }
+        }
+        let activeInboundAudioPacketsDelta = 0;
+        let activeInboundAudioLossDelta = 0;
+        let pendingScreenBurstLossDelta = 0;
+
         if (this.recvTransport) {
           const recvStats = await this.recvTransport.getStats();
           recvStats.forEach((stat: any) => {
@@ -2229,6 +2241,10 @@ export class WebRTCClient {
               const pkts = Number(stat.packetsReceived || 0);
               const rawLost = Math.max(0, Number(stat.packetsLost || 0));
               const statKey = String(stat.id || stat.ssrc || '');
+              const isAudioStat = stat.kind === 'audio' || stat.mediaType === 'audio';
+              const isScreenStat =
+                !isAudioStat &&
+                Boolean(stat.trackIdentifier && screenShareTrackIds.has(String(stat.trackIdentifier)));
               const prevPkts = statKey ? this.prevInboundPacketsByStatId.get(statKey) : undefined;
               const prevLost = statKey ? this.prevInboundLossByStatId.get(statKey) : undefined;
               const wasActive = statKey ? (this.prevInboundActiveByStatId.get(statKey) ?? false) : false;
@@ -2240,35 +2256,59 @@ export class WebRTCClient {
               }
               bytesRecv += stat.bytesReceived || 0;
               packetsRecv += pkts;
+              if (isAudioStat && prevPkts !== undefined && pkts > prevPkts) {
+                activeInboundAudioPacketsDelta += pkts - prevPkts;
+              }
               // Only accumulate packet loss deltas for streams that were already actively receiving
               // on the prior tick, so resuming a paused consumer never counts its pause-gap sequence jump as loss.
               if (statKey && wasActive && isActive && prevLost !== undefined && rawLost > prevLost) {
-                this.cumulativeActiveInboundLoss += (rawLost - prevLost);
+                const lossDelta = rawLost - prevLost;
+                if (isAudioStat) {
+                  activeInboundAudioLossDelta += lossDelta;
+                  this.cumulativeActiveInboundLoss += lossDelta;
+                } else if (isScreenStat) {
+                  pendingScreenBurstLossDelta += lossDelta;
+                } else {
+                  this.cumulativeActiveInboundLoss += lossDelta;
+                }
               } else if (!statKey) {
                 inboundLoss += rawLost;
               }
               if (isActive && stat.jitter) {
                 const jitterMs = stat.jitter * 1000;
-                if (stat.kind === 'audio' || stat.mediaType === 'audio') {
+                if (isAudioStat) {
                   activeAudioJitter = Math.max(activeAudioJitter, jitterMs);
                   hasActiveAudioJitter = true;
-                } else {
+                } else if (!isScreenStat) {
                   activeVideoJitter = Math.max(activeVideoJitter, jitterMs);
                 }
               }
             }
           });
         }
+        // Only attribute bursty screen-share RTP tail-drop toward overall link loss when audio or RTT also shows distress;
+        // prevents window-switch screen-share keyframe bursts from falsely pausing camera video into Audio-Only Mode.
+        if (pendingScreenBurstLossDelta > 0) {
+          const audioTotalSample = activeInboundAudioPacketsDelta + activeInboundAudioLossDelta;
+          const audioHealthy =
+            audioTotalSample >= 20
+              ? (activeInboundAudioLossDelta / audioTotalSample) < 0.02
+              : activeInboundAudioLossDelta === 0;
+          const rttHealthy = candidatePairRtt === 0 || candidatePairRtt < 250;
+          if (!(audioHealthy && rttHealthy)) {
+            this.cumulativeActiveInboundLoss += pendingScreenBurstLossDelta;
+          }
+        }
         inboundLoss += this.cumulativeActiveInboundLoss;
 
         // Prefer live ICE candidate-pair RTT + fresh audio RTCP RTT (ignoring frozen inactive simulcast-layer reports),
-        // and prefer active Opus audio jitter (avoiding 200-400ms video frame-gap/simulcast-switch jitter artifacts).
+        // and prefer active Opus audio jitter (capping fallback video cadence jitter when everyone is muted/DTX-silent).
         const rtt = candidatePairRtt > 0
           ? Math.max(candidatePairRtt, freshAudioRemoteRtt)
           : (freshAudioRemoteRtt > 0 ? freshAudioRemoteRtt : freshAnyRemoteRtt);
         const jitter = hasActiveAudioJitter
           ? Math.max(activeAudioJitter, freshRemoteJitter)
-          : Math.max(activeVideoJitter, freshRemoteJitter);
+          : Math.max(Math.min(activeVideoJitter, 20), freshRemoteJitter);
 
         if (this.lastMonitorPacketsRecv !== null && packetsRecv > this.lastMonitorPacketsRecv) {
           this.expediteSignalingReconnectIfOffline?.('inbound_rtp_active');
@@ -2314,20 +2354,43 @@ export class WebRTCClient {
               changes: [] as any[],
             };
 
+        // 2b. Evaluate degradation ladder BEFORE applying consumer unpauses so camera consumers stay
+        // server-paused while <video> is unmounted in audio_only, and resume cleanly with an SFU keyframe on exit.
+        this.evaluateDegradationLadder(directionalStats, iceState);
+
         // 3. Dispatch batched differential layer/pause updates if changes exist
         if (wsIsOpen && plan.changes.length > 0 && this.ws) {
-          // Apply local pause reasons (skip duplicate pause_consumer/resume WS frames because set_consumer_adaptation is sent immediately)
-          for (const change of plan.changes) {
-            if (typeof change.pausedByNetwork === 'boolean') {
-              this.setConsumerPauseReason(change.consumerId, 'NETWORK', change.pausedByNetwork, true);
+          const isStageSuppressingCamera =
+            this.isAudioOnlyMode ||
+            this.degradationStage === 'audio_only' ||
+            this.degradationStage === 'transcript_only';
+          const effectiveChanges = plan.changes.filter((change) => {
+            if (isStageSuppressingCamera && change.pausedByNetwork === false) {
+              const meta = this.consumerMetadata.get(change.consumerId);
+              const consumer = this.consumers.get(change.consumerId);
+              const isScreen = meta?.source === 'screen' || consumer?.appData?.source === 'screen';
+              if (!isScreen) {
+                this.adaptationController.deferConsumerResume(change.consumerId);
+                return false;
+              }
             }
-          }
+            return true;
+          });
 
-          this.ws.send(JSON.stringify({
-            type: 'set_consumer_adaptation',
-            adaptationEpoch: plan.adaptationEpoch,
-            changes: plan.changes
-          }));
+          if (effectiveChanges.length > 0) {
+            // Apply local pause reasons (skip duplicate pause_consumer/resume WS frames because set_consumer_adaptation is sent immediately)
+            for (const change of effectiveChanges) {
+              if (typeof change.pausedByNetwork === 'boolean') {
+                this.setConsumerPauseReason(change.consumerId, 'NETWORK', change.pausedByNetwork, true);
+              }
+            }
+
+            this.ws.send(JSON.stringify({
+              type: 'set_consumer_adaptation',
+              adaptationEpoch: plan.adaptationEpoch,
+              changes: effectiveChanges
+            }));
+          }
         }
 
         // 4. Adapt local webcam uplink (skip while republishMedia is rebuilding transports so pre-reconnect CRITICAL cannot pause the freshly republished camera producer)
@@ -2392,7 +2455,6 @@ export class WebRTCClient {
           directionalStats.overall === 'POOR' ? 'poor_network' :
           directionalStats.overall === 'FAIR' ? 'unstable_network' : 'good';
 
-        this.evaluateDegradationLadder(directionalStats, iceState);
         this.broadcastNetworkLabelChange(mappedLabel);
 
         if (this.onNetworkDebugSnapshot) {
@@ -2556,12 +2618,21 @@ export class WebRTCClient {
           this.recoveryStrikeCount = 0;
           return;
         }
-        // Allow audio_only -> normal recovery after 4 consecutive non-CRITICAL ticks (~8s)
-        // once NetworkAdaptationController has already satisfied its 18s CRITICAL -> POOR dwell,
-        // so POOR background ABR or CPU-capped uplink never traps users in audio_only past 65s.
+        // Immediate exit on verified transient-blackout recovery (~4s) so 2-3s stalls & 5-cycle drops
+        // remount <video> immediately without an extra 8s recoveryStrikeCount wait.
+        const isTransientBlackoutRecovered = Boolean(
+          directionalStats.lastTransitionReason &&
+          directionalStats.lastTransitionReason.includes('transient_blackout_recover')
+        );
+        // Allow audio_only -> normal recovery after 4 consecutive non-CRITICAL ticks (~8s) after NetworkAdaptationController's 12s dwell (>= 18s total STD-RTC v1.2 anti-oscillation dwell),
+        // or immediately (1 tick = ~4s total) when NetworkAdaptationController confirms transient_blackout_recover (short 2-3s stall).
         this.recoveryStrikeCount++;
-        if (this.recoveryStrikeCount >= 4) {
+        const requiredRecoveryStrikes = isTransientBlackoutRecovered ? 1 : 4;
+        if (this.recoveryStrikeCount >= requiredRecoveryStrikes) {
           this.recoveryStrikeCount = 0;
+          this.degradedSinceTimestamp = null;
+          // Transition stage to 'normal' FIRST so React mounts <video> before/as SFU resume IDR keyframe arrives
+          this.setDegradationStage('normal', 'Connection restored');
           this.resumePausedAudioConsumers();
           this.restoreNetworkPausedVideo();
           if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
@@ -2571,8 +2642,6 @@ export class WebRTCClient {
           } else {
             this.audioUnavailableSinceTimestamp = null;
           }
-          this.degradedSinceTimestamp = null;
-          this.setDegradationStage('normal', 'Connection restored');
         }
       }
     } else if (directionalStats.overall === 'GOOD') {
@@ -2588,6 +2657,8 @@ export class WebRTCClient {
         this.recoveryStrikeCount++;
         if (this.recoveryStrikeCount >= 2) {
           this.recoveryStrikeCount = 0;
+          this.degradedSinceTimestamp = null;
+          this.setDegradationStage('normal', 'Connection restored');
           this.resumePausedAudioConsumers();
           this.restoreNetworkPausedVideo();
           if (this.audioUnavailableSinceTimestamp && (Date.now() - this.audioUnavailableSinceTimestamp >= 30_000)) {
@@ -2597,8 +2668,6 @@ export class WebRTCClient {
           } else {
             this.audioUnavailableSinceTimestamp = null;
           }
-          this.degradedSinceTimestamp = null;
-          this.setDegradationStage('normal', 'Connection restored');
         }
       }
     }
@@ -3974,33 +4043,34 @@ export class WebRTCClient {
       this.attachMobileCameraTrackListeners(videoTrack);
     }
 
-    // Initialize VideoProcessor
+    // Initialize VideoProcessor lazily only when an active virtual background (blur/image) is selected;
+    // when mode is 'none', publish the raw hardware camera track directly so backgrounding/occluding Chrome
+    // behind another app while screen sharing never stalls camera frames on main-thread JS / 2D canvas work.
     let activeMode: VirtualBackgroundMode = 'none';
     if (this.isVirtualBackgroundEnabled) {
-      if (!this.videoProcessor) {
-        this.videoProcessor = new VideoProcessor();
-        this.videoProcessor.onDegraded = (severity) => {
-          if (this.onVbDegraded) this.onVbDegraded(severity);
-        };
-        const saved = localStorage.getItem("mtg_vb");
-        if (saved) {
-          try {
-            const parsed = JSON.parse(saved);
-            activeMode = parsed.mode;
-            this.videoProcessor.setMode(parsed.mode, parsed.image);
-          } catch (e) {}
-        }
-      } else {
-        activeMode = this.videoProcessor.getMode();
-      }
-    } else {
       if (this.videoProcessor) {
-        this.videoProcessor.stopProcessing();
+        activeMode = this.videoProcessor.getMode();
+      } else {
+        try {
+          const saved = typeof localStorage !== 'undefined' ? localStorage.getItem("mtg_vb") : null;
+          if (saved) {
+            const parsed = JSON.parse(saved);
+            if (parsed?.mode === 'blur' || parsed?.mode === 'image') {
+              activeMode = parsed.mode;
+              this.videoProcessor = new VideoProcessor();
+              this.videoProcessor.onDegraded = (severity) => {
+                if (this.onVbDegraded) this.onVbDegraded(severity);
+              };
+              this.videoProcessor.setMode(parsed.mode, parsed.image);
+            }
+          }
+        } catch (e) {}
       }
+    } else if (this.videoProcessor) {
+      this.videoProcessor.stopProcessing();
     }
 
-    // Option 2: Always-On Interceptor. Always pass through VideoProcessor to prevent WebGL initialization crashes.
-    if (this.isVirtualBackgroundEnabled && this.videoProcessor) {
+    if (this.isVirtualBackgroundEnabled && activeMode !== 'none' && this.videoProcessor) {
       const processedStream = this.videoProcessor.startProcessing(this.rawCameraStream);
       videoTrack = processedStream.getVideoTracks()[0];
     } else {
@@ -4087,6 +4157,19 @@ export class WebRTCClient {
       return null;
     }
 
+    if (mode === 'none') {
+      if (this.videoProcessor) {
+        this.videoProcessor.setMode('none');
+        this.videoProcessor.stopProcessing();
+      }
+      if (!this.rawCameraStream) return null;
+      const rawTrack = this.rawCameraStream.getVideoTracks()[0] || null;
+      if (rawTrack && this.localVideoProducer && !this.localVideoProducer.closed) {
+        await this.localVideoProducer.replaceTrack({ track: rawTrack }).catch(() => {});
+      }
+      return rawTrack;
+    }
+
     if (!this.videoProcessor) {
       this.videoProcessor = new VideoProcessor();
       this.videoProcessor.onDegraded = (severity) => {
@@ -4097,7 +4180,6 @@ export class WebRTCClient {
     
     if (!this.rawCameraStream) return null;
 
-    // Option 2 Always-On Interceptor: We ALWAYS process the stream through the VideoProcessor
     const processedStream = this.videoProcessor.startProcessing(this.rawCameraStream);
     const newTrack = processedStream.getVideoTracks()[0];
     
@@ -4206,7 +4288,7 @@ export class WebRTCClient {
         this.attachMobileCameraTrackListeners(freshTrack);
       }
 
-      if (this.isVirtualBackgroundEnabled && this.videoProcessor) {
+      if (this.isVirtualBackgroundEnabled && this.videoProcessor && this.videoProcessor.getMode() !== 'none') {
         const processedStream = this.videoProcessor.startProcessing(this.rawCameraStream);
         freshTrack = processedStream.getVideoTracks()[0];
       }
@@ -4758,9 +4840,15 @@ export class WebRTCClient {
     }
   }
 
-  public async enableScreenShare(mode: 'detail' | 'motion' = 'detail'): Promise<MediaStreamTrack> {
+  private isStartingScreenShare: boolean = false;
+  private screenShareAbortRequested: boolean = false;
+
+  public async enableScreenShare(
+    mode: 'detail' | 'motion' = 'detail',
+    onTrackReady?: (track: MediaStreamTrack) => void
+  ): Promise<MediaStreamTrack> {
     if (!this.device || !this.sendTransport) throw new Error("Device not initialized");
-    if (this.screenShareProducer && !this.screenShareProducer.closed) {
+    if ((this.screenShareProducer && !this.screenShareProducer.closed) || this.isStartingScreenShare) {
       throw new Error("Screen share already active");
     }
     if (!navigator.mediaDevices?.getDisplayMedia || /android|webos|iphone|ipad|ipod|blackberry|iemobile|opera mini|samsungbrowser/i.test(navigator.userAgent)) {
@@ -4770,62 +4858,85 @@ export class WebRTCClient {
       throw new Error("SCREEN_SHARE_UNSUPPORTED");
     }
 
-    const isMotion = mode === 'motion';
-    const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { frameRate: isMotion ? { ideal: 30, max: 30 } : { ideal: 15, max: 20 } },
-      audio: true
-    });
-    const screenTrack = stream.getVideoTracks()[0];
+    this.isStartingScreenShare = true;
+    this.screenShareAbortRequested = false;
     try {
-      if ('contentHint' in screenTrack) {
-        (screenTrack as any).contentHint = mode;
-      }
-    } catch {
-      // Browser does not support contentHint
-    }
-    this.localScreenTrack = screenTrack;
-    
-    // Prioritize VP8, fallback to H264 Baseline for Safari/iOS compatibility
-    const screenCodec = this.device.rtpCapabilities.codecs?.find(
-      (c: any) => c.mimeType.toLowerCase() === 'video/vp8'
-    ) || this.device.rtpCapabilities.codecs?.find(
-      (c: any) => c.mimeType.toLowerCase() === 'video/h264' && c.parameters?.['profile-level-id'] === '42e01f'
-    );
-    
-    // Create a SEPARATE producer — camera producer stays untouched
-    this.screenShareProducer = await this.sendTransport.produce({
-      track: screenTrack,
-      stopTracks: false,
-      codec: screenCodec, // Force H264 if available
-      appData: { source: 'screen', contentMode: mode }, // Tag so remote peers render in screen overlay, not tile
-      encodings: [
-        isMotion
-          ? { maxBitrate: 2500000, maxFramerate: 30 }
-          : { maxBitrate: 1500000, maxFramerate: 15 }
-      ],
-      codecOptions: { videoGoogleStartBitrate: 1000 }
-    });
-
-    // Check for audio track and produce it
-    const screenAudioTrack = stream.getAudioTracks()[0];
-    if (screenAudioTrack) {
-      this.localScreenAudioTrack = screenAudioTrack;
-      this.screenAudioShareProducer = await this.sendTransport.produce({
-        track: screenAudioTrack,
-        appData: { source: 'screen-audio' }
+      const isMotion = mode === 'motion';
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: isMotion ? { ideal: 30, max: 30 } : { ideal: 15, max: 20 } },
+        audio: true
       });
-      // Optionally stop sharing when audio track ends (unlikely unless video track ends too)
-      screenAudioTrack.onended = () => {
+      const screenTrack = stream.getVideoTracks()[0];
+      const screenAudioTrack = stream.getAudioTracks()[0];
+      if (this.screenShareAbortRequested || this.isIntentionalDisconnect) {
+        try { screenTrack?.stop(); } catch {}
+        try { screenAudioTrack?.stop(); } catch {}
+        throw new Error("SCREEN_SHARE_CANCELLED");
+      }
+      try {
+        if ('contentHint' in screenTrack) {
+          (screenTrack as any).contentHint = mode;
+        }
+      } catch {
+        // Browser does not support contentHint
+      }
+      this.localScreenTrack = screenTrack;
+      if (screenAudioTrack) {
+        this.localScreenAudioTrack = screenAudioTrack;
+      }
+      onTrackReady?.(screenTrack);
+
+      // Prioritize VP8, fallback to H264 Baseline for Safari/iOS compatibility
+      const screenCodec = this.device.rtpCapabilities.codecs?.find(
+        (c: any) => c.mimeType.toLowerCase() === 'video/vp8'
+      ) || this.device.rtpCapabilities.codecs?.find(
+        (c: any) => c.mimeType.toLowerCase() === 'video/h264' && c.parameters?.['profile-level-id'] === '42e01f'
+      );
+
+      // Create a SEPARATE producer — camera producer stays untouched
+      this.screenShareProducer = await this.sendTransport.produce({
+        track: screenTrack,
+        stopTracks: false,
+        codec: screenCodec,
+        appData: { source: 'screen', contentMode: mode }, // Tag so remote peers render in screen overlay, not tile
+        encodings: [
+          isMotion
+            ? { maxBitrate: 2500000, maxFramerate: 30 }
+            : { maxBitrate: 1500000, maxFramerate: 15 }
+        ],
+        codecOptions: { videoGoogleStartBitrate: 1000 }
+      });
+
+      if (this.screenShareAbortRequested || this.isIntentionalDisconnect) {
+        this.stopScreenShareProducer();
+        throw new Error("SCREEN_SHARE_CANCELLED");
+      }
+
+      // Check for audio track and produce it
+      if (screenAudioTrack) {
+        this.screenAudioShareProducer = await this.sendTransport.produce({
+          track: screenAudioTrack,
+          appData: { source: 'screen-audio' }
+        });
+        if (this.screenShareAbortRequested || this.isIntentionalDisconnect) {
+          this.stopScreenShareProducer();
+          throw new Error("SCREEN_SHARE_CANCELLED");
+        }
+        // Optionally stop sharing when audio track ends (unlikely unless video track ends too)
+        screenAudioTrack.onended = () => {
+          this.stopScreenShareProducer();
+        };
+      }
+
+      // Auto-stop when user clicks browser's native "Stop sharing" button
+      screenTrack.onended = () => {
         this.stopScreenShareProducer();
       };
-    }
 
-    // Auto-stop when user clicks browser's native "Stop sharing" button
-    screenTrack.onended = () => {
-      this.stopScreenShareProducer();
-    };
-    
-    return screenTrack;
+      return screenTrack;
+    } finally {
+      this.isStartingScreenShare = false;
+    }
   }
 
   public async disableScreenShare(options?: { serverAlreadyClosed?: boolean }): Promise<void> {
@@ -4833,6 +4944,7 @@ export class WebRTCClient {
   }
 
   private stopScreenShareProducer(options?: { serverAlreadyClosed?: boolean }) {
+    this.screenShareAbortRequested = true;
     if (this.screenShareProducer) {
       const producerId = this.screenShareProducer.id;
       // Tell the server FIRST so it can broadcast screen_share_stopped to all peers
