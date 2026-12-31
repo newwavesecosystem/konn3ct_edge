@@ -4206,15 +4206,6 @@ export class WebRTCClient {
       console.log('camera_producer_created_successfully');
     }
 
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      console.log('camera_producer_id_sent_to_server');
-      this.ws.send(JSON.stringify({ 
-        type: 'new_producer', 
-        producerId: this.localVideoProducer.id,
-        appData: { source: 'camera' }
-      }));
-    }
-
     this.desiredCameraOn = true;
     this.cameraSuppressedByNetwork = false;
     this.adaptationController?.recoverFromTransientBlackout?.(performance.now());
