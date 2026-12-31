@@ -139,6 +139,10 @@ export class NetworkAdaptationController {
     return this.epoch;
   }
 
+  public getBaselineRttMs(): number | null {
+    return this.baselineRttMs;
+  }
+
   public getCurrentQuality(): DirectionalNetworkStats {
     return {
       uplink: this.uplinkTier,
