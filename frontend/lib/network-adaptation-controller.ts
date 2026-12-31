@@ -787,6 +787,15 @@ export class NetworkAdaptationController {
     return 'GOOD';
   }
 
+  private isCleanRecoveryRtt(rawRttMs: number): boolean {
+    if (rawRttMs <= 0 || rawRttMs < 200) return true;
+    if (this.baselineRttMs !== null) {
+      const rawRttInflationMs = Math.max(0, rawRttMs - this.baselineRttMs);
+      return rawRttInflationMs < 150 && rawRttMs < 450;
+    }
+    return rawRttMs < 380;
+  }
+
   private updateDownlinkHysteresis(
     target: QualityTier,
     nowMs: number,
@@ -809,7 +818,7 @@ export class NetworkAdaptationController {
       isConnectedAndLive &&
       hasActivePackets &&
       instantLossPercent < 5.0 &&
-      (rawRttMs === 0 || rawRttMs < 200);
+      this.isCleanRecoveryRtt(rawRttMs);
 
     this.downlinkCriticalTargetStreak = target === 'CRITICAL' ? this.downlinkCriticalTargetStreak + 1 : 0;
 
@@ -929,7 +938,7 @@ export class NetworkAdaptationController {
       isConnectedAndLive &&
       hasActivePackets &&
       instantLossPercent < 5.0 &&
-      (rawRttMs === 0 || rawRttMs < 200);
+      this.isCleanRecoveryRtt(rawRttMs);
 
     this.uplinkCriticalTargetStreak = target === 'CRITICAL' ? this.uplinkCriticalTargetStreak + 1 : 0;
 

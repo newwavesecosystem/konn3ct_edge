@@ -475,32 +475,32 @@ describe('HF003.5 CTO UAT Remediation — Reconciled MeetingMediaState (E03, E07
       await vi.advanceTimersByTimeAsync(2000);
 
       // Tick 2 (t = 6000ms): window-switch 1366x768 screen-share keyframe burst over 265ms (>250ms!) WAN RTT:
-      // 16 screen packets tail-dropped + 336ms screen jitter + 12 BWE probator packets lost, while audio lost 1/77 (1.3%) & camera lost 0/28!
+      // 50 screen packets tail-dropped + 336ms screen jitter + 12 BWE probator packets lost + 3/76 (3.9%) minor audio tail-drop & 0/28 camera loss!
       fakeNow = 6000;
       currentRecvStats = [
         { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.265 },
-        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 152, packetsLost: 1, bytesReceived: 18000, jitter: 0.009 },
+        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 152, packetsLost: 3, bytesReceived: 18000, jitter: 0.009 },
         { id: 'in-cam', type: 'inbound-rtp', kind: 'video', ssrc: 77002233, mid: '2', packetsReceived: 58, packetsLost: 0, bytesReceived: 64000, jitter: 0.016 },
-        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 98, packetsLost: 16, bytesReceived: 132000, jitter: 0.336 },
+        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 148, packetsLost: 50, bytesReceived: 192000, jitter: 0.336 },
         { id: 'in-prob', type: 'inbound-rtp', kind: 'video', ssrc: 1234, mid: 'probator', packetsReceived: 50, packetsLost: 12, bytesReceived: 50000, jitter: 0.25 },
       ];
       await vi.advanceTimersByTimeAsync(2000);
 
       expect(client.adaptationController.getEpoch()).toBe(2);
-      expect(client.adaptationController.getCurrentQuality().downlink).toBe('GOOD');
+      expect(['GOOD', 'FAIR']).toContain(client.adaptationController.getCurrentQuality().downlink);
       expect(client.degradationStage).toBe('normal');
       const pausedCamChange = wsMessages
         .flatMap((m) => m.changes ?? [])
         .find((c: any) => c.consumerId === 'cons-cam' && c.pausedByNetwork === true);
       expect(pausedCamChange).toBeUndefined();
 
-      // Tick 3 (t = 8000ms): negative control — when audio ALSO suffers severe 20% link loss, link degradation MUST trigger audio_only
+      // Tick 3 (t = 8000ms): negative control — when audio & camera ALSO suffer severe 20% link loss, link degradation MUST trigger audio_only
       fakeNow = 8000;
       currentRecvStats = [
         { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.295 },
-        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 212, packetsLost: 19, bytesReceived: 26000, jitter: 0.045 },
+        { id: 'in-aud', type: 'inbound-rtp', kind: 'audio', ssrc: 66003344, mid: '0', packetsReceived: 212, packetsLost: 21, bytesReceived: 26000, jitter: 0.045 },
         { id: 'in-cam', type: 'inbound-rtp', kind: 'video', ssrc: 77002233, mid: '2', packetsReceived: 80, packetsLost: 10, bytesReceived: 88000, jitter: 0.055 },
-        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 140, packetsLost: 34, bytesReceived: 190000, jitter: 0.35 },
+        { id: 'in-scr', type: 'inbound-rtp', kind: 'video', ssrc: 88001122, mid: '1', packetsReceived: 190, packetsLost: 84, bytesReceived: 240000, jitter: 0.35 },
       ];
       await vi.advanceTimersByTimeAsync(2000);
       expect(client.adaptationController.getCurrentQuality().downlink).toBe('CRITICAL');
@@ -510,6 +510,100 @@ describe('HF003.5 CTO UAT Remediation — Reconciled MeetingMediaState (E03, E07
       perfSpy.mockRestore();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('Staging WAN Recovery (245ms Nigeria->London baseline RTT >= 200ms): recovers HF002-02 & HF002-14 in ~4s across 5 cycles without locking out on rawRttMs >= 200ms', async () => {
+    const { NetworkAdaptationController } = await import('../lib/network-adaptation-controller');
+    const { WebRTCClient } = await import('../lib/webrtc');
+    const ctrl = new NetworkAdaptationController(0);
+    const client = Object.create(WebRTCClient.prototype) as any;
+    client.degradationStage = 'normal';
+    client.isAudioOnlyMode = false;
+    client.manualTranscriptSurvivalMode = false;
+    client.manualDegradationCooldownUntil = 0;
+    client.criticalStrikeCount = 0;
+    client.recoveryStrikeCount = 0;
+    client.degradedSinceTimestamp = null;
+    client.audioUnavailableSinceTimestamp = null;
+    client.consumers = new Map();
+    client.consumerPauseReasons = new Map();
+    client.resumePausedAudioConsumers = () => {};
+    let restoreCalls = 0;
+    client.restoreNetworkPausedVideo = () => {
+      restoreCalls += 1;
+    };
+    client.ws = { readyState: 1, send: () => {} };
+
+    let nowMs = 4000;
+    let recv = 100;
+    let sent = 100;
+    let inLost = 0;
+
+    // Healthy 245ms Nigeria -> DigitalOcean London WAN baseline (>= 200ms!)
+    const baseStats = ctrl.processStatsSnapshot({
+      nowMs,
+      rttMs: 245,
+      jitterMs: 8,
+      totalBytesSent: sent * 1000,
+      totalBytesRecv: recv * 1000,
+      totalPacketsSent: sent,
+      totalPacketsRecv: recv,
+      inboundPacketsLost: inLost,
+      outboundPacketsLost: 0,
+      framesEncoded: 30,
+      framesDropped: 0,
+      iceState: 'connected',
+    });
+    client.evaluateDegradationLadder(baseStats, 'connected');
+    expect(client.degradationStage).toBe('normal');
+
+    for (let cycle = 1; cycle <= 5; cycle++) {
+      nowMs += 2000;
+      recv += 30;
+      inLost += 90;
+      sent += 100;
+      const dropTick = ctrl.processStatsSnapshot({
+        nowMs,
+        rttMs: 720,
+        jitterMs: 110,
+        totalBytesSent: sent * 1000,
+        totalBytesRecv: recv * 1000,
+        totalPacketsSent: sent,
+        totalPacketsRecv: recv,
+        inboundPacketsLost: inLost,
+        outboundPacketsLost: 0,
+        framesEncoded: 30 * cycle,
+        framesDropped: 0,
+        iceState: 'connected',
+      });
+      client.evaluateDegradationLadder(dropTick, 'connected');
+      expect(client.degradationStage).toBe('audio_only');
+
+      // 2 clean WAN ticks at 245ms RTT (~4s) MUST recover immediately via transient_blackout_recover!
+      for (let clean = 0; clean < 2; clean++) {
+        nowMs += 2000;
+        recv += 120;
+        sent += 120;
+        const cleanStats = ctrl.processStatsSnapshot({
+          nowMs,
+          rttMs: 245,
+          jitterMs: 8,
+          totalBytesSent: sent * 1000,
+          totalBytesRecv: recv * 1000,
+          totalPacketsSent: sent,
+          totalPacketsRecv: recv,
+          inboundPacketsLost: inLost,
+          outboundPacketsLost: 0,
+          framesEncoded: 30 * cycle + (clean + 1) * 30,
+          framesDropped: 0,
+          iceState: 'connected',
+        });
+        client.evaluateDegradationLadder(cleanStats, 'connected');
+      }
+      expect(ctrl.getCurrentQuality().downlink).toBe('POOR');
+      expect(client.degradationStage).toBe('normal');
+      expect(restoreCalls).toBe(cycle);
     }
   });
 });

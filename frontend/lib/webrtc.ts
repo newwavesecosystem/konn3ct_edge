@@ -2168,6 +2168,35 @@ export class WebRTCClient {
         if (!this.prevInboundActiveByStatId) this.prevInboundActiveByStatId = new Map();
         if (typeof this.cumulativeActiveInboundLoss !== 'number') this.cumulativeActiveInboundLoss = 0;
 
+        const outboundScreenSsrcs = new Set<number>();
+        const outboundScreenMids = new Set<string>();
+        const outboundScreenTrackIds = new Set<string>();
+        if (this.screenShareProducer && !this.screenShareProducer.closed) {
+          if (this.screenShareProducer.track?.id) {
+            outboundScreenTrackIds.add(String(this.screenShareProducer.track.id));
+          }
+          const outMid = this.screenShareProducer.rtpParameters?.mid;
+          if (outMid !== undefined && outMid !== null) {
+            outboundScreenMids.add(String(outMid));
+          }
+          const outLocalId = (this.screenShareProducer as any).localId;
+          if (outLocalId !== undefined && outLocalId !== null) {
+            outboundScreenMids.add(String(outLocalId));
+          }
+          for (const enc of this.screenShareProducer.rtpParameters?.encodings ?? []) {
+            if (typeof enc?.ssrc === 'number') {
+              outboundScreenSsrcs.add(enc.ssrc);
+            }
+            if (typeof enc?.rtx?.ssrc === 'number') {
+              outboundScreenSsrcs.add(enc.rtx.ssrc);
+            }
+          }
+        }
+        const hasNonScreenOutboundProducers = Boolean(
+          (this.localAudioProducer && !this.localAudioProducer.closed && !this.localAudioProducer.paused) ||
+          (this.localVideoProducer && !this.localVideoProducer.closed && !this.localVideoProducer.paused)
+        );
+
         if (this.sendTransport) {
           const sendStats = await this.sendTransport.getStats();
           sendStats.forEach((stat: any) => {
@@ -2178,8 +2207,15 @@ export class WebRTCClient {
               }
               if (stat.availableOutgoingBitrate) availableOutgoingBitrate = stat.availableOutgoingBitrate;
             }
+            const isOutboundScreenStat = Boolean(
+              (typeof stat.ssrc === 'number' && outboundScreenSsrcs.has(stat.ssrc)) ||
+              (stat.mid !== undefined && stat.mid !== null && outboundScreenMids.has(String(stat.mid))) ||
+              (stat.trackIdentifier && outboundScreenTrackIds.has(String(stat.trackIdentifier)))
+            );
             if (stat.type === 'remote-inbound-rtp') {
-              outboundLoss += Math.max(0, stat.packetsLost || 0);
+              if (!(isOutboundScreenStat && hasNonScreenOutboundProducers)) {
+                outboundLoss += Math.max(0, stat.packetsLost || 0);
+              }
               const statKey = String(stat.id || stat.ssrc || '');
               const meas = typeof stat.roundTripTimeMeasurements === 'number' ? stat.roundTripTimeMeasurements : null;
               const prevMeas = statKey ? this.prevRemoteInboundRttMeasurements.get(statKey) : undefined;
@@ -2190,7 +2226,7 @@ export class WebRTCClient {
               if (isFresh) {
                 const rrRttMs = stat.roundTripTime ? stat.roundTripTime * 1000 : 0;
                 const isAudioStat = stat.kind === 'audio' || stat.mediaType === 'audio';
-                if (rrRttMs > 0) {
+                if (rrRttMs > 0 && !(isOutboundScreenStat && hasNonScreenOutboundProducers)) {
                   freshAnyRemoteRtt = Math.max(freshAnyRemoteRtt, rrRttMs);
                   if (isAudioStat) {
                     freshAudioRemoteRtt = Math.max(freshAudioRemoteRtt, rrRttMs);
@@ -2203,7 +2239,9 @@ export class WebRTCClient {
             }
             if (stat.type === 'outbound-rtp') {
               bytesSent += stat.bytesSent || 0;
-              packetsSent += stat.packetsSent || 0;
+              if (!(isOutboundScreenStat && hasNonScreenOutboundProducers)) {
+                packetsSent += stat.packetsSent || 0;
+              }
               if (stat.kind === 'audio' || stat.mediaType === 'audio') {
                 audioPacketsSent = (audioPacketsSent ?? 0) + (stat.packetsSent || 0);
               } else if (stat.kind === 'video') {
@@ -2219,6 +2257,7 @@ export class WebRTCClient {
         const screenShareTrackIds = new Set<string>();
         const screenShareSsrcs = new Set<number>();
         const screenShareMids = new Set<string>();
+        let hasNonScreenInboundConsumers = false;
         for (const [cid, consumer] of this.consumers.entries()) {
           if (!consumer || consumer.closed) continue;
           const meta = this.consumerMetadata.get(cid);
@@ -2242,10 +2281,11 @@ export class WebRTCClient {
                 screenShareSsrcs.add(enc.rtx.ssrc);
               }
             }
+          } else {
+            hasNonScreenInboundConsumers = true;
           }
         }
-        let activeInboundAudioPacketsDelta = 0;
-        let activeInboundAudioLossDelta = 0;
+        let totalInboundRtpPackets = 0;
         let pendingScreenBurstLossDelta = 0;
 
         if (this.recvTransport) {
@@ -2284,24 +2324,27 @@ export class WebRTCClient {
                 this.prevInboundLossByStatId.set(statKey, rawLost);
                 this.prevInboundActiveByStatId.set(statKey, isActive);
               }
+              totalInboundRtpPackets += pkts;
               bytesRecv += stat.bytesReceived || 0;
-              packetsRecv += pkts;
-              if (isAudioStat && prevPkts !== undefined && pkts > prevPkts) {
-                activeInboundAudioPacketsDelta += pkts - prevPkts;
+              // Isolate unpaced SimpleConsumer screen-share IDR burst packet counts & tail-drops from audio/camera link-loss ratio
+              // whenever active audio or camera consumers exist; audio (50 pkt/s) and simulcast camera measure true link loss directly.
+              if (!(isScreenStat && hasNonScreenInboundConsumers)) {
+                packetsRecv += pkts;
               }
               // Only accumulate packet loss deltas for streams that were already actively receiving
               // on the prior tick, so resuming a paused consumer never counts its pause-gap sequence jump as loss.
               if (statKey && wasActive && isActive && prevLost !== undefined && rawLost > prevLost) {
                 const lossDelta = rawLost - prevLost;
                 if (isAudioStat) {
-                  activeInboundAudioLossDelta += lossDelta;
                   this.cumulativeActiveInboundLoss += lossDelta;
                 } else if (isScreenStat) {
-                  pendingScreenBurstLossDelta += lossDelta;
+                  if (!hasNonScreenInboundConsumers) {
+                    pendingScreenBurstLossDelta += lossDelta;
+                  }
                 } else {
                   this.cumulativeActiveInboundLoss += lossDelta;
                 }
-              } else if (!statKey) {
+              } else if (!statKey && !(isScreenStat && hasNonScreenInboundConsumers)) {
                 inboundLoss += rawLost;
               }
               if (isActive && stat.jitter) {
@@ -2316,14 +2359,8 @@ export class WebRTCClient {
             }
           });
         }
-        // Only attribute bursty screen-share RTP tail-drop toward overall link loss when audio or RTT also shows distress;
-        // prevents window-switch screen-share keyframe bursts from falsely pausing camera video into Audio-Only Mode.
+        // Fallback for screen-only rooms (zero audio/camera consumers): only count screen burst loss if RTT inflation shows real queueing.
         if (pendingScreenBurstLossDelta > 0) {
-          const audioTotalSample = activeInboundAudioPacketsDelta + activeInboundAudioLossDelta;
-          const audioHealthy =
-            audioTotalSample >= 20
-              ? (activeInboundAudioLossDelta / audioTotalSample) < 0.03
-              : (audioTotalSample >= 5 ? activeInboundAudioLossDelta <= 1 : activeInboundAudioLossDelta === 0);
           const baselineRtt = this.adaptationController?.getBaselineRttMs?.() ?? null;
           const rttInflation =
             baselineRtt !== null && candidatePairRtt > 0
@@ -2334,7 +2371,7 @@ export class WebRTCClient {
             (baselineRtt !== null
               ? rttInflation < 250 && candidatePairRtt < 700
               : candidatePairRtt < 550);
-          if (!(audioHealthy && rttHealthy)) {
+          if (!rttHealthy) {
             this.cumulativeActiveInboundLoss += pendingScreenBurstLossDelta;
           }
         }
@@ -2349,10 +2386,10 @@ export class WebRTCClient {
           ? Math.max(activeAudioJitter, freshRemoteJitter)
           : Math.max(Math.min(activeVideoJitter, 20), freshRemoteJitter);
 
-        if (this.lastMonitorPacketsRecv !== null && packetsRecv > this.lastMonitorPacketsRecv) {
+        if (this.lastMonitorPacketsRecv !== null && totalInboundRtpPackets > this.lastMonitorPacketsRecv) {
           this.expediteSignalingReconnectIfOffline?.('inbound_rtp_active');
         }
-        this.lastMonitorPacketsRecv = packetsRecv;
+        this.lastMonitorPacketsRecv = totalInboundRtpPackets;
 
         // 1. Process directional stats snapshot with EWMA & 3-stage classification
         const directionalStats = this.adaptationController.processStatsSnapshot({
